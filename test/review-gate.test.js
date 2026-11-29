@@ -439,9 +439,9 @@ test('gated finish refreshes one PR status before CI and at the end without depe
   const publishEvidence = (cwd, number, options) => {
     events.push([
       cwd, number, options.expectedHead, options.expectedBase, options.expectedBaseBranch,
-      options.gatePhase, options.checkingBody, options.checkingCommentId,
+      options.gatePhase, options.checkingBody,
     ]);
-    if (options.gatePhase === 'checking') return { body: 'published checking status', commentId: 888 };
+    if (options.gatePhase === 'checking') return { body: 'published checking status' };
     throw new Error('comment write failed');
   };
   runReviewGate(gateArgs, gateDeps({
@@ -452,15 +452,15 @@ test('gated finish refreshes one PR status before CI and at the end without depe
     },
   }));
   assert.deepEqual(events.splice(0), [
-    ['/r', '42', 'initial-sha', 'base-sha', 'main', 'checking', undefined, undefined], 'CI',
-    ['/r', '42', 'initial-sha', 'base-sha', 'main', 'checked', 'published checking status', 888],
+    ['/r', '42', 'initial-sha', 'base-sha', 'main', 'checking', undefined], 'CI',
+    ['/r', '42', 'initial-sha', 'base-sha', 'main', 'checked', 'published checking status'],
   ]);
 
   assert.throws(() => runReviewGate(gateArgs, gateDeps({
     publishEvidence,
     runPrReview: () => { throw new Error('provider unavailable'); },
   })), /provider unavailable/);
-  assert.deepEqual(events, []);
+  assert.deepEqual(events, [['/r', '42', 'initial-sha', 'base-sha', 'main', 'paused', undefined]]);
 });
 
 test('runReviewGate refuses missing base and source/base drift during review', () => {

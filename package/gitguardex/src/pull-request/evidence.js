@@ -19,7 +19,6 @@ function gh(runner, cwd, args, lines = false) {
       `gh ${args.slice(0, args[0] === 'api' ? 1 : 2).join(' ')} failed${detail ? `: ${detail}` : ''}`
     );
   }
-  if (args.includes('DELETE') && !result.stdout) return;
   return lines
     ? String(result.stdout || '')
         .split('\n')
@@ -58,7 +57,6 @@ function mergeEvidence(
     expectedBaseBranch,
     gatePhase,
     checkingBody,
-    checkingCommentId,
     retryOnChange = true
   } = {}
 ) {
@@ -71,21 +69,14 @@ function mergeEvidence(
     number,
     `${REVISION_FIELDS},state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup`
   );
-  const checking = post && gatePhase === 'checking';
   const terminalRefresh = post && (gatePhase === 'checked' || gatePhase === 'paused');
-  if (
-    terminalRefresh &&
-    (!checkingBody || !Number.isSafeInteger(checkingCommentId) || checkingCommentId <= 0)
-  ) {
-    throw new Error('The checking comment no longer belongs to this gate; refusing to publish.');
-  }
   const revisionMismatch =
     (expectedHead !== undefined && pr.headRefOid !== expectedHead) ||
     (expectedBase !== undefined && pr.baseRefOid !== expectedBase) ||
     (expectedBaseBranch !== undefined && pr.baseRefName !== expectedBaseBranch);
   if (
     (gatePhase && (!expectedHead || !expectedBase || !expectedBaseBranch)) ||
-    (revisionMismatch && !terminalRefresh)
+    (revisionMismatch && !(terminalRefresh && checkingBody))
   ) {
     throw new Error('The PR revision does not match the gated finish; refusing to publish.');
   }
@@ -181,17 +172,14 @@ function mergeEvidence(
   const viewer = api('user', '--jq', '.login | tojson');
   if (!/^[\w-]+$/.test(viewer))
     throw new Error('GitHub did not identify the authenticated comment author.');
-  const listComments = () => {
-    const comments = page(
-      `issues/${number}/comments`,
-      `.[] | select(.user.login == "${viewer}" and ((.body // "") | startswith("${MARKER}"))) | .id`
-    );
-    if (comments.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
-      throw new Error('GitHub did not return a valid evidence comment ID.');
-    }
-    return comments;
-  };
-  const comment = listComments().at(-1);
+  const comments = page(
+    `issues/${number}/comments`,
+    `.[] | select(.user.login == "${viewer}" and ((.body // "") | startswith("${MARKER}"))) | .id`
+  );
+  const comment = comments[0];
+  if (comments.length && (!Number.isSafeInteger(comment) || comment <= 0)) {
+    throw new Error('GitHub did not return a valid evidence comment ID.');
+  }
   const current = readPr(runner, repoRoot, number);
   if (
     current.url !== pr.url ||
@@ -199,7 +187,7 @@ function mergeEvidence(
     current.baseRefOid !== pr.baseRefOid ||
     current.baseRefName !== pr.baseRefName
   ) {
-    if (terminalRefresh && retryOnChange && current.url === pr.url) {
+    if (terminalRefresh && checkingBody && retryOnChange && current.url === pr.url) {
       return mergeEvidence(repoRoot, number, {
         post,
         runner,
@@ -208,42 +196,26 @@ function mergeEvidence(
         expectedBaseBranch,
         gatePhase,
         checkingBody,
-        checkingCommentId,
         retryOnChange: false
       });
     }
     throw new Error('The PR revision changed; rerun evidence before posting.');
   }
+  // Re-read the comment at the point of replacement in case a newer run updated it.
   if (
-    terminalRefresh &&
-    (comment !== checkingCommentId ||
-      api(`${endpoint}/issues/comments/${comment}`, '--jq', '.body | tojson') !== checkingBody)
+    revisionMismatch &&
+    (!comment || api(`${endpoint}/issues/comments/${comment}`, '--jq', '.body | tojson') !== checkingBody)
   ) {
     throw new Error('The checking comment no longer belongs to this gate; refusing to publish.');
   }
-  // Every checking publication gets a fresh ID so an in-flight terminal PATCH
-  // can only target its own comment, even when GitHub receives it later.
-  const update = comment && !checking;
   const result = api(
     '--method',
-    update ? 'PATCH' : 'POST',
-    update ? `${endpoint}/issues/comments/${comment}` : `${endpoint}/issues/${number}/comments`,
+    comment ? 'PATCH' : 'POST',
+    comment ? `${endpoint}/issues/comments/${comment}` : `${endpoint}/issues/${number}/comments`,
     '-f',
     `body=${body}`
   );
-  if (checking) {
-    if (!Number.isSafeInteger(result.id) || result.id <= 0) {
-      throw new Error('GitHub did not return a valid evidence comment ID.');
-    }
-    try {
-      for (const id of listComments()) {
-        if (id < result.id) api('--method', 'DELETE', `${endpoint}/issues/comments/${id}`);
-      }
-    } catch {
-      // Cleanup is best effort. The newly published card still belongs to this gate.
-    }
-  }
-  return { body, url: result.html_url, commentId: result.id };
+  return { body, url: result.html_url };
 }
 
 module.exports = { mergeEvidence };

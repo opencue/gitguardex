@@ -30,7 +30,6 @@ function fixture({
   reviews = [],
   comments = [],
   commentBody,
-  createdId = 888,
   events = []
 } = {}) {
   const writes = [];
@@ -47,9 +46,7 @@ function fixture({
     assert.equal(args[2], 'github.com');
     if (args.includes('--method')) {
       writes.push(args);
-      if (args.includes('DELETE')) return { status: 0, stdout: '' };
-      const id = args.includes('POST') ? createdId : 888;
-      return json({ id, html_url: `${url}#issuecomment-${id}` });
+      return json({ html_url: `${url}#issuecomment-888` });
     }
     if (args.includes('user')) return json('gx-owner');
     if (args.includes('repos/opencue/example/issues/comments/888')) return json(commentBody);
@@ -264,8 +261,8 @@ test('posting updates only the viewer’s matching evidence comment or creates t
   }
 });
 
-test('gated finish replaces the evidence comment only for the expected head and base', () => {
-  const { runner, writes } = fixture({ comments: [888], createdId: 889 });
+test('gated finish updates the same evidence comment only for the expected head and base', () => {
+  const { runner, writes } = fixture({ comments: [888] });
   const options = {
     runner, post: true, expectedHead: head, expectedBase: base,
     expectedBaseBranch: 'main', gatePhase: 'checking'
@@ -281,13 +278,11 @@ test('gated finish replaces the evidence comment only for the expected head and 
   }
   assert.deepEqual(writes, []);
 
-  const { body, commentId } = mergeEvidence('/repo', '42', options);
+  const { body } = mergeEvidence('/repo', '42', options);
   assert.match(body, /Checking CI and local verification/);
-  assert.equal(commentId, 889);
-  assert.deepEqual(writes.map((write) => write.slice(4, 6)), [
-    ['POST', 'repos/opencue/example/issues/42/comments'],
-    ['DELETE', 'repos/opencue/example/issues/comments/888']
-  ]);
+  assert.equal(writes.length, 1);
+  assert.ok(writes[0].includes('PATCH'));
+  assert.ok(writes[0].includes('repos/opencue/example/issues/comments/888'));
 });
 
 test('failed lookup or a changed head or base refuses to post', () => {
@@ -325,7 +320,6 @@ test('a terminal gate refresh replaces checking status when the PR revision move
         expectedBase: base,
         expectedBaseBranch: 'main',
         checkingBody: checking,
-        checkingCommentId: 888,
         gatePhase
       });
       assert.ok(body.includes(current.headRefOid) && body.includes(current.baseRefOid));
@@ -359,62 +353,9 @@ test('a stale terminal gate refresh leaves a newer revision’s checking status 
     for (const snapshot of [current, pr]) {
       const { runner, writes } = fixture({ snapshot, current, comments: [888], commentBody: newer });
       assert.throws(() => mergeEvidence('/repo', '42', {
-        ...options, runner, expectedHead: head, gatePhase: 'paused', checkingBody: original,
-        checkingCommentId: 888
+        ...options, runner, expectedHead: head, gatePhase: 'paused', checkingBody: original
       }), /refusing to publish/);
       assert.deepEqual(writes, []);
     }
   }
-});
-
-test('an older gate cannot refresh a newer checking comment on the same revision', () => {
-  const options = {
-    post: true, expectedHead: head, expectedBase: base, expectedBaseBranch: 'main',
-    gatePhase: 'paused', checkingBody: 'old checking status', checkingCommentId: 888
-  };
-  const newer = fixture({ comments: [888, 889], commentBody: options.checkingBody });
-  assert.throws(
-    () => mergeEvidence('/repo', '42', { ...options, runner: newer.runner }),
-    /no longer belongs/
-  );
-  assert.deepEqual(newer.writes, []);
-
-  const owned = fixture({ comments: [888], commentBody: options.checkingBody });
-  const { body } = mergeEvidence('/repo', '42', { ...options, runner: owned.runner });
-  assert.match(body, /Finish stopped without merging/);
-  assert.deepEqual(owned.writes[0].slice(4, 6), [
-    'PATCH', 'repos/opencue/example/issues/comments/888'
-  ]);
-});
-
-test('a newer checking publication during a stale terminal PATCH gets a separate comment', () => {
-  const options = {
-    post: true, expectedHead: head, expectedBase: base, expectedBaseBranch: 'main'
-  };
-  const checkingBody = 'old checking status';
-  const old = fixture({
-    snapshot: { ...pr, headRefOid: 'd'.repeat(40) }, comments: [888], commentBody: checkingBody
-  });
-  const newer = fixture({
-    snapshot: { ...pr, headRefOid: 'd'.repeat(40) }, comments: [888], createdId: 889
-  });
-  assert.throws(() => mergeEvidence('/repo', '42', {
-    ...options,
-    gatePhase: 'paused',
-    checkingBody,
-    checkingCommentId: 888,
-    runner: (bin, args) => {
-      if (!args.includes('PATCH')) return old.runner(bin, args);
-      const published = mergeEvidence('/repo', '42', {
-        ...options, expectedHead: 'd'.repeat(40), gatePhase: 'checking', runner: newer.runner
-      });
-      assert.equal(published.commentId, 889);
-      assert.deepEqual(newer.writes.map((write) => write.slice(4, 6)), [
-        ['POST', 'repos/opencue/example/issues/42/comments'],
-        ['DELETE', 'repos/opencue/example/issues/comments/888']
-      ]);
-      assert.ok(args.includes('repos/opencue/example/issues/comments/888'));
-      return { status: 1, stderr: 'HTTP 404' };
-    }
-  }), /HTTP 404/);
 });

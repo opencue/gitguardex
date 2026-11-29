@@ -50,8 +50,6 @@ function status(pr, checks, failedNames, receipt, gatePhase) {
     return ['GitHub status not confirmed', 'Refresh or inspect the GitHub merge box.'];
   if (!checks.success || checks.other)
     return ['CI not confirmed', 'Confirm a complete passing run.'];
-  if (!receipt && gatePhase === 'checking')
-    return ['GitGuardex gate in progress', 'Wait for the current finish.'];
   if (!receipt)
     return gatePhase === 'checked'
       ? ['Gate completed', 'The passing run is not backed by a reusable review receipt.']
