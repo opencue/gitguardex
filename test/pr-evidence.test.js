@@ -29,6 +29,7 @@ function fixture({
   current = snapshot,
   reviews = [],
   comments = [],
+  commentBody,
   events = []
 } = {}) {
   const writes = [];
@@ -48,6 +49,7 @@ function fixture({
       return json({ html_url: `${url}#issuecomment-888` });
     }
     if (args.includes('user')) return json('gx-owner');
+    if (args.includes('repos/opencue/example/issues/comments/888')) return json(commentBody);
     if (args.includes('repos/opencue/example/pulls/42/reviews?per_page=100')) {
       const revision = reads === 1 ? snapshot : current;
       assert.ok(args.at(-1).includes(`.commit_id == "${revision.headRefOid}"`));
@@ -261,8 +263,17 @@ test('posting updates only the viewer’s matching evidence comment or creates t
 
 test('gated finish updates the same evidence comment only for the expected head and base', () => {
   const { runner, writes } = fixture({ comments: [888] });
-  const options = { runner, post: true, expectedHead: head, expectedBase: base, gatePhase: 'checking' };
-  for (const mismatch of [{ expectedHead: base }, { expectedBase: head }, { expectedBase: undefined }]) {
+  const options = {
+    runner, post: true, expectedHead: head, expectedBase: base,
+    expectedBaseBranch: 'main', gatePhase: 'checking'
+  };
+  for (const mismatch of [
+    { expectedHead: base },
+    { expectedBase: head },
+    { expectedBase: undefined },
+    { expectedBaseBranch: 'release' },
+    { expectedBaseBranch: undefined }
+  ]) {
     assert.throws(() => mergeEvidence('/repo', '42', { ...options, ...mismatch }), /revision does not match/);
   }
   assert.deepEqual(writes, []);
@@ -287,17 +298,28 @@ test('failed lookup or a changed head or base refuses to post', () => {
 });
 
 test('a terminal gate refresh replaces checking status when the PR revision moves', () => {
+  const checking = mergeEvidence('/repo', '42', {
+    runner: fixture().runner, post: true, expectedHead: head, expectedBase: base,
+    expectedBaseBranch: 'main', gatePhase: 'checking'
+  }).body;
   for (const [gatePhase, current] of [
     ['paused', { ...pr, headRefOid: 'd'.repeat(40) }],
-    ['checked', { ...pr, baseRefOid: 'c'.repeat(40) }]
+    ['checked', { ...pr, baseRefOid: 'c'.repeat(40) }],
+    ['checked', {
+      ...pr,
+      baseRefName: 'release',
+      statusCheckRollup: [{ name: 'ci', conclusion: 'SUCCESS' }]
+    }]
   ]) {
     for (const snapshot of [current, pr]) {
-      const { runner, writes } = fixture({ snapshot, current, comments: [888] });
+      const { runner, writes } = fixture({ snapshot, current, comments: [888], commentBody: checking });
       const { body } = mergeEvidence('/repo', '42', {
         runner,
         post: true,
         expectedHead: head,
         expectedBase: base,
+        expectedBaseBranch: 'main',
+        checkingBody: checking,
         gatePhase
       });
       assert.ok(body.includes(current.headRefOid) && body.includes(current.baseRefOid));
@@ -309,6 +331,31 @@ test('a terminal gate refresh replaces checking status when the PR revision move
         'repos/opencue/example/issues/comments/888'
       ]);
       assert.equal(writes[0].at(-1), `body=${body}`);
+    }
+  }
+});
+
+test('a stale terminal gate refresh leaves a newer revision’s checking status intact', () => {
+  const options = { post: true, expectedBase: base, expectedBaseBranch: 'main' };
+  const checkingBody = (snapshot) => mergeEvidence('/repo', '42', {
+    ...options,
+    runner: fixture({ snapshot }).runner,
+    expectedHead: snapshot.headRefOid,
+    expectedBaseBranch: snapshot.baseRefName,
+    gatePhase: 'checking'
+  }).body;
+  const original = checkingBody(pr);
+  for (const current of [
+    { ...pr, headRefOid: 'd'.repeat(40) },
+    { ...pr, baseRefName: 'release' }
+  ]) {
+    const newer = checkingBody(current);
+    for (const snapshot of [current, pr]) {
+      const { runner, writes } = fixture({ snapshot, current, comments: [888], commentBody: newer });
+      assert.throws(() => mergeEvidence('/repo', '42', {
+        ...options, runner, expectedHead: head, gatePhase: 'paused', checkingBody: original
+      }), /refusing to publish/);
+      assert.deepEqual(writes, []);
     }
   }
 });

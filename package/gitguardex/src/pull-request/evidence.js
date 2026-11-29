@@ -49,7 +49,16 @@ function readPr(runner, cwd, number, fields = REVISION_FIELDS) {
 function mergeEvidence(
   repoRoot,
   number,
-  { post = false, runner = run, expectedHead, expectedBase, gatePhase } = {}
+  {
+    post = false,
+    runner = run,
+    expectedHead,
+    expectedBase,
+    expectedBaseBranch,
+    gatePhase,
+    checkingBody,
+    retryOnChange = true
+  } = {}
 ) {
   if (!/^[1-9]\d*$/.test(number) || !Number.isSafeInteger(Number(number))) {
     throw new Error('Usage: gx pr evidence <number> [--post] [--target <path>]');
@@ -63,8 +72,12 @@ function mergeEvidence(
   const terminalRefresh = post && (gatePhase === 'checked' || gatePhase === 'paused');
   const revisionMismatch =
     (expectedHead !== undefined && pr.headRefOid !== expectedHead) ||
-    (expectedBase !== undefined && pr.baseRefOid !== expectedBase);
-  if ((gatePhase && (!expectedHead || !expectedBase)) || (revisionMismatch && !terminalRefresh)) {
+    (expectedBase !== undefined && pr.baseRefOid !== expectedBase) ||
+    (expectedBaseBranch !== undefined && pr.baseRefName !== expectedBaseBranch);
+  if (
+    (gatePhase && (!expectedHead || !expectedBase || !expectedBaseBranch)) ||
+    (revisionMismatch && !(terminalRefresh && checkingBody))
+  ) {
     throw new Error('The PR revision does not match the gated finish; refusing to publish.');
   }
   const observed = new Date().toISOString();
@@ -174,10 +187,26 @@ function mergeEvidence(
     current.baseRefOid !== pr.baseRefOid ||
     current.baseRefName !== pr.baseRefName
   ) {
-    if (terminalRefresh && current.url === pr.url) {
-      return mergeEvidence(repoRoot, number, { post, runner });
+    if (terminalRefresh && checkingBody && retryOnChange && current.url === pr.url) {
+      return mergeEvidence(repoRoot, number, {
+        post,
+        runner,
+        expectedHead,
+        expectedBase,
+        expectedBaseBranch,
+        gatePhase,
+        checkingBody,
+        retryOnChange: false
+      });
     }
     throw new Error('The PR revision changed; rerun evidence before posting.');
+  }
+  // Re-read the comment at the point of replacement in case a newer run updated it.
+  if (
+    revisionMismatch &&
+    (!comment || api(`${endpoint}/issues/comments/${comment}`, '--jq', '.body | tojson') !== checkingBody)
+  ) {
+    throw new Error('The checking comment no longer belongs to this gate; refusing to publish.');
   }
   const result = api(
     '--method',
