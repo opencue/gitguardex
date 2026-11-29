@@ -175,14 +175,18 @@ function mergeEvidence(repoRoot, number, { post = false, runner = run } = {}) {
     reviews.some(({ body, state }) => state === 'COMMENTED' && body?.startsWith(DISMISS_PREFIX))
   ) {
     const dismissalEvidence = new Map();
-    readPublishedImprovements(repoRoot, number, runner, {
-      head: pr.headRefOid,
-      base: pr.baseRefOid,
-      dismissalEvidence,
-      reviews: history,
-      readReviewerPermission: (login) =>
-        api(`${endpoint}/collaborators/${encodeURIComponent(login)}/permission`, '--jq', '.permission | tojson')
-    });
+    try {
+      readPublishedImprovements(repoRoot, number, runner, {
+        head: pr.headRefOid,
+        base: pr.baseRefOid,
+        dismissalEvidence,
+        reviews: history,
+        readReviewerPermission: (login) =>
+          api(`${endpoint}/collaborators/${encodeURIComponent(login)}/permission`, '--jq', '.permission | tojson')
+      });
+    } catch {
+      // Replay clears unverified dismissals. Keep rendering the other evidence.
+    }
     for (const { reviewId: id, label, reason } of dismissalEvidence.values()) {
       if (Number.isSafeInteger(id) && id > 0) dismissals.push({ id, label, reason });
     }

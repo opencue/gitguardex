@@ -110,7 +110,10 @@ test('only revision-scoped, authorized GitGuardex dismissals are rendered with a
     login: 'writer',
     commit_id: head
   };
-  const { runner } = fixture();
+  const { runner } = fixture({
+    snapshot: { ...pr, statusCheckRollup: [{ name: 'ci', conclusion: 'SUCCESS' }] },
+    events: [{ id: '24', reason: 'Replaced review.' }]
+  });
   const render = (
     permission, targetBase, reissuedHead = head, reissuedBase = base, reissuedDismissal,
     dismissalBase = targetBase
@@ -121,6 +124,7 @@ test('only revision-scoped, authorized GitGuardex dismissals are rendered with a
         if (args.some((arg) => arg.endsWith('/pulls/42/reviews?per_page=100'))) reviewFetches++;
         if (args.includes('repos/opencue/example/collaborators/writer/permission')) {
           assert.equal(args[2], 'github.com');
+          if (permission === null) return { status: 1, stderr: 'permission lookup failed' };
           return { status: 0, stdout: JSON.stringify(permission) };
         }
         if (args.includes('repos/opencue/example/pulls/42/reviews?per_page=100')) {
@@ -143,7 +147,8 @@ test('only revision-scoped, authorized GitGuardex dismissals are rendered with a
                 commit_id: reissuedHead,
                 body: `<!-- gitguardex:pr-review -->\n${improvementMarker([item], [], reissuedBase)}`
               },
-              ...(reissuedDismissal ? [{ ...review, id: 23, body: reissuedDismissal }] : [])
+              ...(reissuedDismissal ? [{ ...review, id: 23, body: reissuedDismissal }] : []),
+              { id: 24, state: 'DISMISSED', commit_id: head }
             ]
               .map((entry) => JSON.stringify(entry))
               .join('\n')
@@ -160,6 +165,11 @@ test('only revision-scoped, authorized GitGuardex dismissals are rendered with a
   assert.match(render('write', base, head, 'd'.repeat(40)), reason);
   assert.doesNotMatch(render('write', base), reason);
   assert.doesNotMatch(render('read', base, 'd'.repeat(40)), reason);
+  const unavailableCard = render(null, base, 'd'.repeat(40));
+  assert.ok(unavailableCard.includes(head) && unavailableCard.includes(base));
+  assert.match(unavailableCard, /1 passed/);
+  assert.match(unavailableCard, /pullrequestreview-24\).*Replaced review/);
+  assert.doesNotMatch(unavailableCard, reason);
   assert.doesNotMatch(render('write', head, 'd'.repeat(40)), reason);
   const currentReason = /pullrequestreview-23\): `Cover retry` — `Covered on the new base\.`/;
   const currentDismissal = `/gx-dismiss-improvement 22 ${item.id} ${head} ${base} Covered on the new base.`;
@@ -212,6 +222,26 @@ test('failed reissue permission lookup discards partial dismissal evidence', () 
     /Cannot verify published required PR improvement history/
   );
   assert.equal(dismissalEvidence.size, 0);
+});
+
+test('history skips permission lookup for an older-base dismissal', () => {
+  const oldBase = 'd'.repeat(40);
+  const [item] = improvementItems(['Cover retry'], 'c'.repeat(64));
+  const issuance = {
+    id: 20, state: 'COMMENTED', author_association: 'MEMBER', author_type: 'User',
+    login: 'issuer', commit_id: head,
+    body: `<!-- gitguardex:pr-review -->\n${improvementMarker([item], [], oldBase)}`
+  };
+  const pending = readPublishedImprovements('/repo', '42', undefined, {
+    head,
+    base,
+    reviews: [issuance, {
+      ...issuance, id: 21, login: 'unavailable',
+      body: `/gx-dismiss-improvement 20 ${item.id} ${head} ${oldBase} Covered.`
+    }],
+    readReviewerPermission: (login) => (login === 'issuer' ? 'write' : '')
+  });
+  assert.deepEqual(pending.map(({ reviewId }) => reviewId), [20]);
 });
 
 test('posting updates only the viewer’s matching evidence comment or creates the first one', () => {

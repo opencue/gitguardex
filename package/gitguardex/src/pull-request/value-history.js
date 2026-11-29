@@ -56,7 +56,6 @@ function readPublishedImprovements(repoRoot, pr, runner = run, scope = {}) {
     scope.dismissalEvidence?.clear();
     const reviews = scope.reviews ?? loadImprovementReviews(repoRoot, pr, runner);
     const pending = new Map();
-    const historicalDismissals = new WeakSet();
     const currentDismissals = new Set();
     const permissions = new Map();
     for (const review of reviews) {
@@ -64,18 +63,15 @@ function readPublishedImprovements(repoRoot, pr, runner = run, scope = {}) {
       const [first, marker] = review.body?.split(/\r?\n/, 2) ?? [];
       let dismissedId;
       let dismissalReason;
-      let dismissalBase;
       if (first?.startsWith(DISMISS_PREFIX)) {
         const dismissal = DISMISS_ARGS.exec(first.slice(DISMISS_PREFIX.length));
         if (!dismissal || review.author_type !== 'User') continue;
         const [, issuance, id, head, base, reason] = dismissal;
         const item = pending.get(id);
         if (!plainText(reason) || String(item?.reviewId) !== issuance ||
-            head !== review.commit_id || head !== scope.head || !scope.base ||
-            (base !== scope.base && (item.head !== head || item.base !== base))) continue;
+            head !== review.commit_id || head !== scope.head || base !== scope.base) continue;
         dismissedId = id;
         dismissalReason = plainText(reason);
-        dismissalBase = base;
       } else if (!marker?.startsWith(MARKER_PREFIX)) continue;
       if (!review.login) continue;
       if (!permissions.has(review.login)) {
@@ -90,11 +86,6 @@ function readPublishedImprovements(repoRoot, pr, runner = run, scope = {}) {
       if (!['admin', 'write'].includes(permissions.get(review.login))) continue;
       if (dismissedId) {
         const item = pending.get(dismissedId);
-        if (dismissalBase !== scope.base) {
-          // A historical dismissal can explain a reissue on a new base.
-          historicalDismissals.add(item);
-          continue;
-        }
         if (item.head === scope.head && item.base === scope.base) {
           currentDismissals.add(dismissedId);
           scope.dismissalEvidence?.set(dismissedId, {
@@ -121,7 +112,7 @@ function readPublishedImprovements(repoRoot, pr, runner = run, scope = {}) {
         }
         const previous = pending.get(record.id);
         const currentReissue =
-          (currentDismissals.has(record.id) || historicalDismissals.has(previous) ||
+          (currentDismissals.has(record.id) ||
             (previous && (previous.head !== review.commit_id || previous.base !== event.base))) &&
           review.commit_id === scope.head && event.base === scope.base;
         if (previous && !currentReissue) continue;
