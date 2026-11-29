@@ -85,7 +85,7 @@ test('read-only card records exact revisions, check reruns, a report link and a 
   assert.ok(body.includes(head) && body.includes(base));
   assert.match(body, /1 passed · 1 failed\/cancelled/);
   assert.match(body, /\/checks\)/);
-  assert.match(body, /Investigate 1 failed or cancelled check\(s\): `lint`/);
+  assert.match(body, /Investigate failed or cancelled checks: `lint`/);
   assert.match(body, /pullrequestreview-21\).*not independently verified/);
   assert.doesNotMatch(body, /pullrequestreview-23/);
   assert.match(body, /pullrequestreview-22\).*Duplicate review/);
@@ -96,9 +96,9 @@ test('read-only card records exact revisions, check reruns, a report link and a 
 test('missing CI does not turn a clean GitHub merge state into a passing verdict', () => {
   const { runner } = fixture();
   const { body } = mergeEvidence('/repo', '42', { runner });
-  assert.match(body, /No checks reported \(not a pass\)/);
-  assert.match(body, /Confirm CI results/);
-  assert.match(body, /No GitGuardex report found for this head/);
+  assert.match(body, /None reported \(not a pass\)/);
+  assert.match(body, /CI not confirmed/);
+  assert.match(body, /No GitGuardex review reported for this head/);
 });
 
 test('only revision-scoped, authorized GitGuardex dismissals are rendered with a reason', () => {
@@ -256,6 +256,21 @@ test('posting updates only the viewer’s matching evidence comment or creates t
     assert.deepEqual(writes[0].slice(3, 6), ['--method', method, endpoint]);
     assert.match(writes[0].at(-1), /^body=<!-- gitguardex:merge-evidence -->/);
   }
+});
+
+test('gated finish updates the same evidence comment only for the expected head and base', () => {
+  const { runner, writes } = fixture({ comments: [888] });
+  const options = { runner, post: true, expectedHead: head, expectedBase: base, gatePhase: 'checking' };
+  for (const mismatch of [{ expectedHead: base }, { expectedBase: head }, { expectedBase: undefined }]) {
+    assert.throws(() => mergeEvidence('/repo', '42', { ...options, ...mismatch }), /revision does not match/);
+  }
+  assert.deepEqual(writes, []);
+
+  const { body } = mergeEvidence('/repo', '42', options);
+  assert.match(body, /Checking CI and local verification/);
+  assert.equal(writes.length, 1);
+  assert.ok(writes[0].includes('PATCH'));
+  assert.ok(writes[0].includes('repos/opencue/example/issues/comments/888'));
 });
 
 test('failed lookup or a changed head or base refuses to post', () => {
