@@ -450,7 +450,7 @@ test('only a submitted, scoped write-authorized dismissal clears its exact issua
   const base = 'd'.repeat(40);
   const issued = (id, issuedBase = base, issuedHead = head) => ({
     id, state: 'COMMENTED', author_association: 'MEMBER', login: 'writer', commit_id: issuedHead,
-    body: `${prReview.MARKER}\n${improvementMarker([item], [], issuedBase)}`
+    body: `${prReview.MARKER}\n${improvementMarker([item], [], issuedBase ?? undefined)}`
   });
   const command = `/gx-dismiss-improvement 1 ${item.id} ${head} ${base}`;
   const dismissal = {
@@ -505,6 +505,12 @@ test('only a submitted, scoped write-authorized dismissal clears its exact issua
     label: 'Keep the warning', reviewId: 5, reason: 'The warning is already retained.'
   });
   assert.equal(read({ head, base: intermediateBase })[0]?.reviewId, 3);
+
+  reviews.splice(0, 2, issued(1, null), {
+    ...dismissal, body: dismissal.body.replace(base, oldBase)
+  });
+  assert.deepEqual(read(), [], 'a legacy marker without a base cannot shadow the current reissue');
+  assert.equal(dismissalEvidence.get(item.id)?.reviewId, 5);
 
   for (const issuance of [issued(1, oldBase), issued(1, base, 'e'.repeat(40))]) {
     dismissalEvidence.clear();

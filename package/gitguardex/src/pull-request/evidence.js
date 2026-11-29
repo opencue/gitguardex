@@ -4,7 +4,7 @@ const { run } = require('../core/runtime');
 const { reviewReceipt } = require('../finish/review-receipt');
 const { MARKER: REVIEW_MARKER } = require('../review/pull-request');
 const { summarizeStatusCheckRollup } = require('./checks');
-const { DISMISS_PREFIX, readPublishedImprovements } = require('./value-history');
+const { DISMISS_PREFIX, IMPROVEMENT_REVIEW, readPublishedImprovements } = require('./value-history');
 
 const MARKER = '<!-- gitguardex:merge-evidence -->';
 const REVISION_FIELDS = 'number,url,headRefOid,baseRefOid,baseRefName';
@@ -149,10 +149,14 @@ function mergeEvidence(repoRoot, number, { post = false, runner = run } = {}) {
       ],
       true
     );
-  const reviews = page(
+  const history = page(
     `pulls/${number}/reviews`,
-    `.[] | select(.commit_id == "${pr.headRefOid}") | {id,state,marked: ((.body // "") | startswith("${REVIEW_MARKER}")), scoping: ((.body // "") | startswith("${DISMISS_PREFIX}"))}`
+    `.[] | select(.commit_id == "${pr.headRefOid}" or ${IMPROVEMENT_REVIEW}) |
+      {id, state, commit_id, author_association, author_type: .user.type, login: .user.login,
+        marked: ((.body // "") | startswith("${REVIEW_MARKER}")),
+        body: (if ${IMPROVEMENT_REVIEW} then .body else null end)}`
   ).filter(({ id }) => Number.isSafeInteger(id) && id > 0);
+  const reviews = history.filter(({ commit_id }) => commit_id === pr.headRefOid);
   const report = reviews.findLast(({ marked, state }) => marked && state === 'COMMENTED');
   const dismissedIds = new Set(
     reviews.filter(({ state }) => state === 'DISMISSED').map(({ id }) => id)
@@ -167,12 +171,17 @@ function mergeEvidence(repoRoot, number, { post = false, runner = run } = {}) {
       dismissals.push({ id, reason: events.findLast((event) => event.id === String(id))?.reason });
     }
   }
-  if (reviews.some(({ scoping, state }) => scoping && state === 'COMMENTED')) {
+  if (
+    reviews.some(({ body, state }) => state === 'COMMENTED' && body?.startsWith(DISMISS_PREFIX))
+  ) {
     const dismissalEvidence = new Map();
     readPublishedImprovements(repoRoot, number, runner, {
       head: pr.headRefOid,
       base: pr.baseRefOid,
-      dismissalEvidence
+      dismissalEvidence,
+      reviews: history,
+      readReviewerPermission: (login) =>
+        api(`${endpoint}/collaborators/${encodeURIComponent(login)}/permission`, '--jq', '.permission | tojson')
     });
     for (const { reviewId: id, label, reason } of dismissalEvidence.values()) {
       if (Number.isSafeInteger(id) && id > 0) dismissals.push({ id, label, reason });

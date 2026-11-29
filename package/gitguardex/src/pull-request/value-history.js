@@ -11,6 +11,7 @@ const { evidenceLink, escapeValueText, normalizeEvidence, plainText } = require(
 const hash = (text) => createHash('sha256').update(text).digest('hex');
 const MARKER_PREFIX = '<!-- gitguardex:required-improvements-v1 ';
 const DISMISS_PREFIX = '/gx-dismiss-improvement ';
+const IMPROVEMENT_REVIEW = `((.body // "") | contains(${JSON.stringify(MARKER_PREFIX)}) or startswith(${JSON.stringify(DISMISS_PREFIX)}))`;
 const DISMISS_ARGS = /^(\d+) (improvement-[a-f0-9]{16}) ([a-f0-9]{40}) ([a-f0-9]{40}) (.+)$/;
 const TRUSTED_REVIEWERS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const MAX_IMPROVEMENTS_PER_REVIEW = 16;
@@ -53,19 +54,12 @@ function improvementRecords(items) {
 function readPublishedImprovements(repoRoot, pr, runner = run, scope = {}) {
   try {
     scope.dismissalEvidence?.clear();
-    const result = runner(GH_BIN, [
-      'api', '--paginate', repoApiPath(repoRoot, `pulls/${pr}/reviews?per_page=100`, runner),
-      '-q', ` .[] | select((.body // "") | contains(${JSON.stringify(MARKER_PREFIX)})
-          or startswith(${JSON.stringify(DISMISS_PREFIX)}))
-        | {id, state, author_association, author_type: .user.type, login: .user.login, commit_id, body} | @json`
-    ], { cwd: repoRoot, timeout: 60_000 });
-    if (result.status !== 0) throw new Error('GitHub review listing failed');
+    const reviews = scope.reviews ?? loadImprovementReviews(repoRoot, pr, runner);
     const pending = new Map();
     const historicalDismissals = new WeakSet();
     const currentDismissals = new Set();
     const permissions = new Map();
-    for (const line of String(result.stdout || '').split('\n').filter(Boolean)) {
-      const review = JSON.parse(line);
+    for (const review of reviews) {
       if (review.state !== 'COMMENTED' || !TRUSTED_REVIEWERS.has(review.author_association)) continue;
       const [first, marker] = review.body?.split(/\r?\n/, 2) ?? [];
       let dismissedId;
@@ -85,12 +79,10 @@ function readPublishedImprovements(repoRoot, pr, runner = run, scope = {}) {
       } else if (!marker?.startsWith(MARKER_PREFIX)) continue;
       if (!review.login) continue;
       if (!permissions.has(review.login)) {
-        const lookup = runner(GH_BIN, [
-          'api', repoApiPath(repoRoot, `collaborators/${encodeURIComponent(review.login)}/permission`, runner),
-          '-q', '.permission'
-        ], { cwd: repoRoot, timeout: 60_000 });
-        const permission = String(lookup.stdout || '').trim();
-        if (lookup.status !== 0 || !['admin', 'write', 'read', 'none'].includes(permission)) {
+        const permission = scope.readReviewerPermission
+          ? scope.readReviewerPermission(review.login)
+          : readReviewerPermission(repoRoot, review.login, runner);
+        if (!['admin', 'write', 'read', 'none'].includes(permission)) {
           throw new Error('GitHub reviewer permission lookup failed');
         }
         permissions.set(review.login, permission);
@@ -142,6 +134,24 @@ function readPublishedImprovements(repoRoot, pr, runner = run, scope = {}) {
   } catch (cause) {
     throw new Error('Cannot verify published required PR improvement history. Rerun the review.', { cause });
   }
+}
+
+function readReviewerPermission(repoRoot, login, runner) {
+  const lookup = runner(GH_BIN, [
+    'api', repoApiPath(repoRoot, `collaborators/${encodeURIComponent(login)}/permission`, runner),
+    '-q', '.permission'
+  ], { cwd: repoRoot, timeout: 60_000 });
+  return lookup.status === 0 ? String(lookup.stdout || '').trim() : '';
+}
+
+function loadImprovementReviews(repoRoot, pr, runner) {
+  const result = runner(GH_BIN, [
+    'api', '--paginate', repoApiPath(repoRoot, `pulls/${pr}/reviews?per_page=100`, runner),
+    '-q', ` .[] | select(${IMPROVEMENT_REVIEW})
+      | {id, state, author_association, author_type: .user.type, login: .user.login, commit_id, body} | @json`
+  ], { cwd: repoRoot, timeout: 60_000 });
+  if (result.status !== 0) throw new Error('GitHub review listing failed');
+  return String(result.stdout || '').split('\n').filter(Boolean).map((line) => JSON.parse(line));
 }
 
 function snapshotItems(items) {
@@ -282,6 +292,6 @@ if (require.main === module) writeSnapshot(process.argv[2], JSON.parse(fs.readFi
 
 module.exports = {
   openImpactHistory, improvementItems, improvementMarker, readPublishedImprovements,
-  DISMISS_PREFIX, MAX_IMPROVEMENTS_PER_REVIEW,
+  DISMISS_PREFIX, IMPROVEMENT_REVIEW, MAX_IMPROVEMENTS_PER_REVIEW,
   normalizeImpactFollowUp, reviewFollowUpLines
 };

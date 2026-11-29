@@ -74,8 +74,9 @@ test('read-only card records exact revisions, check reruns, a report link and a 
       ]
     },
     reviews: [
-      { id: 21, marked: true, state: 'COMMENTED' },
-      { id: 22, state: 'DISMISSED' }
+      { id: 21, marked: true, state: 'COMMENTED', commit_id: head },
+      { id: 22, state: 'DISMISSED', commit_id: head },
+      { id: 23, marked: true, state: 'COMMENTED', commit_id: base }
     ],
     events: [{ id: '22', reason: 'Duplicate review; replaced by #21.' }]
   });
@@ -85,6 +86,7 @@ test('read-only card records exact revisions, check reruns, a report link and a 
   assert.match(body, /\/checks\)/);
   assert.match(body, /Investigate 1 failed or cancelled check\(s\): `lint`/);
   assert.match(body, /pullrequestreview-21\).*not independently verified/);
+  assert.doesNotMatch(body, /pullrequestreview-23/);
   assert.match(body, /pullrequestreview-22\).*Duplicate review/);
   assert.match(body, /not approval or merge authorization/);
   assert.deepEqual(writes, []);
@@ -107,18 +109,20 @@ test('only revision-scoped, authorized GitGuardex dismissals are rendered with a
     login: 'writer',
     commit_id: head
   };
-  const { runner } = fixture({ reviews: [{ id: 21, state: 'COMMENTED', scoping: true }] });
+  const { runner } = fixture();
   const render = (
     permission, targetBase, reissuedHead = head, reissuedBase = base, reissuedDismissal,
     dismissalBase = targetBase
-  ) =>
-    mergeEvidence('/repo', '42', {
+  ) => {
+    let reviewFetches = 0;
+    const { body } = mergeEvidence('/repo', '42', {
       runner: (bin, args) => {
-        if (args[0] === 'repo') return { status: 0, stdout: 'opencue/example' };
-        if (args[1] === 'repos/opencue/example/collaborators/writer/permission') {
-          return { status: 0, stdout: permission };
+        if (args.some((arg) => arg.endsWith('/pulls/42/reviews?per_page=100'))) reviewFetches++;
+        if (args.includes('repos/opencue/example/collaborators/writer/permission')) {
+          assert.equal(args[2], 'github.com');
+          return { status: 0, stdout: JSON.stringify(permission) };
         }
-        if (args[1] === '--paginate') {
+        if (args.includes('repos/opencue/example/pulls/42/reviews?per_page=100')) {
           return {
             status: 0,
             stdout: [
@@ -146,7 +150,10 @@ test('only revision-scoped, authorized GitGuardex dismissals are rendered with a
         }
         return runner(bin, args);
       }
-    }).body;
+    });
+    assert.equal(reviewFetches, 1, 'the card and waiver replay share a review snapshot');
+    return body;
+  };
   const reason = /GitGuardex dismissed improvement.*pullrequestreview-21\): `Cover retry` — `Covered by integration tests\.`/;
   assert.match(render('write', base, 'd'.repeat(40)), reason);
   assert.match(render('write', base, head, 'd'.repeat(40)), reason);
