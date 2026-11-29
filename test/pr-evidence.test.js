@@ -3,7 +3,8 @@ const test = require('node:test');
 const { mergeEvidence } = require('../package/gitguardex/src/pull-request/evidence');
 const {
   improvementItems,
-  improvementMarker
+  improvementMarker,
+  readPublishedImprovements
 } = require('../package/gitguardex/src/pull-request/value-history');
 
 const head = 'a'.repeat(40);
@@ -175,6 +176,42 @@ test('only revision-scoped, authorized GitGuardex dismissals are rendered with a
     render('write', 'd'.repeat(40), head, base, currentDismissal.replace(' 22 ', ' 20 ')),
     currentReason
   );
+});
+
+test('failed reissue permission lookup discards partial dismissal evidence', () => {
+  const [item] = improvementItems(['Cover retry'], 'c'.repeat(64));
+  const review = {
+    state: 'COMMENTED',
+    author_association: 'MEMBER',
+    author_type: 'User',
+    login: 'writer',
+    commit_id: head
+  };
+  const issuance = {
+    ...review,
+    id: 20,
+    body: `<!-- gitguardex:pr-review -->\n${improvementMarker([item], [], base)}`
+  };
+  const dismissalEvidence = new Map();
+  assert.throws(
+    () => readPublishedImprovements('/repo', '42', undefined, {
+      head,
+      base,
+      dismissalEvidence,
+      reviews: [
+        issuance,
+        {
+          ...review,
+          id: 21,
+          body: `/gx-dismiss-improvement 20 ${item.id} ${head} ${base} Covered.`
+        },
+        { ...issuance, id: 22, login: 'reissuer' }
+      ],
+      readReviewerPermission: (login) => (login === 'writer' ? 'write' : '')
+    }),
+    /Cannot verify published required PR improvement history/
+  );
+  assert.equal(dismissalEvidence.size, 0);
 });
 
 test('posting updates only the viewer’s matching evidence comment or creates the first one', () => {

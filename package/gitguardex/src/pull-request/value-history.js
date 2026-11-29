@@ -132,6 +132,7 @@ function readPublishedImprovements(repoRoot, pr, runner = run, scope = {}) {
     }
     return [...pending.values()];
   } catch (cause) {
+    scope.dismissalEvidence?.clear();
     throw new Error('Cannot verify published required PR improvement history. Rerun the review.', { cause });
   }
 }
