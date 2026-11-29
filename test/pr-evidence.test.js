@@ -49,7 +49,8 @@ function fixture({
     }
     if (args.includes('user')) return json('gx-owner');
     if (args.includes('repos/opencue/example/pulls/42/reviews?per_page=100')) {
-      assert.ok(args.at(-1).includes(`.commit_id == "${head}"`));
+      const revision = reads === 1 ? snapshot : current;
+      assert.ok(args.at(-1).includes(`.commit_id == "${revision.headRefOid}"`));
       return lines(reviews);
     }
     if (args.includes('repos/opencue/example/issues/42/timeline?per_page=100'))
@@ -282,5 +283,32 @@ test('failed lookup or a changed head or base refuses to post', () => {
     const { runner, writes } = fixture(options);
     assert.throws(() => mergeEvidence('/repo', '42', { post: true, runner }), error);
     assert.deepEqual(writes, []);
+  }
+});
+
+test('a terminal gate refresh replaces checking status when the PR revision moves', () => {
+  for (const [gatePhase, current] of [
+    ['paused', { ...pr, headRefOid: 'd'.repeat(40) }],
+    ['checked', { ...pr, baseRefOid: 'c'.repeat(40) }]
+  ]) {
+    for (const snapshot of [current, pr]) {
+      const { runner, writes } = fixture({ snapshot, current, comments: [888] });
+      const { body } = mergeEvidence('/repo', '42', {
+        runner,
+        post: true,
+        expectedHead: head,
+        expectedBase: base,
+        gatePhase
+      });
+      assert.ok(body.includes(current.headRefOid) && body.includes(current.baseRefOid));
+      assert.doesNotMatch(body, /Checking CI|Gate completed|Finish stopped/);
+      assert.equal(writes.length, 1);
+      assert.deepEqual(writes[0].slice(3, 6), [
+        '--method',
+        'PATCH',
+        'repos/opencue/example/issues/comments/888'
+      ]);
+      assert.equal(writes[0].at(-1), `body=${body}`);
+    }
   }
 });

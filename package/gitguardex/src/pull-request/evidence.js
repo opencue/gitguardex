@@ -60,11 +60,11 @@ function mergeEvidence(
     number,
     `${REVISION_FIELDS},state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup`
   );
-  if (
-    (gatePhase && (!expectedHead || !expectedBase)) ||
+  const terminalRefresh = post && (gatePhase === 'checked' || gatePhase === 'paused');
+  const revisionMismatch =
     (expectedHead !== undefined && pr.headRefOid !== expectedHead) ||
-    (expectedBase !== undefined && pr.baseRefOid !== expectedBase)
-  ) {
+    (expectedBase !== undefined && pr.baseRefOid !== expectedBase);
+  if ((gatePhase && (!expectedHead || !expectedBase)) || (revisionMismatch && !terminalRefresh)) {
     throw new Error('The PR revision does not match the gated finish; refusing to publish.');
   }
   const observed = new Date().toISOString();
@@ -144,7 +144,15 @@ function mergeEvidence(
     )?.read();
   // The receipt verifies its own review ID and body on GitHub; the display-only
   // report fetched earlier may be from a different observation.
-  const body = evidenceCard(pr, report, receipt, dismissals, observed, gatePhase);
+  // Clear a stale in-progress status using current evidence without carrying over the gate result.
+  const body = evidenceCard(
+    pr,
+    report,
+    receipt,
+    dismissals,
+    observed,
+    revisionMismatch ? undefined : gatePhase
+  );
   if (!post) return { body };
 
   // A failed lookup is not "no comment"; abort instead of creating a duplicate.
@@ -165,8 +173,12 @@ function mergeEvidence(
     current.headRefOid !== pr.headRefOid ||
     current.baseRefOid !== pr.baseRefOid ||
     current.baseRefName !== pr.baseRefName
-  )
+  ) {
+    if (terminalRefresh && current.url === pr.url) {
+      return mergeEvidence(repoRoot, number, { post, runner });
+    }
     throw new Error('The PR revision changed; rerun evidence before posting.');
+  }
   const result = api(
     '--method',
     comment ? 'PATCH' : 'POST',
