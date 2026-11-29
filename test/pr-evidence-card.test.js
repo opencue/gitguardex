@@ -73,3 +73,21 @@ test('a final GitHub merge supersedes an in-progress finish status', () => {
   assert.match(body, /\*\*Merged\*\* — No action needed/);
   assert.doesNotMatch(body, /Finish stopped/);
 });
+
+test('a checking finish asks the reader to wait when CI already passed', () => {
+  const body = evidenceCard(
+    {
+      ...pr,
+      mergeable: 'MERGEABLE',
+      mergeStateStatus: 'CLEAN',
+      statusCheckRollup: [{ name: 'build', conclusion: 'SUCCESS' }]
+    },
+    null,
+    null,
+    [],
+    '2026-11-27',
+    'checking'
+  );
+  assert.match(body, /Wait for the current finish/);
+  assert.doesNotMatch(body, /Run GitGuardex gated finish/);
+});

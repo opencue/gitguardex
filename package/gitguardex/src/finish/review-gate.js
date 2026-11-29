@@ -343,15 +343,17 @@ function runReviewGate(args, deps = {}) {
   const publish = deps.publishEvidence ||
     (deps.openPullRequest ? null : require('../pull-request/evidence').mergeEvidence);
   let target;
-  let checkingBody;
+  let checkingComment;
   const refresh = (gatePhase) => {
     if (!publish || !target?.head || !target.base) return;
+    if (gatePhase !== 'checking' && !checkingComment) return;
     try {
       const publication = publish(args.repoRoot, String(target.number), {
         post: true, expectedHead: target.head, expectedBase: target.base,
-        expectedBaseBranch: args.baseBranch, gatePhase, checkingBody,
+        expectedBaseBranch: args.baseBranch, gatePhase,
+        checkingBody: checkingComment?.body, checkingCommentId: checkingComment?.commentId,
       });
-      if (gatePhase === 'checking') checkingBody = publication?.body;
+      if (gatePhase === 'checking') checkingComment = publication;
     } catch {
       // Comments are advisory. GitHub permissions, outages, or a moved PR
       // must not alter the gate outcome or leak API details to the PR.
