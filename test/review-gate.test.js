@@ -460,9 +460,12 @@ test('gated finish refreshes one PR status before CI and at the end without depe
 });
 
 test('runReviewGate refuses missing base and source/base drift during review', () => {
+  let publications = 0;
   assert.throws(() => runReviewGate(gateArgs, gateDeps({
     readBaseSha: () => '',
+    publishEvidence: () => { publications++; },
   })), /cannot resolve the remote base/);
+  assert.equal(publications, 0, 'do not publish a gate phase without a known base');
   for (const key of ['readBaseSha', 'readHeadSha']) {
     let reads = 0;
     assert.throws(() => runReviewGate(gateArgs, gateDeps({

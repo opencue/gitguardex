@@ -344,7 +344,7 @@ function runReviewGate(args, deps = {}) {
     (deps.openPullRequest ? null : require('../pull-request/evidence').mergeEvidence);
   let target;
   const refresh = (gatePhase) => {
-    if (!publish || !target?.head) return;
+    if (!publish || !target?.head || !target.base) return;
     try {
       publish(args.repoRoot, String(target.number), {
         post: true, expectedHead: target.head, expectedBase: target.base, gatePhase,
