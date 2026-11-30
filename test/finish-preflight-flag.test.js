@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
+const { setTimeout: delay } = require('node:timers/promises');
 
 // agent-branch-finish.sh parses --no-preflight/--preflight and
 // --no-auto-promote/--auto-promote into *_RAW vars INSIDE the arg loop, then
@@ -48,7 +49,7 @@ function extractPreflightResolver() {
 
 function extractPreflightFunctions() {
   const functionStart = script.indexOf('resolve_preflight_script() {');
-  const functionEnd = script.indexOf('\n}\n\n# Persisted merge hold', functionStart) + 2;
+  const functionEnd = script.indexOf('\n)\n\n# Persisted merge hold', functionStart) + 2;
   assert.ok(functionStart >= 0 && functionEnd > functionStart, 'preflight functions must be extractable');
   return script.slice(functionStart, functionEnd);
 }
@@ -73,7 +74,7 @@ test('--no-preflight is honored: PREFLIGHT_ENABLED normalized after the parse lo
   );
 });
 
-test('overlapping preflight verifies only the pinned revision and never publishes', (t) => {
+test('overlapping preflight verifies only the pinned revision and never publishes', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-overlap-preflight-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repoDir = path.join(root, 'work');
@@ -93,7 +94,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   fs.mkdirSync(path.join(repoDir, 'scripts'));
   fs.writeFileSync(
     path.join(repoDir, 'scripts/agent-preflight.sh'),
-    '#!/usr/bin/env bash\n[[ ! -v GUARDEX_FINISH_PREFLIGHT_ONLY ]] || exit 77\necho checked >> "$PREFLIGHT_COUNTER"\nexit "${PREFLIGHT_EXIT:-0}"\n',
+    '#!/usr/bin/env bash\n[[ ! -v GUARDEX_FINISH_PREFLIGHT_ONLY ]] || exit 77\necho checked >> "$PREFLIGHT_COUNTER"\nwhile [[ -n "${PREFLIGHT_RELEASE:-}" && ! -f "$PREFLIGHT_RELEASE" ]]; do sleep 0.05; done\nexit "${PREFLIGHT_EXIT:-0}"\n',
     { mode: 0o755 }
   );
   git('add', '.');
@@ -104,31 +105,29 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   git('switch', '-qc', 'agent/overlap');
   git('commit', '-qm', 'source', '--allow-empty');
   const head = git('rev-parse', 'HEAD');
-  const run = (extra = {}) =>
-    cp.spawnSync(
-      'bash',
-      [
-        path.resolve(__dirname, '../templates/scripts/agent-branch-finish.sh'),
-        '--branch',
-        'agent/overlap',
-        '--base',
-        'main',
-        '--via-pr',
-        '--cleanup'
-      ],
-      {
-        cwd: repoDir,
-        encoding: 'utf8',
-        env: {
-          ...env,
-          GUARDEX_FINISH_GATE_DONE: '1',
-          GUARDEX_FINISH_PREFLIGHT_ONLY: '1',
-          GUARDEX_FINISH_REVIEWED_HEAD: head,
-          GUARDEX_FINISH_REVIEWED_BASE: base,
-          ...extra
-        }
-      }
-    );
+  const args = [
+    path.resolve(__dirname, '../templates/scripts/agent-branch-finish.sh'),
+    '--branch',
+    'agent/overlap',
+    '--base',
+    'main',
+    '--via-pr',
+    '--cleanup'
+  ];
+  const options = (extra) => ({
+    cwd: repoDir,
+    encoding: 'utf8',
+    timeout: 15_000,
+    env: {
+      ...env,
+      GUARDEX_FINISH_GATE_DONE: '1',
+      GUARDEX_FINISH_PREFLIGHT_ONLY: '1',
+      GUARDEX_FINISH_REVIEWED_HEAD: head,
+      GUARDEX_FINISH_REVIEWED_BASE: base,
+      ...extra
+    }
+  });
+  const run = (extra = {}) => cp.spawnSync('bash', args, options(extra));
   assert.notEqual(run({ GUARDEX_FINISH_REVIEWED_HEAD: base }).status, 0);
   assert.equal(fs.existsSync(env.PREFLIGHT_COUNTER), false);
   assert.equal(run({ GUARDEX_FINISH_PREFLIGHT_CACHE: '0' }).status, 0);
@@ -159,6 +158,54 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\nchecked\n');
   assert.equal(git('rev-parse', 'main'), base);
   assert.equal(git('rev-parse', 'agent/overlap'), head);
+
+  for (const exit of ['0', '1']) {
+    await t.test(`concurrent finish shares preflight with exit ${exit}`, {
+      skip: cp.spawnSync('flock', ['--version']).status !== 0
+    }, async () => {
+      git('commit', '-qm', `concurrent ${exit}`, '--allow-empty');
+      const revision = git('rev-parse', 'HEAD');
+      const release = path.join(root, `release-${exit}`);
+      fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
+      const count = () => fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8').split('\n').length - 1;
+      const processes = [];
+      const start = () => {
+        const state = { stderr: '' };
+        state.done = new Promise((resolve) => {
+          const child = cp.execFile('bash', args, options({
+            GUARDEX_FINISH_REVIEWED_HEAD: revision,
+            PREFLIGHT_RELEASE: release,
+            PREFLIGHT_EXIT: exit,
+          }), (error) => resolve(error ? error.code : 0));
+          child.stderr.on('data', (chunk) => { state.stderr += chunk; });
+        });
+        processes.push(state.done);
+        return state;
+      };
+      const waitFor = async (predicate) => {
+        for (let i = 0; i < 200 && !predicate(); i += 1) await delay(25);
+        assert.ok(predicate(), 'timed out waiting for concurrent preflight');
+      };
+      try {
+        start();
+        await waitFor(() => count() === 1);
+        const second = start();
+        await waitFor(() => /waiting for concurrent preflight/i.test(second.stderr) || count() > 1);
+        assert.equal(count(), 1, 'the second finish must wait instead of starting preflight');
+        fs.writeFileSync(release, '');
+        assert.deepEqual(await Promise.all(processes), [Number(exit), Number(exit)]);
+        assert.equal(count(), 1);
+        if (exit === '1') {
+          const retry = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision });
+          assert.equal(retry.status, 0, retry.stderr);
+          assert.equal(count(), 2, 'a subsequent finish can retry a failed preflight');
+        }
+      } finally {
+        fs.writeFileSync(release, '');
+        await Promise.all(processes);
+      }
+    });
+  }
 });
 
 test('successful preflight is reused only while source and base commits are unchanged', () => {
@@ -253,6 +300,15 @@ test('successful preflight is reused only while source and base commits are unch
     assert.equal(mandatory.status, 0, mandatory.stderr);
     assert.equal(fs.readFileSync(counterPath, 'utf8'), '5\n');
     assert.doesNotMatch(mandatory.stderr, /cached successful result/i);
+
+    fs.writeFileSync(path.join(repoDir, 'change.txt'), 'uncommitted\n');
+    const dirty = cp.spawnSync('bash', ['-c', command, 'dirty-preflight-cache-test', repoDir], {
+      encoding: 'utf8',
+      env: { ...process.env, PREFLIGHT_COUNTER: counterPath }
+    });
+    assert.equal(dirty.status, 0, dirty.stderr);
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '7\n');
+    assert.doesNotMatch(dirty.stderr, /cached successful result/i);
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(counterPath, { force: true });
