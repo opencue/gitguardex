@@ -24,6 +24,7 @@ const {
 } = require('../pull-request/value-history');
 const { compactGeneratedReviewDiff } = require('./diff-context');
 const { fetchPrRevision, projectDrizzleSnapshot } = require('./drizzle-snapshot');
+const { projectSourceMap } = require('./source-map');
 const abide = require('../abide');
 const {
   createRun,
@@ -143,7 +144,7 @@ function capDiff(diff, maxChars = MAX_DIFF_CHARS) {
 
 function compactReviewPrompt(
   diff,
-  { prLens = false, compactedLockContext = false, snapshotPath, truncated = false, previousImpact = [], requirementComparisons = '' } = {}
+  { prLens = false, compactedLockContext = false, snapshotPath, sourceMapPath, truncated = false, previousImpact = [], requirementComparisons = '' } = {}
 ) {
   return [
     'As gitguardex-code-assist, review this PR diff for bugs, regressions, security issues and missing tests.',
@@ -169,6 +170,9 @@ function compactReviewPrompt(
     ] : []),
     ...(snapshotPath ? [
       'A validated Drizzle snapshot delta replaces repeated schema content. Each JSON record lists the path and old/new values; omitted before/after means added/removed. Use original SQL or application lines when possible. For snapshot findings and evidence use real line 1 only, and never suggest a snapshot edit.'
+    ] : []),
+    ...(sourceMapPath ? [
+      'A validated JavaScript source map delta shows all changes using reversible line wrapping. Use original source lines when possible; for source map findings and evidence use real line 1 only, and never suggest a source map edit.'
     ] : []),
     ...(prLens ? [GRAPH_PROMPT] : []),
     ...(!truncated && previousImpact.length
@@ -370,6 +374,7 @@ function renderReviewSummary({
   reviewedBaseSha,
   truncated = false,
   snapshotPath,
+  sourceMapPath,
   gate,
   degraded = false,
   abide: abideResult,
@@ -434,6 +439,7 @@ function renderReviewSummary({
   if (duplicates > 0) footer.push(`${duplicates} already reported`);
   if (truncated) footer.push('⚠️ diff truncated — review is partial');
   if (snapshotPath) footer.push(`Validated Drizzle snapshot delta: \`${snapshotPath}\``);
+  if (sourceMapPath) footer.push(`Validated JavaScript source map delta: \`${sourceMapPath}\``);
   if (degraded)
     footer.push('⚠️ inline anchoring rejected by GitHub — reported in this summary instead');
   const abideLine = abideSummaryLine(abideResult);
@@ -451,6 +457,7 @@ function renderMarkdownReview({
   unanchored = [],
   truncated = false,
   snapshotPath,
+  sourceMapPath,
   prLens,
   abide: abideResult,
   bugHunter,
@@ -471,6 +478,7 @@ function renderMarkdownReview({
   if (reviewedBaseSha) lines.push(`- Reviewed base: ${reviewedBaseSha}`);
   if (truncated) lines.push('- ⚠️ Diff truncated — review is partial');
   if (snapshotPath) lines.push(`- Validated Drizzle snapshot delta: \`${snapshotPath}\``);
+  if (sourceMapPath) lines.push(`- Validated JavaScript source map delta: \`${sourceMapPath}\``);
   const abideLine = abideSummaryLine(abideResult);
   if (abideLine) lines.push(`- ${abideLine}`);
   if (prLens?.status)
@@ -898,6 +906,7 @@ function postGithubReview(pr, context, repoRoot, runner) {
     reviewedBaseSha: context.reviewedBaseSha,
     truncated,
     snapshotPath: context.snapshotPath,
+    sourceMapPath: context.sourceMapPath,
     gate,
     abide: context.abide,
     bugHunter: context.bugHunter,
@@ -1170,14 +1179,40 @@ function runPrReview(options, deps = {}) {
   }
   const impactStartedAt = Date.now();
   const rawDiff = fetchPrDiff(pr, repoRoot, runner);
-  const projection = !lensContext && rawDiff.length > MAX_DIFF_CHARS
-    ? projectDrizzleSnapshot(rawDiff, {
-        pr, repoRoot, expectedBase: options.expectedBaseSha,
-        expectedHead: options.expectedHeadSha || prHeadSha, runner
-      })
-    : { diff: rawDiff };
+  let projection = { diff: rawDiff };
+  if (!lensContext && rawDiff.length > MAX_DIFF_CHARS) {
+    const revisions = { pr, repoRoot, expectedBase: options.expectedBaseSha,
+      expectedHead: options.expectedHeadSha || prHeadSha, runner };
+    projection = projectSourceMap(rawDiff, revisions);
+    if (projection.diff.length > MAX_DIFF_CHARS) {
+      // Both projections verify the original PR diff before replacing a section.
+      const snapshot = projectDrizzleSnapshot(rawDiff, {
+        ...revisions,
+        expectedBase: projection.base ?? revisions.expectedBase,
+        expectedHead: projection.head ?? revisions.expectedHead
+      });
+      if (snapshot.diff.length < rawDiff.length) {
+        const { sourceMapPath } = projection;
+        if (sourceMapPath) {
+          const boundary = /(?<=\n)(?=diff --git )/;
+          const header = `diff --git a/${sourceMapPath} b/${sourceMapPath}\n`;
+          const mapSection = projection.diff.split(boundary).find((section) => section.startsWith(header));
+          const diff = snapshot.diff.split(boundary)
+            .map((section) => section.startsWith(header) ? mapSection : section)
+            .join('');
+          projection = { ...snapshot, diff, sourceMapPath };
+        } else {
+          projection = snapshot;
+        }
+      }
+      // A source-map projection is used only in a complete review. If it
+      // still will not fit, keep the existing snapshot/raw partial-review behavior.
+      if (projection.diff.length > MAX_DIFF_CHARS) projection = snapshot;
+    }
+  }
   const { diff, truncated } = capDiff(projection.diff);
-  const { snapshotPath } = projection;
+  const { snapshotPath, sourceMapPath } = projection;
+  const projectedPaths = [snapshotPath, sourceMapPath].filter(Boolean);
   if (lensContext && truncated)
     throw new Error('PR Lens requires a complete diff; review diff is truncated');
   if (options.requireCompleteDiff && truncated) {
@@ -1225,6 +1260,7 @@ function runPrReview(options, deps = {}) {
       agentQuiet: options.agentQuiet,
       compactedLockContext: providerDiff !== diff,
       snapshotPath,
+      sourceMapPath,
       previousImpact,
       requirementComparisons,
       prLens: Boolean(lensContext),
@@ -1242,7 +1278,7 @@ function runPrReview(options, deps = {}) {
   }
   const { graph } = review;
   const providerFindings = review.findings.map((finding) => {
-    if (finding.path !== snapshotPath) return finding;
+    if (!projectedPaths.includes(finding.path)) return finding;
     // Synthetic delta rows do not have real line numbers or safe replacements.
     return { ...finding, line: 1, startLine: 0, suggestion: '' };
   });
@@ -1268,14 +1304,14 @@ function runPrReview(options, deps = {}) {
   const findings = [...providerFindings, ...abideResult.findings];
   let prLens;
   const { anchored, unanchored, lineMap } = partitionByAnchor(findings, rawDiff);
-  // Only the real sentinel line was presented for this path. Other real
+  // Only the real sentinel line was presented for each projected path. Other real
   // lines must not validate evidence that refers to synthetic delta rows.
-  if (snapshotPath) lineMap.set(snapshotPath, new Set([1]));
+  for (const file of projectedPaths) lineMap.set(file, new Set([1]));
   const value = normalizeReviewValue(review.value, lineMap);
   const followUp = normalizeImpactFollowUp(previousImpact, review.followUp, lineMap).map((item) =>
     item.revision && item.status === 'addressed' &&
-      (truncated || item.revision === revision || !prBaseSha || item.evidence.path === snapshotPath ||
-        !evidenceChecker.verifies(item))
+      (truncated || item.revision === revision || !prBaseSha ||
+        projectedPaths.includes(item.evidence.path) || !evidenceChecker.verifies(item))
       ? { ...item, status: 'unverified', observation: '', evidence: undefined }
       : item
   );
@@ -1300,6 +1336,7 @@ function runPrReview(options, deps = {}) {
     unanchored,
     truncated,
     snapshotPath,
+    sourceMapPath,
     value,
     followUp,
     requirements: improvementMarker(

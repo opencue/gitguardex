@@ -5,6 +5,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { run } = require('../package/gitguardex/src/core/runtime');
 const { projectDrizzleSnapshot } = require('../package/gitguardex/src/review/drizzle-snapshot');
+const { projectSourceMap } = require('../package/gitguardex/src/review/source-map');
 const { runPrReview } = require('../src/pr-review');
 
 const meta = 'db/migrations/meta';
@@ -89,7 +90,7 @@ function fixture(t, mutate = () => {}, mutateBase = () => {}) {
     _meta: { columns: {}, schemas: {}, tables: {} }
   };
   const journal = { version: '7', dialect: 'postgresql', entries: [oldEntry] };
-  mutateBase({ oldSnapshot, journal });
+  mutateBase({ oldSnapshot, journal, cwd, write });
   writeJson(previousPath, oldSnapshot);
   writeJson(journalPath, journal);
   git('init', '-q');
@@ -281,6 +282,73 @@ test('review uses compact input only before the cap and never offers synthetic-l
   assert.match(artifact, /Validated Drizzle snapshot delta/);
   assert.match(artifact, /Reviewed base: [a-f0-9]{40}/);
   assert.doesNotMatch(artifact, /This row is not a real evidence anchor/);
+});
+
+test('complete review combines both projections without altering the intervening application hunk', (t) => {
+  const mapPath = 'dist/index.js.map';
+  const appPath = 'dd-app.js';
+  const cap = 220_000;
+  const unchanged = 'const unchanged = true;\n'.repeat(6500);
+  const map = (source) =>
+    JSON.stringify({
+      version: 3,
+      sources: ['../src/index.ts'],
+      sourcesContent: [unchanged + source],
+      mappings: 'AAAA',
+      names: []
+    });
+  const { cwd, raw, base, runner, project } = fixture(
+    t,
+    ({ write }) => {
+      write(mapPath, map('new source'));
+      write(appPath, 'export const threshold = 2;\n');
+    },
+    ({ cwd, write }) => {
+      fs.mkdirSync(path.join(cwd, 'dist'));
+      write(mapPath, map('old source'));
+      write(appPath, 'export const threshold = 1;\n');
+    }
+  );
+  const snapshot = project();
+  const sourceMap = projectSourceMap(raw, { pr: '42', repoRoot: cwd, expectedBase: base, runner });
+  assert.equal(snapshot.snapshotPath, snapshotPath);
+  assert.equal(sourceMap.sourceMapPath, mapPath);
+  assert.ok(snapshot.diff.length > cap && sourceMap.diff.length > cap);
+  const appHeader = `diff --git a/${appPath} b/${appPath}\n`;
+  const appHunk = raw
+    .split(/(?<=\n)(?=diff --git )/)
+    .find((section) => section.startsWith(appHeader));
+  assert.match(appHunk, /\+export const threshold = 2;/);
+  const result = runPrReview(
+    { ...reviewOptions, target: cwd, expectedBaseSha: base, artifact: path.join(cwd, 'review.md') },
+    {
+      run(cmd, args, options) {
+        if (args[0] !== 'exec') return runner(cmd, args, options);
+        assert.match(options.input, /Validated Drizzle PostgreSQL v7 snapshot delta/);
+        assert.match(options.input, /Validated source map delta/);
+        assert.ok(options.input.includes(appHunk));
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            findings: [snapshotPath, mapPath].map((file) => ({
+              path: file,
+              line: 42,
+              suggestion: 'untrusted edit',
+              message: `check ${file}`
+            }))
+          })
+        };
+      }
+    }
+  );
+  assert.equal(result.truncated, false);
+  assert.deepEqual(
+    result.findings.map(({ path, line, suggestion }) => [path, line, suggestion]).sort(),
+    [
+      [snapshotPath, 1, ''],
+      [mapPath, 1, '']
+    ]
+  );
 });
 
 test('a base-only retarget prevents posting a projected review', (t) => {
