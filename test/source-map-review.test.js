@@ -1,0 +1,85 @@
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const { projectSourceMap } = require('../src/review/source-map');
+
+function fixture(t, changeMap = (text) => text) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-review-map-test-'));
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  function git(...args) {
+    const result = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  }
+  git('init', '-q');
+  git('config', 'user.name', 'test');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'commit.gpgsign', 'false');
+  fs.mkdirSync(path.join(dir, 'dist'));
+  const file = 'dist/index.js.map';
+  const write = (name, contents) => fs.writeFileSync(path.join(dir, name), contents);
+  const stable = 'const same = 0;\n'.repeat(12000);
+  const map = (source, mapping) => JSON.stringify({
+    version: 3, sources: ['../src/index.ts'], sourcesContent: [stable + source],
+    mappings: 'AAAA;'.repeat(300) + mapping, names: [],
+  });
+  const before = map('old source', 'AAEA');
+  const after = changeMap(map('new source', 'AAFA'));
+  write(file, before);
+  write('.gitattributes', 'dist/*.map -diff\n');
+  write('script.js', 'export const value = "old";\n');
+  git('add', '.');
+  git('commit', '-qm', 'before');
+  const base = git('rev-parse', 'HEAD').trim();
+  write(file, after);
+  write('script.js', 'export const value = "new";\n');
+  git('add', '.');
+  git('commit', '-qm', 'after');
+  const head = git('rev-parse', 'HEAD').trim();
+  const diff = git('diff', '--text', base, head, '--');
+  const observed = [];
+  const runner = (cmd, args, { cwd, env }) => {
+    if (cmd === 'git' && args.includes('--no-index')) {
+      for (const name of ['before', 'after']) {
+        const normalized = JSON.parse(fs.readFileSync(path.join(cwd, name), 'utf8'));
+        observed.push(JSON.stringify({ ...normalized,
+          sourcesContent: normalized.sourcesContent.map((lines) => lines.join('\n')),
+          mappings: normalized.mappings.join(';') }));
+      }
+    }
+    return cmd === 'git'
+      ? spawnSync(cmd, args, { cwd, encoding: 'utf8', env: { ...process.env, ...env } })
+      : { status: 0, stdout: JSON.stringify({ baseRefOid: base, headRefOid: head }) };
+  };
+  return { before, after, base, head, file, diff, observed, opts: { pr: '1', repoRoot: dir, runner } };
+}
+
+test('a pinned, oversized source map diff is reversible and keeps the rest of the diff verbatim', (t) => {
+  const { before, after, base, head, file, diff, observed, opts } = fixture(t);
+  const review = projectSourceMap(diff, { ...opts, expectedBase: base, expectedHead: head });
+  assert.deepEqual(observed, [before, after]);
+  assert.equal(review.sourceMapPath, file);
+  assert.equal(review.base, base);
+  assert.equal(review.head, head);
+  assert.ok(diff.length > 220000);
+  assert.ok(review.diff.length < 2000);
+  assert.match(review.diff, /old source[\s\S]+new source[\s\S]+AAEA[\s\S]+AAFA/);
+  const marker = 'diff --git a/script.js b/script.js';
+  assert.equal(review.diff.slice(review.diff.indexOf(marker)), diff.slice(diff.indexOf(marker)));
+  assert.deepEqual(projectSourceMap(diff, { ...opts, expectedHead: '0'.repeat(40) }), { diff });
+  const altered = diff.replace('new source', 'forged source');
+  assert.deepEqual(projectSourceMap(altered, opts), { diff: altered });
+});
+
+test('unexpected metadata and duplicate keys are not projected', (t) => {
+  for (const transform of [
+    (s) => s.replace('"names":[]', '"names":[],"sourceRoot":"unexpected"'),
+    (s) => s.replace('"version":3', '"version":3,"version":3'),
+  ]) {
+    const { diff, opts } = fixture(t, transform);
+    assert.deepEqual(projectSourceMap(diff, opts), { diff });
+  }
+});
