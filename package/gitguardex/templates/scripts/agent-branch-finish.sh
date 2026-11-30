@@ -337,6 +337,7 @@ run_preflight() (
   local cache_receipt_path=""
   local cached_fingerprint=""
   local lock_path=""
+  local lock_status=0
   local waited=0
   if [[ "${PREFLIGHT_CACHE_ENABLED:-1}" -eq 1 && "$PREFLIGHT_REQUIRED" -ne 1 ]]; then
     cache_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
@@ -346,24 +347,32 @@ run_preflight() (
     if [[ -n "$cache_fingerprint" && -n "$cache_receipt_path" ]] && command -v flock >/dev/null 2>&1 &&
       mkdir -p "${cache_receipt_path%/*}" 2>/dev/null &&
       { exec 9>>"${cache_receipt_path%.receipt}.lock"; } 2>/dev/null; then
-      lock_path="${cache_receipt_path%.receipt}.lock"
-      if ! flock -n 9; then
+      # Reserve a distinct status for contention and timeout.
+      flock -n -E 200 9 || lock_status=$?
+      if [[ "$lock_status" -eq 200 ]]; then
         waited=1
         finish_progress running preflight "waiting for concurrent preflight"
         echo "[agent-branch-finish] Waiting for concurrent preflight on ${SOURCE_BRANCH}." >&2
-        if ! flock -w 1800 9; then
+        lock_status=0
+        flock -w 1800 -E 200 9 || lock_status=$?
+        if [[ "$lock_status" -eq 200 ]]; then
           finish_progress failed preflight "could not acquire the preflight lock"
           echo "[agent-branch-finish] Could not acquire the preflight lock; refusing push." >&2
           return 1
         fi
       fi
+      if [[ "$lock_status" -eq 0 ]]; then
+        lock_path="${cache_receipt_path%.receipt}.lock"
+      fi
+    fi
+    if [[ -n "$lock_path" ]]; then
       if [[ "$(preflight_cache_fingerprint "$worktree" "$script_path")" != "$cache_fingerprint" ]]; then
         finish_progress failed preflight "preflight inputs changed"
         echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
         return 1
       fi
     fi
-    if [[ -n "$cache_fingerprint" && -n "$cache_receipt_path" && -f "$cache_receipt_path" ]]; then
+    if [[ -n "$lock_path" && -f "$cache_receipt_path" ]]; then
       cached_fingerprint="$(head -n 1 "$cache_receipt_path" 2>/dev/null || true)"
       if [[ "$cached_fingerprint" == "$cache_fingerprint" ]]; then
         if [[ -n "$trusted_tree" ]]; then
@@ -399,11 +408,13 @@ run_preflight() (
     rm -rf -- "$trusted_tree"
   fi
   if [[ "$preflight_status" -eq 0 ]]; then
-    if [[ -n "$cache_fingerprint" && "$(preflight_cache_fingerprint "$worktree" "$script_path")" == "$cache_fingerprint" ]]; then
-      write_preflight_cache_receipt "$cache_receipt_path" "$cache_fingerprint"
+    if [[ -n "$cache_fingerprint" && "$(preflight_cache_fingerprint "$worktree" "$script_path")" != "$cache_fingerprint" ]]; then
+      finish_progress failed preflight "preflight inputs changed"
+      echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
+      return 1
     fi
-    # A pass may have no receipt if the fingerprint changed during preflight.
     if [[ -n "$lock_path" ]]; then
+      write_preflight_cache_receipt "$cache_receipt_path" "$cache_fingerprint"
       : > "$lock_path"
     fi
     finish_progress complete preflight "passed"
