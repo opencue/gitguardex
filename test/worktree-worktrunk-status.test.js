@@ -100,7 +100,8 @@ test('uses schema 2 local facts only for unambiguous current GX entries', async 
         } else {
           assert.deepEqual(args, expected);
         }
-        assert.deepEqual(options.stdio, ['ignore', 'pipe', 'pipe']);
+        // The Windows launcher reads the job handshake from stdin; POSIX probes ignore it.
+        assert.deepEqual(options.stdio, [windows ? 'pipe' : 'ignore', 'pipe', 'pipe']);
         return mockProbe(
           output([
             {

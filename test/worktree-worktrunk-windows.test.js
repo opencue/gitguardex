@@ -153,7 +153,10 @@ test(
         const pid = descendantPid(repo);
         if (pid && running(pid)) process.kill(pid, 'SIGKILL');
       });
-      const pid = await waitFor(() => descendantPid(repo), 'Worktrunk did not start its descendant');
+      const pid = await waitFor(
+        () => descendantPid(repo),
+        'Worktrunk did not start its descendant'
+      );
       assert.equal(picker.kill('SIGKILL'), true);
       await waitFor(() => !running(pid), 'the descendant survived abrupt picker exit');
     });
