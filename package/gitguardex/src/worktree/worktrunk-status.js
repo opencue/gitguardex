@@ -124,7 +124,7 @@ async function loadWorktrunkStatuses(repoRoot, entries, deps = {}) {
     const child = (deps.spawn || spawn)(command, commandArgs, {
       detached,
       env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [detached ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       ...(!detached && { cwd: path.dirname(command), windowsHide: true })
     });
     let stopped = false;

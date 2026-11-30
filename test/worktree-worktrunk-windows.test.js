@@ -132,5 +132,30 @@ test(
         }
       );
     }
+
+    await t.test('abrupt picker exit kills the active provider tree', async (caseTest) => {
+      const repo = fs.mkdtempSync(path.join(root, 'repo with spaces-'));
+      fs.writeFileSync(path.join(repo, 'fixture.tag'), '');
+      fs.writeFileSync(path.join(repo, 'hold'), '');
+      const picker = spawn(
+        process.execPath,
+        [
+          '-e',
+          'require(process.argv[1]).loadWorktrunkStatuses(process.argv[2], [], { pathEnv: process.argv[3] })',
+          require.resolve('../package/gitguardex/src/worktree/worktrunk-status'),
+          repo,
+          root
+        ],
+        { env: { ...process.env, GX_WT_FIXTURE_DIR: repo }, stdio: 'ignore' }
+      );
+      caseTest.after(() => {
+        picker.kill();
+        const pid = descendantPid(repo);
+        if (pid && running(pid)) process.kill(pid, 'SIGKILL');
+      });
+      const pid = await waitFor(() => descendantPid(repo), 'Worktrunk did not start its descendant');
+      assert.equal(picker.kill('SIGKILL'), true);
+      await waitFor(() => !running(pid), 'the descendant survived abrupt picker exit');
+    });
   }
 );

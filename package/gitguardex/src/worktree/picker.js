@@ -58,7 +58,6 @@ async function pickWorktree(repoRoot, options = {}, deps = {}) {
   const question = deps.question || ((prompt) => rl.question(prompt));
   const controller = options.worktrunk ? new AbortController() : null;
   const loading = 'Loading Worktrunk status (/dirty or /conflict to filter).';
-  const loadingColumns = output.columns;
   let loadingAbovePrompt = Boolean(controller);
   const isStatusFilter = (query) =>
     options.worktrunk && statuses !== null && (query === 'dirty' || query === 'conflict');
@@ -89,9 +88,9 @@ async function pickWorktree(repoRoot, options = {}, deps = {}) {
       // Redraw only a blank choice prompt, preserving readline's cursor position.
       if (!rl || !choosing || rl.line) return;
       const { rows, cols } = rl.getCursorPos();
-      // Account for the rows the notice occupied when it was printed.
+      // The terminal can reflow the notice when its width changes.
       const loadingRows = loadingAbovePrompt
-        ? Math.ceil(loading.length / (loadingColumns || loading.length))
+        ? Math.ceil(loading.length / (output.columns || loading.length))
         : 0;
       if (rows + loadingRows) moveCursor(output, 0, -(rows + loadingRows));
       cursorTo(output, 0);

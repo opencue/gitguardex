@@ -242,7 +242,7 @@ test('unavailable status after a resize clears the loading notice below the work
     tty.clear();
     complete(null);
     await tick();
-    assert.match(tty.read(), /^\x1b\[2A\x1b\[1G\x1b\[0JWorktrunk status unavailable/);
+    assert.match(tty.read(), /^\x1b\[3A\x1b\[1G\x1b\[0JWorktrunk status unavailable/);
   } finally {
     tty.write('q\n');
     assert.equal(await pick, null);

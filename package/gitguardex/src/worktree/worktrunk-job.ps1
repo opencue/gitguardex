@@ -21,6 +21,8 @@ try {
   Add-JobMethod SetInformationJobObject ([int]) @([IntPtr], [int], [IntPtr], [uint32])
   Add-JobMethod GetCurrentProcess ([IntPtr]) @()
   Add-JobMethod AssignProcessToJobObject ([int]) @([IntPtr], [IntPtr])
+  Add-JobMethod GetStdHandle ([IntPtr]) @([int])
+  Add-JobMethod PeekNamedPipe ([int]) @([IntPtr], [IntPtr], [uint32], [IntPtr], [IntPtr], [IntPtr])
   $jobApi = $typeBuilder.CreateType()
 
   # Only the launcher owns this non-inheritable handle. Windows closes it on exit.
@@ -49,7 +51,14 @@ try {
   $start.RedirectStandardInput = $true
   $child = [Diagnostics.Process]::Start($start)
   $child.StandardInput.Close()
-  $child.WaitForExit()
+  # The picker owns the other end of the launcher's stdin pipe.
+  $pickerPipe = $jobApi::GetStdHandle(-10) # STD_INPUT_HANDLE
+  $nullPointer = [IntPtr]::Zero
+  do {
+    if (!$jobApi::PeekNamedPipe($pickerPipe, $nullPointer, 0, $nullPointer, $nullPointer, $nullPointer)) {
+      exit 1 # The picker is gone. Exiting closes the job and kills the probe tree.
+    }
+  } until ($child.WaitForExit(50))
   exit $child.ExitCode
 } catch {
   [Console]::Error.WriteLine($_)
