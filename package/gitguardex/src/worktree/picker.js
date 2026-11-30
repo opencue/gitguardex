@@ -89,11 +89,10 @@ async function pickWorktree(repoRoot, options = {}, deps = {}) {
       // Redraw only a blank choice prompt, preserving readline's cursor position.
       if (!rl || !choosing || rl.line) return;
       const { rows, cols } = rl.getCursorPos();
-      // A resized terminal may have left the loading message at its original height.
-      const loadingRows =
-        loadingAbovePrompt && output.columns === loadingColumns
-          ? Math.ceil(loading.length / (loadingColumns || loading.length))
-          : 0;
+      // Account for the rows the notice occupied when it was printed.
+      const loadingRows = loadingAbovePrompt
+        ? Math.ceil(loading.length / (loadingColumns || loading.length))
+        : 0;
       if (rows + loadingRows) moveCursor(output, 0, -(rows + loadingRows));
       cursorTo(output, 0);
       clearScreenDown(output);

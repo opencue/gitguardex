@@ -21,7 +21,6 @@ try {
   Add-JobMethod SetInformationJobObject ([int]) @([IntPtr], [int], [IntPtr], [uint32])
   Add-JobMethod GetCurrentProcess ([IntPtr]) @()
   Add-JobMethod AssignProcessToJobObject ([int]) @([IntPtr], [IntPtr])
-  Add-JobMethod IsProcessInJob ([int]) @([IntPtr], [IntPtr], [int].MakeByRefType())
   $jobApi = $typeBuilder.CreateType()
 
   # Only the launcher owns this non-inheritable handle. Windows closes it on exit.
@@ -40,11 +39,7 @@ try {
   }
   $currentProcess = $jobApi::GetCurrentProcess()
   if (!$jobApi::AssignProcessToJobObject($job, $currentProcess)) {
-    $inJob = 0
-    if (!$jobApi::IsProcessInJob($currentProcess, [IntPtr]::Zero, [ref]$inJob) -or !$inJob) {
-      throw 'AssignProcessToJobObject failed'
-    }
-    # Some host jobs disallow nesting. Worktrunk can inherit the host's job.
+    throw 'AssignProcessToJobObject failed'
   }
 
   $start = [Diagnostics.ProcessStartInfo]::new($env:GUARDEX_WORKTRUNK_EXE, $env:GUARDEX_WORKTRUNK_ARGS)

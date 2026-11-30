@@ -223,7 +223,7 @@ test('status filters entered during loading apply on completion and use the disp
   assert.equal(await pick, conflict);
 });
 
-test('unavailable status after a resize preserves the worktree rows above the notice', async () => {
+test('unavailable status after a resize clears the loading notice below the worktree rows', async () => {
   const tty = terminal();
   const entry = { branch: 'agent/test', path: '/lane' };
   let complete;
@@ -242,7 +242,7 @@ test('unavailable status after a resize preserves the worktree rows above the no
     tty.clear();
     complete(null);
     await tick();
-    assert.match(tty.read(), /^\x1b\[1A\x1b\[1G\x1b\[0JWorktrunk status unavailable/);
+    assert.match(tty.read(), /^\x1b\[2A\x1b\[1G\x1b\[0JWorktrunk status unavailable/);
   } finally {
     tty.write('q\n');
     assert.equal(await pick, null);
