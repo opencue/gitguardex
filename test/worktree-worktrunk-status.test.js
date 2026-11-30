@@ -58,8 +58,8 @@ function mockProbe(stdout, { code = 0, error, stderr } = {}) {
   return child;
 }
 
-function providerExecutable(file, options) {
-  return process.platform === 'win32' ? options.env.GUARDEX_WORKTRUNK_EXE : file;
+function providerExecutable(args, options) {
+  return process.platform === 'win32' ? options.env.GUARDEX_WORKTRUNK_EXE : args[3];
 }
 
 test('uses schema 2 local facts only for unambiguous current GX entries', async (t) => {
@@ -81,7 +81,7 @@ test('uses schema 2 local facts only for unambiguous current GX entries', async 
     {
       pathEnv: bin,
       spawn(file, args, options) {
-        assert.equal(providerExecutable(file, options), wt);
+        assert.equal(providerExecutable(args, options), wt);
         const windows = process.platform === 'win32';
         const expected = [
           '-C',
@@ -98,10 +98,10 @@ test('uses schema 2 local facts only for unambiguous current GX entries', async 
           assert.equal(options.env.GUARDEX_WORKTRUNK_ROOT, repo);
           assert.equal(options.env.GUARDEX_WORKTRUNK_ARGS, expected.join(' '));
         } else {
-          assert.deepEqual(args, expected);
+          assert.equal(file, '/bin/sh');
+          assert.deepEqual(args.slice(4), expected);
         }
-        // The Windows launcher reads the job handshake from stdin; POSIX probes ignore it.
-        assert.deepEqual(options.stdio, [windows ? 'pipe' : 'ignore', 'pipe', 'pipe']);
+        assert.deepEqual(options.stdio, ['pipe', 'pipe', 'pipe']);
         return mockProbe(
           output([
             {
@@ -148,8 +148,8 @@ test('skips checkout and relative PATH entries, including symlinks back into a c
   const pathEnv = ['', '.', lane.path, bin, repo].join(path.delimiter);
   const statuses = await loadWorktrunkStatuses(repo, [lane], {
     pathEnv,
-    spawn(file, _args, options) {
-      assert.equal(providerExecutable(file, options), safe);
+    spawn(_file, args, options) {
+      assert.equal(providerExecutable(args, options), safe);
       assert.equal(options.env.PATH, fs.realpathSync(bin));
       return mockProbe(output([]));
     }
@@ -183,8 +183,8 @@ test('degrades to native status on missing binary, invalid protocol, or failed p
     assert.equal(
       await loadWorktrunkStatuses(repo, [lane], {
         pathEnv: bin,
-        spawn(file, _args, options) {
-          assert.equal(providerExecutable(file, options), wt);
+        spawn(_file, args, options) {
+          assert.equal(providerExecutable(args, options), wt);
           calls += 1;
           return mockProbe(stdout, result);
         }
@@ -227,8 +227,8 @@ test('does not split expanded PATH symlinks into new search directories', async 
 
   const statuses = await loadWorktrunkStatuses(repo, [lane], {
     pathEnv: [alias, bin].join(path.delimiter),
-    spawn(file, _args, options) {
-      assert.equal(providerExecutable(file, options), safe);
+    spawn(_file, args, options) {
+      assert.equal(providerExecutable(args, options), safe);
       assert.equal(options.env.PATH, fs.realpathSync(bin));
       return mockProbe(output([]));
     }
@@ -320,7 +320,7 @@ test('terminating the picker process group stops detached Worktrunk descendants'
       spawn: (file, args, options) => spawn(file, args, { ...options, stdio: [...options.stdio, 3] })
     });
   `;
-  for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM']) {
+  for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM', 'SIGKILL']) {
     await t.test(signal, async (t) => {
       const driver = spawn(process.execPath, ['-e', driverScript, modulePath, repo, bin], {
         detached: true,

@@ -44,7 +44,7 @@ function findWorktrunk(dirs, roots) {
         fs.accessSync(file, fs.constants.X_OK);
         return file;
       } catch {
-        // Keep looking for a trusted executable, never invoke a shell.
+        // Keep looking for a trusted executable.
       }
     }
   }
@@ -92,9 +92,21 @@ async function loadWorktrunkStatuses(repoRoot, entries, deps = {}) {
     '--format=json'
   ];
   const env = { ...process.env, PATH: dirs.join(path.delimiter) };
-  let command = executable;
-  let commandArgs = args;
-  if (!detached) {
+  let command;
+  let commandArgs;
+  if (detached) {
+    // The watchdog shares Worktrunk's process group and sees EOF even if the picker is killed.
+    command = '/bin/sh';
+    commandArgs = [
+      '-c',
+      `exec 9<&0
+       (IFS= read -r unused <&9; kill -s KILL 0) </dev/null >/dev/null 2>&1 &
+       exec "$@" </dev/null 9<&-`,
+      'worktrunk-probe',
+      executable,
+      ...args
+    ];
+  } else {
     const systemRoot = canonicalPath(process.env.SystemRoot);
     if (!systemRoot) return null;
     command = canonicalPath(
@@ -124,7 +136,7 @@ async function loadWorktrunkStatuses(repoRoot, entries, deps = {}) {
     const child = (deps.spawn || spawn)(command, commandArgs, {
       detached,
       env,
-      stdio: [detached ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       ...(!detached && { cwd: path.dirname(command), windowsHide: true })
     });
     let stopped = false;
