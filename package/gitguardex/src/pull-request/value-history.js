@@ -11,6 +11,7 @@ const { evidenceLink, escapeValueText, normalizeEvidence, plainText } = require(
 const hash = (text) => createHash('sha256').update(text).digest('hex');
 const MARKER_PREFIX = '<!-- gitguardex:required-improvements-v1 ';
 const DISMISS_PREFIX = '/gx-dismiss-improvement ';
+const IMPROVEMENT_REVIEW = `((.body // "") | contains(${JSON.stringify(MARKER_PREFIX)}) or startswith(${JSON.stringify(DISMISS_PREFIX)}))`;
 const DISMISS_ARGS = /^(\d+) (improvement-[a-f0-9]{16}) ([a-f0-9]{40}) ([a-f0-9]{40}) (.+)$/;
 const TRUSTED_REVIEWERS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const MAX_IMPROVEMENTS_PER_REVIEW = 16;
@@ -52,42 +53,45 @@ function improvementRecords(items) {
 // the outstanding set, and a resolution can only clear the issuance it saw.
 function readPublishedImprovements(repoRoot, pr, runner = run, scope = {}) {
   try {
-    const result = runner(GH_BIN, [
-      'api', '--paginate', repoApiPath(repoRoot, `pulls/${pr}/reviews?per_page=100`, runner),
-      '-q', ` .[] | select((.body // "") | contains(${JSON.stringify(MARKER_PREFIX)})
-          or startswith(${JSON.stringify(DISMISS_PREFIX)}))
-        | {id, state, author_association, author_type: .user.type, login: .user.login, commit_id, body} | @json`
-    ], { cwd: repoRoot, timeout: 60_000 });
-    if (result.status !== 0) throw new Error('GitHub review listing failed');
+    scope.dismissalEvidence?.clear();
+    const reviews = scope.reviews ?? loadImprovementReviews(repoRoot, pr, runner);
     const pending = new Map();
+    const currentDismissals = new Set();
     const permissions = new Map();
-    for (const line of String(result.stdout || '').split('\n').filter(Boolean)) {
-      const review = JSON.parse(line);
+    for (const review of reviews) {
       if (review.state !== 'COMMENTED' || !TRUSTED_REVIEWERS.has(review.author_association)) continue;
       const [first, marker] = review.body?.split(/\r?\n/, 2) ?? [];
       let dismissedId;
+      let dismissalReason;
       if (first?.startsWith(DISMISS_PREFIX)) {
         const dismissal = DISMISS_ARGS.exec(first.slice(DISMISS_PREFIX.length));
         if (!dismissal || review.author_type !== 'User') continue;
         const [, issuance, id, head, base, reason] = dismissal;
-        if (!plainText(reason) || String(pending.get(id)?.reviewId) !== issuance ||
+        const item = pending.get(id);
+        if (!plainText(reason) || String(item?.reviewId) !== issuance ||
             head !== review.commit_id || head !== scope.head || base !== scope.base) continue;
         dismissedId = id;
+        dismissalReason = plainText(reason);
       } else if (!marker?.startsWith(MARKER_PREFIX)) continue;
       if (!review.login) continue;
       if (!permissions.has(review.login)) {
-        const lookup = runner(GH_BIN, [
-          'api', repoApiPath(repoRoot, `collaborators/${encodeURIComponent(review.login)}/permission`, runner),
-          '-q', '.permission'
-        ], { cwd: repoRoot, timeout: 60_000 });
-        const permission = String(lookup.stdout || '').trim();
-        if (lookup.status !== 0 || !['admin', 'write', 'read', 'none'].includes(permission)) {
+        const permission = scope.readReviewerPermission
+          ? scope.readReviewerPermission(review.login)
+          : readReviewerPermission(repoRoot, review.login, runner);
+        if (!['admin', 'write', 'read', 'none'].includes(permission)) {
           throw new Error('GitHub reviewer permission lookup failed');
         }
         permissions.set(review.login, permission);
       }
       if (!['admin', 'write'].includes(permissions.get(review.login))) continue;
       if (dismissedId) {
+        const item = pending.get(dismissedId);
+        if (item.head === scope.head && item.base === scope.base) {
+          currentDismissals.add(dismissedId);
+          scope.dismissalEvidence?.set(dismissedId, {
+            label: item.label, reviewId: review.id, reason: dismissalReason
+          });
+        }
         pending.delete(dismissedId);
         scope.dismissed?.add(dismissedId);
         continue;
@@ -103,15 +107,43 @@ function readPublishedImprovements(repoRoot, pr, runner = run, scope = {}) {
         }
       }
       for (const record of improvementRecords(event.issued)) {
-        if (pending.has(record.id)) continue;
+        if (scope.dismissalEvidence && review.commit_id === scope.head && event.base === scope.base) {
+          scope.dismissalEvidence.delete(record.id);
+        }
+        const previous = pending.get(record.id);
+        const currentReissue =
+          (currentDismissals.has(record.id) ||
+            (previous && (previous.head !== review.commit_id || previous.base !== event.base))) &&
+          review.commit_id === scope.head && event.base === scope.base;
+        if (previous && !currentReissue) continue;
+        if (currentReissue) currentDismissals.delete(record.id);
         scope.dismissed?.delete(record.id);
-        pending.set(record.id, { ...record, head: review.commit_id, reviewId: review.id });
+        pending.set(record.id, { ...record, head: review.commit_id, base: event.base, reviewId: review.id });
       }
     }
     return [...pending.values()];
   } catch (cause) {
+    scope.dismissalEvidence?.clear();
     throw new Error('Cannot verify published required PR improvement history. Rerun the review.', { cause });
   }
+}
+
+function readReviewerPermission(repoRoot, login, runner) {
+  const lookup = runner(GH_BIN, [
+    'api', repoApiPath(repoRoot, `collaborators/${encodeURIComponent(login)}/permission`, runner),
+    '-q', '.permission'
+  ], { cwd: repoRoot, timeout: 60_000 });
+  return lookup.status === 0 ? String(lookup.stdout || '').trim() : '';
+}
+
+function loadImprovementReviews(repoRoot, pr, runner) {
+  const result = runner(GH_BIN, [
+    'api', '--paginate', repoApiPath(repoRoot, `pulls/${pr}/reviews?per_page=100`, runner),
+    '-q', ` .[] | select(${IMPROVEMENT_REVIEW})
+      | {id, state, author_association, author_type: .user.type, login: .user.login, commit_id, body} | @json`
+  ], { cwd: repoRoot, timeout: 60_000 });
+  if (result.status !== 0) throw new Error('GitHub review listing failed');
+  return String(result.stdout || '').split('\n').filter(Boolean).map((line) => JSON.parse(line));
 }
 
 function snapshotItems(items) {
@@ -252,6 +284,6 @@ if (require.main === module) writeSnapshot(process.argv[2], JSON.parse(fs.readFi
 
 module.exports = {
   openImpactHistory, improvementItems, improvementMarker, readPublishedImprovements,
-  DISMISS_PREFIX, MAX_IMPROVEMENTS_PER_REVIEW,
+  DISMISS_PREFIX, IMPROVEMENT_REVIEW, MAX_IMPROVEMENTS_PER_REVIEW,
   normalizeImpactFollowUp, reviewFollowUpLines
 };
