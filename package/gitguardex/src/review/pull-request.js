@@ -1185,13 +1185,31 @@ function runPrReview(options, deps = {}) {
       expectedHead: options.expectedHeadSha || prHeadSha, runner };
     projection = projectSourceMap(rawDiff, revisions);
     if (projection.diff.length > MAX_DIFF_CHARS) {
-      const snapshot = projectDrizzleSnapshot(rawDiff, revisions);
-      if (snapshot.diff.length < projection.diff.length) projection = snapshot;
+      // Both projections verify the original PR diff before replacing a section.
+      const snapshot = projectDrizzleSnapshot(rawDiff, {
+        ...revisions,
+        expectedBase: projection.base ?? revisions.expectedBase,
+        expectedHead: projection.head ?? revisions.expectedHead
+      });
+      if (snapshot.diff.length < rawDiff.length) {
+        const { sourceMapPath } = projection;
+        if (sourceMapPath) {
+          const boundary = /(?=^diff --git )/m;
+          const header = `diff --git a/${sourceMapPath} b/${sourceMapPath}\n`;
+          const mapSection = projection.diff.split(boundary).find((section) => section.startsWith(header));
+          const diff = snapshot.diff.split(boundary)
+            .map((section) => section.startsWith(header) ? mapSection : section)
+            .join('');
+          projection = { ...snapshot, diff, sourceMapPath };
+        } else {
+          projection = snapshot;
+        }
+      }
     }
   }
   const { diff, truncated } = capDiff(projection.diff);
   const { snapshotPath, sourceMapPath } = projection;
-  const projectedPath = snapshotPath || sourceMapPath;
+  const projectedPaths = [snapshotPath, sourceMapPath].filter(Boolean);
   if (lensContext && truncated)
     throw new Error('PR Lens requires a complete diff; review diff is truncated');
   if (options.requireCompleteDiff && truncated) {
@@ -1257,7 +1275,7 @@ function runPrReview(options, deps = {}) {
   }
   const { graph } = review;
   const providerFindings = review.findings.map((finding) => {
-    if (finding.path !== projectedPath) return finding;
+    if (!projectedPaths.includes(finding.path)) return finding;
     // Synthetic delta rows do not have real line numbers or safe replacements.
     return { ...finding, line: 1, startLine: 0, suggestion: '' };
   });
@@ -1283,14 +1301,14 @@ function runPrReview(options, deps = {}) {
   const findings = [...providerFindings, ...abideResult.findings];
   let prLens;
   const { anchored, unanchored, lineMap } = partitionByAnchor(findings, rawDiff);
-  // Only the real sentinel line was presented for this path. Other real
+  // Only the real sentinel line was presented for each projected path. Other real
   // lines must not validate evidence that refers to synthetic delta rows.
-  if (projectedPath) lineMap.set(projectedPath, new Set([1]));
+  for (const file of projectedPaths) lineMap.set(file, new Set([1]));
   const value = normalizeReviewValue(review.value, lineMap);
   const followUp = normalizeImpactFollowUp(previousImpact, review.followUp, lineMap).map((item) =>
     item.revision && item.status === 'addressed' &&
-      (truncated || item.revision === revision || !prBaseSha || item.evidence.path === projectedPath ||
-        !evidenceChecker.verifies(item))
+      (truncated || item.revision === revision || !prBaseSha ||
+        projectedPaths.includes(item.evidence.path) || !evidenceChecker.verifies(item))
       ? { ...item, status: 'unverified', observation: '', evidence: undefined }
       : item
   );

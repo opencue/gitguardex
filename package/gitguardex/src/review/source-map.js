@@ -70,7 +70,13 @@ function projectSourceMap(rawDiff, { pr, repoRoot, expectedBase, expectedHead, r
     // Unsupported or unverifiable input remains subject to the original size gate.
     return unchanged;
   } finally {
-    if (stage) fs.rmSync(stage, { force: true, recursive: true });
+    if (stage) {
+      try {
+        fs.rmSync(stage, { force: true, recursive: true });
+      } catch {
+        // Best-effort cleanup must preserve the projection or raw diff fallback.
+      }
+    }
   }
 }
 
