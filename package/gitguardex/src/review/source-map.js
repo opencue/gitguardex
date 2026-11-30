@@ -27,7 +27,7 @@ function normalizeMap(text) {
 function projectSourceMap(rawDiff, { pr, repoRoot, expectedBase, expectedHead, runner }) {
   const unchanged = { diff: rawDiff };
   if (rawDiff.includes('\uFFFD')) return unchanged;
-  const sections = rawDiff.split(/(?=^diff --git )/m);
+  const sections = rawDiff.split(/(?<=\n)(?=diff --git )/);
   const candidates = sections.flatMap((section, index) => {
     const match = MAP_HEADER.exec(section);
     return match ? [{ index, file: match[1] }] : [];
