@@ -137,3 +137,21 @@ test('failed directory copy does not silently become a shared dependency symlink
   assert.equal(fs.existsSync(path.join(wt, 'node_modules')), false);
   assert.match(result.stdout, /failed/);
 });
+
+test('default provisioning copies the OMX HUD config in every mode', () => {
+  const repo = initRepo();
+  seedCommit(repo);
+  const config = JSON.stringify({ guardex: { enabled: true } });
+  fs.mkdirSync(path.join(repo, '.omx'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.omx', 'hud-config.json'), config);
+  for (const mode of ['minimal', 'full']) {
+    const wt = path.join(repo, `lane-${mode}`);
+    assert.equal(runCmd('git', ['worktree', 'add', '-b', `agent/hud-${mode}`, wt], repo).status, 0);
+    const args = ['worktree', 'provision', '--source', repo, '--target', wt, '--with-defaults'];
+    const result = runNode([...args, '--mode', mode], repo);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(path.join(wt, '.omx', 'hud-config.json'), 'utf8'), config);
+    // A second provision keeps the lane's own copy.
+    assert.equal(runNode([...args, '--mode', mode], repo).status, 0);
+  }
+});
