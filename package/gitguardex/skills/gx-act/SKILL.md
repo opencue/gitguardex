@@ -70,7 +70,8 @@ act --reuse
 1. Implement the change in the agent worktree.
 2. `act -l` to confirm which jobs will fire for the event you care about.
 3. `act push` (or the specific event/job) until it is green locally.
-4. `gx branch finish --branch "<agent-branch>" --base main --via-pr --wait-for-merge --cleanup`.
+4. `gx branch finish --branch "<agent-branch>" --via-pr --wait-for-merge --cleanup`.
+   - The task's base is used by default; pass `--base <branch>` only to override it.
    - Or `gx pr open` then `gx pr sync --auto-merge --merge-strategy squash` for explicit PR control.
 5. On GitHub: squash-merge once the remote run mirrors the local one.
 
