@@ -160,7 +160,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   assert.equal(git('rev-parse', 'agent/overlap'), head);
 
   for (const exit of ['0', '1']) {
-    await t.test(`concurrent finish shares preflight with exit ${exit}`, {
+    await t.test(`concurrent finish waits for a preflight with exit ${exit}`, {
       skip: cp.spawnSync('flock', ['--version']).status !== 0
     }, async () => {
       git('commit', '-qm', `concurrent ${exit}`, '--allow-empty');
@@ -169,13 +169,13 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
       const count = () => fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8').split('\n').length - 1;
       const processes = [];
-      const start = () => {
+      const start = (preflightExit) => {
         const state = { stderr: '' };
         state.done = new Promise((resolve) => {
           const child = cp.execFile('bash', args, options({
             GUARDEX_FINISH_REVIEWED_HEAD: revision,
             PREFLIGHT_RELEASE: release,
-            PREFLIGHT_EXIT: exit,
+            PREFLIGHT_EXIT: preflightExit,
           }), (error) => resolve(error ? error.code : 0));
           child.stderr.on('data', (chunk) => { state.stderr += chunk; });
         });
@@ -187,19 +187,14 @@ test('overlapping preflight verifies only the pinned revision and never publishe
         assert.ok(predicate(), 'timed out waiting for concurrent preflight');
       };
       try {
-        start();
+        start(exit);
         await waitFor(() => count() === 1);
-        const second = start();
+        const second = start('0');
         await waitFor(() => /waiting for concurrent preflight/i.test(second.stderr) || count() > 1);
         assert.equal(count(), 1, 'the second finish must wait instead of starting preflight');
         fs.writeFileSync(release, '');
-        assert.deepEqual(await Promise.all(processes), [Number(exit), Number(exit)]);
-        assert.equal(count(), 1);
-        if (exit === '1') {
-          const retry = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision });
-          assert.equal(retry.status, 0, retry.stderr);
-          assert.equal(count(), 2, 'a subsequent finish can retry a failed preflight');
-        }
+        assert.deepEqual(await Promise.all(processes), [Number(exit), 0]);
+        assert.equal(count(), exit === '0' ? 1 : 2);
       } finally {
         fs.writeFileSync(release, '');
         await Promise.all(processes);
