@@ -3,7 +3,7 @@ const { fs, path, os, GH_BIN } = require('../context');
 const { run } = require('../core/runtime');
 const { repoApiPath, repoNameWithOwner } = require('../github/api');
 const { codexReviewEffort, resolveProviderBin, withProviderStderr } = require('./provider-binary');
-const { parseDiffLineMap, partitionByAnchor } = require('./diff');
+const { partitionByAnchor } = require('./diff');
 const {
   METHODOLOGY: BUG_HUNTER_METHODOLOGY,
   bugHunterEnabled,
@@ -429,7 +429,7 @@ function renderReviewSummary({
     ...(value?.improvements.length && !truncated
       ? ['Items under **How to improve this PR** must be addressed and re-reviewed before a gated merge.', '']
       : []),
-    ...reviewValueLines(value, truncated && !value, reviewDiffPath),
+    ...reviewValueLines(value, truncated, reviewDiffPath),
     ...reviewFollowUpLines(followUp, reviewDiffPath)
   );
 
@@ -485,7 +485,7 @@ function renderMarkdownReview({
     lines.push(`- PR Lens: ${prLens.status} — review incomplete; not a merge verdict.`);
   if (prLens?.error) lines.push(`- PR Lens error: ${prLens.error}`);
   if (prLens?.manifestPath) lines.push(`- PR Lens manifest (local only): ${prLens.manifestPath}`);
-  lines.push('', ...reviewValueLines(value, truncated && !value), ...reviewFollowUpLines(followUp), '');
+  lines.push('', ...reviewValueLines(value, truncated), ...reviewFollowUpLines(followUp), '');
   if (findings.length === 0) {
     lines.push(bugHunter ? 'No primary code-assist findings.' : 'No findings.');
   } else {
@@ -1073,7 +1073,7 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
         return {
           findings,
           graph: settings.prLens ? payload.graph : undefined,
-          value: payload.value,
+          value: settings.truncated ? null : payload.value,
           followUp: settings.truncated ? null : payload.followUp
         };
       } catch (error) {
@@ -1300,18 +1300,14 @@ function runPrReview(options, deps = {}) {
     console.log(`${TOOL_PREFIX} ${abideSummaryLine(abideResult)}`);
   const findings = [...providerFindings, ...abideResult.findings];
   let prLens;
-  const { anchored, unanchored, lineMap: rawLineMap } = partitionByAnchor(findings, rawDiff);
-  // Exclude the cut line and truncation marker from value evidence.
-  const lineMap = truncated
-    ? parseDiffLineMap(diff.slice(0, Math.max(0, diff.lastIndexOf('\n', MAX_DIFF_CHARS - 1))))
-    : rawLineMap;
+  const { anchored, unanchored, lineMap } = partitionByAnchor(findings, rawDiff);
   // Only the real sentinel line was presented for each projected path. Other real
   // lines must not validate evidence that refers to synthetic delta rows.
   for (const file of projectedPaths) {
     if (truncated) lineMap.delete(file);
     else lineMap.set(file, new Set([1]));
   }
-  const value = normalizeReviewValue(review.value, lineMap);
+  const value = truncated ? undefined : normalizeReviewValue(review.value, lineMap);
   const followUp = normalizeImpactFollowUp(previousImpact, review.followUp, lineMap).map((item) =>
     item.revision && item.status === 'addressed' &&
       (truncated || item.revision === revision || !prBaseSha ||
