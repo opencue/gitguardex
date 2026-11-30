@@ -20,7 +20,7 @@ const prModule = require('../package/gitguardex/src/pull-request/index');
 const BRANCH = 'agent/test/push-on-rerun';
 
 /** A repo on BRANCH with a real `origin` bare remote, plus a fake `gh`. */
-function makeRepoWithOrigin() {
+function makeRepoWithOrigin(sourceBase = 'main') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-pr-push-'));
   const repo = path.join(dir, 'repo');
   const origin = path.join(dir, 'origin.git');
@@ -49,7 +49,12 @@ function makeRepoWithOrigin() {
   assert.equal(git(repo, 'commit', '-q', '-m', 'seed').status, 0);
   assert.equal(git(repo, 'remote', 'add', 'origin', origin).status, 0);
   assert.equal(git(repo, 'push', '-q', 'origin', 'main').status, 0);
-  assert.equal(git(repo, 'checkout', '-q', '-b', BRANCH).status, 0);
+  if (sourceBase !== 'main') {
+    assert.equal(git(repo, 'checkout', '-q', '-b', sourceBase).status, 0);
+    assert.equal(git(repo, 'commit', '-q', '--allow-empty', '-m', 'chore: release-only commit').status, 0);
+    assert.equal(git(repo, 'push', '-q', 'origin', sourceBase).status, 0);
+  }
+  assert.equal(git(repo, 'checkout', '-q', '-b', BRANCH, sourceBase).status, 0);
 
   return { dir, repo, origin, git };
 }
@@ -135,7 +140,7 @@ test('push: false still opts out when a PR exists', (t) => {
  * `pr list` must NOT be called after a successful create; the test enforces
  * this by making it exit 1.
  */
-function installFakeGhForCreate(dir) {
+function installFakeGhForCreate(dir, expectedBase = 'main') {
   const binDir = path.join(dir, 'bin-create');
   fs.mkdirSync(binDir, { recursive: true });
   const gh = path.join(binDir, 'gh');
@@ -150,7 +155,7 @@ function installFakeGhForCreate(dir) {
     reviewDecision: null,
     headRefName: BRANCH,
     headRefOid: 'abc123',
-    baseRefName: 'main',
+    baseRefName: expectedBase,
     title: 'feat: test pr',
     statusCheckRollup: [],
   });
@@ -163,7 +168,10 @@ function installFakeGhForCreate(dir) {
       // Initial pr list (no open PR yet) → empty array
       `if [[ "$1" == "pr" && "$2" == "list" && "$3" == "--head" ]]; then echo '[]'; exit 0; fi`,
       // pr create → output the URL
-      `if [[ "$1" == "pr" && "$2" == "create" ]]; then echo '${PR_URL}'; exit 0; fi`,
+      `if [[ "$1" == "pr" && "$2" == "create" && "$3" == "--base" && "$4" == '${expectedBase}' && "$9" == "--body" ]]; then`,
+      '  printf "%s" "${10}" > "$0.body" || exit 1',
+      `  echo '${PR_URL}'; exit 0`,
+      'fi',
       // pr view → return the full object
       `if [[ "$1" == "pr" && "$2" == "view" ]]; then echo '${viewObj}'; exit 0; fi`,
       'echo "unexpected gh call: $*" >&2',
@@ -191,6 +199,43 @@ test('openPullRequest uses gh pr view URL from stdout, skips second pr list on c
   assert.equal(result.pr.number, 99);
   assert.equal(result.pr.headRefName, BRANCH);
 });
+
+for (const [label, recorded, base] of [
+  ['uses the recorded task base', true, undefined],
+  ['infers the starting branch for a legacy task', false, undefined],
+  ['honors an explicit base override', true, 'main'],
+]) {
+  test(`openPullRequest ${label}`, (t) => {
+    const source = 'ksskkfb03';
+    const { dir, repo, git } = makeRepoWithOrigin(source);
+    const expectedBase = base || source;
+    const { binDir } = installFakeGhForCreate(dir, expectedBase);
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${binDir}${path.delimiter}${previousPath}`;
+    t.after(() => {
+      process.env.PATH = previousPath;
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    if (recorded) {
+      assert.equal(git(repo, 'config', `branch.${BRANCH}.guardexBase`, source).status, 0);
+    } else {
+      assert.equal(git(repo, 'branch', 'competing-base', source).status, 0);
+      assert.equal(git(repo, 'push', '-q', 'origin', 'competing-base').status, 0);
+    }
+
+    assert.equal(git(repo, 'commit', '-q', '--allow-empty', '-m', 'feat: task head commit').status, 0);
+    const result = prModule.openPullRequest({ repoRoot: repo, branch: BRANCH, base });
+    assert.equal(result.created, true);
+    assert.equal(result.pr.baseRefName, expectedBase);
+    const body = fs.readFileSync(path.join(binDir, 'gh.body'), 'utf8');
+    assert.match(body, /- feat: task head commit/);
+    if (expectedBase === source) {
+      assert.doesNotMatch(body, /- chore: release-only commit/);
+    } else {
+      assert.match(body, /- chore: release-only commit/);
+    }
+  });
+}
 
 /**
  * Fake `gh` that returns no URL on pr create (empty stdout). openPullRequest

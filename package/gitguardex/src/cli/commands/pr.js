@@ -527,7 +527,7 @@ Subcommands:
 Flags:
   --target <path>           Operate in a different repo directory.
   --branch / --head <name>  Override head branch (default: current branch).
-  --base <name>             Target base branch (default: detected from remote HEAD).
+  --base <name>             Override the task's recorded or inferred base branch.
   --title <text>            PR title for open/sync.
   --body <text>             PR body for open/sync.
   --no-draft                Open the PR as ready-for-review immediately.
