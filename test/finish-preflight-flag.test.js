@@ -160,7 +160,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   assert.equal(git('rev-parse', 'agent/overlap'), head);
 
   for (const exit of ['0', '1']) {
-    await t.test(`concurrent finish waits for a preflight with exit ${exit}`, {
+    await t.test(`concurrent finish shares preflight with exit ${exit}`, {
       skip: cp.spawnSync('flock', ['--version']).status !== 0
     }, async () => {
       git('commit', '-qm', `concurrent ${exit}`, '--allow-empty');
@@ -193,8 +193,13 @@ test('overlapping preflight verifies only the pinned revision and never publishe
         await waitFor(() => /waiting for concurrent preflight/i.test(second.stderr) || count() > 1);
         assert.equal(count(), 1, 'the second finish must wait instead of starting preflight');
         fs.writeFileSync(release, '');
-        assert.deepEqual(await Promise.all(processes), [Number(exit), 0]);
-        assert.equal(count(), exit === '0' ? 1 : 2);
+        assert.deepEqual(await Promise.all(processes), [Number(exit), Number(exit)]);
+        assert.equal(count(), 1);
+        if (exit === '1') {
+          const retry = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision });
+          assert.equal(retry.status, 0, retry.stderr);
+          assert.equal(count(), 2, 'a subsequent finish can retry a failed preflight');
+        }
       } finally {
         fs.writeFileSync(release, '');
         await Promise.all(processes);
@@ -215,7 +220,7 @@ test('successful preflight is reused only while source and base commits are unch
     fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
     fs.writeFileSync(
       preflightPath,
-      '#!/usr/bin/env bash\nif [[ "${1:-}" == "--guardex-capabilities" ]]; then printf "%s\\n" guardex-target-worktree-v1; exit 0; fi\ncount=0\n[[ -f "$PREFLIGHT_COUNTER" ]] && count="$(cat "$PREFLIGHT_COUNTER")"\nprintf "%s\\n" "$((count + 1))" > "$PREFLIGHT_COUNTER"\n',
+      '#!/usr/bin/env bash\nif [[ "${1:-}" == "--guardex-capabilities" ]]; then printf "%s\\n" guardex-target-worktree-v1; exit 0; fi\ncount=0\n[[ -f "$PREFLIGHT_COUNTER" ]] && count="$(cat "$PREFLIGHT_COUNTER")"\nprintf "%s\\n" "$((count + 1))" > "$PREFLIGHT_COUNTER"\nif [[ -n "${PREFLIGHT_REPORT:-}" ]]; then touch "$PREFLIGHT_REPORT"; fi\n',
       { mode: 0o755 },
     );
     fs.writeFileSync(path.join(repoDir, 'base.txt'), 'base\n');
@@ -304,6 +309,21 @@ test('successful preflight is reused only while source and base commits are unch
     assert.equal(dirty.status, 0, dirty.stderr);
     assert.equal(fs.readFileSync(counterPath, 'utf8'), '7\n');
     assert.doesNotMatch(dirty.stderr, /cached successful result/i);
+
+    fs.writeFileSync(path.join(repoDir, 'change.txt'), 'ready for report\n');
+    commitAll(repoDir, 'agent change three');
+    const reportPath = path.join(repoDir, 'verification-report.txt');
+    const checkOnce = (extra = {}) => cp.spawnSync(
+      'bash',
+      ['-c', command.replace('run_preflight "$1"\nrun_preflight "$1"', 'run_preflight "$1"'), 'report-preflight-test', repoDir],
+      { encoding: 'utf8', env: { ...process.env, PREFLIGHT_COUNTER: counterPath, ...extra } }
+    );
+    const report = checkOnce({ PREFLIGHT_REPORT: reportPath });
+    assert.equal(report.status, 0, report.stderr);
+    fs.unlinkSync(reportPath);
+    const afterReport = checkOnce();
+    assert.equal(afterReport.status, 0, afterReport.stderr);
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\n', 'untracked reports must not create a reusable receipt');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(counterPath, { force: true });
