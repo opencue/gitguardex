@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { projectSourceMap } = require('../src/review/source-map');
+const { runPrReview } = require('../src/pr-review');
 
 function fixture(t, changeMap = (text) => text) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-review-map-test-'));
@@ -18,6 +19,7 @@ function fixture(t, changeMap = (text) => text) {
   git('config', 'user.name', 'test');
   git('config', 'user.email', 'test@example.com');
   git('config', 'commit.gpgsign', 'false');
+  git('config', 'core.hooksPath', path.join(dir, '.git', 'fixture-hooks'));
   fs.mkdirSync(path.join(dir, 'dist'));
   const file = 'dist/index.js.map';
   const write = (name, contents) => fs.writeFileSync(path.join(dir, name), contents);
@@ -82,4 +84,30 @@ test('unexpected metadata and duplicate keys are not projected', (t) => {
     const { diff, opts } = fixture(t, transform);
     assert.deepEqual(projectSourceMap(diff, opts), { diff });
   }
+});
+
+test('complete review reaches the provider and only anchors generated findings at actual line one', (t) => {
+  const { diff, file, opts, base } = fixture(t);
+  let called = false;
+  const artifact = path.join(opts.repoRoot, 'review.md');
+  const result = runPrReview({
+    target: opts.repoRoot, pr: opts.pr, provider: 'codex', prLens: false, abide: false,
+    requireCompleteDiff: true, expectedBaseSha: base, artifact, agentQuiet: true,
+  }, {
+    run(cmd, args, options) {
+      if (args[0] === 'pr' && args[1] === 'diff') return { status: 0, stdout: diff };
+      if (args[0] !== 'exec') return opts.runner(cmd, args, options);
+      called = true;
+      assert.match(options.input, /Validated source map delta/);
+      assert.match(options.input, /export const value = "new"/);
+      return { status: 0, stdout: JSON.stringify({
+        findings: [{ path: file, line: 12000, message: 'synthetic issue', severity: 'medium', suggestion: 'cannot apply' }],
+      }) };
+    },
+  });
+  assert.equal(called, true);
+  assert.equal(result.truncated, false);
+  assert.equal(result.findings[0].line, 1);
+  assert.equal(result.findings[0].suggestion, '');
+  assert.match(fs.readFileSync(artifact, 'utf8'), /Validated JavaScript source map delta/);
 });

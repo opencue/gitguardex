@@ -1184,7 +1184,10 @@ function runPrReview(options, deps = {}) {
     const revisions = { pr, repoRoot, expectedBase: options.expectedBaseSha,
       expectedHead: options.expectedHeadSha || prHeadSha, runner };
     projection = projectSourceMap(rawDiff, revisions);
-    if (!projection.sourceMapPath) projection = projectDrizzleSnapshot(rawDiff, revisions);
+    if (projection.diff.length > MAX_DIFF_CHARS) {
+      const snapshot = projectDrizzleSnapshot(rawDiff, revisions);
+      if (snapshot.diff.length < projection.diff.length) projection = snapshot;
+    }
   }
   const { diff, truncated } = capDiff(projection.diff);
   const { snapshotPath, sourceMapPath } = projection;
