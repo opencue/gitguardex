@@ -434,10 +434,42 @@ test('runReviewGate pins CI even when no autofix was needed', () => {
   assert.equal(expected, 'initial-sha');
 });
 
+test('gated finish refreshes one PR status before CI and at the end without depending on publication', () => {
+  const events = [];
+  const publishEvidence = (cwd, number, options) => {
+    events.push([
+      cwd, number, options.expectedHead, options.expectedBase, options.expectedBaseBranch,
+      options.gatePhase, options.checkingBody,
+    ]);
+    if (options.gatePhase === 'checking') return { body: 'published checking status' };
+    throw new Error('comment write failed');
+  };
+  runReviewGate(gateArgs, gateDeps({
+    publishEvidence,
+    waitForGreenCi: () => {
+      events.push('CI');
+      return { status: 'green', pr: { mergeStateStatus: 'CLEAN' } };
+    },
+  }));
+  assert.deepEqual(events.splice(0), [
+    ['/r', '42', 'initial-sha', 'base-sha', 'main', 'checking', undefined], 'CI',
+    ['/r', '42', 'initial-sha', 'base-sha', 'main', 'checked', 'published checking status'],
+  ]);
+
+  assert.throws(() => runReviewGate(gateArgs, gateDeps({
+    publishEvidence,
+    runPrReview: () => { throw new Error('provider unavailable'); },
+  })), /provider unavailable/);
+  assert.deepEqual(events, [['/r', '42', 'initial-sha', 'base-sha', 'main', 'paused', undefined]]);
+});
+
 test('runReviewGate refuses missing base and source/base drift during review', () => {
+  let publications = 0;
   assert.throws(() => runReviewGate(gateArgs, gateDeps({
     readBaseSha: () => '',
+    publishEvidence: () => { publications++; },
   })), /cannot resolve the remote base/);
+  assert.equal(publications, 0, 'do not publish a gate phase without a known base');
   for (const key of ['readBaseSha', 'readHeadSha']) {
     let reads = 0;
     assert.throws(() => runReviewGate(gateArgs, gateDeps({

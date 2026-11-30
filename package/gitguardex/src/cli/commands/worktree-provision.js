@@ -4,8 +4,13 @@ const { extractTargetedArgs } = require('../../core/runtime');
 const {
   loadProvisionConfig,
   applyProvisionConfig,
+  applyCopy,
   provisioningMode
 } = require('../../scaffold/provision-config');
+
+// The OMX HUD reads its config from the worktree root, so a lane without a copy
+// never shows the `gx finish` progress row. Copied in every mode: it is tiny.
+const HUD_CONFIG = '.omx/hud-config.json';
 const {
   repositoryIdentity,
   requestApproval,
@@ -82,7 +87,11 @@ function worktreeProvision(subcommand, args) {
       ])
     ];
   }
-  for (const operation of applyProvisionConfig(source, repoRoot, config, { mode })) {
+  const operations = applyProvisionConfig(source, repoRoot, config, { mode });
+  if (withDefaults && fs.existsSync(path.join(source, HUD_CONFIG))) {
+    operations.push(...applyCopy(source, repoRoot, [HUD_CONFIG], { literalPaths: true }));
+  }
+  for (const operation of operations) {
     console.log(
       `[${TOOL_NAME}] provision ${operation.status}${operation.code ? ` ${operation.code}` : ''}: ${JSON.stringify(operation.file)} (${operation.note})`
     );
