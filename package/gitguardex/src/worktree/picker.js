@@ -42,6 +42,7 @@ async function pickWorktree(repoRoot, options = {}, deps = {}) {
   if (!entries.length) throw new Error('No worktrees available');
   let statuses;
   let pendingUpdate = false;
+  let pendingFilter;
   let choosing = false;
   let visible = entries;
   const unavailable = 'Worktrunk status unavailable; using the GitGuardex picker.\n';
@@ -57,11 +58,26 @@ async function pickWorktree(repoRoot, options = {}, deps = {}) {
   const question = deps.question || ((prompt) => rl.question(prompt));
   const controller = options.worktrunk ? new AbortController() : null;
   const loading = 'Loading Worktrunk status (/dirty or /conflict to filter).';
+  const loadingColumns = output.columns;
   let loadingAbovePrompt = Boolean(controller);
+  const isStatusFilter = (query) =>
+    options.worktrunk && statuses !== null && (query === 'dirty' || query === 'conflict');
+  const showFilter = (query) => {
+    const statusFilter = isStatusFilter(query);
+    visible = statusFilter
+      ? entries.filter((entry) => statuses.get(entry)?.[query] === true)
+      : entries.filter((entry) => `${entry.branch} ${entry.path}`.toLowerCase().includes(query));
+    display();
+    if (!visible.length)
+      output.write(`No ${statusFilter ? 'known ' : ''}matches. Use / to clear the filter.\n`);
+  };
   const showStatusUpdate = () => {
     pendingUpdate = false;
-    if (statuses) display();
-    else output.write(unavailable);
+    if (!statuses) output.write(unavailable);
+    if (pendingFilter !== undefined) {
+      showFilter(pendingFilter);
+      pendingFilter = undefined;
+    } else if (statuses) display();
   };
   if (controller) {
     output.write(`${loading}\n`);
@@ -73,9 +89,11 @@ async function pickWorktree(repoRoot, options = {}, deps = {}) {
       // Redraw only a blank choice prompt, preserving readline's cursor position.
       if (!rl || !choosing || rl.line) return;
       const { rows, cols } = rl.getCursorPos();
-      const loadingRows = loadingAbovePrompt
-        ? Math.ceil(loading.length / (output.columns || loading.length))
-        : 0;
+      // A resized terminal may have left the loading message at its original height.
+      const loadingRows =
+        loadingAbovePrompt && output.columns === loadingColumns
+          ? Math.ceil(loading.length / (loadingColumns || loading.length))
+          : 0;
       if (rows + loadingRows) moveCursor(output, 0, -(rows + loadingRows));
       cursorTo(output, 0);
       clearScreenDown(output);
@@ -107,21 +125,14 @@ async function pickWorktree(repoRoot, options = {}, deps = {}) {
       if (!answer || /^(?:q|quit|cancel)$/i.test(answer)) return null;
       if (answer.startsWith('/')) {
         const query = answer.slice(1).toLowerCase();
-        const statusFilter =
-          options.worktrunk && statuses !== null && (query === 'dirty' || query === 'conflict');
-        if (statusFilter && statuses === undefined) {
-          output.write('Worktrunk status is still loading; try again shortly.\n');
+        pendingFilter = undefined;
+        if (isStatusFilter(query) && statuses === undefined) {
+          pendingFilter = query;
+          output.write('Worktrunk status is still loading. The filter will apply when ready.\n');
           continue;
         }
-        visible = statusFilter
-          ? entries.filter((entry) => statuses.get(entry)?.[query] === true)
-          : entries.filter((entry) =>
-              `${entry.branch} ${entry.path}`.toLowerCase().includes(query)
-            );
         if (statuses) pendingUpdate = false; // The list below includes the latest status.
-        display();
-        if (!visible.length)
-          output.write(`No ${statusFilter ? 'known ' : ''}matches. Use / to clear the filter.\n`);
+        showFilter(query);
         continue;
       }
       const match = answer.match(/^(p\s+)?([1-9]\d*)$/i);

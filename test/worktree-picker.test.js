@@ -180,7 +180,7 @@ test('picker decorates only GX rows once and falls back without changing a choic
   assert.equal(calls, 2);
 });
 
-test('status filters wait for known signals, switching and clearing use the displayed rows', async () => {
+test('status filters entered during loading apply on completion and use the displayed rows', async () => {
   const [unknown, dirty, conflict] = [
     { branch: 'agent/unknown-dirty-conflict', path: '/unknown' },
     { branch: 'agent/editing', path: '/dirty' },
@@ -203,6 +203,7 @@ test('status filters wait for known signals, switching and clearing use the disp
     return tty.read();
   };
   assert.match(await send('/dirty'), /still loading/);
+  tty.clear();
   complete(
     new Map([
       [dirty, { text: 'dirty', dirty: true }],
@@ -210,11 +211,8 @@ test('status filters wait for known signals, switching and clearing use the disp
     ])
   );
   await tick();
-  assert.match(tty.read(), /2\. agent\/editing.*\[dirty\]/);
-  assert.match(tty.read(), /3\. agent\/diverged.*\[possible merge conflict\]/);
-  const dirtyList = await send('/dirty');
-  assert.match(dirtyList, /1\. agent\/editing/);
-  assert.doesNotMatch(dirtyList, /agent\/(unknown|diverged)/);
+  assert.match(tty.read(), /1\. agent\/editing.*\[dirty\]/);
+  assert.doesNotMatch(tty.read(), /agent\/(unknown|diverged)/);
   const conflictList = await send('/conflict');
   assert.match(conflictList, /1\. agent\/diverged/);
   assert.doesNotMatch(conflictList, /agent\/(unknown|editing)/);
@@ -223,6 +221,32 @@ test('status filters wait for known signals, switching and clearing use the disp
   assert.match(await send('1'), /Switch here/);
   await send('y');
   assert.equal(await pick, conflict);
+});
+
+test('unavailable status after a resize preserves the worktree rows above the notice', async () => {
+  const tty = terminal();
+  const entry = { branch: 'agent/test', path: '/lane' };
+  let complete;
+  const pick = pickWorktree('/repo', tty.options, {
+    listWorktrees: () => [entry],
+    loadWorktrunkStatuses: () =>
+      new Promise((resolve) => {
+        complete = resolve;
+      })
+  });
+  await tick();
+  try {
+    tty.clear();
+    tty.options.output.columns = 45;
+    tty.options.output.emit('resize');
+    tty.clear();
+    complete(null);
+    await tick();
+    assert.match(tty.read(), /^\x1b\[1A\x1b\[1G\x1b\[0JWorktrunk status unavailable/);
+  } finally {
+    tty.write('q\n');
+    assert.equal(await pick, null);
+  }
 });
 
 test('completed status does not repaint a partially typed choice', async () => {
