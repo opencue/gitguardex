@@ -1205,6 +1205,9 @@ function runPrReview(options, deps = {}) {
           projection = snapshot;
         }
       }
+      // A source-map projection is used only in a complete review. If it
+      // still will not fit, keep the existing snapshot/raw partial-review behavior.
+      if (projection.diff.length > MAX_DIFF_CHARS) projection = snapshot;
     }
   }
   const { diff, truncated } = capDiff(projection.diff);
@@ -1303,11 +1306,8 @@ function runPrReview(options, deps = {}) {
   const { anchored, unanchored, lineMap } = partitionByAnchor(findings, rawDiff);
   // Only the real sentinel line was presented for each projected path. Other real
   // lines must not validate evidence that refers to synthetic delta rows.
-  for (const file of projectedPaths) {
-    if (truncated) lineMap.delete(file);
-    else lineMap.set(file, new Set([1]));
-  }
-  const value = truncated ? undefined : normalizeReviewValue(review.value, lineMap);
+  for (const file of projectedPaths) lineMap.set(file, new Set([1]));
+  const value = normalizeReviewValue(review.value, lineMap);
   const followUp = normalizeImpactFollowUp(previousImpact, review.followUp, lineMap).map((item) =>
     item.revision && item.status === 'addressed' &&
       (truncated || item.revision === revision || !prBaseSha ||
