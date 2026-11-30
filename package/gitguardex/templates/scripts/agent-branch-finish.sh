@@ -344,9 +344,9 @@ run_preflight() (
     # The receipt check and write must share the same lock. The subshell
     # releases fd 9 on return; never remove the shared lock inode.
     if [[ -n "$cache_fingerprint" && -n "$cache_receipt_path" ]] && command -v flock >/dev/null 2>&1 &&
-      mkdir -p "${cache_receipt_path%/*}" 2>/dev/null; then
+      mkdir -p "${cache_receipt_path%/*}" 2>/dev/null &&
+      { exec 9>>"${cache_receipt_path%.receipt}.lock"; } 2>/dev/null; then
       lock_path="${cache_receipt_path%.receipt}.lock"
-      exec 9>>"$lock_path" || return 1
       if ! flock -n 9; then
         waited=1
         finish_progress running preflight "waiting for concurrent preflight"
@@ -393,7 +393,7 @@ run_preflight() (
   if [[ -n "$trusted_tree" ]]; then
     ( cd "$preflight_cwd" && "${runner[@]}" "$script_path" --guardex-target-worktree "$worktree" ) || preflight_status=$?
   else
-    ( cd "$preflight_cwd" && GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "${runner[@]}" "$script_path" ) || preflight_status=$?
+    ( cd "$preflight_cwd" && GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "${runner[@]}" "$script_path" ) 9>&- || preflight_status=$?
   fi
   if [[ -n "$trusted_tree" ]]; then
     rm -rf -- "$trusted_tree"
@@ -401,6 +401,10 @@ run_preflight() (
   if [[ "$preflight_status" -eq 0 ]]; then
     if [[ -n "$cache_fingerprint" && "$(preflight_cache_fingerprint "$worktree" "$script_path")" == "$cache_fingerprint" ]]; then
       write_preflight_cache_receipt "$cache_receipt_path" "$cache_fingerprint"
+    fi
+    # A pass may have no receipt if the fingerprint changed during preflight.
+    if [[ -n "$lock_path" ]]; then
+      : > "$lock_path"
     fi
     finish_progress complete preflight "passed"
     echo "[agent-branch-finish] Pre-flight passed." >&2
