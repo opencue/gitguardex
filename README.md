@@ -10,50 +10,33 @@
 [![CI](https://github.com/opencue/gitguardex/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/opencue/gitguardex/actions/workflows/ci.yml)
 [License](./LICENSE)
 
-[Quick start](#install) · [PR walkthrough](#pr-walkthrough) · [AI code review](#code-assist-review-gate) · [Impact Assist](#impact-assist) · [How it compares](#how-it-compares)
-
-## Try it in 60 seconds
-
-From a GitGuardex checkout (Node.js 18+, Git, Python 3; no tokens or installs):
-
-```sh
-node examples/agent-collision-demo.js
-```
-
-Two real Git worktrees, two simulated agents: Codex claims and edits a file,
-GitGuardex denies Claude's overlapping claim before editing, then Claude claims
-a different file. Everything runs in a temporary repo and cleans up on exit.
-
-[See the merge evidence card](./examples/README.md#see-why-a-pr-is-or-isnt-mergeable) · [Reproduce the comparison with plain Git worktrees](./examples/parallel-agent-benchmark/README.md)
+[Install](#install) · [Use it](#use-it) · [AI code review](#code-assist-review-gate) · [Impact Assist](#impact-assist) · [How it compares](#how-it-compares)
 
 ## Install
 
-Requires Node.js 18+, Git, and an authenticated GitHub CLI (`gh`) for the PR flow. Use Linux or macOS; on Windows, use WSL.
+You need Node.js 18+, Git, and the GitHub CLI logged in (`gh auth login`). Linux and macOS work; on Windows, use WSL.
 
 ```sh
 npm install -g @imdeadpool/guardex
-cd /path/to/repo
-gx setup
-gx branch start "Add checkout validation" "codex" --no-transfer
+cd your-repo && gx setup
 ```
 
-Enter the worktree printed by `gx branch start`. Claim the files you intend to edit:
+`gx setup` runs once per repo. It adds the hooks and the agent rules (`AGENTS.md` / `CLAUDE.md`) that Codex and Claude Code follow.
+
+## Use it
+
+**With Codex or Claude Code:** give the agent a task as usual. The rules from `gx setup` tell it to open its own worktree, claim the files it edits, and ship a PR when it is done. Start as many agents as you like. Each one works in its own lane, and none of them edits `main` directly.
+
+**By hand:** it takes two commands.
 
 ```sh
-gx locks claim --branch "$(git branch --show-current)" src/checkout.ts
+gx branch start "Add checkout validation" "me"   # new branch + worktree; cd into the printed path
+gx ship                                          # commit, open the PR, AI review, merge, clean up
 ```
 
-Make the change and run your project's tests. Then ship the PR:
+Between the two, edit and test as usual. `gx ship` merges only after a clean review and passing checks, and it never overrides GitHub branch protection. The review uses your Codex or Claude Code CLI; without one, run `gx ship --no-gate-review`.
 
-```sh
-gx branch finish --via-pr --wait-for-merge --cleanup
-```
-
-Finish can commit and open the PR, run the selected gates, then squash-merge and clean up the finished lane. It does not override GitHub branch protection.
-
-## PR walkthrough
-
-This example follows a gated finish with optional autofix: start a worktree, open the PR, fix a blocking finding, then merge once review and required checks pass.
+Want to see it first? Run `node examples/agent-collision-demo.js` from a checkout. Two simulated agents share a temporary repo, and GitGuardex stops the second one before it overwrites the first one's file.
 
 ![Simulated GitGuardex PR: claim files in a worktree, open the PR, fix a blocking review finding, and squash-merge after checks pass.](./docs/images/pr-workflow.svg)
 
@@ -77,12 +60,6 @@ reads only the PR diff. With `--gate-review`, every BugHunter finding blocks
 the merge, including low and medium findings. An incomplete pass also blocks.
 With `--gate-autofix`, GitGuardex includes those findings in the repair round
 and reviews the new commit before merging.
-
-```sh
-GUARDEX_REVIEW_BUG_HUNTER=1 gx pr-review --pr 123 --provider codex --post
-```
-
-Use `--provider claude` to run the same check with Claude.
 
 ```sh
 gx branch finish --via-pr --wait-for-merge --cleanup --gate-review --gate-autofix
