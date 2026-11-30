@@ -13,7 +13,7 @@ const {
   resolveRepoRoot,
   currentBranchName,
   hasOriginRemote,
-  detectDefaultBaseBranch,
+  resolveFinishBaseBranch,
 } = require('../git');
 const { repoApiPath } = require('../github/api');
 const { FAILING_CONCLUSIONS, summarizeStatusCheckRollup } = require('./checks');
@@ -343,7 +343,7 @@ function openPullRequest(options) {
     return { created: false, pr: existing };
   }
 
-  const base = options.base || detectDefaultBaseBranch(repoRoot);
+  const base = options.base || resolveFinishBaseBranch(repoRoot, branch);
   const title = options.title || defaultPrTitleFromCommit(repoRoot, branch);
   const body = options.body || defaultPrBodyFromCommits(repoRoot, branch, base);
 

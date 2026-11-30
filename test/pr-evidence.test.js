@@ -29,6 +29,7 @@ function fixture({
   current = snapshot,
   reviews = [],
   comments = [],
+  commentBody,
   events = []
 } = {}) {
   const writes = [];
@@ -48,8 +49,10 @@ function fixture({
       return json({ html_url: `${url}#issuecomment-888` });
     }
     if (args.includes('user')) return json('gx-owner');
+    if (args.includes('repos/opencue/example/issues/comments/888')) return json(commentBody);
     if (args.includes('repos/opencue/example/pulls/42/reviews?per_page=100')) {
-      assert.ok(args.at(-1).includes(`.commit_id == "${head}"`));
+      const revision = reads === 1 ? snapshot : current;
+      assert.ok(args.at(-1).includes(`.commit_id == "${revision.headRefOid}"`));
       return lines(reviews);
     }
     if (args.includes('repos/opencue/example/issues/42/timeline?per_page=100'))
@@ -85,7 +88,7 @@ test('read-only card records exact revisions, check reruns, a report link and a 
   assert.ok(body.includes(head) && body.includes(base));
   assert.match(body, /1 passed · 1 failed\/cancelled/);
   assert.match(body, /\/checks\)/);
-  assert.match(body, /Investigate 1 failed or cancelled check\(s\): `lint`/);
+  assert.match(body, /Investigate failed or cancelled checks: `lint`/);
   assert.match(body, /pullrequestreview-21\).*not independently verified/);
   assert.doesNotMatch(body, /pullrequestreview-23/);
   assert.match(body, /pullrequestreview-22\).*Duplicate review/);
@@ -96,9 +99,9 @@ test('read-only card records exact revisions, check reruns, a report link and a 
 test('missing CI does not turn a clean GitHub merge state into a passing verdict', () => {
   const { runner } = fixture();
   const { body } = mergeEvidence('/repo', '42', { runner });
-  assert.match(body, /No checks reported \(not a pass\)/);
-  assert.match(body, /Confirm CI results/);
-  assert.match(body, /No GitGuardex report found for this head/);
+  assert.match(body, /None reported \(not a pass\)/);
+  assert.match(body, /CI not confirmed/);
+  assert.match(body, /No GitGuardex review reported for this head/);
 });
 
 test('only revision-scoped, authorized GitGuardex dismissals are rendered with a reason', () => {
@@ -258,6 +261,30 @@ test('posting updates only the viewer’s matching evidence comment or creates t
   }
 });
 
+test('gated finish updates the same evidence comment only for the expected head and base', () => {
+  const { runner, writes } = fixture({ comments: [888] });
+  const options = {
+    runner, post: true, expectedHead: head, expectedBase: base,
+    expectedBaseBranch: 'main', gatePhase: 'checking'
+  };
+  for (const mismatch of [
+    { expectedHead: base },
+    { expectedBase: head },
+    { expectedBase: undefined },
+    { expectedBaseBranch: 'release' },
+    { expectedBaseBranch: undefined }
+  ]) {
+    assert.throws(() => mergeEvidence('/repo', '42', { ...options, ...mismatch }), /revision does not match/);
+  }
+  assert.deepEqual(writes, []);
+
+  const { body } = mergeEvidence('/repo', '42', options);
+  assert.match(body, /Checking CI and local verification/);
+  assert.equal(writes.length, 1);
+  assert.ok(writes[0].includes('PATCH'));
+  assert.ok(writes[0].includes('repos/opencue/example/issues/comments/888'));
+});
+
 test('failed lookup or a changed head or base refuses to post', () => {
   for (const [options, error] of [
     [{ comments: null }, /rate limit exceeded/],
@@ -267,5 +294,68 @@ test('failed lookup or a changed head or base refuses to post', () => {
     const { runner, writes } = fixture(options);
     assert.throws(() => mergeEvidence('/repo', '42', { post: true, runner }), error);
     assert.deepEqual(writes, []);
+  }
+});
+
+test('a terminal gate refresh replaces checking status when the PR revision moves', () => {
+  const checking = mergeEvidence('/repo', '42', {
+    runner: fixture().runner, post: true, expectedHead: head, expectedBase: base,
+    expectedBaseBranch: 'main', gatePhase: 'checking'
+  }).body;
+  for (const [gatePhase, current] of [
+    ['paused', { ...pr, headRefOid: 'd'.repeat(40) }],
+    ['checked', { ...pr, baseRefOid: 'c'.repeat(40) }],
+    ['checked', {
+      ...pr,
+      baseRefName: 'release',
+      statusCheckRollup: [{ name: 'ci', conclusion: 'SUCCESS' }]
+    }]
+  ]) {
+    for (const snapshot of [current, pr]) {
+      const { runner, writes } = fixture({ snapshot, current, comments: [888], commentBody: checking });
+      const { body } = mergeEvidence('/repo', '42', {
+        runner,
+        post: true,
+        expectedHead: head,
+        expectedBase: base,
+        expectedBaseBranch: 'main',
+        checkingBody: checking,
+        gatePhase
+      });
+      assert.ok(body.includes(current.headRefOid) && body.includes(current.baseRefOid));
+      assert.doesNotMatch(body, /Checking CI|Gate completed|Finish stopped/);
+      assert.equal(writes.length, 1);
+      assert.deepEqual(writes[0].slice(3, 6), [
+        '--method',
+        'PATCH',
+        'repos/opencue/example/issues/comments/888'
+      ]);
+      assert.equal(writes[0].at(-1), `body=${body}`);
+    }
+  }
+});
+
+test('a stale terminal gate refresh leaves a newer revision’s checking status intact', () => {
+  const options = { post: true, expectedBase: base, expectedBaseBranch: 'main' };
+  const checkingBody = (snapshot) => mergeEvidence('/repo', '42', {
+    ...options,
+    runner: fixture({ snapshot }).runner,
+    expectedHead: snapshot.headRefOid,
+    expectedBaseBranch: snapshot.baseRefName,
+    gatePhase: 'checking'
+  }).body;
+  const original = checkingBody(pr);
+  for (const current of [
+    { ...pr, headRefOid: 'd'.repeat(40) },
+    { ...pr, baseRefName: 'release' }
+  ]) {
+    const newer = checkingBody(current);
+    for (const snapshot of [current, pr]) {
+      const { runner, writes } = fixture({ snapshot, current, comments: [888], commentBody: newer });
+      assert.throws(() => mergeEvidence('/repo', '42', {
+        ...options, runner, expectedHead: head, gatePhase: 'paused', checkingBody: original
+      }), /refusing to publish/);
+      assert.deepEqual(writes, []);
+    }
   }
 });
