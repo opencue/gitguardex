@@ -214,6 +214,9 @@ for (const [label, recorded, base] of [
     });
     if (recorded) {
       assert.equal(git(repo, 'config', `branch.${BRANCH}.guardexBase`, source).status, 0);
+    } else {
+      assert.equal(git(repo, 'branch', 'competing-base', source).status, 0);
+      assert.equal(git(repo, 'push', '-q', 'origin', 'competing-base').status, 0);
     }
 
     const result = prModule.openPullRequest({ repoRoot: repo, branch: BRANCH, base });
