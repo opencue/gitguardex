@@ -1,4 +1,5 @@
 """Run one command under a GitGuardex advisory lock, without stealing stale locks."""
+import errno
 import fcntl
 import os
 import stat
@@ -23,8 +24,16 @@ deadline = time.monotonic() + (0 if nonblocking else 20)
 with ExitStack() as locks:
     fds = []
     for index, path in enumerate(paths):
-        access = os.O_RDONLY if existing_lock and index == 0 else os.O_RDWR | os.O_CREAT
-        fd = os.open(path, access | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        checkout_lock = existing_lock and index == 0
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK
+        if not checkout_lock:
+            flags |= os.O_CREAT
+        try:
+            fd = os.open(path, os.O_RDWR | flags, 0o600)
+        except OSError as error:
+            if not checkout_lock or error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                raise
+            fd = os.open(path, os.O_RDONLY | flags)
         locks.callback(os.close, fd)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

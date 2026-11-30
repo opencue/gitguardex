@@ -26,6 +26,7 @@ Everything here is best-effort and fail-open: any error returns an empty/default
 result rather than raising, so a hook importing this never blocks a session.
 """
 
+import errno
 import json
 import os
 import stat
@@ -128,10 +129,18 @@ def locked_hook_state(expected: "os.stat_result | None" = None):
     allowed = False
     try:
         info = git_entry.lstat() if expected is None else expected
-        if os.name == "posix" and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        if os.name != "posix" and git_entry.name == "HEAD":
+            allowed = _git_entry_identity(git_entry.lstat()) == _git_entry_identity(info)
+        elif os.name == "posix" and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
             identity = _git_entry_identity(info)
-            # Lock this generation's existing .git pointer without writing it.
-            fd = os.open(git_entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            # NFS requires write access for an exclusive flock. Never modify the pointer.
+            flags = os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                fd = os.open(git_entry, os.O_RDWR | flags)
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    raise
+                fd = os.open(git_entry, os.O_RDONLY | flags)
             if _git_entry_identity(os.fstat(fd)) != identity:
                 raise RuntimeError("checkout changed before locking")
             deadline = time.monotonic() + 10
