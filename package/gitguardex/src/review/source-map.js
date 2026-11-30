@@ -73,8 +73,8 @@ function projectSourceMap(rawDiff, { pr, repoRoot, expectedBase, expectedHead, r
     if (stage) {
       try {
         fs.rmSync(stage, { force: true, recursive: true });
-      } catch {
-        // Best-effort cleanup must preserve the projection or raw diff fallback.
+      } catch (error) {
+        console.warn(`[gitguardex] Warning: could not remove source map staging directory ${stage}: ${error.message}`);
       }
     }
   }
