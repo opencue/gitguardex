@@ -50,7 +50,8 @@ function makeRepoWithOrigin(sourceBase = 'main') {
   assert.equal(git(repo, 'remote', 'add', 'origin', origin).status, 0);
   assert.equal(git(repo, 'push', '-q', 'origin', 'main').status, 0);
   if (sourceBase !== 'main') {
-    assert.equal(git(repo, 'branch', sourceBase).status, 0);
+    assert.equal(git(repo, 'checkout', '-q', '-b', sourceBase).status, 0);
+    assert.equal(git(repo, 'commit', '-q', '--allow-empty', '-m', 'chore: release-only commit').status, 0);
     assert.equal(git(repo, 'push', '-q', 'origin', sourceBase).status, 0);
   }
   assert.equal(git(repo, 'checkout', '-q', '-b', BRANCH, sourceBase).status, 0);
@@ -167,7 +168,10 @@ function installFakeGhForCreate(dir, expectedBase = 'main') {
       // Initial pr list (no open PR yet) → empty array
       `if [[ "$1" == "pr" && "$2" == "list" && "$3" == "--head" ]]; then echo '[]'; exit 0; fi`,
       // pr create → output the URL
-      `if [[ "$1" == "pr" && "$2" == "create" && "$3" == "--base" && "$4" == '${expectedBase}' ]]; then echo '${PR_URL}'; exit 0; fi`,
+      `if [[ "$1" == "pr" && "$2" == "create" && "$3" == "--base" && "$4" == '${expectedBase}' && "$9" == "--body" ]]; then`,
+      '  printf "%s" "${10}" > "$0.body" || exit 1',
+      `  echo '${PR_URL}'; exit 0`,
+      'fi',
       // pr view → return the full object
       `if [[ "$1" == "pr" && "$2" == "view" ]]; then echo '${viewObj}'; exit 0; fi`,
       'echo "unexpected gh call: $*" >&2',
@@ -219,9 +223,17 @@ for (const [label, recorded, base] of [
       assert.equal(git(repo, 'push', '-q', 'origin', 'competing-base').status, 0);
     }
 
+    assert.equal(git(repo, 'commit', '-q', '--allow-empty', '-m', 'feat: task head commit').status, 0);
     const result = prModule.openPullRequest({ repoRoot: repo, branch: BRANCH, base });
     assert.equal(result.created, true);
     assert.equal(result.pr.baseRefName, expectedBase);
+    const body = fs.readFileSync(path.join(binDir, 'gh.body'), 'utf8');
+    assert.match(body, /- feat: task head commit/);
+    if (expectedBase === source) {
+      assert.doesNotMatch(body, /- chore: release-only commit/);
+    } else {
+      assert.match(body, /- chore: release-only commit/);
+    }
   });
 }
 
