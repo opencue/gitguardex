@@ -1115,8 +1115,13 @@ def session_file_stamp(path: Path) -> tuple[int, int, int, int] | None:
 def session_file_can_release(root: Path, file_path: str) -> bool:
     path = root / file_path
     try:
+        index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root))
         before = session_file_stamp(path)
-        return session_file_is_clean(root, file_path) and session_file_stamp(path) == before
+        index_before = session_file_stamp(index)
+        # A Git command can stage changes without touching the working-tree file.
+        return (session_file_is_clean(root, file_path)
+                and session_file_stamp(path) == before
+                and session_file_stamp(index) == index_before)
     except (LockError, OSError) as exc:
         print(f'[agent-file-locks] Keeping {file_path!r} in {root}: {exc}', file=sys.stderr)
         return False
