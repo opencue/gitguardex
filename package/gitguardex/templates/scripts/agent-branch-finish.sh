@@ -286,8 +286,9 @@ write_preflight_cache_receipt() {
 # either helper exits. Python supplies the same flock on Unix without util-linux.
 preflight_lock() {
   local wait_seconds="$1"
+  local fd="$2"
   local status=0
-  flock -w "$wait_seconds" -E 200 9 2>/dev/null || status=$?
+  flock -w "$wait_seconds" -E 200 "$fd" 2>/dev/null || status=$?
   case "$status" in
     0|200) return "$status" ;;
   esac
@@ -295,9 +296,10 @@ preflight_lock() {
 import errno, fcntl, sys, time
 
 deadline = time.monotonic() + int(sys.argv[1])
+fd = int(sys.argv[2])
 while True:
     try:
-        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         break
     except OSError as exc:
         if exc.errno not in (errno.EAGAIN, errno.EACCES):
@@ -305,7 +307,7 @@ while True:
         if time.monotonic() >= deadline:
             sys.exit(200)
         time.sleep(0.1)
-' "$wait_seconds" 2>/dev/null
+' "$wait_seconds" "$fd" 2>/dev/null
 }
 
 # Run the pre-flight verification gate in the agent worktree before
@@ -364,12 +366,15 @@ run_preflight() (
   local cache_receipt_path=""
   local cached_fingerprint=""
   local lock_path=""
+  local lock_fd=""
   local lock_status=0
   local waited=0
   local previous_attempt=""
+  local preflight_head=""
   local tracked_fingerprint=""
   local preflight_env_fingerprint=""
   if [[ "${PREFLIGHT_CACHE_ENABLED:-1}" -eq 1 && "$PREFLIGHT_REQUIRED" -ne 1 ]]; then
+    preflight_head="$(git -C "$worktree" rev-parse 'HEAD^{commit}' 2>/dev/null || true)"
     # Per-invocation progress routing is not a verification input.
     preflight_env_fingerprint="$(
       unset GUARDEX_FINISH_EVENT_FILE GUARDEX_FINISH_RUN_ID
@@ -380,26 +385,25 @@ run_preflight() (
     # Lock even a dirty worktree: an in-flight check may have created a report.
     if [[ -n "$cache_receipt_path" ]] &&
       mkdir -p "${cache_receipt_path%/*}" 2>/dev/null &&
-      { exec 9>>"${cache_receipt_path%.receipt}.lock"; } 2>/dev/null; then
-      preflight_lock 0 || lock_status=$?
+      { exec {lock_fd}>>"${cache_receipt_path%.receipt}.lock"; } 2>/dev/null; then
+      preflight_lock 0 "$lock_fd" || lock_status=$?
       if [[ "$lock_status" -eq 200 ]]; then
         waited=1
         finish_progress running preflight "waiting for concurrent preflight"
         echo "[agent-branch-finish] Waiting for concurrent preflight on ${SOURCE_BRANCH}." >&2
         lock_status=0
-        preflight_lock 1800 || lock_status=$?
-        if [[ "$lock_status" -ne 0 ]]; then
-          finish_progress failed preflight "could not acquire the preflight lock"
-          echo "[agent-branch-finish] Could not acquire the preflight lock; refusing push." >&2
-          return 1
-        fi
+        preflight_lock 1800 "$lock_fd" || lock_status=$?
       fi
-      if [[ "$lock_status" -eq 0 ]]; then
-        lock_path="${cache_receipt_path%.receipt}.lock"
+      if [[ "$lock_status" -ne 0 ]]; then
+        finish_progress failed preflight "could not acquire the preflight lock"
+        echo "[agent-branch-finish] Could not acquire the preflight lock; refusing push." >&2
+        return 1
       fi
+      lock_path="${cache_receipt_path%.receipt}.lock"
     fi
     if [[ -n "$lock_path" ]]; then
-      if [[ -n "$tracked_fingerprint" && "$(preflight_cache_fingerprint "$worktree" "$script_path" no)" != "$tracked_fingerprint" ]]; then
+      if [[ -z "$preflight_head" || "$(git -C "$worktree" rev-parse 'HEAD^{commit}' 2>/dev/null || true)" != "$preflight_head" ||
+        ( -n "$tracked_fingerprint" && "$(preflight_cache_fingerprint "$worktree" "$script_path" no)" != "$tracked_fingerprint" ) ]]; then
         finish_progress failed preflight "preflight inputs changed"
         echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
         return 1
@@ -443,11 +447,17 @@ run_preflight() (
   if [[ -n "$CLI_ENTRY" ]]; then
     runner=(run_guardex_cli run-heavy --)
   fi
-  if [[ -n "$trusted_tree" ]]; then
-    ( cd "$preflight_cwd" && "${runner[@]}" "$script_path" --guardex-target-worktree "$worktree" ) 9>&- || preflight_status=$?
-  else
-    ( cd "$preflight_cwd" && GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "${runner[@]}" "$script_path" ) 9>&- || preflight_status=$?
-  fi
+  (
+    if [[ -n "$lock_fd" ]]; then
+      exec {lock_fd}>&-
+    fi
+    cd "$preflight_cwd" || exit 1
+    if [[ -n "$trusted_tree" ]]; then
+      "${runner[@]}" "$script_path" --guardex-target-worktree "$worktree"
+    else
+      GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "${runner[@]}" "$script_path"
+    fi
+  ) || preflight_status=$?
   if [[ -n "$trusted_tree" ]]; then
     rm -rf -- "$trusted_tree"
   fi
