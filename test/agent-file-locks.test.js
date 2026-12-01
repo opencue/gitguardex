@@ -299,6 +299,36 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), ['sub']);
   });
 
+  test('session end keeps claims on edited and deleted files inside a submodule', () => {
+    const sub = initRepo();
+    writeFile(sub, 'tracked.txt');
+    writeFile(sub, 'deleted.txt');
+    seedCommit(sub);
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const clean = writeFile(repo, 'clean.txt');
+    const nested = 'sub/tracked.txt';
+    const deleted = 'sub/deleted.txt';
+    seedCommit(repo);
+    const added = runHumanCmd('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', sub, 'sub'], repo);
+    assert.equal(added.status, 0, added.stderr);
+    const committed = runHumanCmd('git', ['commit', '-m', 'add submodule'], repo);
+    assert.equal(committed.status, 0, committed.stderr);
+    const claim = locksAt(repo, ['claim', '--branch', branch, clean, nested, deleted], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    });
+    assert.equal(claim.status, 0, claim.stderr);
+    writeFile(repo, nested, 'edited in submodule\n');
+    fs.unlinkSync(path.join(repo, deleted));
+
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+
+    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), [deleted, nested]);
+  });
+
   test('session end releases a sparse-excluded claim and keeps an edited included claim', () => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
@@ -443,6 +473,48 @@ esac
     assert.match(status.stdout, /^M  changed\.txt/m);
     const registry = path.join(repo, '.omx/state/agent-file-locks.json');
     assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), [changed]);
+  });
+
+  test('an interrupted final session-end check leaves the original claim on disk', { skip: process.platform === 'win32' }, () => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const file = writeFile(repo, 'changing.txt');
+    seedCommit(repo);
+    const claim = locksAt(repo, ['claim', '--branch', branch, file], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    });
+    assert.equal(claim.status, 0, claim.stderr);
+    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+    const before = fs.readFileSync(registry, 'utf8');
+    const fakeBin = path.join(repo, 'fake-bin');
+    fs.mkdirSync(fakeBin);
+    fs.writeFileSync(path.join(fakeBin, 'git'), `#!/bin/sh
+case " $* " in
+  *" diff --cached "*" -- changing.txt ")
+    printf 'edited during final validation\n' > changing.txt
+    kill -KILL "$PPID"
+    exit 1 ;;
+esac
+PATH="$GUARDEX_TEST_REAL_PATH" exec git "$@"
+`, { mode: 0o755 });
+
+    // Wait for the worker itself, not the CLI hook that can detach it.
+    const stopped = cp.spawnSync('python3', [LOCK_PY, 'session-end', 'codex'], {
+      cwd: repo,
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+        GUARDEX_TEST_REAL_PATH: process.env.PATH,
+      },
+      input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }),
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.equal(stopped.signal, 'SIGKILL', stopped.stderr);
+    assert.equal(fs.readFileSync(path.join(repo, file), 'utf8'), 'edited during final validation\n');
+    assert.equal(fs.readFileSync(registry, 'utf8'), before);
+    const other = locksAt(repo, ['claim', '--branch', 'agent/b', file]);
+    assert.equal(other.status, 1, other.stderr || other.stdout);
   });
 
   test('session end exits under lock contention and finishes cleanup after release', { timeout: 10000 }, async (t) => {

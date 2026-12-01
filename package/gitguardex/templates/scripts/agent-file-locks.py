@@ -1115,6 +1115,15 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
             settings = ['-c', 'core.sparseCheckout=false', '-c', 'core.splitIndex=false']
             run_git([*settings, 'update-index', '-z', '--index-info'], cwd=root, env=env, stdin=entry)
             return not run_git([*settings, *status_args], cwd=root, env=env)
+    # A superproject pathspec does not inspect files inside a submodule.
+    # Keep existing unindexed paths and absent paths below a committed gitlink.
+    if session_file_stamp(root / file_path) is not None:
+        return False
+    parents = [parent.as_posix() for parent in Path(file_path).parents if parent != Path('.')]
+    if parents:
+        entries = run_git(['--literal-pathspecs', 'ls-tree', '-z', head, '--', *parents], cwd=root)
+        if any(entry.startswith('160000 commit ') for entry in entries.split('\0')):
+            return False
     return True
 
 
@@ -1126,10 +1135,9 @@ def session_file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     return info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
-def session_release_file(root: Path, file_path: str, locks: dict[str, dict[str, Any]],
+def session_release_file(root: Path, file_path: str,
                          updated_locks: dict[str, dict[str, Any]]) -> bool:
     path = root / file_path
-    replaced = False
     try:
         before = session_file_stamp(path)
         # Git cannot verify special files or directories (including submodules).
@@ -1140,28 +1148,23 @@ def session_release_file(root: Path, file_path: str, locks: dict[str, dict[str, 
         index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root))
         index_before = session_file_stamp(index)
 
-        def unchanged(*, after_replace: bool = False) -> bool:
+        def unchanged() -> bool:
             return (run_git(['rev-parse', '--verify', 'HEAD'], cwd=root) == head
                     # Check the live staged diff in case a soft reset raced the HEAD read.
-                    and (not after_replace or not run_git([
-                        '--literal-pathspecs', 'diff', '--cached', '--name-only', '--no-renames', '-z',
-                        'HEAD', '--', file_path,
-                    ], cwd=root))
+                    and not run_git(['--literal-pathspecs', 'diff', '--cached', '--name-only',
+                                     '--no-renames', '-z', 'HEAD', '--', file_path], cwd=root)
                     and session_file_stamp(path) == before
                     and session_file_stamp(index) == index_before)
 
-        replaced = write_state(
+        # Keep the original registry authoritative until validation completes.
+        # The atomic rename commits the release; no rollback is needed on worker exit.
+        return write_state(
             root, {'locks': updated_locks},
             can_replace=lambda: session_file_is_clean(root, file_path, head) and unchanged(),
         )
-        if replaced and unchanged(after_replace=True):
-            return True
     except (LockError, OSError) as exc:
         print(f'[agent-file-locks] Keeping {file_path!r} in {root}: {exc}', file=sys.stderr)
-    # Catch edits, index changes or moved HEAD that raced the rename while locked.
-    if replaced:
-        write_state(root, {'locks': locks})
-    return False
+        return False
 
 
 def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
@@ -1205,7 +1208,7 @@ def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
                     continue
                 updated_locks = locks.copy()
                 del updated_locks[file_path]
-                if session_release_file(root, file_path, locks, updated_locks):
+                if session_release_file(root, file_path, updated_locks):
                     locks = updated_locks
     return 0
 
