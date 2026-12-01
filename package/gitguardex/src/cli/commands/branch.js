@@ -422,13 +422,6 @@ function branch(rawArgs) {
         status: result.status,
       });
       process.stdout.write(`[gx:finish] ${JSON.stringify(summary)}\n`);
-      // Quiet mode buffers the shell's stderr. Keep the optional context warning
-      // visible even when the finish succeeds.
-      if (result.status === 0) {
-        const warning = String(result.stderr || '').split('\n')
-          .find((line) => line.startsWith('[gitguardex] OpenViking context write unavailable'));
-        if (warning) process.stderr.write(`${warning}\n`);
-      }
       if (result.status !== 0) {
         const stderrTail = String(result.stderr || '')
           .split('\n')
