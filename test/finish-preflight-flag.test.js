@@ -100,7 +100,13 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '#!/usr/bin/env bash',
       '# guardex-preflight-cache-key-v1',
       'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then',
-      '  if [[ -n "${PREFLIGHT_INPUT:-}" ]]; then git hash-object --no-filters "$PREFLIGHT_INPUT"; else echo fixture-v1; fi',
+      '  if [[ -n "${PREFLIGHT_INPUT:-}" ]]; then',
+      '    git hash-object --no-filters "$PREFLIGHT_INPUT" || exit 1',
+      '    if [[ -n "${PREFLIGHT_PROBE_RACE:-}" && -f "$PREFLIGHT_PROBE_RACE" ]]; then',
+      '      rm -- "$PREFLIGHT_PROBE_RACE"',
+      '      printf "1\\n" > "$PREFLIGHT_INPUT"',
+      '    fi',
+      '  else echo fixture-v1; fi',
       '  exit $?',
       'fi',
       '[[ ! -v GUARDEX_FINISH_PREFLIGHT_ONLY ]] || exit 77',
@@ -301,6 +307,44 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     // The fixture only writes to the counter after verifying the child environment.
     assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\nchecked\n');
   });
+
+  await t.test('a matching key cannot hide an ignored edit that arrives while probing', () => {
+    const arm = path.join(root, 'probe-race');
+    const extra = {
+      GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
+      PREFLIGHT_INPUT: ignoredInput,
+      PREFLIGHT_PROBE_RACE: arm
+    };
+    fs.writeFileSync(ignoredInput, '0\n');
+    const seed = run(extra);
+    assert.equal(seed.status, 0, seed.stderr);
+    fs.writeFileSync(arm, '');
+    const stale = run(extra);
+    assert.equal(stale.status, 1, stale.stderr);
+    assert.doesNotMatch(stale.stderr, /reusing cached successful result/i);
+  });
+
+  await t.test('a submodule with hidden edits prevents reuse', () => {
+    const submodule = path.join(root, 'submodule');
+    fs.mkdirSync(submodule);
+    const subGit = (...args) => cp.execFileSync('git', args, { cwd: submodule, env, stdio: 'pipe' });
+    subGit('init', '-qb', 'main');
+    fs.writeFileSync(path.join(submodule, 'input'), 'committed\n');
+    subGit('add', 'input');
+    subGit('-c', 'user.name=Guardex Test', '-c', 'user.email=guardex@example.test', 'commit', '-qm', 'submodule');
+    git('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submodule, 'nested');
+    git('commit', '-qm', 'add submodule');
+    const extra = { GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD') };
+    const seed = run(extra);
+    assert.equal(seed.status, 0, seed.stderr);
+    git('-C', 'nested', 'update-index', '--assume-unchanged', 'input');
+    fs.writeFileSync(path.join(repoDir, 'nested', 'input'), 'hidden edit\n');
+    assert.equal(git('status', '--porcelain', '--ignore-submodules=none'), '');
+    const second = run(extra);
+    assert.equal(second.status, 0, second.stderr);
+    assert.match(second.stderr, /running pre-flight/i);
+    assert.doesNotMatch(second.stderr, /reusing cached successful result/i);
+  });
 });
 
 test('successful preflight is reused only while source and base commits are unchanged', () => {
@@ -445,6 +489,15 @@ test('successful preflight is reused only while source and base commits are unch
     assert.doesNotMatch(hiddenEdit.stderr, /cached successful result/i);
     assert.equal(fs.readFileSync(counterPath, 'utf8'), '13\n');
     cp.execFileSync('git', ['update-index', '--no-assume-unchanged', 'change.txt'], { cwd: repoDir });
+    cp.execFileSync('git', ['restore', 'change.txt'], { cwd: repoDir });
+
+    const unpinned = runTwice(command.replace(
+      'run_preflight "$1"\nrun_preflight "$1"',
+      'preflight_revision() { return 1; }\nrun_preflight "$1"\nrun_preflight "$1"'
+    ));
+    assert.equal(unpinned.status, 0, unpinned.stderr);
+    assert.doesNotMatch(unpinned.stderr, /cached successful result/i);
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '15\n');
 
     fs.writeFileSync(preflightPath, [
       '#!/usr/bin/env bash',
@@ -464,7 +517,7 @@ test('successful preflight is reused only while source and base commits are unch
       }
     });
     assert.equal(opaque.status, 0, opaque.stderr);
-    assert.equal(fs.readFileSync(counterPath, 'utf8'), '13\nexecuted\nexecuted\n');
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '15\nexecuted\nexecuted\n');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(counterPath, { force: true });
