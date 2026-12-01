@@ -152,6 +152,40 @@ gx release  # create/update the current GitHub release from README notes
 
 GitGuardex is independent and is not affiliated with OpenAI or Anthropic.
 
+## OpenViking lane context
+
+GitGuardex can look up relevant context when starting a lane and save a Markdown
+summary when finishing one. Enable it with a `context.openviking` block in the
+repository's `.guardex.json`. This example uses Haszno's development account.
+
+```json
+{
+  "context": {
+    "openviking": {
+      "url": "http://127.0.0.1:1933",
+      "account": "haszno-dev",
+      "user": "agent",
+      "root": "viking://resources/haszno-dev",
+      "keyFile": "~/.config/haszno/openviking.env",
+      "keyVar": "OV_ROOT_API_KEY"
+    }
+  }
+}
+```
+
+`GUARDEX_OPENVIKING_URL`, `GUARDEX_OPENVIKING_ACCOUNT`, `GUARDEX_OPENVIKING_USER`,
+and `GUARDEX_OPENVIKING_ROOT` override the corresponding fields. Set
+`OPENVIKING_API_KEY` to override the dotenv key file. Relative key paths resolve
+from the target repository. Keep the key file private and outside version
+control. The integration uses Node's built-in fetch and is off unless configured.
+
+`gx branch start` and `gx agents start` show up to five results from the configured
+root. Successful finishes write to `<root>/lanes/<repo>/<branch-slug>.md`.
+A slash in the branch name becomes `_2f_`, keeping the summary in one file.
+`gx branch finish --no-context` skips the write. OpenViking errors produce a warning
+and preserve the lane command's result. `gx doctor` reports the local configuration
+state.
+
 ## Release notes
 
 <details>
