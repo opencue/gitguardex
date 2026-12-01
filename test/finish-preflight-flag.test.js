@@ -188,6 +188,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   const fallbackBin = path.join(root, 'fallback-bin');
   fs.mkdirSync(fallbackBin);
   fs.writeFileSync(path.join(fallbackBin, 'flock'), '#!/bin/sh\nexit 127\n', { mode: 0o755 });
+  const pythonFlock = cp.spawnSync('python3', ['-I', '-c', 'import fcntl; assert callable(fcntl.flock)'], { env }).status === 0;
   const ignoredInput = path.join(repoDir, 'ignored-input');
   fs.appendFileSync(path.join(repoDir, '.git/info/exclude'), '\nignored-input\n');
   for (const [exit, waiterExit, fallback, worktreeChange, changedInput, retry] of [
@@ -198,11 +199,13 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     ['0', '0', true, false],
     ['0', '0', false, 'untracked'],
     ['0', '0', false, 'tracked'],
+    ['0', '0', false, 'hidden'],
     ['0', '1', false, false, true],
     ['1', '0', false, false, false, true]
   ]) {
     await t.test(
       `concurrent preflight: owner=${exit} waiter=${waiterExit} fallback=${fallback} worktreeChange=${worktreeChange} changedInput=${!!changedInput} retry=${!!retry}`,
+      { skip: fallback && !pythonFlock },
       async () => {
         git('commit', '-qm', `concurrent ${exit}`, '--allow-empty');
         const revision = git('rev-parse', 'HEAD');
@@ -253,9 +256,13 @@ test('overlapping preflight verifies only the pinned revision and never publishe
           assert.equal(count(), 1, 'the second finish must wait instead of starting preflight');
           if (worktreeChange === 'untracked') fs.writeFileSync(path.join(repoDir, 'new-input'), 'new preflight input');
           if (worktreeChange === 'tracked') fs.writeFileSync(trackedInput, 'edited input');
+          if (worktreeChange === 'hidden') {
+            git('update-index', '--assume-unchanged', path.basename(trackedInput));
+            fs.writeFileSync(trackedInput, 'edited input');
+          }
           if (changedInput) fs.writeFileSync(ignoredInput, '1\n');
           fs.writeFileSync(release, '');
-          // Neither invocation may pass with uncommitted or changed inputs.
+          // Finish still refuses to publish or prune a reviewed worktree with local changes.
           assert.deepEqual(
             await Promise.all(processes),
             worktreeChange || changedInput ? [1, 1] : [Number(exit), Number(waiterExit)]
@@ -270,7 +277,8 @@ test('overlapping preflight verifies only the pinned revision and never publishe
           fs.writeFileSync(release, '');
           await Promise.all(processes);
           if (worktreeChange === 'untracked') fs.rmSync(path.join(repoDir, 'new-input'), { force: true });
-          if (worktreeChange === 'tracked') fs.writeFileSync(trackedInput, 'committed input');
+          if (worktreeChange === 'hidden') git('update-index', '--no-assume-unchanged', path.basename(trackedInput));
+          if (worktreeChange === 'tracked' || worktreeChange === 'hidden') fs.writeFileSync(trackedInput, 'committed input');
         }
       }
     );
@@ -280,6 +288,8 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
     const extra = {
       PATH: `${fallbackBin}${path.delimiter}${env.PATH}`,
+      // The outer suite is queued; do not make a nested runner use the Python stub.
+      GUARDEX_CLI_ENTRY: '',
       GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
       GUARDEX_FINISH_INTERNAL_EVENTS: '1',
       GUARDEX_FINISH_EVENT_FILE: eventFile
@@ -461,12 +471,12 @@ test('successful preflight is reused only while source and base commits are unch
       { encoding: 'utf8', env: { ...process.env, PREFLIGHT_COUNTER: counterPath, PREFLIGHT_REPORT: reportPath } }
     );
     const report = checkOnce();
-    assert.equal(report.status, 1, report.stderr);
-    assert.match(report.stderr, /pre-flight inputs changed/i);
+    assert.equal(report.status, 0, report.stderr);
+    assert.doesNotMatch(report.stderr, /cached successful result/i);
     fs.unlinkSync(reportPath);
     const afterReport = checkOnce();
-    assert.equal(afterReport.status, 1, afterReport.stderr);
-    assert.match(afterReport.stderr, /pre-flight inputs changed/i);
+    assert.equal(afterReport.status, 0, afterReport.stderr);
+    assert.doesNotMatch(afterReport.stderr, /cached successful result/i);
     fs.unlinkSync(reportPath);
     assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\n', 'untracked reports must not create a reusable receipt');
 

@@ -215,7 +215,7 @@ resolve_preflight_script() {
 
 preflight_worktree_clean() {
   local worktree_status
-  worktree_status="$(GIT_OPTIONAL_LOCKS=0 git -C "$1" -c core.fsmonitor=false status --porcelain --untracked-files=normal --ignore-submodules=none 2>/dev/null)" &&
+  worktree_status="$(GIT_OPTIONAL_LOCKS=0 git -C "$1" -c core.fsmonitor=false status --porcelain --untracked-files="${2:-normal}" --ignore-submodules=none 2>/dev/null)" &&
     [[ -z "$worktree_status" ]]
 }
 
@@ -234,12 +234,13 @@ preflight_index_verifiable() {
 preflight_cache_fingerprint() {
   local worktree="$1"
   local script_path="$2"
+  local untracked="${3:-normal}"
   local source_sha=""
   local base_sha=""
   local script_sha=""
   local input_key=""
 
-  preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" &&
+  preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" "$untracked" &&
     grep -Fxq -- '# guardex-preflight-cache-key-v1' "$script_path" || return 0
   source_sha="$(git -C "$worktree" rev-parse 'HEAD^{commit}' 2>/dev/null || true)"
   base_sha="$(git -C "$worktree" rev-parse "${start_ref}^{commit}" 2>/dev/null || true)"
@@ -252,8 +253,8 @@ preflight_cache_fingerprint() {
   input_key="$(close_preflight_lock && cd "$worktree" && unset_internal_preflight_progress &&
     GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "$script_path" --guardex-preflight-cache-key 2>/dev/null)" || return 0
   [[ -n "$input_key" ]] || return 0
-  preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" || return 0
-  printf 'guardex-preflight-cache-v11\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+  preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" "$untracked" || return 0
+  printf 'guardex-preflight-cache-v12\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$source_sha" "$base_sha" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" "$input_key" \
     | git -C "$worktree" hash-object --stdin 2>/dev/null || true
 }
@@ -421,7 +422,6 @@ run_preflight() (
   local lock_fd=""
   local lock_status=0
   local waited=0
-  local fingerprint_before_wait=""
   local pinned_revision=""
   local preflight_env_fingerprint=""
   local cache_opt_in=0
@@ -448,7 +448,6 @@ run_preflight() (
       fi
       if [[ "$lock_status" -eq 200 ]]; then
         waited=1
-        fingerprint_before_wait="$cache_fingerprint"
         finish_progress running preflight "waiting for concurrent preflight"
         echo "[agent-branch-finish] Waiting for concurrent preflight on ${SOURCE_BRANCH}." >&2
         lock_status=0
@@ -508,17 +507,26 @@ run_preflight() (
   ) || preflight_status=$?
   if [[ "$preflight_status" -eq 0 ]]; then
     local final_fingerprint=""
+    local receipt_safe=0
     if [[ -n "$cache_fingerprint" ]]; then
-      final_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
+      # Tracked inputs and the opted-in key still have to match when a check
+      # leaves an untracked report. Only a wholly clean tree may issue a receipt.
+      final_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path" no)"
+      if preflight_worktree_clean "$worktree"; then
+        receipt_safe=1
+      fi
     fi
-    if [[ "$final_fingerprint" != "$cache_fingerprint" ||
-      ( -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ) ]] ||
-      { [[ -n "$fingerprint_before_wait" ]] && ! preflight_worktree_clean "$worktree"; }; then
+    if [[ ( -n "$final_fingerprint" || "$receipt_safe" -eq 1 ) && "$final_fingerprint" != "$cache_fingerprint" ]] ||
+      [[ -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]] ||
+      { [[ "$waited" -eq 1 || -n "$cache_fingerprint" ]] &&
+        ! { preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" no; }; }; then
       finish_progress failed preflight "preflight inputs changed"
       echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
       return 1
     fi
-    write_preflight_cache_receipt "$cache_receipt_path" "$cache_fingerprint"
+    if [[ "$receipt_safe" -eq 1 ]]; then
+      write_preflight_cache_receipt "$cache_receipt_path" "$final_fingerprint"
+    fi
     finish_progress complete preflight "passed"
     echo "[agent-branch-finish] Pre-flight passed." >&2
     return 0
