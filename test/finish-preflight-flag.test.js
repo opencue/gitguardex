@@ -461,6 +461,17 @@ test('successful preflight is reused only while source and base commits are unch
     assert.equal(dirty.status, 0, dirty.stderr);
     assert.equal(fs.readFileSync(counterPath, 'utf8'), '7\n');
     assert.doesNotMatch(dirty.stderr, /cached successful result/i);
+    const dirtyWaiter = cp.spawnSync('bash', ['-ec', command.replace(
+      'run_preflight "$1"\nrun_preflight "$1"',
+      'preflight_lock() { [[ "$1" != 0 ]] || return 200; }\nrun_preflight "$1"'
+    ), 'dirty-waiter', repoDir], {
+      encoding: 'utf8',
+      env: { ...process.env, PREFLIGHT_COUNTER: `${counterPath}.waiter` }
+    });
+    assert.equal(dirtyWaiter.status, 0, dirtyWaiter.stderr);
+    assert.match(dirtyWaiter.stderr, /waiting for concurrent preflight/i);
+    assert.doesNotMatch(dirtyWaiter.stderr, /cached successful result/i);
+    assert.equal(fs.readFileSync(`${counterPath}.waiter`, 'utf8'), '1\n');
 
     fs.writeFileSync(path.join(repoDir, 'change.txt'), 'ready for report\n');
     commitAll(repoDir, 'agent change three');
@@ -531,6 +542,7 @@ test('successful preflight is reused only while source and base commits are unch
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(counterPath, { force: true });
+    fs.rmSync(`${counterPath}.waiter`, { force: true });
   }
 });
 

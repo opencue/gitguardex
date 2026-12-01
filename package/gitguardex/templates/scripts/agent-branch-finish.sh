@@ -423,6 +423,7 @@ run_preflight() (
   local lock_fd=""
   local lock_status=0
   local waited=0
+  local tracked_clean_before_lock=0
   local pinned_revision=""
   local preflight_env_fingerprint=""
   local cache_opt_in=0
@@ -436,11 +437,14 @@ run_preflight() (
       { export -p; export -pf; } | git -C "$worktree" hash-object --stdin
     )" || preflight_env_fingerprint=""
     if [[ -n "$pinned_revision" && -n "$preflight_env_fingerprint" ]]; then
-      cache_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
-      # An in-flight check may have dirtied the worktree during the fingerprint probe.
       cache_receipt_path="$(preflight_cache_receipt_path "$worktree")"
     fi
     if [[ -n "$cache_receipt_path" ]]; then
+      # Only reject a cleanliness loss while waiting, not an already-dirty
+      # optional check. The outer publish gate still requires a clean worktree.
+      if preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" no; then
+        tracked_clean_before_lock=1
+      fi
       if mkdir -p "${cache_receipt_path%/*}" 2>/dev/null &&
         open_preflight_lock "${cache_receipt_path%.receipt}.lock"; then
         preflight_lock 0 "$lock_fd" || lock_status=$?
@@ -453,7 +457,6 @@ run_preflight() (
         echo "[agent-branch-finish] Waiting for concurrent preflight on ${SOURCE_BRANCH}." >&2
         lock_status=0
         preflight_lock 1800 "$lock_fd" || lock_status=$?
-        cache_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
       fi
       if [[ "$lock_status" -ne 0 && "$waited" -eq 1 ]]; then
         finish_progress failed preflight "could not acquire the preflight lock"
@@ -464,6 +467,7 @@ run_preflight() (
     # Without a usable mutex, atomically published passes are still readable;
     # only in-flight sharing is disabled. Preflight itself is never skipped on error.
     if [[ -n "$cache_receipt_path" ]]; then
+      cache_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
       if [[ -n "$cache_fingerprint" && -f "$cache_receipt_path" ]]; then
         cached_fingerprint="$(head -n 1 "$cache_receipt_path" 2>/dev/null || true)"
       fi
@@ -519,7 +523,7 @@ run_preflight() (
     fi
     if [[ "$final_fingerprint" != "$cache_fingerprint" ]] ||
       [[ -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]] ||
-      { [[ "$waited" -eq 1 || -n "$cache_fingerprint" ]] &&
+      { [[ ( "$waited" -eq 1 && "$tracked_clean_before_lock" -eq 1 ) || -n "$cache_fingerprint" ]] &&
         ! { preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" no; }; }; then
       finish_progress failed preflight "preflight inputs changed"
       echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
