@@ -219,7 +219,7 @@ preflight_worktree_clean() {
   # Git status cannot prove inputs clean with assume-unchanged or skipped paths.
   index_flags="$(git -C "$1" ls-files -v 2>/dev/null)" || return 1
   if grep -qE '^[a-zS] ' <<< "$index_flags"; then return 1; fi
-  worktree_status="$(GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain --untracked-files="${2:-normal}" --ignore-submodules=none 2>/dev/null)" &&
+  worktree_status="$(GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain --untracked-files=normal --ignore-submodules=none 2>/dev/null)" &&
     [[ -z "$worktree_status" ]]
 }
 
@@ -416,6 +416,7 @@ run_preflight() (
   local lock_fd=""
   local lock_status=0
   local waited=0
+  local initially_clean=0
   local pinned_revision=""
   local preflight_env_fingerprint=""
   local cache_opt_in=0
@@ -452,8 +453,9 @@ run_preflight() (
     fi
     # Without a usable mutex, atomically published passes are still readable;
     # only in-flight sharing is disabled. Preflight itself is never skipped on error.
+    if preflight_worktree_clean "$worktree"; then initially_clean=1; fi
     if [[ -n "$cache_receipt_path" ]]; then
-      if [[ -n "$preflight_env_fingerprint" ]] && preflight_worktree_clean "$worktree"; then
+      if [[ -n "$preflight_env_fingerprint" && "$initially_clean" -eq 1 ]]; then
         cache_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
         # A key probe is not a snapshot of changes that arrive while it runs.
         if ! preflight_worktree_clean "$worktree"; then cache_fingerprint=""; fi
@@ -496,15 +498,11 @@ run_preflight() (
   if [[ "$preflight_status" -eq 0 ]]; then
     local final_fingerprint=""
     if [[ -n "$cache_fingerprint" ]]; then
-      # Untracked reports preclude a receipt but still allow input validation.
-      if ! preflight_worktree_clean "$worktree"; then
-        cache_receipt_path=""
-      fi
       final_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
     fi
     if [[ "$final_fingerprint" != "$cache_fingerprint" ||
       ( -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ) ]] ||
-      { [[ -n "$cache_fingerprint" ]] && ! preflight_worktree_clean "$worktree" no; }; then
+      { [[ "$initially_clean" -eq 1 || "$waited" -eq 1 ]] && ! preflight_worktree_clean "$worktree"; }; then
       finish_progress failed preflight "preflight inputs changed"
       echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
       return 1

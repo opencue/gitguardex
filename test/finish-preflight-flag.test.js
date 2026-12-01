@@ -417,10 +417,13 @@ test('successful preflight is reused only while source and base commits are unch
       { encoding: 'utf8', env: { ...process.env, PREFLIGHT_COUNTER: counterPath, PREFLIGHT_REPORT: reportPath } }
     );
     const report = checkOnce();
-    assert.equal(report.status, 0, report.stderr);
+    assert.equal(report.status, 1, report.stderr);
+    assert.match(report.stderr, /pre-flight inputs changed/i);
     fs.unlinkSync(reportPath);
     const afterReport = checkOnce();
-    assert.equal(afterReport.status, 0, afterReport.stderr);
+    assert.equal(afterReport.status, 1, afterReport.stderr);
+    assert.match(afterReport.stderr, /pre-flight inputs changed/i);
+    fs.unlinkSync(reportPath);
     assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\n', 'untracked reports must not create a reusable receipt');
 
     const runTwice = (script) => cp.spawnSync('bash', ['-ec', script, 'cache-input-test', repoDir], {
