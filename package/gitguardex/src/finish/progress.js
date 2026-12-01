@@ -44,7 +44,11 @@ function recoveryFields(stage, state, detail) {
 
 function createRunId(branch) {
   const digest = crypto.createHash('sha256').update(String(branch || '')).digest('hex').slice(0, 8);
-  return `finish-${Date.now().toString(36)}-${process.pid}-${digest}`;
+  // TMUX ends in server PID and session index; pane IDs are server-wide.
+  const serverPid = process.env.TMUX?.match(/,([1-9]\d*),\d+$/)?.[1];
+  const pane = process.env.TMUX_PANE?.match(/^%(0|[1-9]\d*)$/)?.[1];
+  const scope = serverPid && pane ? `-tmux-${serverPid}-p${pane}` : '';
+  return `finish-${Date.now().toString(36)}-${process.pid}-${digest}${scope}`;
 }
 
 function createPrivateDirectory(repoRoot, components) {
@@ -335,7 +339,8 @@ function readFinishEvents(filePath) {
 
 function persistFinishOutput(eventFile, stdout, stderr) {
   const name = path.basename(eventFile);
-  if (!/^finish-[a-z0-9]+-[0-9]+-[a-f0-9]{8}\.jsonl$/.test(name)) {
+  const parsed = path.parse(name);
+  if (parsed.ext !== '.jsonl' || !FINISH_RUN_ID_RE.test(parsed.name)) {
     throw new Error('unsafe finish log name');
   }
   const root = path.resolve(path.dirname(eventFile), '../../..');
@@ -412,5 +417,5 @@ module.exports = {
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { EVENT_DIRECTORY, primaryCheckout } = require('./event-location');
+const { EVENT_DIRECTORY, FINISH_RUN_ID_RE, primaryCheckout } = require('./event-location');
 const { formatElapsed, startHeartbeat: startStageHeartbeat } = require('./heartbeat');

@@ -2,10 +2,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
-const { EVENT_DIRECTORY, primaryCheckout } = require('./event-location');
+const { EVENT_DIRECTORY, FINISH_RUN_ID_RE, primaryCheckout } = require('./event-location');
 
 const MAX_READ_BYTES = 256 * 1024;
-const RUN_ID = /^finish-[a-z0-9]+-[0-9]+-[a-f0-9]{8}$/;
 
 function eventFileInCheckout(repoRoot, runId) {
   let directory = fs.realpathSync(repoRoot);
@@ -37,7 +36,7 @@ function locateEventFile(repoRoot, runId) {
 
 // Observation only: event files never authorize a merge or replace gate checks.
 function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
-  if (!RUN_ID.test(runId)) throw new Error('Invalid finish run ID');
+  if (!FINISH_RUN_ID_RE.test(runId)) throw new Error('Invalid finish run ID');
   const { file, entry } = locateEventFile(repoRoot, runId);
   if (!entry.isFile() || entry.isSymbolicLink()) throw new Error('Unsafe finish event file');
   const fd = fs.openSync(
