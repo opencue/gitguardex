@@ -277,3 +277,15 @@ test(
     assert.equal(execute('python3', '-c', 'raise SystemExit(42)').status, 42);
   }
 );
+
+test('scoped jobs keep a Node heap ceiling equal to MemoryHigh', { skip: !linux }, () => {
+  const probe = (current) =>
+    spawnSync('python3', ['-c', `
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("run", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+print(repr(m.node_heap_options(sys.argv[2] or None, 4 * 1024 ** 3)))
+`, path.join(__dirname, '..', 'src', 'heavy', 'run.py'), current], { encoding: 'utf8' }).stdout.trim();
+  assert.equal(probe(''), "'--max-old-space-size=4096'");
+  assert.equal(probe('--enable-source-maps'), "'--enable-source-maps --max-old-space-size=4096'");
+  assert.equal(probe('--max-old-space-size=8192'), 'None');
+});
