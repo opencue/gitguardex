@@ -1095,8 +1095,8 @@ def session_file_is_clean(root: Path, file_path: str) -> bool:
                 return True
         except LockError:
             pass  # Keep the HEAD check when sparse rules cannot be verified.
-    if any(entry[0] == 'S' or entry[0].islower() for entry in tracked.split('\0') if entry):
-        # The live index can hide working-tree edits. Check against a fresh HEAD index.
+    if tracked:
+        # Index flags and cached stat data can hide edits. Check against a fresh HEAD index.
         with tempfile.TemporaryDirectory() as temp_dir:
             env = {**os.environ, 'GIT_INDEX_FILE': str(Path(temp_dir) / 'index')}
             run_git(['-c', 'core.sparseCheckout=false', 'read-tree', 'HEAD'], cwd=root, env=env)
@@ -1112,19 +1112,29 @@ def session_file_stamp(path: Path) -> tuple[int, int, int, int] | None:
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
-def session_file_can_release(root: Path, file_path: str) -> bool:
+def session_release_file(root: Path, file_path: str, locks: dict[str, dict[str, Any]],
+                         updated_locks: dict[str, dict[str, Any]]) -> bool:
     path = root / file_path
+    replaced = False
     try:
         index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root))
         before = session_file_stamp(path)
         index_before = session_file_stamp(index)
-        # A Git command can stage changes without touching the working-tree file.
-        return (session_file_is_clean(root, file_path)
-                and session_file_stamp(path) == before
-                and session_file_stamp(index) == index_before)
+
+        def unchanged() -> bool:
+            return (session_file_stamp(path) == before
+                    and session_file_stamp(index) == index_before)
+
+        replaced = write_state(root, {'locks': updated_locks},
+                               can_replace=lambda: session_file_is_clean(root, file_path) and unchanged())
+        if replaced and unchanged():
+            return True
     except (LockError, OSError) as exc:
         print(f'[agent-file-locks] Keeping {file_path!r} in {root}: {exc}', file=sys.stderr)
-        return False
+    # Catch edits or staging that raced the rename before another claimant can enter.
+    if replaced:
+        write_state(root, {'locks': locks})
+    return False
 
 
 def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
@@ -1168,9 +1178,7 @@ def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
                     continue
                 updated_locks = locks.copy()
                 del updated_locks[file_path]
-                # Check after preparing the registry, just before replacing it.
-                if write_state(root, {'locks': updated_locks},
-                               can_replace=lambda: session_file_can_release(root, file_path)):
+                if session_release_file(root, file_path, locks, updated_locks):
                     locks = updated_locks
     return 0
 
