@@ -241,7 +241,8 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       PATH: `${fallbackBin}${path.delimiter}${env.PATH}`,
       GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
       GUARDEX_FINISH_INTERNAL_EVENTS: '1',
-      GUARDEX_FINISH_EVENT_FILE: eventFile
+      GUARDEX_FINISH_EVENT_FILE: eventFile,
+      PREFLIGHT_EXPECTED_RUN_ID: 'generated-1'
     };
     const result = run({ ...extra, GUARDEX_FINISH_RUN_ID: 'generated-1' });
     assert.equal(result.status, 0, result.stderr);
