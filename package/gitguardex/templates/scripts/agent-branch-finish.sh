@@ -517,7 +517,7 @@ run_preflight() (
         receipt_safe=1
       fi
     fi
-    if [[ ( -n "$final_fingerprint" || "$receipt_safe" -eq 1 ) && "$final_fingerprint" != "$cache_fingerprint" ]] ||
+    if [[ "$final_fingerprint" != "$cache_fingerprint" ]] ||
       [[ -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]] ||
       { [[ "$waited" -eq 1 || -n "$cache_fingerprint" ]] &&
         ! { preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" no; }; }; then
