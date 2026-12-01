@@ -263,11 +263,13 @@ def write_json(path: Path, state: dict[str, Any], *,
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + '.tmp')
     tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n')
-    if can_replace is not None and not can_replace():
-        tmp.unlink()
-        return False
-    tmp.replace(path)
-    return True
+    try:
+        if can_replace is not None and not can_replace():
+            return False
+        tmp.replace(path)
+        return True
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def now_iso() -> str:
