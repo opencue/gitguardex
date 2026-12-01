@@ -421,7 +421,7 @@ run_preflight() (
   local lock_fd=""
   local lock_status=0
   local waited=0
-  local initially_clean=0
+  local fingerprint_before_wait=""
   local pinned_revision=""
   local preflight_env_fingerprint=""
   local cache_opt_in=0
@@ -434,14 +434,10 @@ run_preflight() (
       unset_internal_preflight_progress
       { export -p; export -pf; } | git -C "$worktree" hash-object --stdin
     )" || preflight_env_fingerprint=""
-    if preflight_worktree_clean "$worktree"; then initially_clean=1; fi
     if [[ -n "$pinned_revision" && -n "$preflight_env_fingerprint" ]]; then
       cache_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
-      # Wait on a dirty worktree too: an in-flight check may have created a report.
-      # Clean runs with no usable key cannot benefit from the mutex.
-      if [[ -n "$cache_fingerprint" || "$initially_clean" -eq 0 ]]; then
-        cache_receipt_path="$(preflight_cache_receipt_path "$worktree")"
-      fi
+      # An in-flight check may have dirtied the worktree during the fingerprint probe.
+      cache_receipt_path="$(preflight_cache_receipt_path "$worktree")"
     fi
     if [[ -n "$cache_receipt_path" ]]; then
       if mkdir -p "${cache_receipt_path%/*}" 2>/dev/null &&
@@ -452,6 +448,7 @@ run_preflight() (
       fi
       if [[ "$lock_status" -eq 200 ]]; then
         waited=1
+        fingerprint_before_wait="$cache_fingerprint"
         finish_progress running preflight "waiting for concurrent preflight"
         echo "[agent-branch-finish] Waiting for concurrent preflight on ${SOURCE_BRANCH}." >&2
         lock_status=0
@@ -516,7 +513,7 @@ run_preflight() (
     fi
     if [[ "$final_fingerprint" != "$cache_fingerprint" ||
       ( -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ) ]] ||
-      { [[ "$initially_clean" -eq 1 || "$waited" -eq 1 ]] && ! preflight_worktree_clean "$worktree"; }; then
+      { [[ -n "$fingerprint_before_wait" ]] && ! preflight_worktree_clean "$worktree"; }; then
       finish_progress failed preflight "preflight inputs changed"
       echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
       return 1
