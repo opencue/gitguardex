@@ -454,8 +454,11 @@ exit "$result"
 
     const registry = path.join(repo, '.omx/state/agent-file-locks.json');
     const heldFiles = () => Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks).sort();
+    const stderrPath = path.join(repo, '.git', 'session-end-hook.stderr');
+    const stderrFd = fs.openSync(stderrPath, 'w');
+    t.after(() => fs.closeSync(stderrFd));
     const hook = cp.spawn(process.execPath, [cliPath, 'locks', 'session-end', 'codex'], {
-      cwd: repo,
+      cwd: next,
       env: {
         ...process.env,
         GUARDEX_ON: '1',
@@ -463,12 +466,13 @@ exit "$result"
         PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
         GUARDEX_TEST_REAL_PATH: process.env.PATH,
       },
-      timeout: 3000,
+      stdio: ['pipe', 'ignore', stderrFd],
+      timeout: 5000,
     });
-    let stderr = '';
-    hook.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
-    hook.stdin.end(JSON.stringify({ cwd: repo, hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }));
-    assert.deepEqual(await once(hook, 'close'), [0, null], stderr);
+    hook.stdin.end(JSON.stringify({ cwd: next, hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }));
+    const exit = await once(hook, 'exit');
+    const stderr = fs.readFileSync(stderrPath, 'utf8');
+    assert.deepEqual(exit, [0, null], stderr);
     assert.equal(holder.exitCode, null, 'the hook returned before the mutex owner released it');
     assert.deepEqual(heldFiles(), files);
     assert.match(stderr, /Session-end cleanup is still running/);

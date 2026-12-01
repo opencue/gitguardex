@@ -100,6 +100,7 @@ def run_git(args: list[str], cwd: Path, *, env: dict[str, str] | None = None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        errors='surrogateescape',  # Git can emit raw filename bytes.
         env=env,
         input=stdin,
     )
@@ -1127,8 +1128,13 @@ def session_release_file(root: Path, file_path: str, locks: dict[str, dict[str, 
         index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root))
         index_before = session_file_stamp(index)
 
-        def unchanged() -> bool:
+        def unchanged(*, after_replace: bool = False) -> bool:
             return (run_git(['rev-parse', '--verify', 'HEAD'], cwd=root) == head
+                    # Check the live staged diff in case a soft reset raced the HEAD read.
+                    and (not after_replace or not run_git([
+                        '--literal-pathspecs', 'diff', '--cached', '--name-only', '--no-renames', '-z',
+                        'HEAD', '--', file_path,
+                    ], cwd=root))
                     and session_file_stamp(path) == before
                     and session_file_stamp(index) == index_before)
 
@@ -1136,7 +1142,7 @@ def session_release_file(root: Path, file_path: str, locks: dict[str, dict[str, 
             root, {'locks': updated_locks},
             can_replace=lambda: session_file_is_clean(root, file_path, head) and unchanged(),
         )
-        if replaced and unchanged():
+        if replaced and unchanged(after_replace=True):
             return True
     except (LockError, OSError) as exc:
         print(f'[agent-file-locks] Keeping {file_path!r} in {root}: {exc}', file=sys.stderr)
