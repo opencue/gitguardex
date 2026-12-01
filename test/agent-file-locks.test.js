@@ -302,7 +302,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
   test('session end releases a sparse-excluded claim and keeps an edited included claim', () => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
-    const excluded = writeFile(repo, 'excluded/file.txt');
+    const excluded = writeFile(repo, process.platform === 'win32' ? 'excluded/file.txt' : 'excluded/file\rname.txt');
     const included = writeFile(repo, 'included/file.txt');
     seedCommit(repo);
     const claim = locksAt(repo, ['claim', '--branch', branch, excluded, included], {
@@ -321,6 +321,25 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
 
     const registry = path.join(repo, '.omx/state/agent-file-locks.json');
     assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), [included]);
+  });
+
+  test('session end keeps a planned claim that becomes a FIFO', { skip: process.platform === 'win32' }, () => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const clean = writeFile(repo, 'clean.txt');
+    seedCommit(repo);
+    const claim = locksAt(repo, ['claim', '--branch', branch, clean, 'pipe'], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    });
+    assert.equal(claim.status, 0, claim.stderr);
+    cp.execFileSync('mkfifo', [path.join(repo, 'pipe')]);
+
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+
+    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), ['pipe']);
   });
 
   test('session end ignores Git overrides and keeps claims in a corrupt worktree', () => {

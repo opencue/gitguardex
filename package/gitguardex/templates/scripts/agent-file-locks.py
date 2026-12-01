@@ -99,14 +99,13 @@ def run_git(args: list[str], cwd: Path, *, env: dict[str, str] | None = None,
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        errors='surrogateescape',  # Git can emit raw filename bytes.
         env=env,
-        input=stdin,
+        input=None if stdin is None else os.fsencode(stdin),
     )
     if result.returncode != 0:
-        raise LockError(result.stderr.strip() or f"git {' '.join(args)} failed")
-    return result.stdout.strip()
+        raise LockError(os.fsdecode(result.stderr).strip() or f"git {' '.join(args)} failed")
+    # Binary subprocess I/O preserves literal carriage returns in NUL-delimited paths.
+    return os.fsdecode(result.stdout).strip()
 
 
 def resolve_repo_root() -> Path:
@@ -780,12 +779,12 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
         # A compatible re-claim shares the existing protection; it is not an
         # ownership transfer. Never adopt a legacy, shared or handed-off lock.
         if session_owner and (not existing or existing.get('session_owner') == session_owner):
-            # Directory claims stay locked even if the directory is later removed.
+            # Claims on paths Git cannot verify stay locked even if later removed.
             try:
                 stamp = session_file_stamp(repo_root / file_path)
             except OSError:
                 continue  # Keep the claim out of session cleanup if its type is unknown.
-            if stamp is None or not stat.S_ISDIR(stamp[0]):
+            if stamp is None or stat.S_ISREG(stamp[0]) or stat.S_ISLNK(stamp[0]):
                 locks[file_path]['session_owner'] = session_owner
 
     write_state(repo_root, state)
@@ -1106,11 +1105,16 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
         except LockError:
             pass  # Keep the HEAD check when sparse rules cannot be verified.
     if tracked:
-        # Index flags and cached stat data can hide edits. Check against a fresh HEAD index.
+        # Index flags and cached stat data can hide edits. Seed a fresh index
+        # with just the claimed path, rather than rebuilding the whole HEAD index.
+        entry = run_git(['--literal-pathspecs', 'ls-tree', '-z', head, '--', file_path], cwd=root)
+        if not entry.startswith(('100644 blob ', '100755 blob ', '120000 blob ')):
+            return False
         with tempfile.TemporaryDirectory() as temp_dir:
             env = {**os.environ, 'GIT_INDEX_FILE': str(Path(temp_dir) / 'index')}
-            run_git(['-c', 'core.sparseCheckout=false', 'read-tree', head], cwd=root, env=env)
-            return not run_git(['-c', 'core.sparseCheckout=false', *status_args], cwd=root, env=env)
+            settings = ['-c', 'core.sparseCheckout=false', '-c', 'core.splitIndex=false']
+            run_git([*settings, 'update-index', '-z', '--index-info'], cwd=root, env=env, stdin=entry)
+            return not run_git([*settings, *status_args], cwd=root, env=env)
     return True
 
 
@@ -1128,8 +1132,8 @@ def session_release_file(root: Path, file_path: str, locks: dict[str, dict[str, 
     replaced = False
     try:
         before = session_file_stamp(path)
-        # A directory stamp cannot detect edits inside it (notably a submodule).
-        if before is not None and stat.S_ISDIR(before[0]):
+        # Git cannot verify special files or directories (including submodules).
+        if before is not None and not (stat.S_ISREG(before[0]) or stat.S_ISLNK(before[0])):
             return False
         # An unborn or unreadable HEAD cannot establish a clean baseline.
         head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root)
