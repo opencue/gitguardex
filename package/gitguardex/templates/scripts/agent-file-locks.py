@@ -1088,6 +1088,7 @@ def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
     owner = f'{client}:{session_id.strip()}'
     worktree_env = os.environ.copy()
     worktree_env.pop('GIT_INDEX_FILE', None)
+    worktree_env.pop('GIT_WORK_TREE', None)
 
     with cross_worktree_lock(repo_root):
         pending = set()
