@@ -1069,6 +1069,8 @@ def cmd_release(args: argparse.Namespace, repo_root: Path) -> int:
 
 
 def cmd_session_end(client: str, repo_root: Path) -> int:
+    # A resumed session can refresh its claims while cleanup waits for the mutex.
+    cutoff = now_epoch()
     try:
         event = json.load(sys.stdin)
     except ValueError:
@@ -1104,6 +1106,9 @@ def cmd_session_end(client: str, repo_root: Path) -> int:
             if not candidates or not get_worktree_branch(root):
                 continue
             for file_path in candidates:
+                claimed_at = parse_iso_epoch(str(locks[file_path].get('claimed_at', '')))
+                if claimed_at is None or claimed_at >= cutoff:
+                    continue
                 tracked = run_git(['--literal-pathspecs', 'ls-files', '-v', '--', file_path], cwd=root)
                 if any(line[0] == 'S' or line[0].islower() for line in tracked.splitlines() if line):
                     continue

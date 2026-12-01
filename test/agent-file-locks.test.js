@@ -4,6 +4,8 @@
 // no conflict and silently overwrite. `--agent` / GUARDEX_AGENT_ID add that
 // missing dimension. Opt-in: with no identity anywhere, behavior is unchanged.
 
+const { once } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
 const {
   test,
   assert,
@@ -235,6 +237,56 @@ function locksAt(cwd, args, env = {}) {
 }
 
 defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
+  test('session end exits under lock contention and finishes cleanup after release', { timeout: 10000 }, async (t) => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const next = path.join(repo, 'next-worktree');
+    const files = ['clean.txt', 'dirty.txt', 'pending.txt', 'resumed.txt'];
+    for (const file of files) writeFile(repo, file);
+    seedCommit(repo);
+    const worktree = runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/b', next], repo);
+    assert.equal(worktree.status, 0, worktree.stderr);
+    const claim = locksAt(repo, ['claim', '--branch', branch, ...files], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    });
+    assert.equal(claim.status, 0, claim.stderr);
+    const pending = locksAt(next, ['handoff-request', 'pending.txt']);
+    assert.equal(pending.status, 0, pending.stderr);
+    writeFile(repo, 'dirty.txt', 'unstaged\n');
+
+    const holder = cp.spawn('python3', [
+      '-c',
+      "import fcntl,sys; f=open(sys.argv[1],'a+'); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); sys.stdin.read()",
+      path.join(repo, '.git/agent-file-locks.lock'),
+    ]);
+    t.after(() => holder.kill());
+    const holderExit = once(holder, 'exit');
+    assert.equal(String((await once(holder.stdout, 'data'))[0]).trim(), 'ready');
+
+    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+    const heldFiles = () => Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks).sort();
+    const hook = cp.spawn(process.execPath, [cliPath, 'locks', 'session-end', 'codex'], {
+      cwd: repo,
+      env: { ...process.env, GUARDEX_ON: '1', GUARDEX_SHARED_STATE: '' },
+      timeout: 5000,
+    });
+    let stderr = '';
+    hook.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    hook.stdin.end(JSON.stringify({ cwd: repo, hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }));
+    assert.deepEqual(await once(hook, 'close'), [0, null], stderr);
+    assert.deepEqual(heldFiles(), files);
+    assert.match(stderr, /Session-end cleanup is still running/);
+    // Simulate a claim refreshed by the current mutex holder after the close hook started.
+    const renewed = JSON.parse(fs.readFileSync(registry, 'utf8'));
+    renewed.locks['resumed.txt'].claimed_at = new Date().toISOString();
+    fs.writeFileSync(registry, JSON.stringify(renewed));
+    holder.stdin.end();
+    assert.deepEqual(await holderExit, [0, null]);
+    const until = Date.now() + 2000;
+    while (heldFiles().includes('clean.txt') && Date.now() < until) await delay(25);
+    assert.deepEqual(heldFiles(), ['dirty.txt', 'pending.txt', 'resumed.txt']);
+  });
+
   test('claim ignores a lock whose deleted lane pane has moved to another branch', () => {
     const repoDir = makeRepo();
     writeFile(repoDir, '.vscode/settings.json');

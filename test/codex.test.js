@@ -55,9 +55,10 @@ test("installCodexHooks writes abide-shaped entries pointing at this checkout's 
     // An existing abide-only installation upgrades without rewriting user hooks.
     const config = path.join(repoRoot, '.codex/hooks.json');
     const old = JSON.parse(fs.readFileSync(config, 'utf8'));
-    old.hooks.SessionEnd = [null, { hooks: [{ type: 'command', command: 'echo keep' }] }];
+    old.hooks.SessionEnd = [null, { hooks: [null, { type: 'command', command: 'echo keep' }] }];
     old.hooks.Stop[0].hooks[0].timeout = 99;
     fs.writeFileSync(config, JSON.stringify(old));
+    assert.equal(codexModule.codexHooksStatus(repoRoot).sessionEndPresent, false);
     assert.equal(codexModule.installCodexHooks(repoRoot, { dryRun: false }).status, 'installed');
     assert.ok(commandsIn(repoRoot).includes('echo keep'));
     assert.ok(commandsIn(repoRoot).includes('gx locks session-end codex'));
@@ -75,6 +76,7 @@ test("installCodexHooks rewrites entries from another clone or from abide's own 
       path.join(repoRoot, '.codex/hooks.json'),
       JSON.stringify({
         hooks: {
+          SessionEnd: [{ hooks: [null] }],
           SessionStart: [
             {
               hooks: [
