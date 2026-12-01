@@ -261,8 +261,16 @@ function sharedStatus(repoRoot, args, parsed) {
 
 function locks(rawArgs) {
   const { target, passthrough } = extractTargetedArgs(rawArgs);
-  const repoRoot = resolveRepoRoot(target);
   const [command, ...rest] = passthrough;
+  if (command === 'session-end') {
+    // This command discovers the hook's checkout and also inspects sibling worktrees.
+    const localEnv = run('git', ['rev-parse', '--local-env-vars']);
+    if (localEnv.status !== 0 || !localEnv.stdout.trim()) {
+      throw new Error('Cannot identify Git repository overrides for session-end cleanup');
+    }
+    for (const name of localEnv.stdout.trim().split(/\s+/)) delete process.env[name];
+  }
+  const repoRoot = resolveRepoRoot(target);
   const ownerHandoff =
     ['handoff-request', 'handoff-ack', 'handoff-approve'].includes(command) ||
     (command === 'handoffs' && rest.includes('--mine'));

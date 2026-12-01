@@ -237,6 +237,36 @@ function locksAt(cwd, args, env = {}) {
 }
 
 defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
+  test('session end ignores Git overrides and keeps claims in a corrupt worktree', () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const linked = path.join(repo, 'next-worktree');
+    for (const file of ['corrupt.txt', 'clean.txt', 'dirty.txt']) writeFile(repo, file);
+    seedCommit(repo);
+    const added = runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/b', linked], repo);
+    assert.equal(added.status, 0, added.stderr);
+    const identity = { CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '' };
+    const mainClaim = locksAt(repo, ['claim', '--branch', 'agent/a', 'corrupt.txt'], identity);
+    assert.equal(mainClaim.status, 0, mainClaim.stderr);
+    const linkedClaim = locksAt(linked, ['claim', '--branch', 'agent/b', 'clean.txt', 'dirty.txt'], identity);
+    assert.equal(linkedClaim.status, 0, linkedClaim.stderr);
+    writeFile(linked, 'dirty.txt', 'linked edit\n');
+    const alternateIndex = path.join(repo, '.git', 'alternate-index');
+    fs.copyFileSync(path.join(repo, '.git', 'index'), alternateIndex);
+    fs.writeFileSync(path.join(repo, '.git', 'index'), 'broken index');
+
+    fireSessionHook(linked, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    }, { GIT_DIR: path.join(repo, '.git'), GIT_WORK_TREE: repo, GIT_INDEX_FILE: alternateIndex });
+
+    const files = (root) => Object.keys(JSON.parse(
+      fs.readFileSync(path.join(root, '.omx/state/agent-file-locks.json'), 'utf8'),
+    ).locks);
+    assert.deepEqual(files(repo), ['corrupt.txt']);
+    assert.deepEqual(files(linked), ['dirty.txt']);
+    assert.match(fs.readFileSync(path.join(repo, '.git', 'worktrees', 'next-worktree',
+      'guardex-session-end.log'), 'utf8'), /corrupt\.txt.*index/);
+  });
+
   test('session end exits under lock contention and finishes cleanup after release', { timeout: 10000 }, async (t) => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
@@ -274,6 +304,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     hook.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
     hook.stdin.end(JSON.stringify({ cwd: repo, hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }));
     assert.deepEqual(await once(hook, 'close'), [0, null], stderr);
+    assert.equal(holder.exitCode, null, 'the hook returned before the mutex owner released it');
     assert.deepEqual(heldFiles(), files);
     assert.match(stderr, /Session-end cleanup is still running/);
     // Simulate a claim refreshed by the current mutex holder after the close hook started.
