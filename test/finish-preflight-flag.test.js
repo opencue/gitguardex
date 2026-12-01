@@ -159,58 +159,88 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   assert.equal(git('rev-parse', 'main'), base);
   assert.equal(git('rev-parse', 'agent/overlap'), head);
 
-  for (const exit of ['0', '1']) {
-    await t.test(`concurrent finish shares preflight with exit ${exit}`, {
-      skip: cp.spawnSync('flock', ['--version']).status !== 0
-    }, async () => {
-      git('commit', '-qm', `concurrent ${exit}`, '--allow-empty');
-      const revision = git('rev-parse', 'HEAD');
-      const release = path.join(root, `release-${exit}`);
-      fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
-      const count = () => fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8').split('\n').length - 1;
-      const processes = [];
-      const start = (preflightExit) => {
-        const state = { stderr: '' };
-        state.done = new Promise((resolve) => {
-          const child = cp.execFile('bash', args, options({
-            GUARDEX_FINISH_REVIEWED_HEAD: revision,
-            PREFLIGHT_RELEASE: release,
-            PREFLIGHT_EXIT: preflightExit,
-          }), (error) => resolve(error ? error.code : 0));
-          child.stderr.on('data', (chunk) => { state.stderr += chunk; });
-        });
-        processes.push(state.done);
-        return state;
-      };
-      const waitFor = async (predicate) => {
-        for (let i = 0; i < 200 && !predicate(); i += 1) await delay(25);
-        assert.ok(predicate(), 'timed out waiting for concurrent preflight');
-      };
-      try {
-        start(exit);
-        await waitFor(() => count() === 1);
-        const second = start('0');
-        await waitFor(() => /waiting for concurrent preflight/i.test(second.stderr) || count() > 1);
-        assert.equal(count(), 1, 'the second finish must wait instead of starting preflight');
-        fs.writeFileSync(release, '');
-        assert.deepEqual(await Promise.all(processes), [Number(exit), Number(exit)]);
-        assert.equal(count(), 1);
-        if (exit === '1') {
-          const retry = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision });
-          assert.equal(retry.status, 0, retry.stderr);
-          assert.equal(count(), 2, 'a subsequent finish can retry a failed preflight');
+  const fallbackBin = path.join(root, 'fallback-bin');
+  fs.mkdirSync(fallbackBin);
+  fs.writeFileSync(path.join(fallbackBin, 'flock'), '#!/bin/sh\nexit 127\n', { mode: 0o755 });
+  for (const [exit, waiterExit, fallback, untracked] of [
+    ['0', '0', false, false],
+    ['1', '1', false, false],
+    ['1', '0', false, false],
+    ['0', '1', false, false],
+    ['0', '0', true, false],
+    ['0', '0', false, true]
+  ]) {
+    await t.test(
+      `concurrent preflight: owner=${exit} waiter=${waiterExit} fallback=${fallback} untracked=${untracked}`,
+      async () => {
+        git('commit', '-qm', `concurrent ${exit}`, '--allow-empty');
+        const revision = git('rev-parse', 'HEAD');
+        const release = path.join(root, `release-${exit}-${waiterExit}-${fallback}-${untracked}`);
+        fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
+        const count = () => fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8').split('\n').length - 1;
+        const processes = [];
+        const start = (preflightExit) => {
+          const state = { stderr: '' };
+          state.done = new Promise((resolve) => {
+            const child = cp.execFile(
+              'bash',
+              args,
+              options({
+                GUARDEX_FINISH_REVIEWED_HEAD: revision,
+                PREFLIGHT_RELEASE: release,
+                PREFLIGHT_EXIT: preflightExit,
+                ...(fallback ? { PATH: `${fallbackBin}${path.delimiter}${env.PATH}` } : {})
+              }),
+              (error) => resolve(error ? error.code : 0)
+            );
+            child.stderr.on('data', (chunk) => {
+              state.stderr += chunk;
+            });
+          });
+          processes.push(state.done);
+          return state;
+        };
+        const waitFor = async (predicate) => {
+          for (let i = 0; i < 200 && !predicate(); i += 1) await delay(25);
+          assert.ok(predicate(), 'timed out waiting for concurrent preflight');
+        };
+        try {
+          start(exit);
+          await waitFor(() => count() === 1);
+          const second = start(waiterExit);
+          await waitFor(
+            () => /waiting for concurrent preflight/i.test(second.stderr) || count() > 1
+          );
+          assert.equal(count(), 1, 'the second finish must wait instead of starting preflight');
+          if (untracked) fs.writeFileSync(path.join(repoDir, 'new-input'), 'new preflight input');
+          fs.writeFileSync(release, '');
+          // Neither invocation may proceed through the review gate with uncommitted inputs.
+          assert.deepEqual(
+            await Promise.all(processes),
+            untracked ? [1, 1] : [Number(exit), Number(waiterExit)]
+          );
+          assert.equal(count(), untracked || exit !== waiterExit ? 2 : 1);
+          if (untracked) fs.unlinkSync(path.join(repoDir, 'new-input'));
+          if (exit === waiterExit && exit === '1') {
+            const retry = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision });
+            assert.equal(retry.status, 0, retry.stderr);
+            assert.equal(count(), 2, 'a subsequent finish can retry a failed preflight');
+          }
+        } finally {
+          fs.writeFileSync(release, '');
+          await Promise.all(processes);
         }
-      } finally {
-        fs.writeFileSync(release, '');
-        await Promise.all(processes);
       }
-    });
+    );
   }
 });
 
 test('successful preflight is reused only while source and base commits are unchanged', () => {
   const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-preflight-cache-'));
-  const counterPath = path.join(os.tmpdir(), `guardex-preflight-counter-${process.pid}-${Date.now()}`);
+  const counterPath = path.join(
+    os.tmpdir(),
+    `guardex-preflight-counter-${process.pid}-${Date.now()}`
+  );
   const preflightPath = path.join(repoDir, 'scripts', 'agent-preflight.sh');
 
   try {

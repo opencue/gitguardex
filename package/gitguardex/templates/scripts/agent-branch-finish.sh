@@ -235,8 +235,8 @@ preflight_cache_fingerprint() {
     return 0
   fi
 
-  printf 'guardex-preflight-cache-v2\n%s\n%s\n%s\n%s\n' \
-    "$source_sha" "$base_sha" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" \
+  printf 'guardex-preflight-cache-v3\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+    "$source_sha" "$base_sha" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
     | git -C "$worktree" hash-object --stdin 2>/dev/null || true
 }
 
@@ -280,6 +280,32 @@ write_preflight_cache_receipt() {
   else
     rm -f "$temporary_receipt"
   fi
+}
+
+# The inherited open file description keeps the lock in the caller after
+# either helper exits. Python supplies the same flock on Unix without util-linux.
+preflight_lock() {
+  local wait_seconds="$1"
+  local status=0
+  flock -w "$wait_seconds" -E 200 9 2>/dev/null || status=$?
+  case "$status" in
+    0|200) return "$status" ;;
+  esac
+  python3 -I -c '
+import errno, fcntl, sys, time
+
+deadline = time.monotonic() + int(sys.argv[1])
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except OSError as exc:
+        if exc.errno not in (errno.EAGAIN, errno.EACCES):
+            sys.exit(1)
+        if time.monotonic() >= deadline:
+            sys.exit(200)
+        time.sleep(0.1)
+' "$wait_seconds" 2>/dev/null
 }
 
 # Run the pre-flight verification gate in the agent worktree before
@@ -341,24 +367,28 @@ run_preflight() (
   local lock_status=0
   local waited=0
   local previous_attempt=""
-  local current_fingerprint=""
+  local tracked_fingerprint=""
+  local preflight_env_fingerprint=""
   if [[ "${PREFLIGHT_CACHE_ENABLED:-1}" -eq 1 && "$PREFLIGHT_REQUIRED" -ne 1 ]]; then
-    cache_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
+    # Per-invocation progress routing is not a verification input.
+    preflight_env_fingerprint="$(
+      unset GUARDEX_FINISH_EVENT_FILE GUARDEX_FINISH_RUN_ID
+      export -p | git -C "$worktree" hash-object --stdin
+    )" || preflight_env_fingerprint=""
+    tracked_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path" no)"
     cache_receipt_path="$(preflight_cache_receipt_path "$worktree")"
-    # The receipt check and write must share the same lock. The subshell
-    # releases fd 9 on return; never remove the shared lock inode.
-    if [[ -n "$cache_fingerprint" && -n "$cache_receipt_path" ]] && command -v flock >/dev/null 2>&1 &&
+    # Lock even a dirty worktree: an in-flight check may have created a report.
+    if [[ -n "$cache_receipt_path" ]] &&
       mkdir -p "${cache_receipt_path%/*}" 2>/dev/null &&
       { exec 9>>"${cache_receipt_path%.receipt}.lock"; } 2>/dev/null; then
-      # Reserve a distinct status for contention and timeout.
-      flock -n -E 200 9 || lock_status=$?
+      preflight_lock 0 || lock_status=$?
       if [[ "$lock_status" -eq 200 ]]; then
         waited=1
         finish_progress running preflight "waiting for concurrent preflight"
         echo "[agent-branch-finish] Waiting for concurrent preflight on ${SOURCE_BRANCH}." >&2
         lock_status=0
-        flock -w 1800 -E 200 9 || lock_status=$?
-        if [[ "$lock_status" -eq 200 ]]; then
+        preflight_lock 1800 || lock_status=$?
+        if [[ "$lock_status" -ne 0 ]]; then
           finish_progress failed preflight "could not acquire the preflight lock"
           echo "[agent-branch-finish] Could not acquire the preflight lock; refusing push." >&2
           return 1
@@ -369,43 +399,36 @@ run_preflight() (
       fi
     fi
     if [[ -n "$lock_path" ]]; then
-      if [[ "$waited" -eq 1 ]]; then
-        previous_attempt="$(head -n 1 "$lock_path" 2>/dev/null || true)"
-      fi
-      if [[ "$previous_attempt" == "$cache_fingerprint passed" ]]; then
-        # The check may have produced an untracked report after we started waiting.
-        current_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path" no)"
-      else
-        current_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
-      fi
-      if [[ "$current_fingerprint" != "$cache_fingerprint" ]]; then
+      if [[ -n "$tracked_fingerprint" && "$(preflight_cache_fingerprint "$worktree" "$script_path" no)" != "$tracked_fingerprint" ]]; then
         finish_progress failed preflight "preflight inputs changed"
         echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
         return 1
       fi
+      if [[ -n "$preflight_env_fingerprint" ]]; then
+        cache_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
+      fi
+      if [[ "$waited" -eq 1 ]]; then
+        previous_attempt="$(head -n 1 "$lock_path" 2>/dev/null || true)"
+      fi
     fi
-    if [[ -n "$lock_path" ]]; then
+    if [[ -n "$cache_fingerprint" ]]; then
       if [[ -f "$cache_receipt_path" ]]; then
         cached_fingerprint="$(head -n 1 "$cache_receipt_path" 2>/dev/null || true)"
       fi
-      if [[ "$previous_attempt" == "$cache_fingerprint passed" || "$cached_fingerprint" == "$cache_fingerprint" ]]; then
-        if [[ -n "$trusted_tree" ]]; then
-          rm -rf -- "$trusted_tree"
-        fi
+      if [[ "$cached_fingerprint" == "$cache_fingerprint" ]]; then
         finish_progress complete preflight "cached pass"
         echo "[agent-branch-finish] Pre-flight unchanged; reusing cached successful result." >&2
         return 0
       fi
-    fi
-    if [[ -n "$lock_path" ]]; then
-      # Waiters with the same verification key share failures too. A different
-      # launcher environment is not a pass; a fresh finish can retry explicitly.
+      # Only a waiter for the same clean input and environment shares failure.
       if [[ "$previous_attempt" == "$cache_fingerprint started" ]]; then
         finish_progress failed preflight "concurrent preflight did not pass"
         echo "[agent-branch-finish] Concurrent pre-flight did not record a pass; refusing push. Inspect the first finish output before retrying." >&2
         return 1
       fi
-      printf '%s started\n' "$cache_fingerprint" > "$lock_path" || return 1
+    fi
+    if [[ -n "$lock_path" ]]; then
+      printf '%s\n' "${cache_fingerprint:+$cache_fingerprint started}" > "$lock_path" || return 1
     fi
   fi
   finish_progress running preflight "final verification before publish"
@@ -425,16 +448,16 @@ run_preflight() (
   fi
   if [[ "$preflight_status" -eq 0 ]]; then
     # Optional checks may leave untracked reports after a successful run.
-    if [[ -n "$cache_fingerprint" && "$(preflight_cache_fingerprint "$worktree" "$script_path" no)" != "$cache_fingerprint" ]]; then
+    if [[ -n "$tracked_fingerprint" && "$(preflight_cache_fingerprint "$worktree" "$script_path" no)" != "$tracked_fingerprint" ]]; then
       finish_progress failed preflight "preflight inputs changed"
       echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
       return 1
     fi
     if [[ -n "$lock_path" ]]; then
-      if [[ "$(preflight_cache_fingerprint "$worktree" "$script_path")" == "$cache_fingerprint" ]]; then
+      if [[ -n "$cache_fingerprint" && "$(preflight_cache_fingerprint "$worktree" "$script_path")" == "$cache_fingerprint" ]]; then
         write_preflight_cache_receipt "$cache_receipt_path" "$cache_fingerprint"
       fi
-      printf '%s passed\n' "$cache_fingerprint" > "$lock_path"
+      : > "$lock_path" || return 1
     fi
     finish_progress complete preflight "passed"
     echo "[agent-branch-finish] Pre-flight passed." >&2
