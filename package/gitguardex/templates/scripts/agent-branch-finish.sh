@@ -1416,7 +1416,8 @@ fi
 # Pin the comparison before merge can move the base or delete the source ref.
 context_base=""
 context_head=""
-if [[ "$WRITE_CONTEXT" -eq 1 && -n "$CLI_ENTRY" && ( -n "${GUARDEX_OPENVIKING_URL:-}" || -f "$repo_root/.guardex.json" ) ]]; then
+if [[ "$WRITE_CONTEXT" -eq 1 && -n "$CLI_ENTRY" ]] && { [[ -n "${GUARDEX_OPENVIKING_URL:-}" ]] ||
+  git -C "$repo_root" config --local --no-includes --get guardex.openviking.url >/dev/null 2>&1; }; then
   context_base="$(git -C "$repo_root" rev-parse --verify "${start_ref}^{commit}" 2>/dev/null || true)"
   context_head="$(git -C "$repo_root" rev-parse --verify "refs/heads/${SOURCE_BRANCH}^{commit}" 2>/dev/null || true)"
 fi

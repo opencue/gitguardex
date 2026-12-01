@@ -1338,6 +1338,7 @@ function parseFinishArgs(rawArgs, defaults = {}) {
     cleanup: defaults.cleanup ?? true,
     keepRemote: false,
     noAutoCommit: false,
+    noContext: false,
     parentGitlinkCommit: defaults.parentGitlinkCommit ?? true,
     advanceSubmodules: false,
     failFast: false,
@@ -1476,6 +1477,10 @@ function parseFinishArgs(rawArgs, defaults = {}) {
     }
     if (arg === '--no-auto-commit') {
       options.noAutoCommit = true;
+      continue;
+    }
+    if (arg === '--no-context') {
+      options.noContext = true;
       continue;
     }
     if (arg === '--parent-gitlink-commit') {

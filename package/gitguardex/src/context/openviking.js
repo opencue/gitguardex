@@ -1,9 +1,10 @@
 const fs = require('node:fs');
+const { createHash } = require('node:crypto');
+const { isIPv4 } = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { stripVTControlCharacters } = require('node:util');
-const jsonc = require('jsonc-parser');
 const { parseDotenvAssignmentValue } = require('../cli/shared/repo-env');
 
 const TIMEOUT_MS = 3000;
@@ -11,9 +12,16 @@ const LIMIT = 5;
 
 function readKeyFile(repoRoot, keyFile, keyVar) {
   if (!keyFile || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(keyVar || '')) return '';
-  const file = keyFile.startsWith('~/')
-    ? path.join(os.homedir(), keyFile.slice(2))
-    : path.resolve(repoRoot, keyFile);
+  let file = keyFile;
+  if (file.startsWith('~/')) {
+    file = path.join(os.homedir(), file.slice(2));
+  } else if (!path.isAbsolute(file)) {
+    const [main] = git(repoRoot, ['worktree', 'list', '--porcelain', '-z']).split('\0', 1);
+    if (!main.startsWith('worktree ') || !path.isAbsolute(main.slice(9))) {
+      throw new Error('Cannot resolve relative OpenViking key file');
+    }
+    file = path.resolve(main.slice(9), file);
+  }
   const pattern = new RegExp(`^\\s*(?:export\\s+)?${keyVar}\\s*=\\s*(.*)$`);
   const assignment = fs
     .readFileSync(file, 'utf8')
@@ -23,23 +31,23 @@ function readKeyFile(repoRoot, keyFile, keyVar) {
 }
 
 function resolveOpenVikingConfig(repoRoot, env = process.env) {
-  let settings;
-  try {
-    const errors = [];
-    const text = fs.readFileSync(path.join(repoRoot, '.guardex.json'), 'utf8');
-    const parsed = jsonc.parse(text, errors, { allowTrailingComma: true });
-    if (errors.length) throw new Error('Invalid .guardex.json');
-    settings = parsed?.context?.openviking;
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
-  if (!settings && !env.GUARDEX_OPENVIKING_URL) return null;
-  const url = new URL(env.GUARDEX_OPENVIKING_URL || settings?.url);
-  const account = env.GUARDEX_OPENVIKING_ACCOUNT || settings?.account;
-  const user = env.GUARDEX_OPENVIKING_USER || settings?.user;
-  const root = (env.GUARDEX_OPENVIKING_ROOT || settings?.root || '').replace(/\/+$/, '');
+  // --local reads the common config in every worktree. Ignore includes from other files.
+  const setting = (field, envField) =>
+    env[`GUARDEX_OPENVIKING_${envField}`] ||
+    git(repoRoot, ['config', '--local', '--no-includes', '--get', `guardex.openviking.${field}`]);
+  const endpoint = setting('url', 'URL');
+  if (!endpoint) return null;
+  const url = new URL(endpoint);
+  const { hostname } = url;
+  const loopback =
+    hostname === 'localhost' ||
+    hostname === '[::1]' ||
+    (isIPv4(hostname) && hostname.startsWith('127.'));
+  const account = setting('account', 'ACCOUNT');
+  const user = setting('user', 'USER');
+  const root = setting('root', 'ROOT').replace(/\/+$/, '');
   if (
-    !['http:', 'https:'].includes(url.protocol) ||
+    (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) ||
     url.username ||
     url.password ||
     url.search ||
@@ -51,12 +59,13 @@ function resolveOpenVikingConfig(repoRoot, env = process.env) {
   ) {
     throw new Error('Invalid OpenViking configuration');
   }
-  const key = env.OPENVIKING_API_KEY || readKeyFile(repoRoot, settings?.keyFile, settings?.keyVar);
-  return { url: url.href.replace(/\/+$/, ''), account, user, root, key };
+  const key =
+    env.OPENVIKING_API_KEY ||
+    readKeyFile(repoRoot, setting('keyFile', 'KEY_FILE'), setting('keyVar', 'KEY_VAR'));
+  return key ? { url: url.href.replace(/\/+$/, ''), account, user, root, key } : null;
 }
 
 async function request(config, endpoint, body) {
-  if (!config.key) throw new Error('Missing OpenViking key');
   const response = await fetch(`${config.url}${endpoint}`, {
     method: body === undefined ? 'GET' : 'POST',
     headers: {
@@ -139,19 +148,27 @@ function uriSegment(value) {
   );
 }
 
-function repositoryName(repoRoot) {
-  const remote = git(repoRoot, ['config', '--get', 'remote.origin.url']);
-  const remoteName = remote
-    .split(/[/:]/)
-    .pop()
-    ?.replace(/\.git$/, '');
-  if (remoteName && /^[A-Za-z0-9._-]+$/.test(remoteName) && !/^\.+$/.test(remoteName)) {
-    return remoteName;
+function repositoryNamespace(repoRoot) {
+  const remote = git(repoRoot, ['remote', 'get-url', 'origin']);
+  const scp = remote.match(/^((?:[^@/:\\]+@)?(?:\[[\da-f:]+\]|[^@/:\\]+)):([^\\]+)$/i);
+  let url;
+  try {
+    url = new URL(!remote.includes('://') && scp ? `ssh://${scp[1]}/${scp[2]}` : remote);
+  } catch {
+    // Missing or local filesystem origin.
+  }
+  if (url?.hostname) {
+    const owners = url.pathname.split('/').filter(Boolean);
+    const repo = owners.pop()?.replace(/\.git$/, '');
+    if (owners.length && repo && repo !== '.' && repo !== '..') {
+      return [url.hostname.toLowerCase(), owners.join('/'), repo].map(uriSegment).join('/');
+    }
   }
   const commonDir = git(repoRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  return path.basename(
-    commonDir.endsWith('/.git') ? path.dirname(commonDir) : commonDir || repoRoot
-  );
+  if (!commonDir) throw new Error('Cannot resolve OpenViking repository identity');
+  const name = path.basename(commonDir.endsWith('/.git') ? path.dirname(commonDir) : commonDir);
+  const hash = createHash('sha256').update(commonDir).digest('hex').slice(0, 8);
+  return `local/${uriSegment(name)}-${hash}`;
 }
 
 async function writeFinishContext(repoRoot, { branch, base, baseRef, head, merged, prUrl }) {
@@ -165,8 +182,9 @@ async function writeFinishContext(repoRoot, { branch, base, baseRef, head, merge
       git(repoRoot, ['config', '--get', `branch.${branch}.guardexTaskDescription`]) ||
       branch;
     const range = `${baseRef}..${head}`;
-    const repo = repositoryName(repoRoot);
-    const uri = `${config.root}/lanes/${uriSegment(repo)}/${uriSegment(branch)}.md`;
+    const mergeBase = git(repoRoot, ['merge-base', baseRef, head]);
+    if (!mergeBase) throw new Error('Cannot resolve OpenViking lane merge base');
+    const uri = `${config.root}/lanes/${repositoryNamespace(repoRoot)}/${uriSegment(branch)}.md`;
     const prNumber = prUrl?.match(/\/pull\/(\d+)\/?$/)?.[1];
     const notes = prUrl ? require('../agents/message').readPrHandoffSummaries(repoRoot, prUrl) : [];
     const content = [
@@ -188,7 +206,7 @@ async function writeFinishContext(repoRoot, { branch, base, baseRef, head, merge
       '',
       '## Diff stat',
       '',
-      git(repoRoot, ['diff', '--stat', range, '--']),
+      git(repoRoot, ['diff', '--stat', `${mergeBase}..${head}`, '--']),
       ...(notes.length ? ['', '## Handoff notes', '', notes.join('\n\n')] : []),
       ''
     ].join('\n');
@@ -208,7 +226,7 @@ function printContextStatus(repoRoot) {
   let state;
   try {
     const config = resolveOpenVikingConfig(repoRoot);
-    state = config ? (config.key ? 'configured' : 'unreachable (missing key)') : 'off';
+    state = config ? 'configured' : 'off';
   } catch {
     state = 'unreachable (invalid configuration or key file)';
   }

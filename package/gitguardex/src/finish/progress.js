@@ -383,7 +383,7 @@ function summarizeFinishRun({
   };
   if (pr) result.pr = pr;
   const warnings = combined.split('\n').map((line) => line.trim())
-    .filter((line) => /\bwarn(?:ing)?\b|⚠|retained|manual (?:cleanup|repair)/i.test(line));
+    .filter((line) => /\bwarn(?:ing)?\b|⚠|retained|manual (?:cleanup|repair)|\[gitguardex\] OpenViking context write unavailable/i.test(line));
   if (warnings.length) {
     result.warningCount = warnings.length;
     result.warnings = warnings.slice(-10).map((line) => line.slice(0, 500));
