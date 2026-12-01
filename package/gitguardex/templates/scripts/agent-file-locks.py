@@ -782,7 +782,13 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
             # Claims on paths Git cannot verify stay locked even if later removed.
             try:
                 stamp = session_file_stamp(repo_root / file_path)
-            except OSError:
+                if stamp is None:
+                    tracked = run_git(['--literal-pathspecs', 'ls-files', '--stage', '-z',
+                                       '--', file_path], cwd=repo_root)
+                    if any(entry.startswith('160000 ') or entry.partition('\t')[2] != file_path
+                           for entry in tracked.split('\0') if entry):
+                        continue  # An absent directory or gitlink can still be tracked.
+            except (LockError, OSError):
                 continue  # Keep the claim out of session cleanup if its type is unknown.
             if stamp is None or stat.S_ISREG(stamp[0]) or stat.S_ISLNK(stamp[0]):
                 locks[file_path]['session_owner'] = session_owner
@@ -1135,36 +1141,65 @@ def session_file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     return info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
-def session_release_file(root: Path, file_path: str,
-                         updated_locks: dict[str, dict[str, Any]]) -> bool:
+def session_pending_handoffs(repo_root: Path) -> set[tuple[str, str]]:
+    pending = set()
+    try:
+        requests = list(handoff_dir(repo_root).iterdir())
+    except FileNotFoundError:
+        return pending
+    for path in requests:
+        if path.suffix == '.json':
+            request = read_handoff(path)
+            if not request.get('commit'):
+                pending.add((request['owner'].get('_worktree'), request['file']))
+    return pending
+
+
+def session_release_file(repo_root: Path, root: Path, file_path: str,
+                         claim: dict[str, Any]) -> None:
     path = root / file_path
     try:
         before = session_file_stamp(path)
         # Git cannot verify special files or directories (including submodules).
         if before is not None and not (stat.S_ISREG(before[0]) or stat.S_ISLNK(before[0])):
-            return False
+            return
         # An unborn or unreadable HEAD cannot establish a clean baseline.
         head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root)
         index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root))
         index_before = session_file_stamp(index)
 
-        def unchanged() -> bool:
-            return (run_git(['rev-parse', '--verify', 'HEAD'], cwd=root) == head
-                    # Check the live staged diff in case a soft reset raced the HEAD read.
-                    and not run_git(['--literal-pathspecs', 'diff', '--cached', '--name-only',
-                                     '--no-renames', '-z', 'HEAD', '--', file_path], cwd=root)
-                    and session_file_stamp(path) == before
-                    and session_file_stamp(index) == index_before)
+        # Git status can wait on a clean filter. Inspect outside the shared mutex.
+        if not session_file_is_clean(root, file_path, head):
+            return
+        # Check the live staged diff in case a soft reset raced the HEAD read.
+        if run_git(['--literal-pathspecs', 'diff', '--cached', '--name-only',
+                    '--no-renames', '-z', 'HEAD', '--', file_path], cwd=root):
+            return
 
-        # Keep the original registry authoritative until validation completes.
-        # The atomic rename commits the release; no rollback is needed on worker exit.
-        return write_state(
-            root, {'locks': updated_locks},
-            can_replace=lambda: session_file_is_clean(root, file_path, head) and unchanged(),
-        )
+        def stamps_match() -> bool:
+            return (session_file_stamp(index) == index_before
+                    and session_file_stamp(path) == before)
+
+        with cross_worktree_lock(repo_root):
+            state = load_state(root)
+            locks = state['locks']
+            if (locks.get(file_path) != claim
+                    or (str(root), file_path) in session_pending_handoffs(repo_root)
+                    or not get_worktree_branch(root)
+                    or run_git(['rev-parse', '--verify', 'HEAD'], cwd=root) != head):
+                return
+            del locks[file_path]
+            if write_state(root, state, can_replace=stamps_match):
+                # Restore edits that raced publication before another lock mutation can run.
+                verified = False
+                try:
+                    verified = stamps_match()
+                finally:
+                    if not verified:
+                        locks[file_path] = claim
+                        write_state(root, state)
     except (LockError, OSError) as exc:
         print(f'[agent-file-locks] Keeping {file_path!r} in {root}: {exc}', file=sys.stderr)
-        return False
 
 
 def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
@@ -1182,34 +1217,19 @@ def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
         return 0
     owner = f'{client}:{session_id.strip()}'
 
+    candidates = []
     with cross_worktree_lock(repo_root):
-        pending = set()
-        try:
-            requests = list(handoff_dir(repo_root).iterdir())
-        except FileNotFoundError:
-            requests = []
-        for path in requests:
-            if path.suffix != '.json':
-                continue
-            request = read_handoff(path)
-            if not request.get('commit'):
-                pending.add((request['owner'].get('_worktree'), request['file']))
+        pending = session_pending_handoffs(repo_root)
         for root in list_worktree_roots(repo_root):
-            state = load_state(root)
-            locks = state['locks']
-            candidates = [p for p, entry in locks.items()
-                          if entry.get('session_owner') == owner and not entry.get('handoff_id')
-                          and (str(root), p) not in pending]
-            if not candidates or not get_worktree_branch(root):
-                continue
-            for file_path in candidates:
-                claimed_at = parse_iso_epoch(str(locks[file_path].get('claimed_at', '')))
-                if claimed_at is None or claimed_at >= cutoff:
-                    continue
-                updated_locks = locks.copy()
-                del updated_locks[file_path]
-                if session_release_file(root, file_path, updated_locks):
-                    locks = updated_locks
+            for file_path, entry in load_state(root)['locks'].items():
+                if (entry.get('session_owner') == owner and not entry.get('handoff_id')
+                        and (str(root), file_path) not in pending):
+                    claimed_at = parse_iso_epoch(str(entry.get('claimed_at', '')))
+                    if claimed_at is not None and claimed_at < cutoff:
+                        candidates.append((root, file_path, entry))
+    for root, file_path, claim in candidates:
+        if get_worktree_branch(root):
+            session_release_file(repo_root, root, file_path, claim)
     return 0
 
 
