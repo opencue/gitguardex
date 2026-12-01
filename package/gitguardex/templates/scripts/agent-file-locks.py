@@ -264,8 +264,14 @@ def write_json(path: Path, state: dict[str, Any], *,
     tmp = path.with_suffix(path.suffix + '.tmp')
     tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n')
     try:
-        if can_replace is not None and not can_replace():
-            return False
+        if can_replace is not None:
+            if not can_replace():
+                return False
+            # Stage the candidate on the same filesystem and keep the live
+            # registry intact until the final validation succeeds.
+            tmp = tmp.replace(path.with_suffix(path.suffix + '.pending'))
+            if not can_replace():
+                return False
         tmp.replace(path)
         return True
     finally:
@@ -1194,15 +1200,7 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
                     or not get_worktree_branch(root)):
                 return
             del locks[file_path]
-            if write_state(root, state, can_replace=stamps_match):
-                # Restore edits that raced publication before another lock mutation can run.
-                verified = False
-                try:
-                    verified = stamps_match()
-                finally:
-                    if not verified:
-                        locks[file_path] = claim
-                        write_state(root, state)
+            write_state(root, state, can_replace=stamps_match)
     except (LockError, OSError, subprocess.TimeoutExpired) as exc:
         print(f'[agent-file-locks] Keeping {file_path!r} in {root}: {exc}', file=sys.stderr)
 
