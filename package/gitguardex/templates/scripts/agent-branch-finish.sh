@@ -416,6 +416,9 @@ run_preflight() (
         cached_fingerprint="$(head -n 1 "$cache_receipt_path" 2>/dev/null || true)"
       fi
       if [[ "$cached_fingerprint" == "$cache_fingerprint" ]]; then
+        if [[ -n "$trusted_tree" ]]; then
+          rm -rf -- "$trusted_tree"
+        fi
         finish_progress complete preflight "cached pass"
         echo "[agent-branch-finish] Pre-flight unchanged; reusing cached successful result." >&2
         return 0
@@ -439,7 +442,7 @@ run_preflight() (
     runner=(run_guardex_cli run-heavy --)
   fi
   if [[ -n "$trusted_tree" ]]; then
-    ( cd "$preflight_cwd" && "${runner[@]}" "$script_path" --guardex-target-worktree "$worktree" ) || preflight_status=$?
+    ( cd "$preflight_cwd" && "${runner[@]}" "$script_path" --guardex-target-worktree "$worktree" ) 9>&- || preflight_status=$?
   else
     ( cd "$preflight_cwd" && GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "${runner[@]}" "$script_path" ) 9>&- || preflight_status=$?
   fi

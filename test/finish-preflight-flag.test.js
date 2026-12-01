@@ -343,12 +343,12 @@ test('successful preflight is reused only while source and base commits are unch
     fs.writeFileSync(path.join(repoDir, 'change.txt'), 'ready for report\n');
     commitAll(repoDir, 'agent change three');
     const reportPath = path.join(repoDir, 'verification-report.txt');
-    const checkOnce = (extra = {}) => cp.spawnSync(
+    const checkOnce = () => cp.spawnSync(
       'bash',
       ['-c', command.replace('run_preflight "$1"\nrun_preflight "$1"', 'run_preflight "$1"'), 'report-preflight-test', repoDir],
-      { encoding: 'utf8', env: { ...process.env, PREFLIGHT_COUNTER: counterPath, ...extra } }
+      { encoding: 'utf8', env: { ...process.env, PREFLIGHT_COUNTER: counterPath, PREFLIGHT_REPORT: reportPath } }
     );
-    const report = checkOnce({ PREFLIGHT_REPORT: reportPath });
+    const report = checkOnce();
     assert.equal(report.status, 0, report.stderr);
     fs.unlinkSync(reportPath);
     const afterReport = checkOnce();
