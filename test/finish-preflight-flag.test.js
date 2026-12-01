@@ -209,7 +209,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
           assert.ok(predicate(), 'timed out waiting for concurrent preflight');
         };
         try {
-          start(exit);
+          const first = start(exit);
           await waitFor(() => count() === 1);
           const second = start(waiterExit);
           await waitFor(
@@ -221,8 +221,12 @@ test('overlapping preflight verifies only the pinned revision and never publishe
           const ownerStatus = untracked || recovers ? 1 : Number(exit);
           const waiterStatus = untracked ? 1 : Number(waiterExit);
           assert.deepEqual(await Promise.all(processes), [ownerStatus, waiterStatus]);
-          assert.equal(count(), ownerStatus || waiterStatus ? 2 : 1);
-          if (untracked) fs.unlinkSync(path.join(repoDir, 'new-input'));
+          assert.equal(count(), !untracked && (ownerStatus || waiterStatus) ? 2 : 1);
+          if (untracked) {
+            assert.match(first.stderr, /pre-flight inputs changed/i);
+            assert.match(second.stderr, /pre-flight inputs changed/i);
+            fs.unlinkSync(path.join(repoDir, 'new-input'));
+          }
           if (exit === waiterExit && exit === '1') {
             const retry = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision });
             assert.equal(retry.status, 0, retry.stderr);
@@ -248,13 +252,17 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     };
     const result = run({ ...extra, GUARDEX_FINISH_RUN_ID: 'generated-1' });
     assert.equal(result.status, 0, result.stderr);
-    const reused = run({
-      ...extra,
-      GUARDEX_FINISH_EVENT_FILE: path.join(root, 'finish-second.jsonl'),
-      GUARDEX_FINISH_RUN_ID: 'generated-2'
-    });
+    const reused = run({ ...extra, GUARDEX_FINISH_RUN_ID: 'generated-1' });
     assert.equal(reused.status, 0, reused.stderr);
     assert.match(reused.stderr, /reusing cached successful result/i);
+    for (const changed of [
+      { GUARDEX_FINISH_EVENT_FILE: path.join(root, 'finish-second.jsonl') },
+      { GUARDEX_FINISH_RUN_ID: 'generated-2' }
+    ]) {
+      const rejected = run({ ...extra, GUARDEX_FINISH_RUN_ID: 'generated-1', ...changed });
+      assert.equal(rejected.status, 1, rejected.stderr);
+      assert.match(rejected.stderr, /pre-flight failed/i);
+    }
     assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\n');
     const uncached = run({
       ...extra,
@@ -383,10 +391,11 @@ test('successful preflight is reused only while source and base commits are unch
       { encoding: 'utf8', env: { ...process.env, PREFLIGHT_COUNTER: counterPath, PREFLIGHT_REPORT: reportPath } }
     );
     const report = checkOnce();
-    assert.equal(report.status, 0, report.stderr);
+    assert.equal(report.status, 1, report.stderr);
+    assert.match(report.stderr, /pre-flight inputs changed/i);
     fs.unlinkSync(reportPath);
     const afterReport = checkOnce();
-    assert.equal(afterReport.status, 0, afterReport.stderr);
+    assert.equal(afterReport.status, 1, afterReport.stderr);
     assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\n', 'untracked reports must not create a reusable receipt');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
