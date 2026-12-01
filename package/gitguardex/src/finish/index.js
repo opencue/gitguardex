@@ -40,6 +40,7 @@ const { createFinishProgress, summarizeFinishRun } = require('./progress');
  *
  * @typedef {Object} FinishOptions
  * @property {boolean} [noAutoCommit] When true, refuse to auto-commit dirty worktrees.
+ * @property {boolean} [noContext] Skip OpenViking context write-back.
  * @property {boolean} [dryRun] When true, surface intended actions without performing them.
  * @property {string} [commitMessage] Override for the auto-commit message.
  * @property {boolean} [advanceSubmodules] Run `submoduleModule.advance` against the worktree before finish.
@@ -640,6 +641,9 @@ function finish(rawArgs, defaults = {}) {
       }
       if (options.keepRemote) {
         finishArgs.push('--keep-remote-branch');
+      }
+      if (options.noContext) {
+        finishArgs.push('--no-context');
       }
       finishArgs.push(options.parentGitlinkCommit ? '--parent-gitlink-commit' : '--no-parent-gitlink-commit');
 

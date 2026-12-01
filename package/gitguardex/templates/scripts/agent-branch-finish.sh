@@ -38,6 +38,7 @@ FINISH_EVENT_FILE="${GUARDEX_FINISH_EVENT_FILE:-}"
 FINISH_RUN_ID="${GUARDEX_FINISH_RUN_ID:-}"
 FINISH_EVENT_BRANCH="${GUARDEX_FINISH_EVENT_BRANCH:-}"
 FINISH_EVENT_BASE="${GUARDEX_FINISH_EVENT_BASE:-}"
+WRITE_CONTEXT=1
 # Only an explicit --auto-promote FLAG lifts a persisted merge hold; the env
 # default (or GUARDEX_FINISH_AUTO_PROMOTE=1) must not, or any unflagged
 # re-run would silently lift holds placed by earlier runs.
@@ -483,6 +484,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-push)
       PUSH_ENABLED=0
+      shift
+      ;;
+    --no-context)
+      WRITE_CONTEXT=0
       shift
       ;;
     --keep-remote-branch)
@@ -1408,6 +1413,23 @@ if [[ "$MERGE_MODE" == "pr" && "$PUSH_ENABLED" -eq 1 ]]; then
   should_create_integration_helper=0
 fi
 
+# Pin the comparison before merge can move the base or delete the source ref.
+context_base=""
+context_head=""
+if [[ "$WRITE_CONTEXT" -eq 1 && -n "$CLI_ENTRY" ]] && { [[ -n "${GUARDEX_OPENVIKING_URL:-}" ]] ||
+  git -C "$repo_root" config --local --no-includes --get guardex.openviking.url >/dev/null 2>&1; }; then
+  context_base="$(git -C "$repo_root" rev-parse --verify "${start_ref}^{commit}" 2>/dev/null || true)"
+  context_head="$(git -C "$repo_root" rev-parse --verify "refs/heads/${SOURCE_BRANCH}^{commit}" 2>/dev/null || true)"
+fi
+
+write_finish_context() {
+  if [[ -n "$context_base" && -n "$context_head" ]]; then
+    "$NODE_BIN" "${CLI_ENTRY%/*}/../src/context/openviking.js" finish "$repo_root" "$SOURCE_BRANCH" \
+      "$BASE_BRANCH" "$context_base" "$context_head" "$1" "$pr_url" \
+      || echo "[gitguardex] OpenViking context write unavailable; continuing." >&2
+  fi
+}
+
 if [[ "$should_create_integration_helper" -eq 1 ]]; then
   run_pre_merge_hook || exit 1
   existing_base_worktree=""
@@ -2062,6 +2084,7 @@ if [[ "$PUSH_ENABLED" -eq 1 ]]; then
         if [[ "$MERGE_HELD" -eq 1 ]]; then
           echo "[agent-branch-finish] Merge hold active; worktree retained. When your gate (review/e2e) passes, lift the hold with: gx branch finish --branch ${SOURCE_BRANCH} --auto-promote" >&2
           echo "MERGE_HELD=1"
+          write_finish_context no
           exit 0
         fi
         if [[ "$WAIT_FOR_MERGE" -eq 1 ]]; then
@@ -2071,6 +2094,7 @@ if [[ "$PUSH_ENABLED" -eq 1 ]]; then
         fi
         finish_progress skipped merge "PR left pending"
         echo "[agent-branch-finish] PR pending review/check policy. Worktree retained for now; the autofinish watcher (or 'gx worktree prune --include-pr-merged --delete-branches') will prune it after merge. Verify with 'git worktree list' before claiming the worktree is still on disk." >&2
+        write_finish_context no
         exit 0
       fi
       echo "[agent-branch-finish] PR flow failed." >&2
@@ -2095,6 +2119,7 @@ echo "[agent-branch-finish] ✅ MERGED  ${SOURCE_BRANCH} -> ${BASE_BRANCH} (${me
 if [[ -n "$pr_url" ]]; then
   echo "[agent-branch-finish] ✅ PR: ${pr_url}"
 fi
+write_finish_context yes
 
 if [[ "$CLEANUP_AFTER_MERGE" -eq 1 ]]; then
   finish_progress running cleanup "releasing locks and pruning branch/worktree"
