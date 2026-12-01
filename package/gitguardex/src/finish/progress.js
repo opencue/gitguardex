@@ -313,6 +313,7 @@ function createFinishProgress({
     fail: (id, detail) => settle(id, 'failed', detail),
     finish: (id, detail) => settle(id, 'finished', detail),
     eventEnv: eventStream ? {
+      GUARDEX_FINISH_INTERNAL_EVENTS: '1',
       GUARDEX_FINISH_EVENT_FILE: eventStream.filePath,
       GUARDEX_FINISH_RUN_ID: eventStream.runId,
       GUARDEX_FINISH_EVENT_BRANCH: String(branch || ''),

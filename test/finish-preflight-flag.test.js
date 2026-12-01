@@ -94,7 +94,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   fs.mkdirSync(path.join(repoDir, 'scripts'));
   fs.writeFileSync(
     path.join(repoDir, 'scripts/agent-preflight.sh'),
-    '#!/usr/bin/env bash\n[[ ! -v GUARDEX_FINISH_PREFLIGHT_ONLY ]] || exit 77\necho checked >> "$PREFLIGHT_COUNTER"\nwhile [[ -n "${PREFLIGHT_RELEASE:-}" && ! -f "$PREFLIGHT_RELEASE" ]]; do sleep 0.05; done\nexit "${PREFLIGHT_EXIT:-0}"\n',
+    '#!/usr/bin/env bash\n[[ ! -v GUARDEX_FINISH_PREFLIGHT_ONLY ]] || exit 77\n[[ "${GUARDEX_FINISH_RUN_ID:-}" == "${PREFLIGHT_EXPECTED_RUN_ID:-}" ]] || exit 78\necho checked >> "$PREFLIGHT_COUNTER"\nwhile [[ -n "${PREFLIGHT_RELEASE:-}" && ! -f "$PREFLIGHT_RELEASE" ]]; do sleep 0.05; done\nexit "${PREFLIGHT_EXIT:-0}"\n',
     { mode: 0o755 }
   );
   git('add', '.');
@@ -138,6 +138,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     GUARDEX_FINISH_CHECKLIST: '1',
     GUARDEX_FINISH_EVENT_FILE: eventFile,
     GUARDEX_FINISH_RUN_ID: 'finish-test',
+    PREFLIGHT_EXPECTED_RUN_ID: 'finish-test',
     GUARDEX_FINISH_EVENT_BRANCH: 'agent/overlap',
     GUARDEX_FINISH_EVENT_BASE: 'main'
   });
@@ -233,6 +234,22 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       }
     );
   }
+  await t.test('optional preflight runs and caches a pass without a lock backend', () => {
+    fs.writeFileSync(path.join(fallbackBin, 'python3'), '#!/bin/sh\nexit 127\n', { mode: 0o755 });
+    fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
+    const extra = {
+      PATH: `${fallbackBin}${path.delimiter}${env.PATH}`,
+      GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
+      GUARDEX_FINISH_INTERNAL_EVENTS: '1',
+      GUARDEX_FINISH_EVENT_FILE: eventFile
+    };
+    const result = run({ ...extra, GUARDEX_FINISH_RUN_ID: 'generated-1' });
+    assert.equal(result.status, 0, result.stderr);
+    const reused = run({ ...extra, GUARDEX_FINISH_RUN_ID: 'generated-2' });
+    assert.equal(reused.status, 0, reused.stderr);
+    assert.match(reused.stderr, /reusing cached successful result/i);
+    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\n');
+  });
 });
 
 test('successful preflight is reused only while source and base commits are unchanged', () => {
