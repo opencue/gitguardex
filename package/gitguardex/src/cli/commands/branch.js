@@ -24,7 +24,7 @@ const { createFinishProgress, summarizeFinishRun } = require('../../finish/progr
 const { autoCommitWorktreeForFinish } = require('../../finish');
 const { finish, merge } = require('./finish');
 const { locks } = require('../shared-locks');
-const { REVIEW_PROVIDERS, applyGateFlagAt } = require('../shared/gate-flags');
+const { applyGateFlagAt } = require('../shared/gate-flags');
 
 function printBranchFinishHelp() {
   console.log(`USAGE: ${SHORT_TOOL_NAME} branch finish [options]
@@ -56,6 +56,7 @@ VERIFICATION
   --review-timeout-ms <n>     Positive review timeout in milliseconds
   --no-preflight              Skip the repository preflight script
   --preflight                 Run the repository preflight script
+  --no-context                Skip OpenViking context write-back for this finish
   --agent-quiet               Compact output; retain warnings and gate failures
 
 COMMIT
@@ -421,6 +422,13 @@ function branch(rawArgs) {
         status: result.status,
       });
       process.stdout.write(`[gx:finish] ${JSON.stringify(summary)}\n`);
+      // Quiet mode buffers the shell's stderr. Keep the optional context warning
+      // visible even when the finish succeeds.
+      if (result.status === 0) {
+        const warning = String(result.stderr || '').split('\n')
+          .find((line) => line.startsWith('[gitguardex] OpenViking context write unavailable'));
+        if (warning) process.stderr.write(`${warning}\n`);
+      }
       if (result.status !== 0) {
         const stderrTail = String(result.stderr || '')
           .split('\n')
