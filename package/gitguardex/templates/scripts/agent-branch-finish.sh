@@ -235,7 +235,7 @@ preflight_cache_fingerprint() {
     return 0
   fi
 
-  printf 'guardex-preflight-cache-v3\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+  printf 'guardex-preflight-cache-v4\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$source_sha" "$base_sha" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
     | git -C "$worktree" hash-object --stdin 2>/dev/null || true
 }
@@ -288,6 +288,7 @@ preflight_lock() {
   local wait_seconds="$1"
   local fd="$2"
   local status=0
+  local python_status=0
   flock -w "$wait_seconds" -E 200 "$fd" 2>/dev/null || status=$?
   case "$status" in
     0|200) return "$status" ;;
@@ -307,7 +308,16 @@ while True:
         if time.monotonic() >= deadline:
             sys.exit(200)
         time.sleep(0.1)
-' "$wait_seconds" "$fd" 2>/dev/null
+' "$wait_seconds" "$fd" 2>/dev/null || python_status=$?
+  if [[ "$python_status" -eq 126 || "$python_status" -eq 127 ]]; then
+    # Distinguish an unavailable backend from a failed lock operation.
+    case "$status" in
+      64|126|127) return 127 ;;
+    esac
+    flock -w 0 -E 200 --version >/dev/null 2>&1 || return 127
+    return 1
+  fi
+  return "$python_status"
 }
 
 # Run the pre-flight verification gate in the agent worktree before
@@ -383,10 +393,13 @@ run_preflight() (
     tracked_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path" no)"
     cache_receipt_path="$(preflight_cache_receipt_path "$worktree")"
     # Lock even a dirty worktree: an in-flight check may have created a report.
-    if [[ -n "$cache_receipt_path" ]] &&
-      mkdir -p "${cache_receipt_path%/*}" 2>/dev/null &&
-      { exec {lock_fd}>>"${cache_receipt_path%.receipt}.lock"; } 2>/dev/null; then
-      preflight_lock 0 "$lock_fd" || lock_status=$?
+    if [[ -n "$cache_receipt_path" ]]; then
+      if mkdir -p "${cache_receipt_path%/*}" 2>/dev/null &&
+        { exec {lock_fd}>>"${cache_receipt_path%.receipt}.lock"; } 2>/dev/null; then
+        preflight_lock 0 "$lock_fd" || lock_status=$?
+      else
+        lock_status=1
+      fi
       if [[ "$lock_status" -eq 200 ]]; then
         waited=1
         finish_progress running preflight "waiting for concurrent preflight"
@@ -394,12 +407,13 @@ run_preflight() (
         lock_status=0
         preflight_lock 1800 "$lock_fd" || lock_status=$?
       fi
-      if [[ "$lock_status" -ne 0 ]]; then
+      if [[ "$lock_status" -eq 0 ]]; then
+        lock_path="${cache_receipt_path%.receipt}.lock"
+      elif [[ "$lock_status" -ne 127 || "$waited" -eq 1 ]]; then
         finish_progress failed preflight "could not acquire the preflight lock"
         echo "[agent-branch-finish] Could not acquire the preflight lock; refusing push." >&2
         return 1
       fi
-      lock_path="${cache_receipt_path%.receipt}.lock"
     fi
     if [[ -n "$lock_path" ]]; then
       if [[ -z "$preflight_head" || "$(git -C "$worktree" rev-parse 'HEAD^{commit}' 2>/dev/null || true)" != "$preflight_head" ||
@@ -450,6 +464,9 @@ run_preflight() (
   (
     if [[ -n "$lock_fd" ]]; then
       exec {lock_fd}>&-
+    fi
+    if [[ -n "$lock_path" ]]; then
+      unset GUARDEX_FINISH_EVENT_FILE GUARDEX_FINISH_RUN_ID
     fi
     cd "$preflight_cwd" || exit 1
     if [[ -n "$trusted_tree" ]]; then
