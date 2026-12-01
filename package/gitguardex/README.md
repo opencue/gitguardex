@@ -34,10 +34,11 @@ current and writable, its title gets an `[I63 R21]`-style prefix.
 Run `gx codex install` or `gx claude install` to wire session-close cleanup.
 In Codex, accept the new hook in `/hooks`. A supported client’s `SessionEnd`
 event releases clean local claims made under that client’s session ID, not on
-every completed turn. Dirty files, pending handoffs, shared Git locks, and
-claims without an unambiguous owner session stay locked. If the client cannot
-deliver the close hook (for example after a forced kill), the normal lock
-maintenance commands still apply.
+every completed turn. Dirty files, directory claims (including checked-out
+submodules), pending handoffs, shared Git locks, and claims without an
+unambiguous owner session stay locked. If the client cannot deliver the close
+hook (for example after a forced kill), the normal lock maintenance commands
+still apply.
 
 - Request a contested file with `gx locks handoff-request -- <path>`. The owner
   sees it in `gx agents inbox`, or can run `gx locks handoffs --mine` without a

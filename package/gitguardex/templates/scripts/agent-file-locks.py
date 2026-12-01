@@ -27,6 +27,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1079,7 +1080,7 @@ def cmd_release(args: argparse.Namespace, repo_root: Path) -> int:
     return 0
 
 
-def session_file_is_clean(root: Path, file_path: str) -> bool:
+def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
     status_args = ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
                    'status', '--porcelain', '--no-renames', '--untracked-files=all',
                    '--ignored=matching', '--ignore-submodules=none', '--', file_path]
@@ -1099,17 +1100,17 @@ def session_file_is_clean(root: Path, file_path: str) -> bool:
         # Index flags and cached stat data can hide edits. Check against a fresh HEAD index.
         with tempfile.TemporaryDirectory() as temp_dir:
             env = {**os.environ, 'GIT_INDEX_FILE': str(Path(temp_dir) / 'index')}
-            run_git(['-c', 'core.sparseCheckout=false', 'read-tree', 'HEAD'], cwd=root, env=env)
+            run_git(['-c', 'core.sparseCheckout=false', 'read-tree', head], cwd=root, env=env)
             return not run_git(['-c', 'core.sparseCheckout=false', *status_args], cwd=root, env=env)
     return True
 
 
-def session_file_stamp(path: Path) -> tuple[int, int, int, int] | None:
+def session_file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
-    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+    return info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
 def session_release_file(root: Path, file_path: str, locks: dict[str, dict[str, Any]],
@@ -1117,21 +1118,29 @@ def session_release_file(root: Path, file_path: str, locks: dict[str, dict[str, 
     path = root / file_path
     replaced = False
     try:
-        index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root))
         before = session_file_stamp(path)
+        # A directory stamp cannot detect edits inside it (notably a submodule).
+        if before is not None and stat.S_ISDIR(before[0]):
+            return False
+        # An unborn or unreadable HEAD cannot establish a clean baseline.
+        head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root)
+        index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root))
         index_before = session_file_stamp(index)
 
         def unchanged() -> bool:
-            return (session_file_stamp(path) == before
+            return (run_git(['rev-parse', '--verify', 'HEAD'], cwd=root) == head
+                    and session_file_stamp(path) == before
                     and session_file_stamp(index) == index_before)
 
-        replaced = write_state(root, {'locks': updated_locks},
-                               can_replace=lambda: session_file_is_clean(root, file_path) and unchanged())
+        replaced = write_state(
+            root, {'locks': updated_locks},
+            can_replace=lambda: session_file_is_clean(root, file_path, head) and unchanged(),
+        )
         if replaced and unchanged():
             return True
     except (LockError, OSError) as exc:
         print(f'[agent-file-locks] Keeping {file_path!r} in {root}: {exc}', file=sys.stderr)
-    # Catch edits or staging that raced the rename before another claimant can enter.
+    # Catch edits, index changes or moved HEAD that raced the rename while locked.
     if replaced:
         write_state(root, {'locks': locks})
     return False
