@@ -278,16 +278,21 @@ def node_heap_options(current, high):
     throttles rather than kills, so restore a heap ceiling equal to it unless
     the caller already chose one.
     """
-    if "max-old-space-size" in (current or ""):
+    if re.search(r"--max[-_]old[-_]space[-_]size", current or ""):
         return None
-    mb = max(1024, int(high) // MIB)
+    # No floor: in a small scope (e.g. MemoryHigh=512M under a 1 GiB parent) a
+    # larger heap would only move the failure from V8 to the cgroup OOM killer.
+    mb = max(64, int(high) // MIB)
     return f"{current or ''} --max-old-space-size={mb}".strip()
 
 
 def run_scope(command, seconds, scope, high, slot_fd):
     # Scope setup and the command can fail with the same exit code. Only the
     # in-scope wrapper can attest that it has taken responsibility for the job.
-    heap = node_heap_options(os.environ.get("NODE_OPTIONS"), high)
+    # Only the scoped child gets the heap ceiling; restore NODE_OPTIONS before an
+    # unscoped fallback (execute() runs the command directly if systemd-run fails).
+    previous_node_options = os.environ.get("NODE_OPTIONS")
+    heap = node_heap_options(previous_node_options, high)
     if heap is not None:
         os.environ["NODE_OPTIONS"] = heap
     reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
@@ -309,6 +314,11 @@ def run_scope(command, seconds, scope, high, slot_fd):
     finally:
         os.close(reader)
         os.close(writer)
+        if heap is not None:
+            if previous_node_options is None:
+                os.environ.pop("NODE_OPTIONS", None)
+            else:
+                os.environ["NODE_OPTIONS"] = previous_node_options
 
 
 def execute(command, seconds, scope=None, high=None, slot_fd=None):
