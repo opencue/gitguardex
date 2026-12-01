@@ -235,7 +235,7 @@ preflight_cache_fingerprint() {
     return 0
   fi
 
-  printf 'guardex-preflight-cache-v8\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+  printf 'guardex-preflight-cache-v9\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$source_sha" "$base_sha" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
     | git -C "$worktree" hash-object --stdin 2>/dev/null || true
 }
@@ -387,11 +387,9 @@ run_preflight() (
   local cache_fingerprint=""
   local cache_receipt_path=""
   local cached_fingerprint=""
-  local lock_path=""
   local lock_fd=""
   local lock_status=0
   local waited=0
-  local previous_attempt=""
   local preflight_head=""
   local tracked_fingerprint=""
   local preflight_env_fingerprint=""
@@ -419,9 +417,7 @@ run_preflight() (
         lock_status=0
         preflight_lock 1800 "$lock_fd" || lock_status=$?
       fi
-      if [[ "$lock_status" -eq 0 ]]; then
-        lock_path="${cache_receipt_path%.receipt}.lock"
-      elif [[ "$waited" -eq 1 ]]; then
+      if [[ "$lock_status" -ne 0 && "$waited" -eq 1 ]]; then
         finish_progress failed preflight "could not acquire the preflight lock"
         echo "[agent-branch-finish] Could not acquire the preflight lock; refusing push." >&2
         return 1
@@ -439,32 +435,16 @@ run_preflight() (
       if [[ -n "$preflight_env_fingerprint" ]]; then
         cache_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path")"
       fi
-      if [[ -n "$lock_path" && "$waited" -eq 1 ]]; then
-        previous_attempt="$(head -n 1 "$lock_path" 2>/dev/null || true)"
-      fi
     fi
     if [[ -n "$cache_fingerprint" ]]; then
       if [[ -f "$cache_receipt_path" ]]; then
         cached_fingerprint="$(head -n 1 "$cache_receipt_path" 2>/dev/null || true)"
       fi
       if [[ "$cached_fingerprint" == "$cache_fingerprint" ]]; then
-        # A cached pass supersedes the previous attempt for lock waiters.
-        if [[ -n "$lock_path" ]]; then
-          : >| "$lock_path" || true
-        fi
         finish_progress complete preflight "cached pass"
         echo "[agent-branch-finish] Pre-flight unchanged; reusing cached successful result." >&2
         return 0
       fi
-      # Only a waiter for the same clean input and environment shares failure.
-      if [[ "$previous_attempt" == "$cache_fingerprint started" ]]; then
-        finish_progress failed preflight "concurrent preflight did not pass"
-        echo "[agent-branch-finish] Concurrent pre-flight did not record a pass; refusing push. Inspect the first finish output before retrying." >&2
-        return 1
-      fi
-    fi
-    if [[ -n "$lock_path" ]]; then
-      printf '%s\n' "${cache_fingerprint:+$cache_fingerprint started}" >| "$lock_path" || true
     fi
   fi
   finish_progress running preflight "final verification before publish"
@@ -484,11 +464,6 @@ run_preflight() (
       ( cd "$preflight_cwd" && "${runner[@]}" "$script_path" --guardex-target-worktree "$worktree" )
     else
       cd "$preflight_cwd" || exit 1
-      # For reusable checks, run with exactly the environment we fingerprint.
-      # Uncached and mandatory checks still inherit per-run progress routing.
-      if [[ -n "$cache_fingerprint" ]]; then
-        unset_internal_preflight_progress
-      fi
       GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "${runner[@]}" "$script_path"
     fi
   ) || preflight_status=$?
@@ -501,9 +476,6 @@ run_preflight() (
     fi
     if [[ -n "$cache_fingerprint" && "$(preflight_cache_fingerprint "$worktree" "$script_path")" == "$cache_fingerprint" ]]; then
       write_preflight_cache_receipt "$cache_receipt_path" "$cache_fingerprint"
-    fi
-    if [[ -n "$lock_path" ]]; then
-      : >| "$lock_path" || true
     fi
     finish_progress complete preflight "passed"
     echo "[agent-branch-finish] Pre-flight passed." >&2
