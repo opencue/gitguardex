@@ -245,10 +245,10 @@ test('overlapping preflight verifies only the pinned revision and never publishe
           if (untracked) fs.writeFileSync(path.join(repoDir, 'new-input'), 'new preflight input');
           if (changedInput) fs.writeFileSync(ignoredInput, '1\n');
           fs.writeFileSync(release, '');
-          // Neither invocation may proceed through the review gate with uncommitted inputs.
+          // Neither invocation may pass with uncommitted or changed inputs.
           assert.deepEqual(
             await Promise.all(processes),
-            untracked ? [1, 1] : [Number(exit), Number(waiterExit)]
+            untracked || changedInput ? [1, 1] : [Number(exit), Number(waiterExit)]
           );
           assert.equal(count(), untracked || exit !== '0' || waiterExit !== '0' ? 2 : 1);
           if (exit === waiterExit && exit === '1') {
