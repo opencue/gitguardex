@@ -265,7 +265,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), [changed]);
   });
 
-  test('session end keeps a submodule claim even when the submodule appears clean', () => {
+  test('session end keeps a submodule claim even when clean or removed', () => {
     const sub = makeRepo();
     const branch = 'agent/a';
     const repo = initRepo({ branch });
@@ -285,6 +285,17 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     });
 
     const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), ['sub']);
+
+    const removed = runHumanCmd('git', ['rm', 'sub'], repo);
+    assert.equal(removed.status, 0, removed.stderr);
+    const removalCommit = runHumanCmd('git', ['commit', '-m', 'remove submodule'], repo);
+    assert.equal(removalCommit.status, 0, removalCommit.stderr);
+    assert.equal(fs.existsSync(path.join(repo, 'sub')), false);
+
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
     assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), ['sub']);
   });
 

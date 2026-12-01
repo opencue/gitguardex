@@ -778,7 +778,13 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
         # A compatible re-claim shares the existing protection; it is not an
         # ownership transfer. Never adopt a legacy, shared or handed-off lock.
         if session_owner and (not existing or existing.get('session_owner') == session_owner):
-            locks[file_path]['session_owner'] = session_owner
+            # Directory claims stay locked even if the directory is later removed.
+            try:
+                stamp = session_file_stamp(repo_root / file_path)
+            except OSError:
+                continue  # Keep the claim out of session cleanup if its type is unknown.
+            if stamp is None or not stat.S_ISDIR(stamp[0]):
+                locks[file_path]['session_owner'] = session_owner
 
     write_state(repo_root, state)
     delete_note = ' (delete-approved)' if args.allow_delete else ''
