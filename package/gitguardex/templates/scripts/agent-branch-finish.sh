@@ -235,7 +235,7 @@ preflight_cache_fingerprint() {
     return 0
   fi
 
-  printf 'guardex-preflight-cache-v5\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+  printf 'guardex-preflight-cache-v6\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$source_sha" "$base_sha" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
     | git -C "$worktree" hash-object --stdin 2>/dev/null || true
 }
@@ -484,6 +484,9 @@ run_preflight() (
       ( cd "$preflight_cwd" && "${runner[@]}" "$script_path" --guardex-target-worktree "$worktree" )
     else
       cd "$preflight_cwd" || exit 1
+      if [[ "$PREFLIGHT_REQUIRED" -ne 1 ]]; then
+        unset_internal_preflight_progress
+      fi
       GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "${runner[@]}" "$script_path"
     fi
   ) || preflight_status=$?
