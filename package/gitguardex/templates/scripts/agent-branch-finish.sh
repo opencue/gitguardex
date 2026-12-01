@@ -216,7 +216,7 @@ resolve_preflight_script() {
 
 preflight_worktree_clean() {
   local worktree_status
-  worktree_status="$(GIT_OPTIONAL_LOCKS=0 git -C "$1" -c core.fsmonitor=false status --porcelain --untracked-files="${2:-normal}" --ignore-submodules=none 2>/dev/null)" &&
+  worktree_status="$(GIT_OPTIONAL_LOCKS=0 git -C "$1" -c core.fsmonitor=false -c core.filemode=true status --porcelain --untracked-files="${2:-normal}" --ignore-submodules=none 2>/dev/null)" &&
     [[ -z "$worktree_status" ]]
 }
 
@@ -240,6 +240,7 @@ preflight_cache_fingerprint() {
   local base_sha=""
   local script_sha=""
   local input_key=""
+  local empty_input_key=""
 
   preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" "$untracked" &&
     grep -Fxq -- '# guardex-preflight-cache-key-v1' "$script_path" || return 0
@@ -251,11 +252,17 @@ preflight_cache_fingerprint() {
     return 0
   fi
 
-  input_key="$(close_preflight_lock && cd "$worktree" && unset_internal_preflight_progress &&
-    GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "$script_path" --guardex-preflight-cache-key 2>/dev/null)" || return 0
-  [[ -n "$input_key" ]] || return 0
+  # Hash stdout directly so shell command substitution never trims the key.
+  input_key="$(
+    set -o pipefail
+    (close_preflight_lock && cd "$worktree" && unset_internal_preflight_progress &&
+      GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "$script_path" --guardex-preflight-cache-key 2>/dev/null) |
+      git -C "$worktree" hash-object --stdin 2>/dev/null
+  )" || return 0
+  empty_input_key="$(git -C "$worktree" hash-object --stdin </dev/null 2>/dev/null)" || return 0
+  [[ -n "$input_key" && "$input_key" != "$empty_input_key" ]] || return 0
   preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" "$untracked" || return 0
-  printf 'guardex-preflight-cache-v12\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+  printf 'guardex-preflight-cache-v13\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$source_sha" "$base_sha" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" "$input_key" \
     | git -C "$worktree" hash-object --stdin 2>/dev/null || true
 }
