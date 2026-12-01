@@ -1,5 +1,6 @@
 'use strict';
 
+const { performance } = require('node:perf_hooks');
 const { cp, fs, path, TOOL_NAME } = require('../context');
 const { resolveRepoRoot } = require('../git');
 const { run, extractTargetedArgs, packageAssetPath, runPackageAsset } = require('../core/runtime');
@@ -301,6 +302,7 @@ function locks(rawArgs) {
   const state = sharedGitState.settings(repoRoot);
   if (command === 'session-end') {
     if (!state.enabled && resolveGuardexRepoToggle(repoRoot).enabled) {
+      const cleanupArgs = [...passthrough, '--cutoff', String(performance.timeOrigin / 1000)];
       const log = run('git', ['rev-parse', '--git-path', 'guardex-session-end.log'], { cwd: repoRoot });
       if (log.status !== 0 || !log.stdout.trim()) {
         throw new Error('Cannot locate the session-end cleanup log');
@@ -309,7 +311,7 @@ function locks(rawArgs) {
       const logFd = fs.openSync(logPath, 'a', 0o600);
       let cleanup;
       try {
-        cleanup = cp.spawn('python3', [packageAssetPath('lockTool'), ...passthrough], {
+        cleanup = cp.spawn('python3', [packageAssetPath('lockTool'), ...cleanupArgs], {
           cwd: repoRoot,
           detached: true,
           stdio: ['inherit', 'ignore', logFd]

@@ -130,9 +130,8 @@ function pruneAbideEntries(repoRoot, { dryRun, includeSessionEnd = false }) {
       .map((group) => {
         const kept = (group.hooks || []).filter(
           (h) =>
-            !(eventName === 'SessionEnd' && h === null) &&
-            !abide.isAbideHookCommand(h.command) &&
-            !(includeSessionEnd && eventName === 'SessionEnd' && h.command === SESSION_END_COMMAND)
+            !abide.isAbideHookCommand(h?.command) &&
+            !(includeSessionEnd && eventName === 'SessionEnd' && h?.command === SESSION_END_COMMAND)
         );
         removed += (group.hooks || []).length - kept.length;
         return { ...group, hooks: kept };

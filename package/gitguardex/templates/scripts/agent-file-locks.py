@@ -29,6 +29,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -88,7 +89,7 @@ class ClaimConflict(Exception):
     stale: bool
 
 
-def run_git(args: list[str], cwd: Path) -> str:
+def run_git(args: list[str], cwd: Path, *, env: dict[str, str] | None = None) -> str:
     result = subprocess.run(
         ['git', *args],
         cwd=str(cwd),
@@ -96,6 +97,7 @@ def run_git(args: list[str], cwd: Path) -> str:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=env,
     )
     if result.returncode != 0:
         raise LockError(result.stderr.strip() or f"git {' '.join(args)} failed")
@@ -1068,9 +1070,7 @@ def cmd_release(args: argparse.Namespace, repo_root: Path) -> int:
     return 0
 
 
-def cmd_session_end(client: str, repo_root: Path) -> int:
-    # A resumed session can refresh its claims while cleanup waits for the mutex.
-    cutoff = now_epoch()
+def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
     try:
         event = json.load(sys.stdin)
     except ValueError:
@@ -1109,14 +1109,20 @@ def cmd_session_end(client: str, repo_root: Path) -> int:
                 claimed_at = parse_iso_epoch(str(locks[file_path].get('claimed_at', '')))
                 if claimed_at is None or claimed_at >= cutoff:
                     continue
-                tracked = run_git(['--literal-pathspecs', 'ls-files', '-v', '--', file_path], cwd=root)
+                status_args = ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
+                               'status', '--porcelain', '--no-renames', '--untracked-files=all',
+                               '--ignored=matching', '--ignore-submodules=none', '--', file_path]
+                if run_git(status_args, cwd=root):
+                    continue
+                tracked = run_git(['--literal-pathspecs', '-c', 'core.sparseCheckout=false',
+                                   'ls-files', '-v', '--', file_path], cwd=root)
                 if any(line[0] == 'S' or line[0].islower() for line in tracked.splitlines() if line):
-                    continue
-                if run_git(['--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
-                            'status', '--porcelain',
-                            '--no-renames', '--untracked-files=all', '--ignored=matching',
-                            '--ignore-submodules=none', '--', file_path], cwd=root):
-                    continue
+                    # The live index can hide working-tree edits. Check against a fresh HEAD index.
+                    with tempfile.TemporaryDirectory() as temp_dir:
+                        env = {**os.environ, 'GIT_INDEX_FILE': str(Path(temp_dir) / 'index')}
+                        run_git(['-c', 'core.sparseCheckout=false', 'read-tree', 'HEAD'], cwd=root, env=env)
+                        if run_git(['-c', 'core.sparseCheckout=false', *status_args], cwd=root, env=env):
+                            continue
                 del locks[file_path]
                 # Persist each release in case a later Git check fails.
                 write_state(root, state)
@@ -1384,6 +1390,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest='command', required=True)
     session_end = sub.add_parser('session-end', help='Process a client SessionEnd JSON hook on stdin')
     session_end.add_argument('client', choices=SESSION_ENV)
+    session_end.add_argument('--cutoff', type=float, help=argparse.SUPPRESS)
 
     claim = sub.add_parser('claim', help='Claim file locks for a branch')
     claim.add_argument('--branch', required=True, help='Owner branch name (e.g., agent/foo/...)')
@@ -1480,6 +1487,7 @@ def dispatch_command(args: argparse.Namespace, repo_root: Path) -> int:
 
 
 def main() -> int:
+    started_at = now_epoch()
     parser = build_parser()
     args = parser.parse_args()
     if args.command == 'handoffs' and args.json and not args.mine:
@@ -1488,7 +1496,10 @@ def main() -> int:
     try:
         repo_root = resolve_repo_root()
         if args.command == 'session-end':
-            return cmd_session_end(args.client, repo_root)
+            cutoff = started_at if args.cutoff is None else args.cutoff
+            if not math.isfinite(cutoff):
+                raise LockError('Invalid session-end cutoff')
+            return cmd_session_end(args.client, repo_root, cutoff)
         # Serialize mutations and consistent snapshot reads across all worktrees.
         # The informational status command remains an unlocked read.
         if args.command in {'claim', 'allow-delete', 'release', 'reap', 'validate', 'handoff-request', 'handoff-ack', 'handoff-approve', 'handoffs'}:
