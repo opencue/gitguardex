@@ -552,6 +552,11 @@ print_agent_next_steps() {
   echo "    gx locks claim --branch \"${branch_name}\" <file...>"
   echo "    # ${work_step}"
   echo "    gx branch finish --branch \"${branch_name}\" --base ${base_branch} --via-pr --wait-for-merge --cleanup"
+  if [[ -n "$CLI_ENTRY" ]] && { [[ -n "${GUARDEX_OPENVIKING_URL:-}" ]] ||
+    git -C "$repo_root" config --local --no-includes --get guardex.openviking.url >/dev/null 2>&1; }; then
+    "$NODE_BIN" "${CLI_ENTRY%/*}/../src/context/openviking.js" start "$repo_root" "$branch_name" "$TASK_NAME" \
+      || echo "[gitguardex] OpenViking context search unavailable; continuing." >&2
+  fi
 }
 
 has_local_changes() {

@@ -1,7 +1,6 @@
 // `gx doctor` — repair drift + verify, with sandbox fallback when blocked
 // on a protected base. Pure code-motion from src/cli/main.js.
 const {
-  path,
   cp,
   TOOL_NAME,
   AGENT_WORKTREE_RELATIVE_DIRS,
@@ -185,6 +184,7 @@ function doctor(rawArgs) {
   if (!singleRepoOptions.json) {
     printRequiredSystemToolStatus();
     printCompressorHealth();
+    require('../../context/openviking').printContextStatus(topRepoRoot);
   }
 
   const blocked = protectedBaseWriteBlock(singleRepoOptions, { requireBootstrap: false });

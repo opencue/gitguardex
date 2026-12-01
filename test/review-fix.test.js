@@ -332,3 +332,35 @@ test('gate falls through to the block when the fix changes nothing', () => {
   );
   assert.equal(fixes, 1, 'a no-op fix stops the loop instead of retrying');
 });
+
+test('gate stops before pushing or reviewing a return to a blocked tree', () => {
+  const trees = ['tree-a', 'tree-b', 'tree-a'];
+  let head = 0;
+  const events = [];
+  const deps = gateDeps({
+    readHeadSha: () => `head-${head}`,
+    readTreeSha: (_cwd, sha) => trees[Number(sha.slice(-1))],
+    runPrReview: ({ expectedHeadSha }) => {
+      events.push(`review ${expectedHeadSha}`);
+      return { findings: [FINDING], posted: true };
+    },
+    runReviewFix: () => {
+      events.push('fix');
+      head += 1;
+      return { status: 'fixed', changedFiles: [FINDING.path] };
+    },
+    pushBranch: () => { events.push(`push head-${head}`); return { ok: true }; },
+    markPullRequestReady: () => assert.fail('keep the PR unmergeable'),
+    waitForGreenCi: () => assert.fail('never reach the merge stage'),
+  });
+  assert.throws(
+    () => runReviewGate({
+      repoRoot: '/tmp',
+      branch: 'agent/x/y',
+      baseBranch: 'main',
+      options: { gateAutofix: true },
+    }, deps),
+    /already blocked.*not pushed/,
+  );
+  assert.deepEqual(events, ['review head-0', 'fix', 'push head-1', 'review head-1', 'fix']);
+});

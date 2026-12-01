@@ -100,6 +100,32 @@ test('a killed finish keeps a readable checkpoint without inventing a failure re
   });
 });
 
+test('tmux finishes record their server and pane without breaking polling or quiet logs', (t) => {
+  const { repoRoot, worktree } = linkedCheckout(t);
+  const script = `
+    const { createFinishProgress, summarizeFinishRun } = require(process.argv[1]);
+    const progress = createFinishProgress({ repoRoot: process.argv[2], quiet: true, write: () => {} });
+    progress.start('review', 'running');
+    const summary = summarizeFinishRun({
+      eventFile: progress.eventEnv.GUARDEX_FINISH_EVENT_FILE, status: 1, stderr: 'blocked',
+    });
+    console.log(JSON.stringify({ runId: progress.eventEnv.GUARDEX_FINISH_RUN_ID, logFile: summary.logFile }));
+  `;
+  const invoke = (pane) => JSON.parse(execFileSync(process.execPath, [
+    '-e', script, require.resolve('../src/finish/progress'), worktree,
+  ], {
+    encoding: 'utf8',
+    env: { ...process.env, TMUX: '/tmp/socket,with-comma,42,1', TMUX_PANE: pane, OMX_TMUX_HUD_LEADER_PANE: '%9' },
+  }));
+  const { runId, logFile } = invoke('%7');
+  assert.match(runId, /-tmux-42-p7$/);
+  assert.equal(readEventPage(repoRoot, runId).events.at(-1).stage, 'review');
+  assert.equal(readEventPage(worktree, runId).events.at(-1).stage, 'review');
+  assert.equal(logFile, path.join(repoRoot, '.omx', 'state', 'finish-runs', `${runId}.jsonl.output.log`));
+  assert.match(fs.readFileSync(logFile, 'utf8'), /blocked/);
+  assert.match(invoke('%7/../bad').runId, /^finish-[a-z0-9]+-[0-9]+-[a-f0-9]{8}$/);
+});
+
 test('failed finish phases preserve the reported cause and an advisory next action', (t) => {
   const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-finish-failed-'));
   t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));

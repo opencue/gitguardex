@@ -115,6 +115,16 @@ function readPrHandoff(repoRoot, id, maxAgeMs = PR_HANDOFF_TTL_MS) {
   }
 }
 
+function readPrHandoffSummaries(repoRoot, prUrl) {
+  const dir = handoffDir(repoRoot);
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
+    .map((entry) => readPrHandoff(repoRoot, entry.name.slice(0, -5)))
+    .filter((record) => record?.prUrl === prUrl && typeof record.summary === 'string')
+    .map((record) => record.summary);
+}
+
 function hasHandoffCapacity(repoRoot) {
   const dir = handoffDir(repoRoot);
   if (!fs.existsSync(dir)) return true;
@@ -1144,6 +1154,7 @@ module.exports = {
   pasteEnvelope,
   queueAgentMessage,
   readAgentInbox,
+  readPrHandoffSummaries,
   renderInboxResult,
   renderSendResult,
   sendAgentMessage,
