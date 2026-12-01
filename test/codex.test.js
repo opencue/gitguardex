@@ -41,15 +41,27 @@ test("installCodexHooks writes abide-shaped entries pointing at this checkout's 
       'the shim ships with the Codex wiring'
     );
     const commands = commandsIn(repoRoot);
-    assert.equal(commands.length, 4);
+    assert.equal(commands.length, 5);
     const shim = path.join(repoRoot, abide.ABIDE_SHIM_REL);
-    assert.ok(commands.every((cmd) => cmd.startsWith(`node "${shim}" `)));
+    assert.equal(commands.filter((cmd) => cmd.startsWith(`node "${shim}" `)).length, 4);
+    assert.ok(commands.includes('gx locks session-end codex'));
     const status = codexModule.codexHooksStatus(repoRoot);
     assert.deepEqual(status.missingEvents, []);
     assert.deepEqual(status.foreign, []);
 
     assert.equal(codexModule.installCodexHooks(repoRoot, { dryRun: false }).status, 'unchanged');
-    assert.equal(commandsIn(repoRoot).length, 4);
+    assert.equal(commandsIn(repoRoot).length, 5);
+
+    // An existing abide-only installation upgrades without rewriting user hooks.
+    const config = path.join(repoRoot, '.codex/hooks.json');
+    const old = JSON.parse(fs.readFileSync(config, 'utf8'));
+    old.hooks.SessionEnd = [{ hooks: [{ type: 'command', command: 'echo keep' }] }];
+    old.hooks.Stop[0].hooks[0].timeout = 99;
+    fs.writeFileSync(config, JSON.stringify(old));
+    assert.equal(codexModule.installCodexHooks(repoRoot, { dryRun: false }).status, 'installed');
+    assert.ok(commandsIn(repoRoot).includes('echo keep'));
+    assert.ok(commandsIn(repoRoot).includes('gx locks session-end codex'));
+    assert.equal(JSON.parse(fs.readFileSync(config, 'utf8')).hooks.Stop[0].hooks[0].timeout, 99);
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
   }
@@ -109,8 +121,8 @@ test('pruneAbideEntries removes only abide entries and drops emptied events', ()
     assert.equal(result.status, 'pruned');
     assert.equal(result.removed, 4);
     const after = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.deepEqual(Object.keys(after.hooks), ['Stop']);
-    assert.deepEqual(commandsIn(repoRoot), ['echo keep']);
+    assert.deepEqual(Object.keys(after.hooks), ['Stop', 'SessionEnd']);
+    assert.deepEqual(commandsIn(repoRoot), ['echo keep', 'gx locks session-end codex']);
     assert.equal(codexModule.pruneAbideEntries(repoRoot, { dryRun: false }).status, 'absent');
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -154,7 +166,8 @@ test('gx codex check: missing → moved → clean-but-no-key; doctor rewrites; u
   }
   try {
     assert.deepEqual(issueKinds(runCodexQuiet(['check', '--target', repoRoot, '--json'])), [
-      'warning:abide-missing'
+      'warning:abide-missing',
+      'warning:session-end-hook-missing'
     ]);
     codexModule.installCodexHooks(repoRoot, { dryRun: false });
     const file = path.join(repoRoot, '.codex/hooks.json');
@@ -165,7 +178,7 @@ test('gx codex check: missing → moved → clean-but-no-key; doctor rewrites; u
     ]);
     const doctor = runCodexQuiet(['doctor', '--target', repoRoot]);
     assert.match(doctor, /\[abide-hook-moved\]/);
-    assert.match(doctor, /rule hooks \(\.codex\/hooks\.json\): rewritten/);
+    assert.match(doctor, /managed hooks \(\.codex\/hooks\.json\): rewritten/);
     const kinds = issueKinds(runCodexQuiet(['check', '--target', repoRoot, '--json']));
     assert.ok(kinds.includes('warning:abide-no-key'));
     assert.ok(!kinds.includes('warning:abide-hook-moved'));
@@ -176,7 +189,7 @@ test('gx codex check: missing → moved → clean-but-no-key; doctor rewrites; u
     );
     assert.match(
       runCodexQuiet(['uninstall', '--target', repoRoot, '--yes']),
-      /Removed 4 abide hook entries/
+      /Removed 5 managed hook entries/
     );
   } finally {
     for (const [k, v] of Object.entries(saved)) {

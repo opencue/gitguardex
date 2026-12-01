@@ -20,6 +20,7 @@ const { gitRun, resolveRepoRoot } = require('../../git');
 const { requireValue } = require('../args');
 
 const SETTINGS_REL = '.claude/settings.json';
+const SESSION_END_COMMAND = `${SHORT_TOOL_NAME} locks session-end claude`;
 const HOOKS_REL = '.claude/hooks';
 const COMMANDS_REL = '.claude/commands';
 const SKILLS_REL = '.claude/skills';
@@ -73,6 +74,7 @@ const MANAGED_SLASH_COMMANDS = [
 
 const EXPECTED_HOOK_MATCHERS = {
   SessionStart: ['agent-stalled-report.sh', 'agent_branch_advisor.py'],
+  SessionEnd: [SESSION_END_COMMAND],
   UserPromptSubmit: ['skill_activation.py', 'agent_branch_advisor.py'],
   PreToolUse: ['skill_guard.py'],
   PostToolUse: ['post_edit_tracker.py', 'skill_tracker.py'],
@@ -81,6 +83,12 @@ const EXPECTED_HOOK_MATCHERS = {
 
 const TEMPLATE_DEFAULT_SETTINGS = {
   hooks: {
+    SessionEnd: [
+      {
+        matcher: 'prompt_input_exit|logout|other',
+        hooks: [{ type: 'command', command: SESSION_END_COMMAND, timeout: 3 }]
+      }
+    ],
     SessionStart: [
       {
         hooks: [

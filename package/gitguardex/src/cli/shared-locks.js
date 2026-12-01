@@ -3,6 +3,7 @@
 const { TOOL_NAME } = require('../context');
 const { resolveRepoRoot } = require('../git');
 const { run, extractTargetedArgs, runPackageAsset } = require('../core/runtime');
+const { resolveGuardexRepoToggle } = require('./shared/repo-env');
 const sharedGitState = require('../git/shared-state');
 
 function writeCommandResult(result) {
@@ -298,6 +299,18 @@ function locks(rawArgs) {
   }
 
   const state = sharedGitState.settings(repoRoot);
+  if (command === 'session-end') {
+    if (!state.enabled && resolveGuardexRepoToggle(repoRoot).enabled) {
+      writeCommandResult(
+        runPackageAsset('lockTool', passthrough, {
+          cwd: repoRoot,
+          stdio: ['inherit', 'pipe', 'pipe'],
+          timeout: 2000
+        })
+      );
+    }
+    return;
+  }
   if (state.enabled && (ownerHandoff || command === 'handoffs')) {
     throw new Error('Lock handoffs are only supported for local worktrees, not shared Git locks.');
   }

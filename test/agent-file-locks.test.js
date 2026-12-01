@@ -10,6 +10,7 @@ const {
   fs,
   path,
   cp,
+  cliPath,
   runLockTool,
   runNodeWithEnv,
   initRepo,
@@ -31,7 +32,63 @@ function makeRepo() {
   return repoDir;
 }
 
+function fireSessionHook(cwd, client, event, env = {}) {
+  const result = cp.spawnSync(process.execPath, [cliPath, 'locks', 'session-end', client], {
+    cwd,
+    env: { ...process.env, GUARDEX_ON: '1', GUARDEX_SHARED_STATE: '', ...env },
+    encoding: 'utf8',
+    input: JSON.stringify({ cwd, ...event }),
+  });
+  assert.equal(result.status, 0, result.stderr);
+}
+
 defineSpawnSuite('agent-file-locks agent identity', () => {
+  for (const [client, idEnv] of [
+    ['codex', 'CODEX_THREAD_ID'],
+    ['claude', 'CLAUDE_CODE_SESSION_ID'],
+  ]) {
+    test(`${client} session close releases only its clean, unshared local claims`, () => {
+      const repoDir = initRepo({ branch: 'agent/team/shared' });
+      const branch = 'agent/team/shared';
+      const clean = ['clean.txt', 'dirty.txt', 'staged.txt', 'shared.txt', 'live.txt', 'legacy.txt', 'hidden.txt'];
+      for (const file of clean) writeFile(repoDir, file);
+      seedCommit(repoDir);
+      const claim = (id, ...files) => {
+        const result = runLockTool(['claim', '--branch', branch, ...files], repoDir, { [idEnv]: id });
+        assert.equal(result.status, 0, result.stderr);
+      };
+      claim('closing', 'clean.txt', 'dirty.txt', 'staged.txt', 'shared.txt', 'untracked.txt', 'hidden.txt');
+      claim('live', 'live.txt', 'shared.txt');
+      claim('closing', 'shared.txt'); // ambiguity must survive another refresh
+      claim('', 'legacy.txt');
+      claim('closing', 'legacy.txt'); // do not adopt an unattributed lock
+      writeFile(repoDir, 'dirty.txt', 'unstaged\n');
+      writeFile(repoDir, 'staged.txt', 'staged\n');
+      writeFile(repoDir, 'untracked.txt');
+      assert.equal(runHumanCmd('git', ['add', 'staged.txt'], repoDir).status, 0);
+      assert.equal(runHumanCmd('git', ['update-index', '--assume-unchanged', 'hidden.txt'], repoDir).status, 0);
+      writeFile(repoDir, 'hidden.txt', 'hidden edit\n');
+
+      const lockFile = path.join(repoDir, '.omx/state/agent-file-locks.json');
+      const locks = () => fs.readFileSync(lockFile, 'utf8');
+      const event = (name, env, reason = client === 'codex' ? 'other' : 'prompt_input_exit') =>
+        fireSessionHook(repoDir, client, { hook_event_name: name, session_id: 'closing', reason }, env);
+      const before = locks();
+      event('Stop');
+      event('SessionEnd', { GUARDEX_ON: '0' });
+      event('SessionEnd', { GUARDEX_SHARED_STATE: 'git' });
+      event('SessionEnd', {}, 'resume');
+      assert.equal(locks(), before);
+      event('SessionEnd');
+      const after = locks();
+      assert.deepEqual(Object.keys(JSON.parse(after).locks).sort(), [
+        'dirty.txt', 'hidden.txt', 'legacy.txt', 'live.txt', 'shared.txt', 'staged.txt', 'untracked.txt',
+      ]);
+      event('SessionEnd');
+      assert.equal(locks(), after);
+    });
+  }
+
   test('a different agent on the SAME branch cannot claim a held file', () => {
     const repoDir = makeRepo();
     writeFile(repoDir, 'fileA.txt');
@@ -436,7 +493,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const owner = path.join(repo, 'owner-worktree');
     const next = path.join(repo, 'next-worktree');
     const file = 'handover.txt';
-    const a = { GUARDEX_AGENT_ID: 'alice' };
+    const a = { GUARDEX_AGENT_ID: 'alice', CODEX_THREAD_ID: 'owner-session' };
     const b = { GUARDEX_AGENT_ID: 'bob' };
     const git = (cwd, ...args) => {
       const result = runHumanCmd('git', args, cwd);
@@ -454,6 +511,13 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const receipt = path.join(repo, '.git', 'agent-file-lock-handoffs', `${id}.json`);
     const pendingReceipt = fs.readFileSync(receipt, 'utf8');
     assert.match(locksAt(next, ['handoff-request', file], b).stdout, new RegExp(`${id} is already pending`));
+    assert.equal(locksAt(owner, ['claim', '--branch', 'agent/a', 'unused.txt'], a).status, 0);
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'owner-session', reason: 'other',
+    });
+    const surviving = JSON.parse(fs.readFileSync(path.join(owner, '.omx/state/agent-file-locks.json'), 'utf8'));
+    assert.deepEqual(Object.keys(surviving.locks), [file]);
+    assert.equal(fs.readFileSync(receipt, 'utf8'), pendingReceipt);
     const mine = (cwd, env) => JSON.parse(locksAt(cwd, ['handoffs', '--mine', '--json'], env).stdout);
     const expected = { id, file, requester: 'agent/b as bob', acknowledged: false };
     const inbox = (sessionId) => {

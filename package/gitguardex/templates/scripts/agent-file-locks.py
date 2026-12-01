@@ -65,6 +65,7 @@ DEFAULT_ADAPTIVE_SESSION_LEASE_SECONDS = 900.0
 LOCK_GH_BIN_ENV = 'GUARDEX_GH_BIN'
 # Set to '0' to disable the gh/merge-base merged-branch check entirely.
 LOCK_MERGED_CHECK_ENV = 'GUARDEX_LOCK_MERGED_CHECK'
+SESSION_ENV = {'codex': 'CODEX_THREAD_ID', 'claude': 'CLAUDE_CODE_SESSION_ID'}
 
 
 @dataclass
@@ -141,6 +142,13 @@ def resolve_session_id() -> str:
     ).strip()
 
 
+def session_lock_owner() -> str:
+    # Do not infer identity from a pane, branch, or a wrapper's session ID.
+    owners = [f'{client}:{value}' for client, env in SESSION_ENV.items()
+              if (value := os.environ.get(env, '').strip())]
+    return owners[0] if len(owners) == 1 else ''
+
+
 def resolve_pane() -> str:
     """Return the caller's tmux pane when it has the canonical `%<number>` form."""
     value = os.environ.get(PANE_ID_ENV, '').strip()
@@ -214,7 +222,8 @@ def load_state(repo_root: Path) -> dict[str, Any]:
             'allow_delete': allow_delete,
             'agent': agent,
             'pane': pane,
-            **{key: entry[key] for key in ('handoff_id', 'handoff_commit', 'handoff_check') if key in entry},
+            **{key: entry[key] for key in ('handoff_id', 'handoff_commit', 'handoff_check', 'session_owner')
+               if key in entry},
         }
 
     return {'locks': normalized_locks}
@@ -708,6 +717,7 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
 
     claim_agent = resolve_agent(args)
     claim_session = resolve_session_id()
+    session_owner = session_lock_owner()
     claim_pane = resolve_pane()
     files = [normalize_repo_path(repo_root, p) for p in args.files]
     if adaptive_owner and adaptive_owner != claim_session:
@@ -752,6 +762,10 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
             agent=resolved_owner_agent,
             pane=resolved_owner_pane,
         ).__dict__
+        # A compatible re-claim shares the existing protection; it is not an
+        # ownership transfer. Never adopt a legacy, shared or handed-off lock.
+        if session_owner and (not existing or existing.get('session_owner') == session_owner):
+            locks[file_path]['session_owner'] = session_owner
 
     write_state(repo_root, state)
     delete_note = ' (delete-approved)' if args.allow_delete else ''
@@ -987,6 +1001,7 @@ def cmd_allow_delete(args: argparse.Namespace, repo_root: Path) -> int:
     locks: dict[str, dict[str, Any]] = state['locks']
     files = [normalize_repo_path(repo_root, p) for p in args.files]
     agent = resolve_agent(args)
+    session_owner = session_lock_owner()
 
     missing: list[str] = []
     foreign: list[tuple[str, str]] = []
@@ -999,6 +1014,8 @@ def cmd_allow_delete(args: argparse.Namespace, repo_root: Path) -> int:
             foreign.append((file_path, owner_label(entry)))
             continue
         entry['allow_delete'] = True
+        if entry.get('session_owner') != session_owner:
+            entry.pop('session_owner', None)
 
     if missing or foreign:
         if missing:
@@ -1048,6 +1065,58 @@ def cmd_release(args: argparse.Namespace, repo_root: Path) -> int:
     for root, count in released:
         if root != repo_root:
             print(f'  - {count} from worktree {root}')
+    return 0
+
+
+def cmd_session_end(client: str, repo_root: Path) -> int:
+    try:
+        event = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if not isinstance(event, dict) or event.get('hook_event_name') != 'SessionEnd':
+        return 0
+    # Claude also emits SessionEnd on in-process clear/resume. Leave those
+    # claims alone; only release on documented exit reasons.
+    reasons = ('other',) if client == 'codex' else ('prompt_input_exit', 'logout', 'other')
+    session_id = event.get('session_id')
+    if not isinstance(session_id, str) or not session_id.strip() or event.get('reason') not in reasons:
+        return 0
+    owner = f'{client}:{session_id}'
+
+    with cross_worktree_lock(repo_root):
+        pending = set()
+        try:
+            requests = list(handoff_dir(repo_root).iterdir())
+        except FileNotFoundError:
+            requests = []
+        for path in requests:
+            if path.suffix != '.json':
+                continue
+            request = read_handoff(path)
+            if not request.get('commit'):
+                pending.add((request['owner'].get('_worktree'), request['file']))
+        for root in list_worktree_roots(repo_root):
+            state = load_state(root)
+            locks = state['locks']
+            candidates = [p for p, entry in locks.items()
+                          if entry.get('session_owner') == owner and not entry.get('handoff_id')
+                          and (str(root), p) not in pending]
+            if not candidates or not (branch := get_worktree_branch(root)):
+                continue
+            for file_path in candidates:
+                if locks[file_path]['branch'] != branch:
+                    continue
+                tracked = run_git(['--literal-pathspecs', 'ls-files', '-v', '--', file_path], cwd=root)
+                if any(line[0] == 'S' or line[0].islower() for line in tracked.splitlines() if line):
+                    continue
+                if run_git(['--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
+                            'status', '--porcelain',
+                            '--no-renames', '--untracked-files=all', '--ignored=matching',
+                            '--ignore-submodules=none', '--', file_path], cwd=root):
+                    continue
+                del locks[file_path]
+            if any(path not in locks for path in candidates):
+                write_state(root, state)
     return 0
 
 
@@ -1310,6 +1379,8 @@ def add_agent_arg(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='Concurrent agent file-lock utility')
     sub = parser.add_subparsers(dest='command', required=True)
+    session_end = sub.add_parser('session-end', help='Process a client SessionEnd JSON hook on stdin')
+    session_end.add_argument('client', choices=SESSION_ENV)
 
     claim = sub.add_parser('claim', help='Claim file locks for a branch')
     claim.add_argument('--branch', required=True, help='Owner branch name (e.g., agent/foo/...)')
@@ -1413,6 +1484,8 @@ def main() -> int:
 
     try:
         repo_root = resolve_repo_root()
+        if args.command == 'session-end':
+            return cmd_session_end(args.client, repo_root)
         # Serialize mutations and consistent snapshot reads across all worktrees.
         # The informational status command remains an unlocked read.
         if args.command in {'claim', 'allow-delete', 'release', 'reap', 'validate', 'handoff-request', 'handoff-ack', 'handoff-approve', 'handoffs'}:
