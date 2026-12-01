@@ -35,6 +35,9 @@ function resolveOpenVikingConfig(repoRoot, env = process.env) {
   const setting = (field, envField) =>
     env[`GUARDEX_OPENVIKING_${envField}`] ||
     git(repoRoot, ['config', '--local', '--no-includes', '--get', `guardex.openviking.${field}`]);
+  // authMode=api_key drops the trusted-mode identity pair without editing the
+  // local config that every worktree shares.
+  const apiKeyMode = setting('authMode', 'AUTH_MODE') === 'api_key';
   const endpoint = setting('url', 'URL');
   if (!endpoint) return null;
   const url = new URL(endpoint);
@@ -43,8 +46,8 @@ function resolveOpenVikingConfig(repoRoot, env = process.env) {
     hostname === 'localhost' ||
     hostname === '[::1]' ||
     (isIPv4(hostname) && hostname.startsWith('127.'));
-  const account = setting('account', 'ACCOUNT');
-  const user = setting('user', 'USER');
+  const account = apiKeyMode ? '' : setting('account', 'ACCOUNT');
+  const user = apiKeyMode ? '' : setting('user', 'USER');
   const root = setting('root', 'ROOT').replace(/\/+$/, '');
   if (
     (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) ||
@@ -70,7 +73,9 @@ async function request(config, endpoint, body) {
     method: body === undefined ? 'GET' : 'POST',
     headers: {
       Authorization: `Bearer ${config.key}`,
-      ...(config.account ? { 'X-OpenViking-Account': config.account, 'X-OpenViking-User': config.user } : {}),
+      ...(config.account
+        ? { 'X-OpenViking-Account': config.account, 'X-OpenViking-User': config.user }
+        : {}),
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
     },
     body: body === undefined ? undefined : JSON.stringify(body),

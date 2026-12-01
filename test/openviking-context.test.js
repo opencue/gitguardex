@@ -414,7 +414,11 @@ test('api_key mode sends only the bearer key; a half-set identity is rejected', 
   const server = stub(t);
   config(repo);
   for (const field of ['account', 'user']) {
-    execFileSync('git', ['-C', repo, 'config', '--local', '--unset', `guardex.openviking.${field}`], { env: fixtureEnv });
+    execFileSync(
+      'git',
+      ['-C', repo, 'config', '--local', '--unset', `guardex.openviking.${field}`],
+      { env: fixtureEnv }
+    );
   }
   await gx(repo, startArgs('resolve a task'), { ...server.env, OPENVIKING_API_KEY: key });
   assert.equal(server.requests.length, 1);
@@ -422,8 +426,18 @@ test('api_key mode sends only the bearer key; a half-set identity is rejected', 
   assert.equal(request.headers.Authorization, `Bearer ${key}`);
   assert.equal(request.headers['X-OpenViking-Account'], undefined);
   assert.equal(request.headers['X-OpenViking-User'], undefined);
+  config(repo);
+  const cleared = resolveOpenVikingConfig(repo, {
+    GUARDEX_OPENVIKING_AUTH_MODE: 'api_key',
+    OPENVIKING_API_KEY: key
+  });
+  assert.equal(cleared.account, '');
+  assert.equal(cleared.user, '');
+  execFileSync('git', ['-C', repo, 'config', '--local', '--unset', 'guardex.openviking.user'], {
+    env: fixtureEnv
+  });
   assert.throws(
-    () => resolveOpenVikingConfig(repo, { GUARDEX_OPENVIKING_ACCOUNT: 'only-account', OPENVIKING_API_KEY: key }),
+    () => resolveOpenVikingConfig(repo, { OPENVIKING_API_KEY: key }),
     /Invalid OpenViking configuration/
   );
 });

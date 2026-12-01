@@ -178,7 +178,9 @@ Authentication follows the server's mode. In OpenViking's default `api_key` mode
 leave `account` and `user` unset and use a tenant (user) key: only the bearer key is
 sent. In `trusted` mode (a private gateway such as the example above), set both
 `account` and `user`; they are sent as `X-OpenViking-Account` / `X-OpenViking-User`.
-Setting only one of the two is rejected.
+Setting only one of the two is rejected. To use an `api_key` endpoint without
+editing the shared local config, set `GUARDEX_OPENVIKING_AUTH_MODE=api_key`
+(or `guardex.openviking.authMode api_key`); the identity pair is then dropped.
 
 `gx branch start` and `gx agents start` show up to five results from the configured
 root. Finishes write to `<root>/lanes/<host>/<owner>/<repo>/<branch-slug>.md`
