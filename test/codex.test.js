@@ -55,7 +55,7 @@ test("installCodexHooks writes abide-shaped entries pointing at this checkout's 
     // An existing abide-only installation upgrades without rewriting user hooks.
     const config = path.join(repoRoot, '.codex/hooks.json');
     const old = JSON.parse(fs.readFileSync(config, 'utf8'));
-    old.hooks.SessionEnd = [{ hooks: [{ type: 'command', command: 'echo keep' }] }];
+    old.hooks.SessionEnd = [null, { hooks: [{ type: 'command', command: 'echo keep' }] }];
     old.hooks.Stop[0].hooks[0].timeout = 99;
     fs.writeFileSync(config, JSON.stringify(old));
     assert.equal(codexModule.installCodexHooks(repoRoot, { dryRun: false }).status, 'installed');

@@ -1081,7 +1081,7 @@ def cmd_session_end(client: str, repo_root: Path) -> int:
     session_id = event.get('session_id')
     if not isinstance(session_id, str) or not session_id.strip() or event.get('reason') not in reasons:
         return 0
-    owner = f'{client}:{session_id}'
+    owner = f'{client}:{session_id.strip()}'
 
     with cross_worktree_lock(repo_root):
         pending = set()
@@ -1113,7 +1113,7 @@ def cmd_session_end(client: str, repo_root: Path) -> int:
                             '--ignore-submodules=none', '--', file_path], cwd=root):
                     continue
                 del locks[file_path]
-                # Persist each release before the hook can time out on a later check.
+                # Persist each release in case a later Git check fails.
                 write_state(root, state)
     return 0
 

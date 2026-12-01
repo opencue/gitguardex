@@ -72,7 +72,7 @@ defineSpawnSuite('agent-file-locks agent identity', () => {
       const lockFile = path.join(repoDir, '.omx/state/agent-file-locks.json');
       const locks = () => fs.readFileSync(lockFile, 'utf8');
       const event = (name, env, reason = client === 'codex' ? 'other' : 'prompt_input_exit') =>
-        fireSessionHook(repoDir, client, { hook_event_name: name, session_id: 'closing', reason }, env);
+        fireSessionHook(repoDir, client, { hook_event_name: name, session_id: ' closing ', reason }, env);
       const before = locks();
       event('Stop');
       event('SessionEnd', { GUARDEX_ON: '0' });

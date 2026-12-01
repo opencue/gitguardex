@@ -103,6 +103,7 @@ function codexHooksStatus(repoRoot) {
     Array.isArray(settings?.hooks?.SessionEnd) &&
     settings.hooks.SessionEnd.some(
       (group) =>
+        group &&
         !group.matcher &&
         Array.isArray(group.hooks) &&
         group.hooks.some((hook) => hook.type === 'command' && hook.command === SESSION_END_COMMAND)
@@ -125,6 +126,7 @@ function pruneAbideEntries(repoRoot, { dryRun, includeSessionEnd = false }) {
   let removed = 0;
   for (const eventName of Object.keys(settings.hooks)) {
     const groups = (settings.hooks[eventName] || [])
+      .filter((group) => group !== null)
       .map((group) => {
         const kept = (group.hooks || []).filter(
           (h) =>
@@ -155,6 +157,9 @@ function installCodexHooks(repoRoot, { dryRun }) {
   if (wire) {
     if (before.missingEvents.length > 0 || rewrite) pruneAbideEntries(repoRoot, { dryRun: false });
     const settings = readJsonIfExists(before.file);
+    if (Array.isArray(settings?.hooks?.SessionEnd)) {
+      settings.hooks.SessionEnd = settings.hooks.SessionEnd.filter((group) => group !== null);
+    }
     writeJson(before.file, mergeSettings(settings, codexHooksTemplate(repoRoot)));
   }
   const after = codexHooksStatus(repoRoot);

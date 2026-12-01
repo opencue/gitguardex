@@ -1,8 +1,8 @@
 'use strict';
 
-const { TOOL_NAME } = require('../context');
+const { cp, TOOL_NAME } = require('../context');
 const { resolveRepoRoot } = require('../git');
-const { run, extractTargetedArgs, runPackageAsset } = require('../core/runtime');
+const { run, extractTargetedArgs, packageAssetPath, runPackageAsset } = require('../core/runtime');
 const { resolveGuardexRepoToggle } = require('./shared/repo-env');
 const sharedGitState = require('../git/shared-state');
 
@@ -301,13 +301,22 @@ function locks(rawArgs) {
   const state = sharedGitState.settings(repoRoot);
   if (command === 'session-end') {
     if (!state.enabled && resolveGuardexRepoToggle(repoRoot).enabled) {
-      writeCommandResult(
-        runPackageAsset('lockTool', passthrough, {
-          cwd: repoRoot,
-          stdio: ['inherit', 'pipe', 'pipe'],
-          timeout: 2000
-        })
-      );
+      const cleanup = cp.spawn('python3', [packageAssetPath('lockTool'), ...passthrough], {
+        cwd: repoRoot,
+        detached: true,
+        stdio: ['inherit', 'ignore', 'ignore']
+      });
+      // Bound the hook's wait while allowing cleanup to finish under contention.
+      const deadline = setTimeout(() => cleanup.unref(), 2000);
+      cleanup.once('exit', (status) => {
+        clearTimeout(deadline);
+        process.exitCode = status ?? 1;
+      });
+      cleanup.once('error', (error) => {
+        clearTimeout(deadline);
+        process.stderr.write(`[${TOOL_NAME}] Session-end cleanup failed: ${error.message}\n`);
+        process.exitCode = 1;
+      });
     }
     return;
   }
