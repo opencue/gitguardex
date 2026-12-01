@@ -89,7 +89,8 @@ class ClaimConflict(Exception):
     stale: bool
 
 
-def run_git(args: list[str], cwd: Path, *, env: dict[str, str] | None = None) -> str:
+def run_git(args: list[str], cwd: Path, *, env: dict[str, str] | None = None,
+            stdin: str | None = None) -> str:
     result = subprocess.run(
         ['git', *args],
         cwd=str(cwd),
@@ -98,6 +99,7 @@ def run_git(args: list[str], cwd: Path, *, env: dict[str, str] | None = None) ->
         stderr=subprocess.PIPE,
         text=True,
         env=env,
+        input=stdin,
     )
     if result.returncode != 0:
         raise LockError(result.stderr.strip() or f"git {' '.join(args)} failed")
@@ -1084,6 +1086,8 @@ def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
     if not isinstance(session_id, str) or not session_id.strip() or event.get('reason') not in reasons:
         return 0
     owner = f'{client}:{session_id.strip()}'
+    worktree_env = os.environ.copy()
+    worktree_env.pop('GIT_INDEX_FILE', None)
 
     with cross_worktree_lock(repo_root):
         pending = set()
@@ -1112,14 +1116,25 @@ def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
                 status_args = ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
                                'status', '--porcelain', '--no-renames', '--untracked-files=all',
                                '--ignored=matching', '--ignore-submodules=none', '--', file_path]
-                if run_git(status_args, cwd=root):
+                if run_git(status_args, cwd=root, env=worktree_env):
                     continue
                 tracked = run_git(['--literal-pathspecs', '-c', 'core.sparseCheckout=false',
-                                   'ls-files', '-v', '--', file_path], cwd=root)
-                if any(line[0] == 'S' or line[0].islower() for line in tracked.splitlines() if line):
+                                   'ls-files', '-v', '-z', '--', file_path], cwd=root, env=worktree_env)
+                sparse_omitted = False
+                if (tracked in (f'S {file_path}\0', f's {file_path}\0')
+                        and not os.path.lexists(root / file_path)
+                        and run_git(['config', '--bool', '--default=false', 'core.sparseCheckout'],
+                                    cwd=root, env=worktree_env) == 'true'):
+                    try:
+                        sparse_omitted = not run_git(['sparse-checkout', 'check-rules', '-z'],
+                                                     cwd=root, env=worktree_env, stdin=f'{file_path}\0')
+                    except LockError:
+                        pass  # Keep the HEAD check when sparse rules cannot be verified.
+                if not sparse_omitted and any(entry[0] == 'S' or entry[0].islower()
+                                              for entry in tracked.split('\0') if entry):
                     # The live index can hide working-tree edits. Check against a fresh HEAD index.
                     with tempfile.TemporaryDirectory() as temp_dir:
-                        env = {**os.environ, 'GIT_INDEX_FILE': str(Path(temp_dir) / 'index')}
+                        env = {**worktree_env, 'GIT_INDEX_FILE': str(Path(temp_dir) / 'index')}
                         run_git(['-c', 'core.sparseCheckout=false', 'read-tree', 'HEAD'], cwd=root, env=env)
                         if run_git(['-c', 'core.sparseCheckout=false', *status_args], cwd=root, env=env):
                             continue
