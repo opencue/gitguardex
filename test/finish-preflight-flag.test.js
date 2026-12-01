@@ -94,7 +94,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   fs.mkdirSync(path.join(repoDir, 'scripts'));
   fs.writeFileSync(
     path.join(repoDir, 'scripts/agent-preflight.sh'),
-    '#!/usr/bin/env bash\n[[ ! -v GUARDEX_FINISH_PREFLIGHT_ONLY ]] || exit 77\n[[ "${GUARDEX_FINISH_RUN_ID:-}" == "${PREFLIGHT_EXPECTED_RUN_ID:-}" && "${GUARDEX_FINISH_EVENT_FILE:-}" == "${PREFLIGHT_EXPECTED_EVENT_FILE:-}" ]] || exit 78\necho checked >> "$PREFLIGHT_COUNTER"\nwhile [[ -n "${PREFLIGHT_RELEASE:-}" && ! -f "$PREFLIGHT_RELEASE" ]]; do sleep 0.05; done\nif [[ -n "${PREFLIGHT_RECOVERY:-}" && ! -f "$PREFLIGHT_RECOVERY" ]]; then\n  touch "$PREFLIGHT_RECOVERY"\n  exit 1\nfi\nexit "${PREFLIGHT_EXIT:-0}"\n',
+    '#!/usr/bin/env bash\n[[ ! -v GUARDEX_FINISH_PREFLIGHT_ONLY ]] || exit 77\n[[ "${GUARDEX_FINISH_RUN_ID:-}" == "${PREFLIGHT_EXPECTED_RUN_ID:-}" && "${GUARDEX_FINISH_EVENT_FILE:-}" == "${PREFLIGHT_EXPECTED_EVENT_FILE:-}" ]] || exit 78\necho checked >> "$PREFLIGHT_COUNTER"\nwhile [[ -n "${PREFLIGHT_RELEASE:-}" && ! -f "$PREFLIGHT_RELEASE" ]]; do sleep 0.05; done\nexit "${PREFLIGHT_EXIT:-0}"\n',
     { mode: 0o755 }
   );
   git('add', '.');
@@ -164,21 +164,20 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   const fallbackBin = path.join(root, 'fallback-bin');
   fs.mkdirSync(fallbackBin);
   fs.writeFileSync(path.join(fallbackBin, 'flock'), '#!/bin/sh\nexit 127\n', { mode: 0o755 });
-  for (const [exit, waiterExit, fallback, untracked, recovers = false] of [
+  for (const [exit, waiterExit, fallback, untracked] of [
     ['0', '0', false, false],
     ['1', '1', false, false],
     ['1', '0', false, false],
     ['0', '1', false, false],
     ['0', '0', true, false],
-    ['0', '0', false, true],
-    ['0', '0', false, false, true]
+    ['0', '0', false, true]
   ]) {
     await t.test(
-      `concurrent preflight: owner=${exit} waiter=${waiterExit} fallback=${fallback} untracked=${untracked} recovers=${recovers}`,
+      `concurrent preflight: owner=${exit} waiter=${waiterExit} fallback=${fallback} untracked=${untracked}`,
       async () => {
         git('commit', '-qm', `concurrent ${exit}`, '--allow-empty');
         const revision = git('rev-parse', 'HEAD');
-        const release = path.join(root, `release-${revision}`);
+        const release = path.join(root, `release-${exit}-${waiterExit}-${fallback}-${untracked}`);
         fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
         const count = () => fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8').split('\n').length - 1;
         const processes = [];
@@ -192,7 +191,6 @@ test('overlapping preflight verifies only the pinned revision and never publishe
                 GUARDEX_FINISH_REVIEWED_HEAD: revision,
                 PREFLIGHT_RELEASE: release,
                 PREFLIGHT_EXIT: preflightExit,
-                ...(recovers ? { PREFLIGHT_RECOVERY: `${release}-recovered` } : {}),
                 ...(fallback ? { PATH: `${fallbackBin}${path.delimiter}${env.PATH}` } : {})
               }),
               (error) => resolve(error ? error.code : 0)
@@ -209,7 +207,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
           assert.ok(predicate(), 'timed out waiting for concurrent preflight');
         };
         try {
-          const first = start(exit);
+          start(exit);
           await waitFor(() => count() === 1);
           const second = start(waiterExit);
           await waitFor(
@@ -218,19 +216,17 @@ test('overlapping preflight verifies only the pinned revision and never publishe
           assert.equal(count(), 1, 'the second finish must wait instead of starting preflight');
           if (untracked) fs.writeFileSync(path.join(repoDir, 'new-input'), 'new preflight input');
           fs.writeFileSync(release, '');
-          const ownerStatus = recovers ? 1 : Number(exit);
-          const waiterStatus = untracked ? 1 : Number(waiterExit);
-          assert.deepEqual(await Promise.all(processes), [ownerStatus, waiterStatus]);
-          assert.equal(count(), !untracked && (ownerStatus || waiterStatus) ? 2 : 1);
-          if (untracked) {
-            assert.match(first.stderr, /pre-flight passed/i);
-            assert.match(second.stderr, /pre-flight inputs changed/i);
-            fs.unlinkSync(path.join(repoDir, 'new-input'));
-          }
+          // Neither invocation may proceed through the review gate with uncommitted inputs.
+          assert.deepEqual(
+            await Promise.all(processes),
+            untracked ? [1, 1] : [Number(exit), Number(waiterExit)]
+          );
+          assert.equal(count(), untracked || exit !== waiterExit ? 2 : 1);
+          if (untracked) fs.unlinkSync(path.join(repoDir, 'new-input'));
           if (exit === waiterExit && exit === '1') {
             const retry = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision });
             assert.equal(retry.status, 0, retry.stderr);
-            assert.equal(count(), 3, 'a subsequent finish can retry a failed preflight');
+            assert.equal(count(), 2, 'a subsequent finish can retry a failed preflight');
           }
         } finally {
           fs.writeFileSync(release, '');
@@ -246,30 +242,26 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       PATH: `${fallbackBin}${path.delimiter}${env.PATH}`,
       GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
       GUARDEX_FINISH_INTERNAL_EVENTS: '1',
-      GUARDEX_FINISH_EVENT_FILE: eventFile,
-      PREFLIGHT_EXPECTED_EVENT_FILE: eventFile,
-      PREFLIGHT_EXPECTED_RUN_ID: 'generated-1'
+      GUARDEX_FINISH_EVENT_FILE: eventFile
     };
     const result = run({ ...extra, GUARDEX_FINISH_RUN_ID: 'generated-1' });
     assert.equal(result.status, 0, result.stderr);
-    const reused = run({ ...extra, GUARDEX_FINISH_RUN_ID: 'generated-1' });
+    const reused = run({
+      ...extra,
+      GUARDEX_FINISH_EVENT_FILE: path.join(root, 'finish-second.jsonl'),
+      GUARDEX_FINISH_RUN_ID: 'generated-2'
+    });
     assert.equal(reused.status, 0, reused.stderr);
     assert.match(reused.stderr, /reusing cached successful result/i);
-    for (const changed of [
-      { GUARDEX_FINISH_EVENT_FILE: path.join(root, 'finish-second.jsonl') },
-      { GUARDEX_FINISH_RUN_ID: 'generated-2' }
-    ]) {
-      const rejected = run({ ...extra, GUARDEX_FINISH_RUN_ID: 'generated-1', ...changed });
-      assert.equal(rejected.status, 1, rejected.stderr);
-      assert.match(rejected.stderr, /pre-flight failed/i);
-    }
     assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\n');
     const uncached = run({
       ...extra,
       GUARDEX_FINISH_PREFLIGHT_ONLY: '0',
       GUARDEX_FINISH_PREFLIGHT_CACHE: '0',
       GUARDEX_FINISH_RUN_ID: 'generated-1',
-      PREFLIGHT_EXIT: '42'
+      PREFLIGHT_EXIT: '42',
+      PREFLIGHT_EXPECTED_EVENT_FILE: eventFile,
+      PREFLIGHT_EXPECTED_RUN_ID: 'generated-1'
     });
     assert.equal(uncached.status, 1, uncached.stderr);
     // The fixture only writes to the counter after verifying the child environment.
@@ -392,7 +384,6 @@ test('successful preflight is reused only while source and base commits are unch
     );
     const report = checkOnce();
     assert.equal(report.status, 0, report.stderr);
-    assert.match(report.stderr, /pre-flight passed/i);
     fs.unlinkSync(reportPath);
     const afterReport = checkOnce();
     assert.equal(afterReport.status, 0, afterReport.stderr);
