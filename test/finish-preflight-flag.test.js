@@ -92,6 +92,8 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   git('config', 'user.name', 'Guardex Test');
   git('config', 'user.email', 'guardex@example.test');
   fs.mkdirSync(path.join(repoDir, 'scripts'));
+  const trackedInput = path.join(repoDir, 'tracked-input');
+  fs.writeFileSync(trackedInput, 'committed input');
   fs.writeFileSync(
     path.join(repoDir, 'scripts/agent-preflight.sh'),
     [
@@ -182,18 +184,19 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   fs.writeFileSync(path.join(fallbackBin, 'flock'), '#!/bin/sh\nexit 127\n', { mode: 0o755 });
   const ignoredInput = path.join(repoDir, 'ignored-input');
   fs.appendFileSync(path.join(repoDir, '.git/info/exclude'), '\nignored-input\n');
-  for (const [exit, waiterExit, fallback, untracked, changedInput, retry] of [
+  for (const [exit, waiterExit, fallback, worktreeChange, changedInput, retry] of [
     ['0', '0', false, false],
     ['1', '1', false, false],
     ['1', '0', false, false],
     ['0', '1', false, false],
     ['0', '0', true, false],
-    ['0', '0', false, true],
+    ['0', '0', false, 'untracked'],
+    ['0', '0', false, 'tracked'],
     ['0', '1', false, false, true],
     ['1', '0', false, false, false, true]
   ]) {
     await t.test(
-      `concurrent preflight: owner=${exit} waiter=${waiterExit} fallback=${fallback} untracked=${untracked} changedInput=${!!changedInput} retry=${!!retry}`,
+      `concurrent preflight: owner=${exit} waiter=${waiterExit} fallback=${fallback} worktreeChange=${worktreeChange} changedInput=${!!changedInput} retry=${!!retry}`,
       async () => {
         git('commit', '-qm', `concurrent ${exit}`, '--allow-empty');
         const revision = git('rev-parse', 'HEAD');
@@ -210,7 +213,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
               args,
               options({
                 GUARDEX_FINISH_REVIEWED_HEAD: revision,
-                ...(!untracked ? {
+                ...(!worktreeChange ? {
                   GUARDEX_FINISH_INTERNAL_EVENTS: '1',
                   GUARDEX_FINISH_RUN_ID: `overlap-${processes.length}`,
                   GUARDEX_FINISH_EVENT_FILE: path.join(root, `overlap-${processes.length}.jsonl`)
@@ -242,15 +245,16 @@ test('overlapping preflight verifies only the pinned revision and never publishe
             () => /waiting for concurrent preflight/i.test(second.stderr) || count() > 1
           );
           assert.equal(count(), 1, 'the second finish must wait instead of starting preflight');
-          if (untracked) fs.writeFileSync(path.join(repoDir, 'new-input'), 'new preflight input');
+          if (worktreeChange === 'untracked') fs.writeFileSync(path.join(repoDir, 'new-input'), 'new preflight input');
+          if (worktreeChange === 'tracked') fs.writeFileSync(trackedInput, 'edited input');
           if (changedInput) fs.writeFileSync(ignoredInput, '1\n');
           fs.writeFileSync(release, '');
           // Neither invocation may pass with uncommitted or changed inputs.
           assert.deepEqual(
             await Promise.all(processes),
-            untracked || changedInput ? [1, 1] : [Number(exit), Number(waiterExit)]
+            worktreeChange || changedInput ? [1, 1] : [Number(exit), Number(waiterExit)]
           );
-          assert.equal(count(), untracked || exit !== '0' || waiterExit !== '0' ? 2 : 1);
+          assert.equal(count(), worktreeChange || exit !== '0' || waiterExit !== '0' ? 2 : 1);
           if (exit === waiterExit && exit === '1') {
             const retry = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision });
             assert.equal(retry.status, 0, retry.stderr);
@@ -259,7 +263,8 @@ test('overlapping preflight verifies only the pinned revision and never publishe
         } finally {
           fs.writeFileSync(release, '');
           await Promise.all(processes);
-          if (untracked) fs.rmSync(path.join(repoDir, 'new-input'), { force: true });
+          if (worktreeChange === 'untracked') fs.rmSync(path.join(repoDir, 'new-input'), { force: true });
+          if (worktreeChange === 'tracked') fs.writeFileSync(trackedInput, 'committed input');
         }
       }
     );
@@ -418,6 +423,26 @@ test('successful preflight is reused only while source and base commits are unch
     assert.equal(afterReport.status, 0, afterReport.stderr);
     assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\n', 'untracked reports must not create a reusable receipt');
 
+    const runTwice = (script) => cp.spawnSync('bash', ['-ec', script, 'cache-input-test', repoDir], {
+      encoding: 'utf8',
+      env: { ...process.env, PREFLIGHT_COUNTER: counterPath }
+    });
+    const withFunctions = runTwice(command.replace(
+      'run_preflight "$1"\nrun_preflight "$1"',
+      'preflight_helper() { echo one; }; export -f preflight_helper\nrun_preflight "$1"\n' +
+      'preflight_helper() { echo two; }; export -f preflight_helper\nrun_preflight "$1"'
+    ));
+    assert.equal(withFunctions.status, 0, withFunctions.stderr);
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '11\n');
+
+    cp.execFileSync('git', ['update-index', '--assume-unchanged', 'change.txt'], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, 'change.txt'), 'hidden tracked edit\n');
+    const hiddenEdit = runTwice(command);
+    assert.equal(hiddenEdit.status, 0, hiddenEdit.stderr);
+    assert.doesNotMatch(hiddenEdit.stderr, /cached successful result/i);
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '13\n');
+    cp.execFileSync('git', ['update-index', '--no-assume-unchanged', 'change.txt'], { cwd: repoDir });
+
     fs.writeFileSync(preflightPath, [
       '#!/usr/bin/env bash',
       '[[ $# -eq 0 && "$GUARDEX_FINISH_RUN_ID" == generated && -n "$GUARDEX_FINISH_EVENT_FILE" ]] || exit 78',
@@ -436,7 +461,7 @@ test('successful preflight is reused only while source and base commits are unch
       }
     });
     assert.equal(opaque.status, 0, opaque.stderr);
-    assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\nexecuted\nexecuted\n');
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '13\nexecuted\nexecuted\n');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(counterPath, { force: true });
