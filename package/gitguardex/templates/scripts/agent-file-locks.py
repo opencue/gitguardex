@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -233,7 +234,8 @@ def load_state(repo_root: Path) -> dict[str, Any]:
     return {'locks': normalized_locks}
 
 
-def write_state(repo_root: Path, state: dict[str, Any]) -> None:
+def write_state(repo_root: Path, state: dict[str, Any], *,
+                can_replace: Callable[[], bool] | None = None) -> bool:
     # Preserve an interrupted transfer's receipt before the recipient can
     # release, reap, or replace its only durable completion marker.
     for file_path, existing in load_state(repo_root)['locks'].items():
@@ -251,14 +253,19 @@ def write_state(repo_root: Path, state: dict[str, Any]) -> None:
         source_entry = load_state(source)['locks'].get(file_path)
         if not source_entry or (source == repo_root and source_entry.get('handoff_id') == request_id):
             record_handoff(receipt, request, existing)
-    write_json(lock_file_path(repo_root), state)
+    return write_json(lock_file_path(repo_root), state, can_replace=can_replace)
 
 
-def write_json(path: Path, state: dict[str, Any]) -> None:
+def write_json(path: Path, state: dict[str, Any], *,
+               can_replace: Callable[[], bool] | None = None) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + '.tmp')
     tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n')
+    if can_replace is not None and not can_replace():
+        tmp.unlink()
+        return False
     tmp.replace(path)
+    return True
 
 
 def now_iso() -> str:
@@ -1097,6 +1104,24 @@ def session_file_is_clean(root: Path, file_path: str) -> bool:
     return True
 
 
+def session_file_stamp(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def session_file_can_release(root: Path, file_path: str) -> bool:
+    path = root / file_path
+    try:
+        before = session_file_stamp(path)
+        return session_file_is_clean(root, file_path) and session_file_stamp(path) == before
+    except (LockError, OSError) as exc:
+        print(f'[agent-file-locks] Keeping {file_path!r} in {root}: {exc}', file=sys.stderr)
+        return False
+
+
 def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
     try:
         event = json.load(sys.stdin)
@@ -1136,15 +1161,12 @@ def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
                 claimed_at = parse_iso_epoch(str(locks[file_path].get('claimed_at', '')))
                 if claimed_at is None or claimed_at >= cutoff:
                     continue
-                try:
-                    if not session_file_is_clean(root, file_path):
-                        continue
-                except (LockError, OSError) as exc:
-                    print(f'[agent-file-locks] Keeping {file_path!r} in {root}: {exc}', file=sys.stderr)
-                    continue
-                del locks[file_path]
-                # Persist each release in case a later Git check fails.
-                write_state(root, state)
+                updated_locks = locks.copy()
+                del updated_locks[file_path]
+                # Check after preparing the registry, just before replacing it.
+                if write_state(root, {'locks': updated_locks},
+                               can_replace=lambda: session_file_can_release(root, file_path)):
+                    locks = updated_locks
     return 0
 
 

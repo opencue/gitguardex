@@ -271,7 +271,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
     const next = path.join(repo, 'next-worktree');
-    const files = ['clean.txt', 'dirty.txt', 'pending.txt', 'resumed.txt'];
+    const files = ['changed.txt', 'clean.txt', 'dirty.txt', 'pending.txt', 'resumed.txt'];
     for (const file of files) writeFile(repo, file);
     seedCommit(repo);
     const worktree = runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/b', next], repo);
@@ -283,6 +283,17 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const pending = locksAt(next, ['handoff-request', 'pending.txt']);
     assert.equal(pending.status, 0, pending.stderr);
     writeFile(repo, 'dirty.txt', 'unstaged\n');
+
+    const fakeBin = path.join(repo, 'fake-bin');
+    fs.mkdirSync(fakeBin);
+    fs.writeFileSync(path.join(fakeBin, 'git'), `#!/bin/sh
+PATH="$GUARDEX_TEST_REAL_PATH" git "$@"
+result=$?
+case " $* " in
+  *" status "*" -- changed.txt ") printf 'edited after status\\n' > changed.txt ;;
+esac
+exit "$result"
+`, { mode: 0o755 });
 
     const holder = cp.spawn('python3', [
       '-c',
@@ -297,8 +308,14 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const heldFiles = () => Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks).sort();
     const hook = cp.spawn(process.execPath, [cliPath, 'locks', 'session-end', 'codex'], {
       cwd: repo,
-      env: { ...process.env, GUARDEX_ON: '1', GUARDEX_SHARED_STATE: '' },
-      timeout: 5000,
+      env: {
+        ...process.env,
+        GUARDEX_ON: '1',
+        GUARDEX_SHARED_STATE: '',
+        PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+        GUARDEX_TEST_REAL_PATH: process.env.PATH,
+      },
+      timeout: 3000,
     });
     let stderr = '';
     hook.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
@@ -315,7 +332,8 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     assert.deepEqual(await holderExit, [0, null]);
     const until = Date.now() + 2000;
     while (heldFiles().includes('clean.txt') && Date.now() < until) await delay(25);
-    assert.deepEqual(heldFiles(), ['dirty.txt', 'pending.txt', 'resumed.txt']);
+    assert.equal(fs.readFileSync(path.join(repo, 'changed.txt'), 'utf8'), 'edited after status\n');
+    assert.deepEqual(heldFiles(), ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt']);
   });
 
   test('claim ignores a lock whose deleted lane pane has moved to another branch', () => {
