@@ -517,6 +517,49 @@ PATH="$GUARDEX_TEST_REAL_PATH" exec git "$@"
     assert.equal(other.status, 1, other.stderr || other.stdout);
   });
 
+  test('session end retains a timed-out claim and rechecks HEAD at publication', () => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const files = ['blocked.txt', 'changed.txt', 'clean.txt'];
+    for (const file of files) writeFile(repo, file);
+    seedCommit(repo);
+    writeFile(repo, 'changed.txt', 'after\n');
+    seedCommit(repo);
+    assert.equal(locksAt(repo, ['claim', '--branch', branch, ...files], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    }).status, 0);
+
+    const result = cp.spawnSync('python3', ['-c', `
+from pathlib import Path
+import json, runpy, subprocess, sys
+scope = runpy.run_path(sys.argv[1])['cmd_session_end'].__globals__
+run_git, replace = scope['run_git'], Path.replace
+def git(args, cwd, **kw):
+    if 'status' in args and args[-1] == 'blocked.txt':
+        assert kw.get('timeout', 0) > 0
+        raise subprocess.TimeoutExpired(['git', *args], kw['timeout'])
+    return run_git(args, cwd, **kw)
+def publish(src, dest):
+    if src.name == 'agent-file-locks.json.tmp' and not Path('reset-once').exists():
+        if 'changed.txt' not in json.loads(src.read_text())['locks']:
+            Path('reset-once').touch()
+            subprocess.run(['git', 'reset', '--soft', 'HEAD^'], check=True)
+    return replace(src, dest)
+scope['run_git'] = git
+Path.replace = publish
+scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
+`, LOCK_PY], {
+      cwd: repo,
+      encoding: 'utf8',
+      input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }),
+      timeout: 5000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /blocked\.txt.*timed out/);
+    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), files.slice(0, 2));
+  });
+
   test('session end exits under lock contention and finishes cleanup after release', { timeout: 10000 }, async (t) => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });

@@ -92,7 +92,7 @@ class ClaimConflict(Exception):
 
 
 def run_git(args: list[str], cwd: Path, *, env: dict[str, str] | None = None,
-            stdin: str | None = None) -> str:
+            stdin: str | None = None, timeout: float | None = None) -> str:
     result = subprocess.run(
         ['git', *args],
         cwd=str(cwd),
@@ -101,6 +101,7 @@ def run_git(args: list[str], cwd: Path, *, env: dict[str, str] | None = None,
         stderr=subprocess.PIPE,
         env=env,
         input=None if stdin is None else os.fsencode(stdin),
+        timeout=timeout,
     )
     if result.returncode != 0:
         raise LockError(os.fsdecode(result.stderr).strip() or f"git {' '.join(args)} failed")
@@ -1098,7 +1099,10 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
     status_args = ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
                    'status', '--porcelain', '--no-renames', '--untracked-files=all',
                    '--ignored=matching', '--ignore-submodules=none', '--', file_path]
-    if run_git(status_args, cwd=root):
+    # User-defined Git filters may stall. Bound both status calls so the worker
+    # keeps that claim and goes on to check the remaining paths.
+    status_timeout = 5
+    if run_git(status_args, cwd=root, timeout=status_timeout):
         return False
     tracked = run_git(['--literal-pathspecs', '-c', 'core.sparseCheckout=false',
                        'ls-files', '-v', '-z', '--', file_path], cwd=root)
@@ -1120,7 +1124,7 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
             env = {**os.environ, 'GIT_INDEX_FILE': str(Path(temp_dir) / 'index')}
             settings = ['-c', 'core.sparseCheckout=false', '-c', 'core.splitIndex=false']
             run_git([*settings, 'update-index', '-z', '--index-info'], cwd=root, env=env, stdin=entry)
-            return not run_git([*settings, *status_args], cwd=root, env=env)
+            return not run_git([*settings, *status_args], cwd=root, env=env, timeout=status_timeout)
     # A superproject pathspec does not inspect files inside a submodule.
     # Keep existing unindexed paths and absent paths below a committed gitlink.
     if session_file_stamp(root / file_path) is not None:
@@ -1177,7 +1181,9 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
             return
 
         def stamps_match() -> bool:
-            return (session_file_stamp(index) == index_before
+            # A soft reset changes neither the index nor the working file.
+            return (run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5) == head
+                    and session_file_stamp(index) == index_before
                     and session_file_stamp(path) == before)
 
         with cross_worktree_lock(repo_root):
@@ -1185,8 +1191,7 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
             locks = state['locks']
             if (locks.get(file_path) != claim
                     or (str(root), file_path) in session_pending_handoffs(repo_root)
-                    or not get_worktree_branch(root)
-                    or run_git(['rev-parse', '--verify', 'HEAD'], cwd=root) != head):
+                    or not get_worktree_branch(root)):
                 return
             del locks[file_path]
             if write_state(root, state, can_replace=stamps_match):
@@ -1198,7 +1203,7 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
                     if not verified:
                         locks[file_path] = claim
                         write_state(root, state)
-    except (LockError, OSError) as exc:
+    except (LockError, OSError, subprocess.TimeoutExpired) as exc:
         print(f'[agent-file-locks] Keeping {file_path!r} in {root}: {exc}', file=sys.stderr)
 
 
