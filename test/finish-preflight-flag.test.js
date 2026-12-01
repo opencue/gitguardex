@@ -127,7 +127,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       ...extra
     }
   });
-  const run = (extra = {}) => cp.spawnSync('bash', args, options(extra));
+  const run = (extra = {}) => cp.spawnSync('bash', ['-C', ...args], options(extra));
   assert.notEqual(run({ GUARDEX_FINISH_REVIEWED_HEAD: base }).status, 0);
   assert.equal(fs.existsSync(env.PREFLIGHT_COUNTER), false);
   assert.equal(run({ GUARDEX_FINISH_PREFLIGHT_CACHE: '0' }).status, 0);
@@ -242,9 +242,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       PATH: `${fallbackBin}${path.delimiter}${env.PATH}`,
       GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
       GUARDEX_FINISH_INTERNAL_EVENTS: '1',
-      GUARDEX_FINISH_EVENT_FILE: eventFile,
-      PREFLIGHT_EXPECTED_EVENT_FILE: eventFile,
-      PREFLIGHT_EXPECTED_RUN_ID: 'generated-1'
+      GUARDEX_FINISH_EVENT_FILE: eventFile
     };
     const result = run({ ...extra, GUARDEX_FINISH_RUN_ID: 'generated-1' });
     assert.equal(result.status, 0, result.stderr);
@@ -256,6 +254,18 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.equal(reused.status, 0, reused.stderr);
     assert.match(reused.stderr, /reusing cached successful result/i);
     assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\n');
+    const uncached = run({
+      ...extra,
+      GUARDEX_FINISH_PREFLIGHT_ONLY: '0',
+      GUARDEX_FINISH_PREFLIGHT_CACHE: '0',
+      GUARDEX_FINISH_RUN_ID: 'generated-1',
+      PREFLIGHT_EXIT: '42',
+      PREFLIGHT_EXPECTED_EVENT_FILE: eventFile,
+      PREFLIGHT_EXPECTED_RUN_ID: 'generated-1'
+    });
+    assert.equal(uncached.status, 1, uncached.stderr);
+    // The fixture only writes to the counter after verifying the child environment.
+    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\nchecked\n');
   });
 });
 
