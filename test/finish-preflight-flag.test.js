@@ -218,12 +218,12 @@ test('overlapping preflight verifies only the pinned revision and never publishe
           assert.equal(count(), 1, 'the second finish must wait instead of starting preflight');
           if (untracked) fs.writeFileSync(path.join(repoDir, 'new-input'), 'new preflight input');
           fs.writeFileSync(release, '');
-          const ownerStatus = untracked || recovers ? 1 : Number(exit);
+          const ownerStatus = recovers ? 1 : Number(exit);
           const waiterStatus = untracked ? 1 : Number(waiterExit);
           assert.deepEqual(await Promise.all(processes), [ownerStatus, waiterStatus]);
           assert.equal(count(), !untracked && (ownerStatus || waiterStatus) ? 2 : 1);
           if (untracked) {
-            assert.match(first.stderr, /pre-flight inputs changed/i);
+            assert.match(first.stderr, /pre-flight passed/i);
             assert.match(second.stderr, /pre-flight inputs changed/i);
             fs.unlinkSync(path.join(repoDir, 'new-input'));
           }
@@ -391,11 +391,11 @@ test('successful preflight is reused only while source and base commits are unch
       { encoding: 'utf8', env: { ...process.env, PREFLIGHT_COUNTER: counterPath, PREFLIGHT_REPORT: reportPath } }
     );
     const report = checkOnce();
-    assert.equal(report.status, 1, report.stderr);
-    assert.match(report.stderr, /pre-flight inputs changed/i);
+    assert.equal(report.status, 0, report.stderr);
+    assert.match(report.stderr, /pre-flight passed/i);
     fs.unlinkSync(reportPath);
     const afterReport = checkOnce();
-    assert.equal(afterReport.status, 1, afterReport.stderr);
+    assert.equal(afterReport.status, 0, afterReport.stderr);
     assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\n', 'untracked reports must not create a reusable receipt');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });

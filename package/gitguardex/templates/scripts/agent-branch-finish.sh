@@ -464,10 +464,19 @@ run_preflight() (
     fi
   ) || preflight_status=$?
   if [[ "$preflight_status" -eq 0 ]]; then
-    if [[ -n "$input_fingerprint" && "$(preflight_cache_fingerprint "$worktree" "$script_path" "$untracked_files")" != "$input_fingerprint" ]]; then
-      finish_progress failed preflight "preflight inputs changed"
-      echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
-      return 1
+    if [[ -n "$input_fingerprint" ]]; then
+      local final_fingerprint
+      final_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path" "$untracked_files")"
+      if [[ -z "$final_fingerprint" && "$untracked_files" == normal ]]; then
+        # A check may leave untracked reports. Verify tracked inputs and skip caching.
+        cache_fingerprint=""
+        final_fingerprint="$(preflight_cache_fingerprint "$worktree" "$script_path" no)"
+      fi
+      if [[ "$final_fingerprint" != "$input_fingerprint" ]]; then
+        finish_progress failed preflight "preflight inputs changed"
+        echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
+        return 1
+      fi
     fi
     if [[ -n "$cache_fingerprint" ]]; then
       write_preflight_cache_receipt "$cache_receipt_path" "$cache_fingerprint"
