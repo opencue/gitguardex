@@ -52,8 +52,8 @@ function resolveOpenVikingConfig(repoRoot, env = process.env) {
     url.password ||
     url.search ||
     url.hash ||
-    !account ||
-    !user ||
+    // trusted mode: account + user identity headers; api_key mode: neither (tenant key alone).
+    Boolean(account) !== Boolean(user) ||
     !/^viking:\/\/resources(?:\/[^/?#\s]+)*$/.test(root) ||
     root.split('/').some((part) => part === '.' || part === '..')
   ) {
@@ -70,8 +70,7 @@ async function request(config, endpoint, body) {
     method: body === undefined ? 'GET' : 'POST',
     headers: {
       Authorization: `Bearer ${config.key}`,
-      'X-OpenViking-Account': config.account,
-      'X-OpenViking-User': config.user,
+      ...(config.account ? { 'X-OpenViking-Account': config.account, 'X-OpenViking-User': config.user } : {}),
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
     },
     body: body === undefined ? undefined : JSON.stringify(body),

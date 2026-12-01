@@ -174,6 +174,12 @@ git config --local guardex.openviking.keyVar OV_ROOT_API_KEY
 from the main worktree. Keep the key file private and outside version control.
 The integration requires a configured URL and key. Remote endpoints require HTTPS.
 
+Authentication follows the server's mode. In OpenViking's default `api_key` mode,
+leave `account` and `user` unset and use a tenant (user) key: only the bearer key is
+sent. In `trusted` mode (a private gateway such as the example above), set both
+`account` and `user`; they are sent as `X-OpenViking-Account` / `X-OpenViking-User`.
+Setting only one of the two is rejected.
+
 `gx branch start` and `gx agents start` show up to five results from the configured
 root. Finishes write to `<root>/lanes/<host>/<owner>/<repo>/<branch-slug>.md`
 using the origin remote. Without a network origin, the path is
