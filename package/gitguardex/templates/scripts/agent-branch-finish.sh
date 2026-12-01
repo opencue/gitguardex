@@ -416,6 +416,8 @@ run_preflight() (
         cached_fingerprint="$(head -n 1 "$cache_receipt_path" 2>/dev/null || true)"
       fi
       if [[ "$cached_fingerprint" == "$cache_fingerprint" ]]; then
+        # A cached pass supersedes the previous attempt for lock waiters.
+        : > "$lock_path" || return 1
         if [[ -n "$trusted_tree" ]]; then
           rm -rf -- "$trusted_tree"
         fi
