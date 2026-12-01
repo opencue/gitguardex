@@ -1101,11 +1101,9 @@ def cmd_session_end(client: str, repo_root: Path) -> int:
             candidates = [p for p, entry in locks.items()
                           if entry.get('session_owner') == owner and not entry.get('handoff_id')
                           and (str(root), p) not in pending]
-            if not candidates or not (branch := get_worktree_branch(root)):
+            if not candidates or not get_worktree_branch(root):
                 continue
             for file_path in candidates:
-                if locks[file_path]['branch'] != branch:
-                    continue
                 tracked = run_git(['--literal-pathspecs', 'ls-files', '-v', '--', file_path], cwd=root)
                 if any(line[0] == 'S' or line[0].islower() for line in tracked.splitlines() if line):
                     continue
@@ -1115,7 +1113,7 @@ def cmd_session_end(client: str, repo_root: Path) -> int:
                             '--ignore-submodules=none', '--', file_path], cwd=root):
                     continue
                 del locks[file_path]
-            if any(path not in locks for path in candidates):
+                # Persist each release before the hook can time out on a later check.
                 write_state(root, state)
     return 0
 
