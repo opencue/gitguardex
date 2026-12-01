@@ -82,6 +82,15 @@ function readHeadSha(cwd) {
   return result.status === 0 ? String(result.stdout || '').trim() : '';
 }
 
+function readTreeSha(cwd, revision) {
+  if (!revision) return '';
+  const result = run('git', ['rev-parse', '--verify', `${revision}^{tree}`], {
+    cwd,
+    allowFailure: true
+  });
+  return result.status === 0 ? String(result.stdout || '').trim() : '';
+}
+
 function readBaseSha(cwd, baseBranch) {
   const result = run(
     'git',
@@ -389,6 +398,7 @@ function enforceReviewGate(
   const runFix = deps.runReviewFix || reviewFix.runReviewFix;
   const pushBranch = deps.pushBranch || pr.pushBranch;
   const headSha = deps.readHeadSha || readHeadSha;
+  const treeSha = deps.readTreeSha || readTreeSha;
   const baseSha = deps.readBaseSha || readBaseSha;
   const waitHead = deps.waitForPullRequestHead || waitForPullRequestHead;
 
@@ -487,6 +497,7 @@ function enforceReviewGate(
   // actually edited. A blocking finding that vanishes from a later round is only
   // treated as repaired when its file was touched — see resolveCarriedFindings.
   const blockedPaths = new Set();
+  const blockedTrees = new Set();
   const previousBugHunter = new Set();
   const findingIdentity = ({ path, line, message }) => JSON.stringify([path, line, message]);
   const repairedPaths = new Set();
@@ -581,6 +592,8 @@ function enforceReviewGate(
       }
     }
     if (verdict.clean || round === maxFixRounds) break;
+    const blockedTree = treeSha(fixCwd, pushedHeadSha);
+    if (blockedTree) blockedTrees.add(blockedTree);
 
     logProgress(
       `PR #${prNumber}: ${verdict.blocking.length} blocking finding(s) — auto-fix round ${round + 1}/${maxFixRounds}`
@@ -611,6 +624,14 @@ function enforceReviewGate(
       reportProgress(progress, 'fail', 'autofix', fix.reason || fix.status);
       gateLog(`auto-fix changed nothing (${fix.reason || fix.status})`);
       break;
+    }
+    // A different commit SHA can still restore previously blocked file content.
+    const fixedTree = treeSha(fixCwd, headSha(fixCwd));
+    if (fixedTree && blockedTrees.has(fixedTree)) {
+      const message = 'Auto-fix returned to file content already blocked by review; fix commit was not pushed.';
+      reportProgress(progress, 'fail', 'autofix', message);
+      reportProgress(progress, 'fail', 'review', message);
+      throw new Error(`review gate: ${message} Resolve the remaining findings and rerun the gate.`);
     }
     for (const changed of fix.changedFiles) repairedPaths.add(changed);
     logProgress(
