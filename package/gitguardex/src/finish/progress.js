@@ -155,13 +155,11 @@ function createFinishProgress({
 } = {}) {
   const sink = write || ((line) => process.stderr.write(`${line}\n`));
   const output = quiet ? () => {} : sink;
-  const heartbeatFactory = quiet
-    ? null
-    : heartbeat === undefined
-      ? (write ? null : startStageHeartbeat)
-    : heartbeat;
   const clock = typeof now === 'function' ? now : Date.now;
   const eventStream = persistEvents ? createEventStream(repoRoot, branch, baseBranch) : null;
+  const heartbeatFactory = quiet && !eventStream
+    ? null
+    : (heartbeat === undefined ? (quiet || !write ? startStageHeartbeat : null) : heartbeat);
   if (quiet && eventStream) {
     sink(`[gx:finish] ${JSON.stringify({ runId: eventStream.runId, eventFile: eventStream.relativePath })}`);
   }
@@ -262,6 +260,7 @@ function createFinishProgress({
         detail: normalizedDetail,
         intervalMs: heartbeatIntervalMs,
         startAt,
+        ...(quiet ? { terminalOutput: false } : {}),
         ...(eventStream ? {
           eventDescriptor: eventStream.descriptor,
           event: { ...eventStream.event, ...recoveryFields(id, 'running', normalizedDetail) },

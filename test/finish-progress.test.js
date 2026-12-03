@@ -3,6 +3,7 @@ const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const { runReviewGate } = require('../src/finish/review-gate');
 const { readEventPage, readStatePage } = require('../src/finish/events');
 const { createFinishProgress, summarizeFinishRun } = require('../src/finish/progress');
@@ -219,35 +220,40 @@ test('an unsafe primary state directory does not stop worktree finish tracking',
   assert.deepEqual(fs.readdirSync(target), []);
 });
 
-test('agent-quiet finish suppresses narrative transitions but keeps structured events', (t) => {
+test('agent-quiet finish emits live structured heartbeats without narrative output', async (t) => {
   const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-finish-quiet-'));
   t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
   const lines = [];
-  let heartbeatCalls = 0;
   const progress = createFinishProgress({
     repoRoot,
     branch: 'agent/test/quiet',
     baseBranch: 'main',
     quiet: true,
     write: (line) => lines.push(line),
-    heartbeat: () => {
-      heartbeatCalls += 1;
-      return () => {};
-    },
+    heartbeatIntervalMs: 25,
   });
 
   progress.start('review', 'round 1/2');
-  progress.complete('review', 'clean');
+  const eventFile = progress.eventEnv.GUARDEX_FINISH_EVENT_FILE;
+  const deadline = Date.now() + 3_000;
+  try {
+    while (!fs.readFileSync(eventFile, 'utf8').includes('"kind":"heartbeat"') && Date.now() < deadline) {
+      await delay(25);
+    }
+  } finally {
+    progress.complete('review', 'clean');
+  }
 
   assert.equal(lines.length, 1, 'quiet mode exposes its run once, without a narrative checklist');
   const started = JSON.parse(lines[0].replace('[gx:finish] ', ''));
   assert.equal(started.runId, progress.eventEnv.GUARDEX_FINISH_RUN_ID);
   assert.equal(started.eventFile, path.relative(repoRoot, progress.eventEnv.GUARDEX_FINISH_EVENT_FILE));
-  assert.equal(heartbeatCalls, 0, 'quiet mode must not create transcript heartbeats');
-  const events = fs.readFileSync(progress.eventEnv.GUARDEX_FINISH_EVENT_FILE, 'utf8')
+  const events = fs.readFileSync(eventFile, 'utf8')
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line));
+  assert.ok(events.some((event) => event.kind === 'heartbeat' && event.stage === 'review'
+    && event.state === 'running' && event.elapsedMs >= 25), 'quiet mode must keep the HUD heartbeat live');
   assert.equal(events.at(-1).stage, 'review');
   assert.equal(events.at(-1).state, 'complete');
 
