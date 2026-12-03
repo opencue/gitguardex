@@ -322,6 +322,27 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     assert.deepEqual(listedLocks(repo), [changed]);
   });
 
+  test('session end keeps an edited path hidden by core.ignoreStat', () => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const changed = writeFile(repo, 'changed.txt', 'old\n');
+    seedCommit(repo);
+    assert.equal(runHumanCmd('git', ['config', 'core.ignoreStat', 'true'], repo).status, 0);
+    assert.equal(runHumanCmd('git', ['update-index', '--assume-unchanged', changed], repo).status, 0);
+    const claim = locksAt(repo, ['claim', '--branch', branch, changed], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    });
+    assert.equal(claim.status, 0, claim.stderr);
+    writeFile(repo, changed, 'new\n');
+    const status = runHumanCmd('git', ['status', '--porcelain', '--', changed], repo);
+    assert.equal(status.status, 0, status.stderr);
+    assert.equal(status.stdout, '');
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+    assert.deepEqual(listedLocks(repo), [changed]);
+  });
+
   test('session end keeps a submodule claim even when clean or removed', () => {
     const sub = makeRepo();
     const branch = 'agent/a';
@@ -906,9 +927,11 @@ raise SystemExit(main())
   test('a batch rechecks the first worktree if its HEAD changes while reading another', () => {
     checkReclaimRace('soft reset', true);
   });
-  test('an edit during the second reclaim pass preserves the earlier source claim', () => {
-    checkReclaimRace('unstaged edit', true, 2);
-  });
+  for (const change of ['unstaged edit', 'staged edit', 'soft reset']) {
+    test(`${change} during the second reclaim pass preserves the earlier source claim`, () => {
+      checkReclaimRace(change, true, 2);
+    });
+  }
 
   test('reclaim preserves a source claim if tracking executable changes is enabled during transfer', {
     skip: process.platform === 'win32',
@@ -1165,7 +1188,36 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     assert.deepEqual(listedLocks(repo), files.slice(0, 2));
   });
 
-  test('session end exits under lock contention and finishes cleanup after release', { timeout: 10000 }, async (t) => {
+  test('plain claims scan the registries once and reject a competing worktree owner', () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const file = writeFile(repo, 'owned.txt');
+    seedCommit(repo);
+    const next = path.join(repo, 'next-worktree');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
+    const run = (cwd, branch) => cp.spawnSync('python3', ['-c', `
+import runpy, sys
+script, branch, file = sys.argv[1:]
+sys.argv = [script, 'claim', '--branch', branch, file]
+main = runpy.run_path(script)['main']
+load = main.__globals__['load_all_locks']
+scans = []
+def counted(root):
+    scans.append(root)
+    return load(root)
+main.__globals__['load_all_locks'] = counted
+result = main()
+assert len(scans) == 1, scans
+raise SystemExit(result)
+`, LOCK_PY, branch, file], { cwd, encoding: 'utf8', timeout: 5000 });
+    const first = run(repo, 'agent/a');
+    assert.equal(first.status, 0, first.stderr);
+    const competing = run(next, 'agent/b');
+    assert.equal(competing.status, 1, competing.stderr);
+    assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), [file]);
+    assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
+  });
+
+  test('session end exits at its deadline while the mutex is held, then processes clean claims', { timeout: 10000 }, async (t) => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
     const next = path.join(repo, 'next-worktree');
@@ -1221,6 +1273,7 @@ exit "$result"
     });
     hook.stdin.end(JSON.stringify({ cwd: next, hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }));
     const exit = await once(hook, 'exit');
+    // The CLI's deadline message and exit both arrive before we unblock the worker.
     const stderr = fs.readFileSync(stderrPath, 'utf8');
     assert.deepEqual(exit, [0, null], stderr);
     assert.equal(holder.exitCode, null, 'the hook returned before the mutex owner released it');

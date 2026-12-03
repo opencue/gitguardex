@@ -652,7 +652,7 @@ def claim_recovery_root(repo_root: Path, common: Path, registration: dict[str, A
     relative = Path(registration['git_dir'])
     if relative == Path('.'):
         root = repo_root
-        if worktree_git_dir(root) != common:
+        if not (root / '.git').exists() or worktree_git_dir(root) != common:
             root = list_worktree_roots(repo_root, git_dir=common)[0]
         git_dir = common
     elif len(relative.parts) == 2 and relative.parent == Path('worktrees') and relative.name != '..':
@@ -833,6 +833,7 @@ def adaptive_direct_owner_lock(repo_root: Path):
 
 
 def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, journal: Path,
+              all_locks: dict[str, list[dict[str, Any]]],
               prepared: dict[tuple[Path, str], tuple[dict[str, Any], tuple[str, str]]]) -> int:
     state = load_state(repo_root)
     locks: dict[str, dict[str, Any]] = state['locks']
@@ -855,7 +856,6 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
     # file claimed by another owner in a sibling worktree must still block this
     # claim (each worktree keeps a separate lock file). The write below still
     # records the claim in THIS worktree's lock file.
-    all_locks = load_all_locks(repo_root)
     ttl_seconds = resolve_ttl_hours(args) * 3600.0
     now = now_epoch()
     any_stale = False
@@ -982,11 +982,19 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
         if reusable:
             check_releases()
             # Recheck source metadata across the batch while the journal is pending.
+            metadata = {
+                path: session_file_stamp(path)
+                for root, candidates in releases.items()
+                for path in claim_metadata_paths(root, journal.parent, candidates)
+            }
             check_releases()
             for root, identity in worktree_ids.items():
                 if worktree_directory_id(root) != identity:
                     raise LockError(f'worktree moved during claim: {root}')
-            # Check every source after the last Git call in the batch.
+            # Detect staged-only changes and ref updates after an earlier source
+            # was checked, without starting more Git subprocesses in the sweep.
+            if any(session_file_stamp(path) != stamp for path, stamp in metadata.items()):
+                raise ClaimConflict(reusable, claim_agent, False)
             changed = [(file_path, entry) for root, candidates in releases.items()
                        for file_path, entry in candidates
                        if list(session_file_stamp(root / file_path) or ()) != entry['session_release']['file']]
@@ -1337,7 +1345,8 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
                          'ls-files', '--stage', '-z', '--', *attr_paths], cwd=root, timeout=5)
         with tempfile.TemporaryDirectory() as temp_dir:
             env = {**os.environ, 'GIT_INDEX_FILE': str(Path(temp_dir) / 'index')}
-            settings = ['-c', 'core.sparseCheckout=false', '-c', 'core.splitIndex=false']
+            settings = ['-c', 'core.sparseCheckout=false', '-c', 'core.splitIndex=false',
+                        '-c', 'core.ignoreStat=false']
             run_git([*settings, 'update-index', '-z', '--index-info'], cwd=root, env=env, stdin=attrs + entry)
             return not run_git([*settings, *status_args], cwd=root, env=env, timeout=status_timeout)
     # A superproject pathspec does not inspect files inside a submodule.
@@ -1358,6 +1367,17 @@ def session_file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     except FileNotFoundError:
         return None
     return info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def claim_metadata_paths(root: Path, common: Path, candidates: list[tuple[str, dict[str, Any]]]) -> set[Path]:
+    git_dir = worktree_git_dir(root)
+    paths = {git_dir / 'HEAD', git_dir / 'index', common / 'packed-refs',
+             git_dir / 'reftable' / 'tables.list', common / 'reftable' / 'tables.list'}
+    for _, entry in candidates:
+        branch = entry['session_release']['branch']
+        if branch.startswith('refs/heads/'):
+            paths.add(common / branch)
+    return paths | {path.resolve() for path in paths}
 
 
 def session_index_entry(root: Path, file_path: str) -> str:
@@ -1441,12 +1461,9 @@ def session_clean_inputs(root: Path, file_path: str, entry: dict[str, Any]) -> t
 
 
 def prepare_claim_releases(
-    args: argparse.Namespace, repo_root: Path,
+    args: argparse.Namespace, repo_root: Path, all_locks: dict[str, list[dict[str, Any]]],
 ) -> dict[tuple[Path, str], tuple[dict[str, Any], tuple[str, str]]]:
-    # Recover an interrupted transfer before reading the candidates. Drop the
-    # mutex before Git status, which can run external filters that need it.
-    with cross_worktree_lock(repo_root):
-        all_locks = load_all_locks(repo_root)
+    # Git status can run external filters; this check must be outside the mutex.
     agent = resolve_agent(args)
     session_owner = session_lock_owner()
     prepared = {}
@@ -1954,10 +1971,16 @@ def main() -> int:
         if args.command == 'status':
             return cmd_status(args, repo_root)
         if args.command == 'claim':
-            prepared = prepare_claim_releases(args, repo_root)
+            with cross_worktree_lock(repo_root) as journal:
+                all_locks = load_all_locks(repo_root)
+                if not any(entry.get('session_release') for raw in args.files
+                           for entry in all_locks.get(normalize_repo_path(repo_root, raw), [])):
+                    with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
+                        return cmd_claim(args, repo_root, adaptive_owner, journal, all_locks, {})
+            prepared = prepare_claim_releases(args, repo_root, all_locks)
             with cross_worktree_lock(repo_root) as journal:
                 with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
-                    return cmd_claim(args, repo_root, adaptive_owner, journal, prepared)
+                    return cmd_claim(args, repo_root, adaptive_owner, journal, load_all_locks(repo_root), prepared)
         # Recover interrupted claims before changing or enforcing ownership.
         with cross_worktree_lock(repo_root):
             if args.command == 'handoff-approve':
