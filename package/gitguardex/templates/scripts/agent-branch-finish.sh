@@ -687,6 +687,8 @@ run_preflight() (
         snapshot="$snapshot_root"
         execution_script="$snapshot/$tracked_script"
         preflight_cwd="$snapshot"
+      else
+        snapshot_git_context=""
       fi
     fi
     if [[ "$stable_inputs" -eq 1 && -z "$snapshot" ]]; then
@@ -744,7 +746,7 @@ run_preflight() (
       cd "$preflight_cwd" || exit 1
       clear_preflight_git_context "$snapshot_git_context"
       # Opted-in checks and their key probe see the same progress environment.
-      if [[ "$cache_opt_in" -eq 1 || "$stable_inputs" -eq 1 ]]; then
+      if [[ "${PREFLIGHT_CACHE_ENABLED:-1}" -eq 1 && ( "$cache_opt_in" -eq 1 || "$stable_inputs" -eq 1 ) ]]; then
         unset_internal_preflight_progress
         unset GUARDEX_PREFLIGHT_USED_KEY_FILE
         if [[ -n "$used_key_path" ]]; then
