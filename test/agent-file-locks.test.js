@@ -676,11 +676,15 @@ runpy.run_path(script, run_name='__main__')
     assert.deepEqual(listedLocks(repo), []);
   });
 
-  test('a staged-only edit during the final reclaim check preserves the source claim', () => {
+  function checkReclaimRace(change) {
     const repo = initRepo({ branch: 'agent/a' });
     const first = writeFile(repo, 'a-first.txt');
     const later = writeFile(repo, 'z-later.txt');
     seedCommit(repo);
+    if (change === 'soft reset') {
+      writeFile(repo, first, 'committed change\n');
+      seedCommit(repo);
+    }
     const next = path.join(repo, 'next-worktree');
     assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
     assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', first, later], {
@@ -692,8 +696,9 @@ runpy.run_path(script, run_name='__main__')
     assert.deepEqual(listedLocks(repo), []);
 
     const result = cp.spawnSync('python3', ['-c', `
+from pathlib import Path
 import runpy, subprocess, sys
-script, source, first, later = sys.argv[1:]
+script, source, first, later, change = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', first, later]
 main = runpy.run_path(script)['main']
 original = main.__globals__['session_release_ready']
@@ -703,23 +708,32 @@ def ready(root, name, entry, *, check_clean=False):
     result = original(root, name, entry, check_clean=check_clean)
     if name == later and not check_clean:
         checks += 1
-        if checks == 2:
+        if checks != 2:
+            return result
+        if change == 'staged edit':
             blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'],
                                            cwd=source, input=b'staged only').decode().strip()
             subprocess.check_call(['git', 'update-index', '--cacheinfo',
                                    f'100644,{blob},{first}'], cwd=source)
+        elif change == 'unstaged edit':
+            (Path(source) / first).write_text('unstaged edit')
+        else:
+            subprocess.check_call(['git', 'reset', '--soft', 'HEAD^'], cwd=source)
     return result
 main.__globals__['session_release_ready'] = ready
 raise SystemExit(main())
-`, LOCK_PY, repo, first, later], {
+`, LOCK_PY, repo, first, later, change], {
       cwd: next,
       encoding: 'utf8',
       timeout: 5000,
     });
     assert.equal(result.status, 1, result.error?.message || result.stderr);
-    assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), [first]);
+    assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), change === 'soft reset' ? [first, later] : [first]);
     assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
-  });
+  }
+  for (const change of ['staged edit', 'unstaged edit', 'soft reset']) {
+    test(`${change} during the final reclaim check preserves the source claim`, () => checkReclaimRace(change));
+  }
 
   test('status detects a transfer completed between worktree registry reads', () => {
     const repo = initRepo({ branch: 'agent/a' });
@@ -761,7 +775,7 @@ raise SystemExit(main())
     assert.deepEqual(listedLocks(repo, '--branch', 'agent/a'), [file]);
   });
 
-  test('status keeps a released claim when core.fileMode exposes a dirty mode', {
+  test('status keeps a released claim and its owner can refresh when core.fileMode exposes a dirty mode', {
     skip: process.platform === 'win32',
   }, () => {
     const branch = 'agent/a';
@@ -779,6 +793,10 @@ raise SystemExit(main())
     assert.deepEqual(listedLocks(repo), []);
     assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'true'], repo).status, 0);
     assert.equal(locksAt(repo, ['claim', '--branch', 'agent/b', file]).status, 1);
+    assert.deepEqual(listedLocks(repo), [file]);
+    const refreshed = locksAt(repo, ['claim', '--branch', branch, file]);
+    assert.equal(refreshed.status, 0, refreshed.stderr);
+    assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'false'], repo).status, 0);
     assert.deepEqual(listedLocks(repo), [file]);
   });
 

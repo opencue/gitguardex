@@ -805,13 +805,16 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
         foreign = []
         for entry in all_locks.get(file_path, []):
             root = Path(entry['_worktree'])
+            compatible = owner_matches(entry, args.branch, claim_agent)
+            if root == repo_root and compatible:
+                continue  # Refresh the local claim without transferring it.
             if entry.get('session_release'):
                 if pending is None:
                     pending = session_pending_handoffs(repo_root)
                 if (str(root), file_path) not in pending and session_release_ready(root, file_path, entry):
                     reusable.append((file_path, entry))
                     continue
-            if not owner_matches(entry, args.branch, claim_agent):
+            if not compatible:
                 foreign.append(entry)
         if foreign:
             conflicts.append((file_path, foreign[0]))
@@ -911,17 +914,24 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             )) for root in releases}
             index_stamps = {root: session_file_stamp(index) for root, index in indexes.items()}
             check_releases(reusable, check_clean=False)
-            # A staging operation can still race the per-path proof checks.
-            changed = [candidate for root, index in indexes.items()
-                       if session_file_stamp(index) != index_stamps[root]
-                       for candidate in releases[root]]
+            # HEAD, the index, and earlier files can change during the proof checks.
+            heads = {root: run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5)
+                     for root in releases}
+            changed = []
+            for root, candidates in releases.items():
+                index_changed = session_file_stamp(indexes[root]) != index_stamps[root]
+                for file_path, entry in candidates:
+                    proof = entry['session_release']
+                    if (index_changed or heads[root] != proof['head']
+                            or list(session_file_stamp(root / file_path) or ()) != proof['file']):
+                        changed.append((file_path, entry))
             if changed:
                 raise ClaimConflict(changed, claim_agent, False)
             journal.unlink()
-    except (ClaimConflict, LockError, OSError) as exc:
+    except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
         if reusable:
             recover_claim(repo_root, journal)
-        if isinstance(exc, OSError):
+        if isinstance(exc, (OSError, subprocess.TimeoutExpired)):
             raise LockError(f'cannot publish the claim: {exc}') from exc
         raise
     delete_note = ' (delete-approved)' if args.allow_delete else ''
