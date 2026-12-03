@@ -245,6 +245,7 @@ import subprocess
 import sys
 
 source_root = os.path.abspath(os.fsencode(sys.argv[3])) if sys.argv[3] else None
+snapshot = sys.argv[2] != "live"
 os.chdir(sys.argv[1])
 fingerprint = hashlib.sha256()
 snapshot_stamp = hashlib.sha256()
@@ -259,6 +260,8 @@ for var in git_at(b".", None, "rev-parse", "--local-env-vars").decode().splitlin
     child_env.pop(var, None)
 
 def tracked_entries(root=b".", env=None):
+    if sys.argv[2] == "receipt" and git_at(root, env, "ls-files", "-z", "--others", "--exclude-standard"):
+        sys.exit(1)
     index = git_at(root, env, "ls-files", "-v", "--stage", "-z")
     fingerprint.update(len(root).to_bytes(4, "big") + root + len(index).to_bytes(8, "big") + index)
     for entry in index.split(b"\0")[:-1]:
@@ -336,7 +339,7 @@ for flag, mode, oid, stage, name, root in tracked_entries():
         content.update(oid)
     elif mode == b"120000" and stat.S_ISLNK(info.st_mode):
         target = os.readlink(name)
-        if sys.argv[2] == "snapshot":
+        if snapshot:
             root = os.getcwdb()
             if os.path.isabs(target) or os.path.commonpath((root, os.path.realpath(name))) != root:
                 sys.exit(1)
@@ -367,9 +370,9 @@ for root, entries in reset_entries.items():
 for name, original in stamps.items():
     if original != stamp(os.lstat(name)):
         sys.exit(1)
-    if sys.argv[2] == "snapshot":
+    if snapshot:
         snapshot_stamp.update(repr(original).encode("ascii") + b"\0")
-if sys.argv[2] == "snapshot":
+if snapshot:
     # Bind this private instance, not the live tree or reusable receipt, to
     # file metadata too. A write followed by restoration still changes ctime.
     print(fingerprint.hexdigest(), snapshot_stamp.hexdigest())
@@ -397,7 +400,7 @@ preflight_snapshot_matches() (
   local snapshot="$1" git_context="$2" expected_fingerprint="$3"
   [[ "$(preflight_snapshot_revision "$snapshot" "$git_context")" == "$pinned_revision" ]] || return 1
   clear_preflight_git_context "$git_context"
-  [[ "$(preflight_tracked_fingerprint "$snapshot" snapshot)" == "$expected_fingerprint" ]]
+  [[ "$(preflight_tracked_fingerprint "$snapshot" "${4:-snapshot}")" == "$expected_fingerprint" ]]
 )
 
 require_unmodified_preflight_snapshot() {
@@ -764,11 +767,15 @@ run_preflight() (
     if [[ -n "$cache_context" && -n "$tracked_script" ]]; then
       local snapshot_tmpdir="${TMPDIR:-/tmp}" worktree_real
       [[ "$snapshot_tmpdir" == /* ]] || snapshot_tmpdir="$PWD/$snapshot_tmpdir"
-      snapshot_tmpdir="$(cd -P -- "$snapshot_tmpdir" 2>/dev/null && pwd -P)" || snapshot_tmpdir=""
-      worktree_real="$(cd -P -- "$worktree" && pwd -P)" || worktree_real="$worktree"
+      # Use a suffix so command substitution cannot trim newlines in path names.
+      snapshot_tmpdir="$(cd -P -- "$snapshot_tmpdir" 2>/dev/null && printf '%s/' "$PWD")" || snapshot_tmpdir=""
+      snapshot_tmpdir="${snapshot_tmpdir%/}"
+      worktree_real="$(cd -P -- "$worktree" && printf '%s/' "$PWD")" || worktree_real="$worktree/"
+      worktree_real="${worktree_real%/}"
       # Keep the private checkout out of the source worktree's status.
       if [[ "$snapshot_tmpdir" == "$worktree_real" || "$snapshot_tmpdir" == "${worktree_real%/}/"* ]]; then
-        snapshot_tmpdir="$(git -C "$worktree" rev-parse --absolute-git-dir)" || snapshot_tmpdir=""
+        snapshot_tmpdir="$(git -C "$worktree" rev-parse --absolute-git-dir && printf .)" || snapshot_tmpdir=""
+        snapshot_tmpdir="${snapshot_tmpdir%$'\n.'}"
       fi
       # Keep the checkout private even when its root inherits permissive modes.
       if [[ -n "$snapshot_tmpdir" ]] &&
@@ -882,9 +889,11 @@ run_preflight() (
       return 1
     fi
     require_unmodified_preflight_snapshot "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" || return 1
-    # A receipt requires matching keys, the unchanged snapshot, and clean trees.
+    # The snapshot's index and raw bytes are pinned, and new untracked files
+    # prevent receipts. Git status would misidentify bytes restored from clean
+    # filters we deliberately did not install in the private checkout.
     if [[ -n "$snapshot" && -n "$used_input_key" && "$used_input_key" == "$final_input_key" ]] &&
-      (clear_preflight_git_context "$snapshot_git_context" && preflight_worktree_clean "$snapshot") &&
+      preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" receipt &&
       preflight_worktree_clean "$worktree"; then
       write_preflight_cache_receipt "$cache_receipt_path" "$cache_context $used_input_key"
     fi

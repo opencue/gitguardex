@@ -108,6 +108,29 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
   assert.equal(fs.statSync(path.join(snapshot, 'payload')).mode & 0o777, 0o750);
   assert.equal(fs.readFileSync(path.join(snapshot, 'payload/input'), 'utf8'), 'smudged\n');
   assert.equal(result.status, 0, result.stderr);
+
+  const check = path.join(live, 'check.sh');
+  fs.writeFileSync(check, [
+    '#!/usr/bin/env bash',
+    '# guardex-preflight-cache-key-v2',
+    '# guardex-preflight-cache-stable-inputs-v2',
+    '[[ "$(cat payload/input)" == smudged ]] || exit 1',
+    'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then echo filtered; exit; fi',
+    'echo filtered > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"'
+  ].join('\n'), { mode: 0o755 });
+  git(live, 'config', 'user.name', 'Guardex Test');
+  git(live, 'config', 'user.email', 'guardex@example.test');
+  commitAll(live, 'filtered preflight');
+  const checkTwice = cp.spawnSync('bash', ['-ec', [
+    extractPreflightFunctions(),
+    'finish_progress() { :; }',
+    'PREFLIGHT_ENABLED=1 PREFLIGHT_REQUIRED=0 PREFLIGHT_CACHE_ENABLED=1 PREFLIGHT_SCRIPT_RAW=check.sh',
+    'SOURCE_BRANCH=agent/filtered start_ref=HEAD',
+    'run_preflight "$1"',
+    'run_preflight "$1"'
+  ].join('\n'), 'preflight-test', live], { encoding: 'utf8' });
+  assert.equal(checkTwice.status, 0, checkTwice.stderr);
+  assert.match(checkTwice.stderr, /reusing cached successful result/i);
 });
 
 test('overlapping preflight verifies only the pinned revision and never publishes', async (t) => {
@@ -358,6 +381,13 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     } finally {
       fs.rmdirSync(tmpDir);
     }
+  });
+  await t.test('a temporary directory outside the worktree may end with a newline', () => {
+    const tmpDir = path.join(root, 'preflight-tmp\n');
+    fs.mkdirSync(tmpDir);
+    const result = run({ TMPDIR: tmpDir });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(fs.readdirSync(tmpDir), []);
   });
   for (const [exit, waiterExit, fallback, worktreeChange, changedInput, retry] of [
     ['0', '0', false, false],
