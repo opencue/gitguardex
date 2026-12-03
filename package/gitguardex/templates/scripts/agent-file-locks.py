@@ -982,17 +982,17 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
         if reusable:
             check_releases()
             # Recheck source metadata across the batch while the journal is pending.
-            metadata = {
-                path: session_file_stamp(path)
-                for root, candidates in releases.items()
-                for path in claim_metadata_paths(root, journal.parent, candidates)
-            }
+            metadata = {}
+            for root, candidates in releases.items():
+                config, _ = prepared[(root, candidates[0][0])][1]
+                for path in claim_metadata_paths(root, journal.parent, candidates, config):
+                    metadata[path] = session_file_stamp(path)
             check_releases()
             for root, identity in worktree_ids.items():
                 if worktree_directory_id(root) != identity:
                     raise LockError(f'worktree moved during claim: {root}')
-            # Detect staged-only changes and ref updates after an earlier source
-            # was checked, without starting more Git subprocesses in the sweep.
+            # Detect changes to Git's inputs after an earlier source was checked,
+            # without starting more Git subprocesses in the sweep.
             if any(session_file_stamp(path) != stamp for path, stamp in metadata.items()):
                 raise ClaimConflict(reusable, claim_agent, False)
             changed = [(file_path, entry) for root, candidates in releases.items()
@@ -1369,11 +1369,41 @@ def session_file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     return info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
-def claim_metadata_paths(root: Path, common: Path, candidates: list[tuple[str, dict[str, Any]]]) -> set[Path]:
+def claim_metadata_paths(root: Path, common: Path, candidates: list[tuple[str, dict[str, Any]]],
+                         config: str) -> set[Path]:
     git_dir = worktree_git_dir(root)
     paths = {git_dir / 'HEAD', git_dir / 'index', common / 'packed-refs',
-             git_dir / 'reftable' / 'tables.list', common / 'reftable' / 'tables.list'}
-    for _, entry in candidates:
+             git_dir / 'reftable' / 'tables.list', common / 'reftable' / 'tables.list',
+             common / 'config', git_dir / 'config.worktree', common / 'info' / 'attributes'}
+    # Config origins cover files Git read. Include directives also name files
+    # that could gain settings during the sweep (including empty or absent files).
+    fields = config.split('\0')
+    attributes_file = ''
+    for origin, setting in zip(fields[::2], fields[1::2]):
+        key, _, value = setting.partition('\n')
+        if key == 'core.attributesfile':
+            attributes_file = value
+        if not origin.startswith('file:'):
+            continue
+        config_path = root / origin.removeprefix('file:')
+        paths.add(config_path)
+        if value and (key == 'include.path' or (key.startswith('includeif.') and key.endswith('.path'))):
+            paths.add(config_path.parent / os.path.expanduser(value))
+    git_vars = set()
+    for line in run_git(['var', '-l'], cwd=root, timeout=5).splitlines():
+        name, _, value = line.partition('=')
+        if value and name in ('GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_ATTR_SYSTEM', 'GIT_ATTR_GLOBAL'):
+            git_vars.add(name)
+            paths.add(root / value)
+    # Older Git versions omit the global paths from git var.
+    xdg_git = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'git'
+    if 'GIT_CONFIG_GLOBAL' not in git_vars:
+        override = os.environ.get('GIT_CONFIG_GLOBAL')
+        paths.update([root / override] if override else [xdg_git / 'config', Path.home() / '.gitconfig'])
+    if 'GIT_ATTR_GLOBAL' not in git_vars:
+        paths.add(root / os.path.expanduser(attributes_file) if attributes_file else xdg_git / 'attributes')
+    for file_path, entry in candidates:
+        paths.update(root / parent / '.gitattributes' for parent in Path(file_path).parents)
         branch = entry['session_release']['branch']
         if branch.startswith('refs/heads/'):
             paths.add(common / branch)
@@ -1433,7 +1463,7 @@ def session_release_inputs(root: Path, file_path: str) -> tuple[str, str] | None
     # Read effective config (including worktree/global includes) and attributes
     # without invoking a clean filter.
     try:
-        config = run_git(['config', '--null', '--includes', '--list'], cwd=root, timeout=5)
+        config = run_git(['config', '--null', '--includes', '--show-origin', '--list'], cwd=root, timeout=5)
         attrs = run_git(['check-attr', '--all', '-z', '--', file_path], cwd=root, timeout=5)
         fields = attrs.split('\0')
         driver = dict(zip(fields[1::3], fields[2::3])).get('filter')
@@ -1441,7 +1471,7 @@ def session_release_inputs(root: Path, file_path: str) -> tuple[str, str] | None
             commands = (f'filter.{driver}.clean', f'filter.{driver}.process')
             # External filters can read arbitrary state, including staged files
             # outside the temporary index, so their result cannot prove a release.
-            for item in config.split('\0'):
+            for item in config.split('\0')[1::2]:
                 key, _, value = item.partition('\n')
                 if key in commands and value:
                     return None

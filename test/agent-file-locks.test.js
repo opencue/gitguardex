@@ -855,12 +855,17 @@ runpy.run_path(script, run_name='__main__')
 
   function checkReclaimRace(change, acrossWorktrees = false, pass = 1) {
     const repo = initRepo({ branch: 'agent/a' });
-    const first = writeFile(repo, 'a-first.txt');
+    const first = writeFile(repo, 'a-first.txt', change === 'attributes edit' ? 'x\r\n' : 'x\n');
     const later = writeFile(repo, 'z-later.txt');
     seedCommit(repo);
     if (change === 'soft reset') {
       writeFile(repo, first, 'committed change\n');
       seedCommit(repo);
+    }
+    if (change === 'worktree config edit') {
+      assert.equal(runHumanCmd('git', ['config', 'extensions.worktreeConfig', 'true'], repo).status, 0);
+      assert.equal(runHumanCmd('git', ['config', '--worktree', 'core.fileMode', 'false'], repo).status, 0);
+      fs.chmodSync(path.join(repo, first), 0o755);
     }
     const next = path.join(repo, 'next-worktree');
     assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
@@ -872,10 +877,15 @@ runpy.run_path(script, run_name='__main__')
     }
     const firstFiles = acrossWorktrees ? [first] : [first, later];
     assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', ...firstFiles], ownerEnv).status, 0);
-    fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    const closed = cp.spawnSync('python3', [LOCK_PY, 'session-end', 'codex'], {
+      cwd: repo,
+      encoding: 'utf8',
+      input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }),
+      timeout: 5000,
     });
+    assert.equal(closed.status, 0, closed.error?.message || closed.stderr);
     assert.deepEqual(listedLocks(repo), []);
+    if (acrossWorktrees) assert.deepEqual(listedLocks(laterRoot), []);
 
     const result = cp.spawnSync('python3', ['-c', `
 from pathlib import Path
@@ -899,6 +909,10 @@ def ready(root, name, entry, *, check_clean=False):
                                    f'100644,{blob},{first}'], cwd=source)
         elif change == 'unstaged edit':
             (Path(source) / first).write_text('unstaged edit')
+        elif change == 'worktree config edit':
+            subprocess.check_call(['git', 'config', '--worktree', 'core.fileMode', 'true'], cwd=source)
+        elif change == 'attributes edit':
+            (Path(source) / '.gitattributes').write_text(f'{first} text eol=lf\\n')
         else:
             subprocess.check_call(['git', 'reset', '--soft', 'HEAD^'], cwd=source)
     return result
@@ -910,6 +924,7 @@ raise SystemExit(main())
       timeout: 5000,
     });
     assert.equal(result.status, 1, result.error?.message || result.stderr);
+    assert.match(result.stderr, /Cannot claim files already locked by another owner/);
     const expected = change === 'soft reset' && !acrossWorktrees ? [first, later] : [first];
     assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), expected);
     assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
@@ -932,6 +947,12 @@ raise SystemExit(main())
       checkReclaimRace(change, true, 2);
     });
   }
+  test('a worktree config edit during the second reclaim pass preserves the earlier source claim', {
+    skip: process.platform === 'win32',
+  }, () => checkReclaimRace('worktree config edit', true, 2));
+  test('an attributes edit during the second reclaim pass preserves the earlier source claim', () => {
+    checkReclaimRace('attributes edit', true, 2);
+  });
 
   test('reclaim preserves a source claim if tracking executable changes is enabled during transfer', {
     skip: process.platform === 'win32',
@@ -1255,7 +1276,6 @@ exit "$result"
     assert.equal(String((await once(holder.stdout, 'data'))[0]).trim(), 'ready');
 
     const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    const heldFiles = () => listedLocks(repo);
     const stderrPath = path.join(repo, '.git', 'session-end-hook.stderr');
     const stderrFd = fs.openSync(stderrPath, 'w');
     t.after(() => fs.closeSync(stderrFd));
@@ -1291,17 +1311,16 @@ exit "$result"
     const until = Date.now() + 2000;
     // The clean claim is processed last, so its release proves the worker reached the end.
     while (!readRegistry().locks['zz-clean.txt'].session_release && Date.now() < until) await delay(25);
-    const after = readRegistry().locks;
-    assert.ok(after['zz-clean.txt'].session_release);
-    assert.deepEqual(after['dirty.txt'], renewed.locks['dirty.txt']);
-    assert.deepEqual(after['pending.txt'], renewed.locks['pending.txt']);
+    const { 'zz-clean.txt': clean, ...held } = readRegistry().locks;
+    assert.ok(clean.session_release);
+    const { 'zz-clean.txt': originalClean, ...expectedHeld } = renewed.locks;
+    assert.deepEqual(clean, { ...originalClean, session_release: clean.session_release });
+    assert.deepEqual(held, expectedHeld);
     assert.equal(fs.readFileSync(path.join(repo, 'changed.txt'), 'utf8'), 'edited after status\n');
-    assert.deepEqual(heldFiles(), ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt']);
+    assert.deepEqual(listedLocks(repo), ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt']);
     const acquired = locksAt(next, ['claim', '--branch', 'agent/b', 'zz-clean.txt']);
     assert.equal(acquired.status, 0, acquired.stderr);
-    assert.deepEqual(readRegistry().locks, Object.fromEntries(
-      Object.entries(renewed.locks).filter(([name]) => name !== 'zz-clean.txt'),
-    ));
+    assert.deepEqual(readRegistry().locks, expectedHeld);
     assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), ['zz-clean.txt']);
   });
 
