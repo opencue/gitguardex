@@ -164,7 +164,7 @@ function summarizeRun(events, now, includeActive) {
 function createFinishStatusReader(repoRoot) {
   const roots = [...new Set([repoRoot, primaryCheckout(repoRoot)])];
   let cursor = 0;
-  let activeFile;
+  let activeFiles = new Set();
   return (now = Date.now()) => {
     const candidates = [];
     let active = null;
@@ -188,8 +188,9 @@ function createFinishStatusReader(repoRoot) {
     }
     candidates.sort((a, b) => b.startedAt - a.startedAt || a.file.localeCompare(b.file));
     const selected = new Set(candidates.slice(0, 1));
-    const previous = candidates.find(({ file }) => file === activeFile);
-    if (previous) selected.add(previous);
+    for (const candidate of candidates) {
+      if (activeFiles.has(candidate.file)) selected.add(candidate);
+    }
     for (
       let scanned = 0;
       scanned < candidates.length && selected.size < PID_PROBE_BUDGET;
@@ -198,7 +199,7 @@ function createFinishStatusReader(repoRoot) {
       cursor %= candidates.length;
       selected.add(candidates[cursor++]);
     }
-    activeFile = undefined;
+    activeFiles = new Set();
     for (const candidate of candidates) {
       const { root, id, file } = candidate;
       const checkActive = selected.has(candidate);
@@ -212,23 +213,19 @@ function createFinishStatusReader(repoRoot) {
         if (
           truncated &&
           run !== FINISHED &&
-          (run?.state !== 'failed' || run.lastHeartbeatAt === null) &&
           (recent || (checkActive && (ownsFile = ownsJournal(candidate))))
         ) {
-          // A failure or its last heartbeat can fall outside the tail.
+          // A failure, heartbeat, or its preceding stage state can fall outside the tail.
           run = readEventHistory(root, id, (history) => summarizeRun(history, now, checkActive));
         }
         if (run === FINISHED) continue;
         if (run?.state === 'failed') {
           if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
             recentFailure = run;
-        } else if (
-          run &&
-          (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) &&
-          (ownsFile ?? ownsJournal(candidate))
-        ) {
-          active = run;
-          activeFile = file;
+        } else if (run && (ownsFile ?? ownsJournal(candidate))) {
+          // Recheck known writers while reserving at least half the budget for discovery.
+          if (activeFiles.size < PID_PROBE_BUDGET / 2 - 1) activeFiles.add(file);
+          if (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) active = run;
         }
       } catch {
         // Finish journals can rotate or disappear independently of each other.

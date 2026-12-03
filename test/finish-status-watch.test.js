@@ -129,6 +129,15 @@ test('watch rotates through thousands of exited journals within its PID probe bu
   }
   assert.equal(run?.waitingFor, 'older live run');
   assert.equal(read(now).waitingFor, 'older live run');
+
+  const newer = fixture(t, process.pid, now + 2049);
+  newer.emit({ detail: 'newer live run', timestamp: new Date(now + 100).toISOString() });
+  fs.renameSync(newer.file, path.join(dir, path.basename(newer.file)));
+  assert.equal(read(now + 100)?.waitingFor, 'newer live run');
+  fs.unlinkSync(path.join(dir, path.basename(newer.file)));
+  probes = 0;
+  assert.equal(read(now + 101)?.waitingFor, 'older live run');
+  assert.ok(probes <= 40);
 });
 
 test('a live finish with a fresh heartbeat outranks a recent failure even after a day', (t) => {
@@ -259,7 +268,9 @@ test('watch recovers a failed run heartbeat outside the journal tail', (t) => {
   const { root, file, now, emit } = fixture(t, 2147483647);
   const failure = { stage: 'preflight', state: 'failed', index: 2, label: 'Local preflight' };
   emit({ kind: 'heartbeat' });
+  emit({ state: 'complete' });
   fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
+  emit({ kind: 'heartbeat', timestamp: new Date(now + 50).toISOString() });
   emit({ ...failure, kind: 'preflight-test-summary', detail: 'Failed tests: fixture' });
   emit(failure);
 
