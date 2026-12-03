@@ -41,5 +41,7 @@ test('bare local lock status leaves handoff requests to the explicit owner listi
 
   const approval = runLockTool(['handoff-approve', id], owner, env);
   assert.equal(approval.status, 0, approval.stderr);
-  assert.doesNotMatch(runLockTool(['handoffs', '--mine'], owner, env).stdout, new RegExp(id));
+  const remaining = runLockTool(['handoffs', '--mine'], owner, env);
+  assert.equal(remaining.status, 0, remaining.stderr);
+  assert.doesNotMatch(remaining.stdout, new RegExp(id));
 });
