@@ -611,11 +611,11 @@ run_preflight() (
       # The script at the configured path may have changed while waiting.
       if grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path"; then
         cache_context="$(preflight_cache_context "$worktree" "$script_path" normal)" || cache_context=""
+        local tracked_script snapshot_bytes
         if [[ -n "$cache_context" && ! -L "$script_path" ]] &&
-          grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v2' "$script_path"; then
-          local tracked_script snapshot_bytes
-          if IFS= read -r -d '' tracked_script < <(git -C "$worktree" --literal-pathspecs ls-files -z --full-name --error-unmatch -- "$script_path" 2>/dev/null) &&
-            snapshot_git_context="$(git -C "$worktree" rev-parse --local-env-vars)" &&
+          grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v2' "$script_path" &&
+          IFS= read -r -d '' tracked_script < <(git -C "$worktree" --literal-pathspecs ls-files -z --full-name --error-unmatch -- "$script_path" 2>/dev/null); then
+          if snapshot_git_context="$(git -C "$worktree" rev-parse --local-env-vars)" &&
             snapshot_root="$(mktemp -d "${cache_receipt_path%/*}/snapshot.XXXXXX" 2>/dev/null)" &&
             snapshot_bytes="$(make_preflight_snapshot "$worktree" "$snapshot_root" "$snapshot_git_context" 2>/dev/null)" &&
             [[ "$snapshot_bytes" == "${cache_context##*:}" && -x "$snapshot_root/$tracked_script" && ! -L "$snapshot_root/$tracked_script" ]] &&
@@ -624,7 +624,9 @@ run_preflight() (
             execution_script="$snapshot/$tracked_script"
             preflight_cwd="$snapshot"
           else
-            snapshot_git_context=""
+            finish_progress failed preflight "could not prepare a stable-input private checkout"
+            echo "[agent-branch-finish] Could not prepare a stable-input private checkout for pre-flight; refusing push." >&2
+            return 1
           fi
         fi
       else
