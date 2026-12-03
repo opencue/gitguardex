@@ -1002,7 +1002,7 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
   const providerCommand = resolveProviderCommand(command.cmd, repoRoot);
   const bounded = settings.graphRepair || settings.bugHunter;
   const limitMs = settings.bugHunter
-    ? settings.bugHunterTimeoutMs ?? DEFAULT_BUG_HUNTER_TIMEOUT_MS
+    ? settings.bugHunterTimeoutMs ?? Math.min(resolveReviewTimeoutMs(timeoutMs), DEFAULT_BUG_HUNTER_TIMEOUT_MS)
     : Math.min(resolveReviewTimeoutMs(timeoutMs), settings.graphRepair ? 60_000 : Infinity);
   const attempts = bounded ? 1 : 2;
   const stage = settings.graphRepair ? 'graph repair' : settings.bugHunter ? 'BugHunter' : 'review';

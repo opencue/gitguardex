@@ -188,8 +188,10 @@ test('BugHunter uses its own timeout and reports its budget without leaking prov
   assert.equal(evaluateReviewGate(result.findings, { bugHunter: result.bugHunter }).clean, false);
   assert.match(posted.body, /timed out after 240000 ms/);
   assert.doesNotMatch(posted.body, /provider-private-error/);
-  const invalid = mockedReview({ timeoutMs: 90_000, hunterTimeout: '240000ms' });
-  assert.deepEqual(invalid.calls.map(({ timeout }) => timeout), [90_000, 120_000]);
+  for (const hunterTimeout of [undefined, '240000ms']) {
+    const fallback = mockedReview({ timeoutMs: 90_000, hunterTimeout });
+    assert.deepEqual(fallback.calls.map(({ timeout }) => timeout), [90_000, 90_000]);
+  }
 });
 
 test('gated finish reports the BugHunter timeout to progress and never proceeds to CI', () => {
