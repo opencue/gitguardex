@@ -120,8 +120,9 @@ function summarizeRun(events, now, includeActive) {
       failed = true;
       continue;
     }
-    if (event.stage === 'preflight' && event.state === 'complete') failure = null;
     if (
+      typeof event.stage !== 'string' ||
+      !event.stage.trim() ||
       !Number.isSafeInteger(event.index) ||
       !Number.isSafeInteger(event.total) ||
       event.index < 1 ||
@@ -135,6 +136,7 @@ function summarizeRun(events, now, includeActive) {
       if (previous && previous.state !== 'running') continue;
       lastHeartbeatAt = event.timestamp;
     }
+    if (event.stage === 'preflight' && event.state === 'complete') failure = null;
     const elapsed =
       event.kind === 'heartbeat' && Number.isFinite(event.elapsedMs)
         ? Math.max(0, event.elapsedMs)
