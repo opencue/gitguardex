@@ -268,6 +268,14 @@ def tracked_entries(root=b".", env=None):
     fingerprint.update(len(root).to_bytes(4, "big") + root + len(index).to_bytes(8, "big") + index)
     tags = git_at(root, env, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags")
     fingerprint.update(len(tags).to_bytes(8, "big") + tags)
+    # Deepening can change the history visible to the check without moving a ref.
+    shallow_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "shallow")[:-1]
+    try:
+        with open(shallow_path, "rb") as file:
+            shallow = b"\1" + file.read()
+    except FileNotFoundError:
+        shallow = b""
+    fingerprint.update(len(shallow).to_bytes(8, "big") + shallow)
     for entry in index.split(b"\0")[:-1]:
         fields, path = entry.split(b"\t", 1)
         name = os.path.normpath(os.path.join(root, path))
@@ -549,7 +557,7 @@ preflight_cache_context() {
   preflight_worktree_clean "$worktree" "$untracked" || return 1
   script_sha="$(git -C "$worktree" hash-object --no-filters "$script_path" 2>/dev/null)" || return 1
   context="$(
-    printf 'guardex-preflight-cache-v21\n%s\n%s\n%s\n%s\n%s\n' \
+    printf 'guardex-preflight-cache-v22\n%s\n%s\n%s\n%s\n%s\n' \
       "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
       | git -C "$worktree" hash-object --stdin 2>/dev/null
   )" || return 1

@@ -141,6 +141,50 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
   assert.doesNotMatch(withoutTag.stderr, /reusing cached successful result/i);
 });
 
+test('deepening a shallow checkout invalidates the preflight receipt without changing HEAD', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-preflight-shallow-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const origin = path.join(root, 'origin');
+  const live = path.join(root, 'live');
+  const counts = path.join(root, 'counts');
+  const git = (cwd, ...args) => cp.execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  git(root, 'init', '-qb', 'main', origin);
+  git(origin, 'config', 'user.name', 'Guardex Test');
+  git(origin, 'config', 'user.email', 'guardex@example.test');
+  fs.writeFileSync(path.join(origin, 'history.txt'), 'parent\n');
+  commitAll(origin, 'parent');
+  fs.writeFileSync(path.join(origin, 'check.sh'), [
+    '#!/usr/bin/env bash',
+    '# guardex-preflight-cache-key-v2',
+    '# guardex-preflight-cache-stable-inputs-v2',
+    'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then echo history; exit; fi',
+    'git rev-list --count HEAD >> "$PREFLIGHT_COUNTS" || exit 1',
+    'echo history > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"'
+  ].join('\n'), { mode: 0o755 });
+  commitAll(origin, 'preflight');
+  git(root, 'clone', '-q', '--no-local', '--depth=1', origin, live);
+  const head = git(live, 'rev-parse', 'HEAD');
+  const run = () => cp.spawnSync('bash', ['-ec', [
+    extractPreflightFunctions(),
+    'finish_progress() { :; }',
+    'PREFLIGHT_ENABLED=1 PREFLIGHT_REQUIRED=0 PREFLIGHT_CACHE_ENABLED=1 PREFLIGHT_SCRIPT_RAW=check.sh',
+    'SOURCE_BRANCH=agent/history start_ref=HEAD',
+    'run_preflight "$1"',
+    'run_preflight "$1"'
+  ].join('\n'), 'preflight-test', live], {
+    encoding: 'utf8',
+    env: { ...process.env, PREFLIGHT_COUNTS: counts }
+  });
+  const shallow = run();
+  assert.equal(shallow.status, 0, shallow.stderr);
+  assert.equal(fs.readFileSync(counts, 'utf8'), '1\n');
+  git(live, 'fetch', '-q', '--unshallow');
+  assert.equal(git(live, 'rev-parse', 'HEAD'), head);
+  const deep = run();
+  assert.equal(deep.status, 0, deep.stderr);
+  assert.equal(fs.readFileSync(counts, 'utf8'), '1\n2\n');
+});
+
 test('overlapping preflight verifies only the pinned revision and never publishes', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-overlap-preflight-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
