@@ -81,9 +81,14 @@ summarize_failed_tests() {
     const fs = require("node:fs");
     const { stripVTControlCharacters } = require("node:util");
     const results = [];
+    let tapStarted = false;
     let diagnosticIndent = null;
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
       const text = stripVTControlCharacters(line).trimEnd();
+      if (!tapStarted) {
+        tapStarted = /^TAP version (?:13|14)$/.test(text);
+        continue;
+      }
       if (diagnosticIndent !== null) {
         if (text === diagnosticIndent + "...") {
           diagnosticIndent = null;
@@ -124,13 +129,16 @@ summarize_failed_tests() {
       GUARDEX_FINISH_EVENT_BRANCH: branch, GUARDEX_FINISH_EVENT_BASE: baseBranch } = process.env;
     if (!file || !runId) process.exit(0);
     try {
-      const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW);
+      const { O_WRONLY, O_APPEND, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+      const fd = fs.openSync(file, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK);
       try {
-        fs.writeSync(fd, JSON.stringify({
-          schemaVersion: 1, runId, timestamp: new Date().toISOString(), branch, baseBranch,
-          stage: "preflight", state: "failed", index: 2, total: 8, label: "Local preflight",
-          kind: "preflight-test-summary", detail, failedTests, omitted,
-        }) + "\n");
+        if (fs.fstatSync(fd).isFile()) {
+          fs.writeSync(fd, JSON.stringify({
+            schemaVersion: 1, runId, timestamp: new Date().toISOString(), branch, baseBranch,
+            stage: "preflight", state: "failed", index: 2, total: 8, label: "Local preflight",
+            kind: "preflight-test-summary", detail, failedTests, omitted,
+          }) + "\n");
+        }
       } finally {
         fs.closeSync(fd);
       }
