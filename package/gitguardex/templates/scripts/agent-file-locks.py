@@ -936,7 +936,7 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                     # the committed type while HEAD can still distinguish it.
                     try:
                         committed = run_git(['--literal-pathspecs', 'ls-tree', '-z', 'HEAD',
-                                             '--', file_path], cwd=repo_root)
+                                             '--', file_path], cwd=repo_root, timeout=5)
                     except LockError:
                         if session_head(repo_root)[1]:
                             raise
