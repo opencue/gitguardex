@@ -83,7 +83,7 @@ class LockEntry:
 class SessionReleaseInputs:
     config: str
     attrs: str
-    replace_refs: dict[Path, tuple[int, int, int, int, int] | None]
+    ref_stamps: dict[Path, tuple[int, int, int, int, int] | None]
 
 
 class LockError(Exception):
@@ -989,19 +989,19 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
         if reusable:
             check_releases()
             # Recheck source metadata across the batch while the journal is pending.
-            metadata = {}
+            metadata = set()
             for root, candidates in releases.items():
                 inputs = prepared[(root, candidates[0][0])][1]
                 for path in claim_metadata_paths(root, journal.parent, candidates, inputs.config):
-                    metadata[path] = session_file_stamp(path)
-                metadata.update(inputs.replace_refs)
+                    metadata.add((path, session_file_stamp(path)))
+                metadata.update(inputs.ref_stamps.items())
             check_releases()
             for root, identity in worktree_ids.items():
                 if worktree_directory_id(root) != identity:
                     raise LockError(f'worktree moved during claim: {root}')
             # Detect changes to Git's inputs after an earlier source was checked,
             # without starting more Git subprocesses in the sweep.
-            if any(session_file_stamp(path) != stamp for path, stamp in metadata.items()):
+            if any(session_file_stamp(path) != stamp for path, stamp in metadata):
                 raise ClaimConflict(reusable, claim_agent, False)
             changed = [(file_path, entry) for root, candidates in releases.items()
                        for file_path, entry in candidates
@@ -1483,17 +1483,19 @@ def session_release_inputs(root: Path, file_path: str) -> SessionReleaseInputs |
                 key, _, value = item.partition('\n')
                 if key in commands and value:
                     return None
-        # Capture loose refs before checking cleanliness, including directories
-        # so the final metadata sweep can detect refs created during transfer.
-        replace_refs = {}
-        pending = [common_git_dir(root) / 'refs' / 'replace']
+        # Snapshot both ref backends before checking cleanliness. Directory
+        # stamps also let the final sweep detect newly created loose refs.
+        common = common_git_dir(root)
+        tables = common / 'reftable' / 'tables.list'
+        ref_stamps = {tables: session_file_stamp(tables)}
+        pending = [common / 'refs' / 'replace']
         while pending:
             path = pending.pop()
             stamp = session_file_stamp(path)
-            replace_refs[path] = stamp
+            ref_stamps[path] = stamp
             if stamp is not None and stat.S_ISDIR(stamp[0]):
                 pending.extend(path.iterdir())
-        return SessionReleaseInputs(config, attrs, replace_refs)
+        return SessionReleaseInputs(config, attrs, ref_stamps)
     except (LockError, OSError, subprocess.TimeoutExpired):
         return None
 
