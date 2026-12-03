@@ -6,15 +6,19 @@ const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const { once } = require('node:events');
-const { createFinishStatusReader, renderFinishStatus } = require('../src/finish/status-watch');
+const {
+  clipWatchLine,
+  createFinishStatusReader,
+  renderFinishStatus
+} = require('../src/finish/status-watch');
 
-function fixture(t, pid = process.pid) {
+function fixture(t, pid = process.pid, startedAt = Date.now()) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-status-watch-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dir = path.join(root, '.omx', 'state', 'finish-runs');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const now = Date.now();
-  const runId = `finish-${now.toString(36)}-${pid}-aabb1122`;
+  const runId = `finish-${startedAt.toString(36)}-${pid}-aabb1122`;
   const file = path.join(dir, `${runId}.jsonl`);
   const emit = (fields) =>
     fs.appendFileSync(
@@ -50,6 +54,50 @@ test('watch keeps a short preflight failure after the finish process exits', (t)
     /Failed tests: missing host package; fetches pinned Abide/
   );
   assert.equal(read(now + 60_001), null);
+});
+
+test('a live finish with a fresh heartbeat outranks a recent failure even after a day', (t) => {
+  const { root, file, now, emit } = fixture(t, process.pid, Date.now() - 25 * 60 * 60 * 1000);
+  emit({ kind: 'heartbeat', detail: 'waiting for Codex' });
+  const exited = fixture(t, 2147483647);
+  exited.emit({
+    kind: 'preflight-test-summary',
+    stage: 'preflight',
+    state: 'failed',
+    detail: 'Failed tests: fixture',
+    timestamp: new Date(now + 10).toISOString()
+  });
+  fs.renameSync(exited.file, path.join(path.dirname(file), path.basename(exited.file)));
+  assert.equal(createFinishStatusReader(root)(now + 20).waitingFor, 'waiting for Codex');
+});
+
+test('keeps a finish entry that starts on the journal tail boundary', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({ kind: 'heartbeat', detail: 'heartbeat at the tail boundary' });
+  const event = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(
+    file,
+    '{}\n' + event + ' '.repeat(64 * 1024 - Buffer.byteLength(event) - 1) + '\n'
+  );
+  assert.equal(createFinishStatusReader(root)(now).lastHeartbeatAt, new Date(now).toISOString());
+});
+
+test('interactive watch clips wide characters before they can wrap', () => {
+  assert.equal(clipWatchLine('abc漢字', 6), 'abc漢…');
+  assert.equal(clipWatchLine('漢字', 4), '漢字');
+});
+
+test('watch rejects combinations with strict and verbose scan options', () => {
+  const { spawnSync } = require('node:child_process');
+  for (const flag of ['--strict', '--verbose']) {
+    const result = spawnSync(
+      process.execPath,
+      [path.join(__dirname, '../bin/multiagent-safety.js'), 'status', '--watch', flag],
+      { encoding: 'utf8', timeout: 5000 }
+    );
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /--watch cannot be combined with --(strict|verbose)/);
+  }
 });
 
 test('watch reports elapsed time, last heartbeat, and exact wait reason from the journal', (t) => {

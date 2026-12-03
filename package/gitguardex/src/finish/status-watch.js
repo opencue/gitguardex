@@ -29,6 +29,21 @@ function displayText(value, maxLength) {
     : '';
 }
 
+function clipWatchLine(line, width) {
+  let text = '';
+  let columns = 0;
+  for (const char of line) {
+    // Reserve two cells for non-ASCII characters, including wide glyphs.
+    const cells = char.codePointAt(0) < 128 ? 1 : 2;
+    if (columns + cells > width) {
+      return (columns === width ? [...text].slice(0, -1).join('') : text) + '…';
+    }
+    text += char;
+    columns += cells;
+  }
+  return text;
+}
+
 function summarizeRun(events, now, alive) {
   let latest = null;
   let failure = null;
@@ -117,6 +132,7 @@ function createFinishStatusReader(repoRoot) {
   const roots = [...new Set([repoRoot, primaryCheckout(repoRoot)])];
   return (now = Date.now()) => {
     let active = null;
+    let recentFailure = null;
     for (const root of roots) {
       let candidates;
       try {
@@ -131,10 +147,7 @@ function createFinishStatusReader(repoRoot) {
           })
           .filter(
             ({ startedAt, pid }) =>
-              Number.isSafeInteger(startedAt) &&
-              now - startedAt <= MAX_AGE_MS &&
-              Number.isSafeInteger(pid) &&
-              pid > 0
+              Number.isSafeInteger(startedAt) && Number.isSafeInteger(pid) && pid > 0
           )
           .sort((a, b) => b.startedAt - a.startedAt);
       } catch {
@@ -150,14 +163,18 @@ function createFinishStatusReader(repoRoot) {
         else exitedReads += 1;
         try {
           const run = summarizeRun(readEventTail(root, id), now, alive);
-          if (run && (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)))
+          if (run?.state === 'failed') {
+            if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
+              recentFailure = run;
+          } else if (run && (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt))) {
             active = run;
+          }
         } catch {
           // Finish journals can rotate or disappear independently of each other.
         }
       }
     }
-    return active;
+    return active ?? recentFailure;
   };
 }
 
@@ -197,7 +214,7 @@ async function watchFinishStatus({ target, json }) {
       if (interactive) {
         const [summary, detail = ''] = renderFinishStatus(run, '\n  ').split('\n');
         const width = Math.max(1, (stdout.columns || 80) - 1);
-        const clip = (line) => (line.length > width ? `${line.slice(0, width - 1)}…` : line);
+        const clip = (line) => clipWatchLine(line, width);
         output = `${drawn ? '\x1b[1A' : ''}\r\x1b[2K${clip(summary)}\n\r\x1b[2K${clip(detail)}`;
         drawn = true;
       } else {
@@ -215,4 +232,4 @@ async function watchFinishStatus({ target, json }) {
   }
 }
 
-module.exports = { createFinishStatusReader, renderFinishStatus, watchFinishStatus };
+module.exports = { clipWatchLine, createFinishStatusReader, renderFinishStatus, watchFinishStatus };

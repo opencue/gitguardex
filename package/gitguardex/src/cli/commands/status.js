@@ -190,6 +190,9 @@ function maybePromptInstallMissingCompanions(snapshot) {
 function status(rawArgs) {
   const watch = extractFlag(rawArgs, '--watch');
   const { found: verboseFlag, remaining: afterVerbose } = extractFlag(watch.remaining, '--verbose');
+  if (watch.found && verboseFlag) {
+    throw new Error('gx status --watch cannot be combined with --verbose');
+  }
   const options = parseCommonArgs(afterVerbose, {
     target: process.cwd(),
     json: false

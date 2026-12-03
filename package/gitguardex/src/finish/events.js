@@ -124,12 +124,14 @@ function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
 
 function readEventTail(repoRoot, runId) {
   return withEventFile(repoRoot, runId, (fd, stat) => {
-    const bytes = Buffer.alloc(Math.min(64 * 1024, stat.size));
+    const tailBytes = 64 * 1024;
+    // Include the byte before the tail so a newline there preserves the first full entry.
+    const bytes = Buffer.alloc(Math.min(tailBytes + 1, stat.size));
     const offset = stat.size - bytes.length;
     const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
     const lines = bytes.toString('utf8', 0, count).split('\n');
     lines.pop(); // The writer may still be appending the last record.
-    if (offset > 0) lines.shift();
+    if (stat.size > tailBytes) lines.shift();
     return lines.flatMap((line) => {
       try {
         const event = JSON.parse(line);
