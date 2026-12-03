@@ -81,12 +81,18 @@ summarize_failed_tests() {
     const fs = require("node:fs");
     const { stripVTControlCharacters } = require("node:util");
     const results = [];
-    let streamStart = null;
+    let streamStart = 0;
+    let hasTapMarker = false;
+    let seenTopLevelResult = false;
     let diagnosticIndent = null;
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
       const text = stripVTControlCharacters(line).trimEnd();
       if (/^TAP version (?:13|14)$/.test(text)) {
+        // An explicit header takes precedence over unmarked output before it.
+        if (!hasTapMarker) results.length = 0;
+        hasTapMarker = true;
         streamStart = results.length;
+        seenTopLevelResult = false;
         diagnosticIndent = null;
         continue;
       }
@@ -104,7 +110,15 @@ summarize_failed_tests() {
         diagnosticIndent = null;
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
+        hasTapMarker = true;
         streamStart = null;
+        continue;
+      }
+      const plan = text.match(/^1\.\.(\d+)(?:[ \t]+#.*)?$/);
+      if (plan) {
+        hasTapMarker = true;
+        // A nonempty leading plan keeps the stream open for its test points.
+        if (seenTopLevelResult || plan[1] === "0") streamStart = null;
         continue;
       }
       const diagnostic = text.match(/^([ \t]+)---$/);
@@ -115,6 +129,7 @@ summarize_failed_tests() {
       const match = text.match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/);
       if (!match) continue;
       const [, indent, status, description = ""] = match;
+      if (!indent) seenTopLevelResult = true;
       const number = description.match(/^\d+(?:[ \t]+|$)/)?.[0] ?? "";
       const name = description.slice(number.length).replace(/^-(?:[ \t]+|$)/, "");
       const expected = /(?:^|[ \t])#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(name);
@@ -124,7 +139,7 @@ summarize_failed_tests() {
       }
       const printableName = name.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
       const failedName = status === "not ok" && !expected
-        ? printableName || (number ? "TAP test #" + number.trim() : "")
+        ? printableName || (number ? "TAP test #" + number.trim() : "Unnamed TAP test")
         : "";
       let duplicate = false;
       if (failedName) {
