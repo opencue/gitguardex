@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { readControlSnapshot } = require('../src/cockpit/control');
+const { readControlSnapshot } = require('../package/gitguardex/src/cockpit/control');
 
 test('readControlSnapshot attaches state.kittyTree when KITTY_LISTEN_ON is set', () => {
   const calls = [];

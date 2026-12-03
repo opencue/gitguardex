@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const kittyCommand = require('../src/kitty/command');
+const kittyCommand = require('../package/gitguardex/src/kitty/command');
 
 function withEnv(key, value, callback) {
   const previous = process.env[key];

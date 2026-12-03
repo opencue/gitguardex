@@ -1,1 +1,1 @@
-../templates/scripts/agent-file-locks.py
+../package/gitguardex/templates/scripts/agent-file-locks.py

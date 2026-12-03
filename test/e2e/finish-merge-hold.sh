@@ -25,7 +25,7 @@ set -euo pipefail
 # ---- locate repo + CLI ----------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd -P)"
-CLI_ENTRY="${REPO_ROOT}/bin/multiagent-safety.js"
+CLI_ENTRY="${REPO_ROOT}/package/gitguardex/bin/multiagent-safety.js"
 if [[ ! -f "${CLI_ENTRY}" ]]; then
   echo "FAIL: CLI entry not found at ${CLI_ENTRY}" >&2
   exit 1

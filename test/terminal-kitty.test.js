@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const kitty = require('../src/terminal/kitty');
+const kitty = require('../package/gitguardex/src/terminal/kitty');
 
 test('Kitty launch command uses argv arrays and preserves cwd/title spaces', () => {
   const command = kitty.buildKittyLaunchCommand({

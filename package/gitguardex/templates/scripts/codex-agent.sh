@@ -43,7 +43,7 @@ run_guardex_cli() {
     gitguardex "$@"
     return $?
   fi
-  echo "[codex-agent] Guardex CLI entrypoint unavailable; rerun via gx." >&2
+  echo "[codex-agent] GitGuardex CLI entrypoint unavailable; rerun via gx." >&2
   return 127
 }
 
@@ -283,11 +283,11 @@ if declare -F guardex_repo_is_enabled >/dev/null 2>&1 && ! guardex_repo_is_enabl
   toggle_source="$(guardex_repo_toggle_source "$repo_root" || true)"
   toggle_raw="$(guardex_repo_toggle_raw "$repo_root" || true)"
   if [[ -n "$toggle_source" && -n "$toggle_raw" ]]; then
-    echo "[codex-agent] Guardex is disabled for this repo (${toggle_source}: GUARDEX_ON=${toggle_raw})." >&2
+    echo "[codex-agent] GitGuardex is disabled for this repo (${toggle_source}: GUARDEX_ON=${toggle_raw})." >&2
   else
-    echo "[codex-agent] Guardex is disabled for this repo." >&2
+    echo "[codex-agent] GitGuardex is disabled for this repo." >&2
   fi
-  echo "[codex-agent] Skip Guardex sandbox flow or re-enable with GUARDEX_ON=1." >&2
+  echo "[codex-agent] Skip GitGuardex sandbox flow or re-enable with GUARDEX_ON=1." >&2
   exit 1
 fi
 
@@ -388,6 +388,8 @@ hydrate_local_helper_in_worktree() {
 
   if [[ -f "${repo_root}/${relative_path}" ]]; then
     source_path="${repo_root}/${relative_path}"
+  elif [[ -f "${repo_root}/package/gitguardex/templates/${relative_path}" ]]; then
+    source_path="${repo_root}/package/gitguardex/templates/${relative_path}"
   elif [[ -f "${repo_root}/templates/${relative_path}" ]]; then
     source_path="${repo_root}/templates/${relative_path}"
   fi

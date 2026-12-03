@@ -1,6 +1,6 @@
 # Claude Code Workflow
 
-When Guardex is enabled, Claude Code sessions use the same agent-worktree flow as Codex; there is no separate `claude-agent.sh` wrapper — Claude calls the generic scripts directly. OpenSpec is opt-in.
+When GitGuardex is enabled, Claude Code sessions use the same agent-worktree flow as Codex; there is no separate `claude-agent.sh` wrapper — Claude calls the generic scripts directly. OpenSpec is opt-in.
 
 ## Tiering (token-aware scaffolding)
 

@@ -23,6 +23,9 @@ cd your-repo && gx setup
 
 `gx setup` runs once per repo. It adds the hooks and the agent rules (`AGENTS.md` / `CLAUDE.md`) that Codex and Claude Code follow.
 
+For the CLI overview, run `gx --help`. For the options for a specific workflow,
+run `gx branch start --help` or `gx ship --help`.
+
 ## Use it
 
 **With Codex or Claude Code:** give the agent a task as usual. The rules from `gx setup` tell it to open its own worktree, claim the files it edits, and ship a PR when it is done. Start as many agents as you like. Each one works in its own lane, and none of them edits `main` directly.
@@ -138,15 +141,30 @@ GitGuardex works with Git, GitHub, and your existing agent CLI. It does not repl
 <summary>Agent skills and maintainer releases</summary>
 
 ```sh
-npx skills add recodee/gitguardex
+gx install-agent-skills --dry-run  # preview the files to be written
+gx install-agent-skills
 gx release  # create/update the current GitHub release from README notes
 ```
 
-`gx setup` does not auto-run `npx skills add ...`. If the picker does not show a separate `guardex` skill, that is expected; use the `gitguardex` skill.
+`gx setup` configures the current repository. Run `gx install-agent-skills`
+separately to install the bundled skills for Codex and Claude Code in your home directory.
+Then use `$gitguardex` in Codex or `/gitguardex` in Claude Code for help with
+the current repo's worktree and PR workflow. Existing custom skill files are
+preserved unless you pass `--force`.
 
 `gx release` is the maintainer path for package releases. It reads `README.md`, finds the last published GitHub release, and writes one grouped GitHub release body.
 
 </details>
+
+## Repository layout
+
+| Path | What lives there |
+| --- | --- |
+| [`package/gitguardex/`](./package/gitguardex/) | Published CLI: entry points, implementation, skills, and setup templates. |
+| [`package/frontend/`](./package/frontend/) | GitGuardex website, with its own dependencies and deployment. |
+| [`test/`](./test/) | Unit, integration, and end-to-end tests for the CLI. |
+| [`scripts/`](./scripts/) and [`.github/`](./.github/) | Repository maintenance, CI, and release automation. |
+| [`docs/`](./docs/), [`examples/`](./examples/), and [`openspec/`](./openspec/) | Guides, runnable examples, and design specifications. |
 
 [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md) · [Issues](https://github.com/opencue/gitguardex/issues) · [Third-party notices](./THIRD-PARTY-NOTICES.md)
 
@@ -231,7 +249,7 @@ preserve the lane command's result. `gx doctor` reports the local configuration 
 - Added `gx branch finish --fast` for small tasks that should use the PR +
   squash-merge path without repeating local preflight or opt-in AI review.
 - Removed the legacy `cr.yml` AI-review workflow; repository policy and explicit
-  Guardex review gates now control merge readiness.
+  GitGuardex review gates now control merge readiness.
 
 </details>
 

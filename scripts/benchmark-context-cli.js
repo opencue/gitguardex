@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 
-const cli = path.resolve(__dirname, '../bin/multiagent-safety.js');
+const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
 const rounds = 10;
 const files = Array.from({ length: 10 }, (_, i) => `src/file-${i}.js`);
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-context-benchmark-'));

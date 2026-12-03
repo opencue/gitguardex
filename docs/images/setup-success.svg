@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1500" height="980" viewBox="0 0 1500 980" role="img" aria-labelledby="title desc">
-  <title id="title">gitguardex setup behavior outside git repository</title>
+  <title id="title">gx setup behavior outside a Git repository</title>
   <desc id="desc">Terminal screenshot showing gx status, gx setup failure outside a git repo, and gx init unknown command output.</desc>
   <defs>
     <linearGradient id="bg" x1="0" x2="0" y1="0" y2="1">
@@ -12,7 +12,7 @@
   <circle cx="54" cy="48" r="8" fill="#ef4444"/>
   <circle cx="78" cy="48" r="8" fill="#f59e0b"/>
   <circle cx="102" cy="48" r="8" fill="#22c55e"/>
-  <text x="130" y="53" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">gitguardex status + setup</text>
+  <text x="130" y="53" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">gx status + setup</text>
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#e2e8f0">
     <text x="44" y="95">deadpool@recodee:~/Documents/testguardex$ gx</text>

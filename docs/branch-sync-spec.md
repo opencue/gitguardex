@@ -75,7 +75,7 @@ Example failure message:
 ```text
 [agent-sync-guard] Branch is behind origin/dev by 3 commit(s).
 Run: gx sync --base dev
-Then retry: bash scripts/agent-branch-finish.sh
+Then retry your original gx branch finish command.
 ```
 
 ## Config keys (git config)

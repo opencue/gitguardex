@@ -1,1 +1,1 @@
-../../templates/scripts/openspec/init-plan-workspace.sh
+../../package/gitguardex/templates/scripts/openspec/init-plan-workspace.sh

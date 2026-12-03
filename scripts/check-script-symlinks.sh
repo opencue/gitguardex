@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 # Verify the repo's two mirrored trees are symlinks, not copies:
 #
-#   scripts/        -> templates/scripts/   (single source of truth: the gx CLI
-#                                            invokes templates/scripts/ at runtime,
-#                                            see src/context.js:247,
-#                                            PACKAGE_SCRIPT_ASSETS)
+#   scripts/        -> package/gitguardex/templates/scripts/
+#                     (source of truth for the CLI's PACKAGE_SCRIPT_ASSETS)
 #   .codex/hooks/   -> .claude/hooks/       (both harnesses must execute the same
 #                                            hook code, see .claude/hooks/HOOKS.md)
 #
@@ -16,9 +14,9 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$repo_root"
 
-# Paths under scripts/ that MUST be symlinks pointing into ../templates/scripts/.
+# Paths under scripts/ that must link directly to the CLI's script templates.
 # Keep this list in sync with LEGACY_WORKFLOW_SHIM_SPECS + tracked counterparts
-# in src/context.js. Files that are intentionally gitignored or scaffolded
+# in package/gitguardex/src/context.js. Files that are gitignored or scaffolded
 # locally (e.g. guardex-env.sh, guardex-docker-loader.sh) are excluded.
 required_symlinks=(
   scripts/agent-autofinish-watch.sh
@@ -46,15 +44,11 @@ for path in "${required_symlinks[@]}"; do
     continue
   fi
   target="$(readlink "$path")"
-  expected_basename="$(basename "$path")"
-  if [[ "$path" == scripts/openspec/* ]]; then
-    expected_prefix="../../templates/scripts/openspec/"
-  elif [[ "$path" == scripts/lib/* ]]; then
-    expected_prefix="../../templates/scripts/lib/"
-  else
-    expected_prefix="../templates/scripts/"
+  relative_path="${path#scripts/}"
+  expected_target="../package/gitguardex/templates/scripts/${relative_path}"
+  if [[ "$relative_path" == */* ]]; then
+    expected_target="../${expected_target}"
   fi
-  expected_target="${expected_prefix}${expected_basename}"
   if [[ "$target" != "$expected_target" ]]; then
     problems+=("wrong symlink target: $path -> $target (expected $expected_target)")
     continue
@@ -109,9 +103,7 @@ if [[ ${#problems[@]} -gt 0 ]]; then
   # failure does not lead with a scripts/ command that fixes nothing.
   if [[ $script_problem_count -gt 0 ]]; then
     echo "" >&2
-    echo "[check-script-symlinks] The scripts/ paired files must be symlinks into ../templates/scripts/." >&2
-    echo "[check-script-symlinks] Fix with (for each offender):" >&2
-    echo "  rm scripts/<file> && ln -s ../templates/scripts/<file> scripts/<file>" >&2
+    echo "[check-script-symlinks] Point each scripts/ symlink directly to its file in package/gitguardex/templates/scripts/." >&2
   fi
   if [[ ${#problems[@]} -gt $script_problem_count ]]; then
     echo "" >&2

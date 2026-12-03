@@ -10,8 +10,8 @@ const {
   extractCreatedWorktree,
   defineSpawnSuite,
 } = require('./helpers/install-test-helpers');
-const { finishAgentSession } = require('../src/agents/finish');
-const { listAgentSessions, readAgentSession } = require('../src/agents/sessions');
+const { finishAgentSession } = require('../package/gitguardex/src/agents/finish');
+const { listAgentSessions, readAgentSession } = require('../package/gitguardex/src/agents/sessions');
 
 function readLocks(worktreePath) {
   const lockPath = path.join(worktreePath, '.omx', 'state', 'agent-file-locks.json');

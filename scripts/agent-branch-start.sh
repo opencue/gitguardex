@@ -1,1 +1,1 @@
-../templates/scripts/agent-branch-start.sh
+../package/gitguardex/templates/scripts/agent-branch-start.sh

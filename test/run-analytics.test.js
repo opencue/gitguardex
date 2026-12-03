@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 
-const bin = path.join(__dirname, '../bin/multiagent-safety.js');
+const bin = path.join(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
 
 test('finish reports its outcome once without exposing CLI arguments', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-run-analytics-'));

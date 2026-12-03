@@ -31,7 +31,7 @@ function install(rawArgs) {
   if (!options.dryRun) {
     if (payload.guardexEnabled === false) {
       console.log(
-        `[${TOOL_NAME}] Guardex is disabled for this repo (${describeGuardexRepoToggle(payload.guardexToggle)}). Skipping repo bootstrap.`,
+        `[${TOOL_NAME}] GitGuardex is disabled for this repo (${describeGuardexRepoToggle(payload.guardexToggle)}). Skipping repo bootstrap.`,
       );
       process.exitCode = 0;
       return;
@@ -63,7 +63,7 @@ function fix(rawArgs) {
   if (!options.dryRun) {
     if (payload.guardexEnabled === false) {
       console.log(
-        `[${TOOL_NAME}] Guardex is disabled for this repo (${describeGuardexRepoToggle(payload.guardexToggle)}). Skipping repo repair.`,
+        `[${TOOL_NAME}] GitGuardex is disabled for this repo (${describeGuardexRepoToggle(payload.guardexToggle)}). Skipping repo repair.`,
       );
       process.exitCode = 0;
       return;

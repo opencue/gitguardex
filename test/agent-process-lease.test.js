@@ -9,7 +9,7 @@ test('an unreadable lease directory fails closed instead of appearing absent', (
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-lease-access-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   cp.execFileSync('git', ['init', '-q', root]);
-  const { leaseDirectory, probeLeases } = require('../src/agents/process-lease');
+  const { leaseDirectory, probeLeases } = require('../package/gitguardex/src/agents/process-lease');
   const directory = leaseDirectory(root);
   const exists = fs.existsSync;
   const stat = fs.lstatSync;
@@ -43,7 +43,7 @@ test(
     }
     assert.equal(fields[0], 'Z');
     assert.ok(Number(fields[17]) > 1);
-    const { processIdentity, identityState } = require('../src/agents/process-lease');
+    const { processIdentity, identityState } = require('../package/gitguardex/src/agents/process-lease');
     const identity = processIdentity(child.pid);
     assert.ok(identity, 'live threads retain their birth identity despite unavailable cwd');
     assert.equal(identity.cwd, null);
@@ -58,7 +58,7 @@ test(
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-tty-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     cp.execFileSync('git', ['init', '-q', root]);
-    const { shellQuote } = require('../src/agents/launch');
+    const { shellQuote } = require('../package/gitguardex/src/agents/launch');
     const script = path.join(root, 'tty.js');
     fs.writeFileSync(
       script,
@@ -66,7 +66,7 @@ test(
     );
     const command = [
       process.execPath,
-      path.resolve(__dirname, '../src/agents/supervise.js'),
+      path.resolve(__dirname, '../package/gitguardex/src/agents/supervise.js'),
       root,
       'tty',
       '--',
@@ -90,7 +90,7 @@ test(
   { skip: process.platform !== 'linux', timeout: 10000 },
   async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-terminate-'));
-    const { leaseDirectory, probeLeases, processIdentity } = require('../src/agents/process-lease');
+    const { leaseDirectory, probeLeases, processIdentity } = require('../package/gitguardex/src/agents/process-lease');
     cp.execFileSync('git', ['init', '-q', root]);
     const ready = path.join(root, 'ready');
     const stopping = path.join(root, 'stopping');
@@ -114,7 +114,7 @@ test(
     const child = cp.spawn(
       process.execPath,
       [
-        path.resolve(__dirname, '../src/agents/supervise.js'),
+        path.resolve(__dirname, '../package/gitguardex/src/agents/supervise.js'),
         root,
         'termination',
         '--',
@@ -176,7 +176,7 @@ test('canonical session launch supervises the real command without changing prom
   fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\nprintf "%s" "$1" > prompt.txt\n', {
     mode: 0o755
   });
-  const { writeAgentSession } = require('../src/agents/start');
+  const { writeAgentSession } = require('../package/gitguardex/src/agents/start');
   const prompt = "quoted 'prompt'\n$HOME; untouched";
   const session = writeAgentSession(
     root,
@@ -200,7 +200,7 @@ test(
   'missing proc cwd preserves live process identity',
   { skip: process.platform !== 'linux' },
   (t) => {
-    const { processIdentity, identityState } = require('../src/agents/process-lease');
+    const { processIdentity, identityState } = require('../package/gitguardex/src/agents/process-lease');
     const identity = processIdentity(process.pid);
     for (const code of ['ENOENT', 'ESRCH']) {
       const mock = t.mock.method(fs, 'readlinkSync', () => {
@@ -214,7 +214,7 @@ test(
 );
 
 test('lease birth identity defeats PID reuse; stale heartbeat never overrides live ownership', () => {
-  const { identityState } = require('../src/agents/process-lease');
+  const { identityState } = require('../package/gitguardex/src/agents/process-lease');
   const identity = { pid: 123, birth: 'boot:10', cwd: '/work' };
   assert.equal(
     identityState(identity, () => ({ ...identity })),
@@ -243,11 +243,11 @@ test(
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-lease-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     cp.execFileSync('git', ['init', '-q', root]);
-    const { leaseDirectory, probeLeases } = require('../src/agents/process-lease');
+    const { leaseDirectory, probeLeases } = require('../package/gitguardex/src/agents/process-lease');
     const directory = leaseDirectory(root);
     const child = cp.spawn(
       process.execPath,
-      [path.resolve(__dirname, '../src/agents/supervise.js'), root, 'fixture', '--', 'sleep', '3'],
+      [path.resolve(__dirname, '../package/gitguardex/src/agents/supervise.js'), root, 'fixture', '--', 'sleep', '3'],
       {
         stdio: 'ignore',
         env: { ...process.env, GUARDEX_HEARTBEAT_MS: '100' }
@@ -274,7 +274,7 @@ test(
     second.heartbeatAt = 0;
     fs.writeFileSync(path.join(directory, file), JSON.stringify(second));
     assert.equal(probeLeases(root).active, true);
-    const { probeWorktreeOwnership } = require('../src/finish/post-branch-finish-cleanup');
+    const { probeWorktreeOwnership } = require('../package/gitguardex/src/finish/post-branch-finish-cleanup');
     assert.equal(
       probeWorktreeOwnership(root, {
         probe: () => ({ active: false, supported: true })

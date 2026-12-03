@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { writeAgentsState, agentsStatePathForRepo } = require('../src/cli/commands/agents');
+const { writeAgentsState, agentsStatePathForRepo } = require('../package/gitguardex/src/cli/commands/agents');
 
 function makeTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-agents-atomic-'));
@@ -58,7 +58,7 @@ test('writeAgentsState overwrites existing state atomically', () => {
 });
 
 test('agents module exports writeAgentsState and agentsStatePathForRepo', () => {
-  const agentsCmd = require('../src/cli/commands/agents');
+  const agentsCmd = require('../package/gitguardex/src/cli/commands/agents');
   assert.equal(typeof agentsCmd.agents, 'function', 'agents() must be exported');
   assert.equal(typeof agentsCmd.writeAgentsState, 'function', 'writeAgentsState must be exported');
   assert.equal(

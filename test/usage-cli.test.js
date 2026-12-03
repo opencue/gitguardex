@@ -6,8 +6,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { usage } = require('../src/cli/commands/usage');
-const cli = path.resolve(__dirname, '../bin/multiagent-safety.js');
+const { usage } = require('../package/gitguardex/src/cli/commands/usage');
+const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
 
 test('usage delegates daily reports and exact argv without changing log roots or buffering output', () => {
   const exitCode = process.exitCode;

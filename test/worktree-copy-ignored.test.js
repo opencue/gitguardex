@@ -8,8 +8,8 @@ const path = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { copyIgnoredFiles } = require('../package/gitguardex/src/worktree/copy-ignored');
-const { copyIgnored } = require('../src/cli/commands/worktree-copy-ignored');
-const { applyCopy } = require('../src/scaffold/provision-config');
+const { copyIgnored } = require('../package/gitguardex/src/cli/commands/worktree-copy-ignored');
+const { applyCopy } = require('../package/gitguardex/src/scaffold/provision-config');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-copy-ignored-'));

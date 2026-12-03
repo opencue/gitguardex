@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { readSingleLineFromStdin } = require('../src/core/stdin');
+const { readSingleLineFromStdin } = require('../package/gitguardex/src/core/stdin');
 
 function createReadSyncFromBuffer(source) {
   const bytes = Buffer.from(source, 'utf8');

@@ -11,10 +11,10 @@ const {
 const {
   buildParentWorkspaceView: buildScaffoldWorkspaceView,
   ensureParentWorkspaceView
-} = require('../src/scaffold');
+} = require('../package/gitguardex/src/scaffold');
 const {
   buildParentWorkspaceView: buildSandboxWorkspaceView
-} = require('../src/cli/shared/sandbox');
+} = require('../package/gitguardex/src/cli/shared/sandbox');
 
 function expectedWorkspace(repoRoot) {
   const repoName = path.basename(repoRoot);

@@ -1,1 +1,1 @@
-../templates/scripts/agent-preflight.sh
+../package/gitguardex/templates/scripts/agent-preflight.sh

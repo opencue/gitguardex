@@ -205,7 +205,7 @@ test('confirms disabled Actions only from a complete, nonempty workflow listing'
 test('disabled Actions fallback requires an explicit local repo opt-in', (t) => {
   const repoRoot = makeRepo();
   t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
-  const { waitForGreenCi } = require('../src/finish/review-gate');
+  const { waitForGreenCi } = require('../package/gitguardex/src/finish/review-gate');
   const probe = t.mock.method(prModule, 'githubActionsWorkflowsDisabled', () => true);
   const check = () => {
     let now = 0;

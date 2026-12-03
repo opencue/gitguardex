@@ -12,7 +12,7 @@ const {
   writeCockpitSettings,
   updateCockpitSettings,
   normalizeCockpitSettings,
-} = require('../src/cockpit/settings');
+} = require('../package/gitguardex/src/cockpit/settings');
 
 function tempRepo() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-cockpit-settings-'));

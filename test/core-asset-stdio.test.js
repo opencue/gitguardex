@@ -1,7 +1,7 @@
 const assert = require('node:assert');
 const test = require('node:test');
 
-const { assetStdio, run } = require('../src/core/runtime.js');
+const { assetStdio, run } = require('../package/gitguardex/src/core/runtime.js');
 
 const CAPTURE_ENV = 'GUARDEX_CAPTURE_ASSET_OUTPUT';
 

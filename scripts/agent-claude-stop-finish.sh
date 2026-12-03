@@ -1,1 +1,1 @@
-../templates/scripts/agent-claude-stop-finish.sh
+../package/gitguardex/templates/scripts/agent-claude-stop-finish.sh

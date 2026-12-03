@@ -267,7 +267,7 @@ defineSpawnSuite('review-bot-watch --daemon', () => {
 // ---------- status.js rendering tests --------------------------------------
 
 test('describeReviewDaemon returns stopped when no pidfile', () => {
-  const { describeReviewDaemon } = require('../src/cli/commands/status');
+  const { describeReviewDaemon } = require('../package/gitguardex/src/cli/commands/status');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-review-daemon-'));
   try {
     const result = describeReviewDaemon(tmpDir);
@@ -279,7 +279,7 @@ test('describeReviewDaemon returns stopped when no pidfile', () => {
 });
 
 test('describeReviewDaemon returns stopped for stale pid', () => {
-  const { describeReviewDaemon } = require('../src/cli/commands/status');
+  const { describeReviewDaemon } = require('../package/gitguardex/src/cli/commands/status');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-review-daemon-'));
   try {
     const stateDir = path.join(tmpDir, '.omx', 'state');
@@ -297,7 +297,7 @@ test('describeReviewDaemon returns stopped for stale pid', () => {
 });
 
 test('describeReviewDaemon returns running for live pid', () => {
-  const { describeReviewDaemon } = require('../src/cli/commands/status');
+  const { describeReviewDaemon } = require('../package/gitguardex/src/cli/commands/status');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-review-daemon-'));
 
   // Spawn a background process whose argv includes 'review-bot-watch' so that

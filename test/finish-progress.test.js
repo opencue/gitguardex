@@ -4,9 +4,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
-const { runReviewGate } = require('../src/finish/review-gate');
-const { readEventPage, readStatePage } = require('../src/finish/events');
-const { createFinishProgress, summarizeFinishRun } = require('../src/finish/progress');
+const { runReviewGate } = require('../package/gitguardex/src/finish/review-gate');
+const { readEventPage, readStatePage } = require('../package/gitguardex/src/finish/events');
+const { createFinishProgress, summarizeFinishRun } = require('../package/gitguardex/src/finish/progress');
 
 function cleanGateDeps() {
   return {
@@ -86,7 +86,7 @@ test('a killed finish keeps a readable checkpoint without inventing a failure re
       progress.start('ci', 'waiting for required GitHub checks');
       require('node:fs').writeSync(1, progress.eventEnv.GUARDEX_FINISH_RUN_ID);
       process.kill(process.pid, 'SIGKILL');
-    `, require.resolve('../src/finish/progress'), repoRoot],
+    `, require.resolve('../package/gitguardex/src/finish/progress'), repoRoot],
     { encoding: 'utf8', timeout: 10_000 },
   );
   assert.equal(result.signal, 'SIGKILL', result.stderr);
@@ -113,7 +113,7 @@ test('tmux finishes record their server and pane without breaking polling or qui
     console.log(JSON.stringify({ runId: progress.eventEnv.GUARDEX_FINISH_RUN_ID, logFile: summary.logFile }));
   `;
   const invoke = (pane) => JSON.parse(execFileSync(process.execPath, [
-    '-e', script, require.resolve('../src/finish/progress'), worktree,
+    '-e', script, require.resolve('../package/gitguardex/src/finish/progress'), worktree,
   ], {
     encoding: 'utf8',
     env: { ...process.env, TMUX: '/tmp/socket,with-comma,42,1', TMUX_PANE: pane, OMX_TMUX_HUD_LEADER_PANE: '%9' },
@@ -295,7 +295,7 @@ test('agent-quiet finish heartbeat worker writes nothing to stderr', (t) => {
       clearInterval(timer);
       progress.complete('review', 'clean');
     }, 25);
-  `, require.resolve('../src/finish/progress'), repoRoot], { encoding: 'utf8', timeout: 5_000 });
+  `, require.resolve('../package/gitguardex/src/finish/progress'), repoRoot], { encoding: 'utf8', timeout: 5_000 });
 
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);

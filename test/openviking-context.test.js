@@ -6,10 +6,10 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { promisify } = require('node:util');
-const { resolveOpenVikingConfig } = require('../src/context/openviking');
+const { resolveOpenVikingConfig } = require('../package/gitguardex/src/context/openviking');
 
-const cli = path.resolve(__dirname, '../bin/multiagent-safety.js');
-const contextCli = path.resolve(__dirname, '../src/context/openviking.js');
+const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
+const contextCli = path.resolve(__dirname, '../package/gitguardex/src/context/openviking.js');
 const run = promisify(execFile);
 const key = 'fixture-secret-key';
 const root = 'viking://resources/example-dev';

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1400" height="940" viewBox="0 0 1400 940" role="img" aria-labelledby="title desc">
-  <title id="title">guardex lock claim and deletion guard screenshot</title>
+  <title id="title">gx locks claim and deletion guard example</title>
   <desc id="desc">Illustrative terminal screenshot showing file claim, deletion block, and explicit allow-delete flow.</desc>
   <defs>
     <linearGradient id="bg2" x1="0" x2="0" y1="0" y2="1">
@@ -15,20 +15,20 @@
   <text x="130" y="53" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">lock + delete guard protocol</text>
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#e2e8f0">
-    <text x="44" y="98">$ python3 scripts/agent-file-locks.py claim --branch agent/anna frontend/src/account.tsx</text>
+    <text x="44" y="98">$ gx locks claim --branch agent/anna frontend/src/account.tsx</text>
     <text x="44" y="134" fill="#86efac">[locks] claimed: frontend/src/account.tsx by agent/anna</text>
 
     <text x="44" y="188">$ git rm frontend/src/account.tsx</text>
-    <text x="44" y="224">$ python3 scripts/agent-file-locks.py validate --branch agent/anna --staged</text>
+    <text x="44" y="224">$ gx locks validate --branch agent/anna --staged</text>
     <text x="44" y="260" fill="#fca5a5">[locks] Delete not approved: frontend/src/account.tsx</text>
     <text x="44" y="296" fill="#fca5a5">[locks] ❌ blocked to prevent cross-agent logic loss</text>
 
     <text x="44" y="356">Need explicit delete approval first:</text>
-    <text x="70" y="392">python3 scripts/agent-file-locks.py allow-delete --branch agent/anna frontend/src/account.tsx</text>
+    <text x="70" y="392">gx locks allow-delete --branch agent/anna frontend/src/account.tsx</text>
     <text x="70" y="428" fill="#86efac">[locks] allow_delete=true for frontend/src/account.tsx</text>
 
     <text x="44" y="488">Re-validate staged changes:</text>
-    <text x="70" y="524">python3 scripts/agent-file-locks.py validate --branch agent/anna --staged</text>
+    <text x="70" y="524">gx locks validate --branch agent/anna --staged</text>
     <text x="70" y="560" fill="#86efac">[locks] ✅ validation passed</text>
 
     <text x="44" y="626">Safety guarantees:</text>

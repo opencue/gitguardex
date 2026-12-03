@@ -13,14 +13,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const repoRoot = path.resolve(__dirname, '..');
+const cliRoot = path.resolve(__dirname, '../package/gitguardex');
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 function stub(relPath, stubExports) {
-  const resolved = require.resolve(path.join(repoRoot, relPath));
+  const resolved = require.resolve(path.join(cliRoot, relPath));
   require.cache[resolved] = {
     id: resolved,
     filename: resolved,
@@ -99,7 +99,7 @@ function loadFinish({ gitRun, run: runFn }) {
   });
   stub('src/worktree/hooks.js', { runLifecycleHookSync: () => {} });
 
-  const finishPath = require.resolve(path.join(repoRoot, 'src/finish/index.js'));
+  const finishPath = require.resolve(path.join(cliRoot, 'src/finish/index.js'));
   delete require.cache[finishPath];
 
   try {
@@ -376,7 +376,7 @@ test('finish error message includes status in parentheses and retry hint', () =>
   // This test loads finish/index.js with a real require.cache injection to
   // verify the error message shape without running a real git repo.
   const stub2 = (relPath, stubExports) => {
-    const resolved = require.resolve(path.join(repoRoot, relPath));
+    const resolved = require.resolve(path.join(cliRoot, relPath));
     require.cache[resolved] = {
       id: resolved,
       filename: resolved,
@@ -460,7 +460,7 @@ test('finish error message includes status in parentheses and retry hint', () =>
   });
   stub2('src/worktree/hooks.js', { runLifecycleHookSync: () => {} });
 
-  const finishPath = require.resolve(path.join(repoRoot, 'src/finish/index.js'));
+  const finishPath = require.resolve(path.join(cliRoot, 'src/finish/index.js'));
   delete require.cache[finishPath];
   let finishModule;
   try {
@@ -481,7 +481,7 @@ test('finish error message includes status in parentheses and retry hint', () =>
   // but we can verify the error message shape by inspecting the code path:
   // the status is wrapped in parens and a retry hint is appended.
   // Check the string shape directly in the source as a regression guard.
-  const src = fs.readFileSync(path.join(repoRoot, 'src/finish/index.js'), 'utf8');
+  const src = fs.readFileSync(path.join(cliRoot, 'src/finish/index.js'), 'utf8');
   assert.match(
     src,
     /agent-branch-finish exited with status \(\$\{finishResult\.status\}\)/,
