@@ -257,6 +257,23 @@ clean_filters = {}
 def git_at(directory, env, *args):
     return subprocess.check_output(["git", "-C", directory, *args], env=env)
 
+def submodule_activation_config(root, env):
+    result = subprocess.run(
+        ["git", "-C", root, "config", "--null", "--show-scope", "--get-regexp",
+         r"^submodule\.(active|.+\.(active|url))$"], env=env, stdout=subprocess.PIPE)
+    if result.returncode == 1:
+        return
+    result.check_returncode()
+    fields = iter(result.stdout.split(b"\0")[:-1])
+    for scope in fields:
+        key, separator, value = next(fields).partition(b"\n")
+        if not separator:
+            if not key.endswith(b".active") or key == b"submodule.active":
+                sys.exit(1)
+            value = b"true"
+        # Git uses URL presence to activate a registered submodule. Avoid copying credentials.
+        yield scope, key, b"" if key.endswith(b".url") else value
+
 child_env = os.environ.copy()
 for var in git_at(b".", None, "rev-parse", "--local-env-vars").decode().splitlines():
     if var not in ("GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"):
@@ -271,14 +288,24 @@ def tracked_entries(root=b".", env=None):
     refs = git_at(root, env, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags", replace_base + "*")
     fingerprint.update(len(refs).to_bytes(8, "big") + refs)
     fingerprint.update(git_at(root, env, "config", "--type=bool", "--default=true", "--get", "core.useReplaceRefs"))
-    # Deepening can change the history visible to the check without moving a ref.
-    shallow_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "shallow")[:-1]
-    try:
-        with open(shallow_path, "rb") as file:
-            shallow = b"\1" + file.read()
-    except FileNotFoundError:
-        shallow = b""
-    fingerprint.update(len(shallow).to_bytes(8, "big") + shallow)
+    # Shallow boundaries and grafts can change history without moving a ref.
+    for metadata in ("shallow", "info/grafts"):
+        metadata_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", metadata)[:-1]
+        try:
+            with open(metadata_path, "rb") as file:
+                contents = b"\1" + file.read()
+        except FileNotFoundError:
+            contents = b""
+        fingerprint.update(len(contents).to_bytes(8, "big") + contents)
+    if re.search(rb"(?:^|\0)[A-Z] 160000 ", index):
+        if source_root:
+            source_env = None if root == b"." else child_env
+            for scope, key, value in submodule_activation_config(os.path.join(source_root, root), source_env):
+                if scope in (b"local", b"worktree", b"command"):
+                    git_at(root, env, "config", "--local", "--add", "--", key, value)
+        config = b"".join(
+            key + b"\n" + value + b"\0" for _, key, value in submodule_activation_config(root, env))
+        fingerprint.update(len(config).to_bytes(8, "big") + config)
     for entry in index.split(b"\0")[:-1]:
         fields, path = entry.split(b"\t", 1)
         name = os.path.normpath(os.path.join(root, path))
@@ -472,11 +499,12 @@ require_unmodified_preflight_snapshot() {
 
 checkout_preflight_tree() (
   local worktree="$1" snapshot="$2" git_context="$3" head_commit="$4" base_commit="${5:-}"
-  local object_dir object_format shallow_file refs setting value entry fields name oid
+  local object_dir object_format shallow_file graft_file refs setting value entry fields name oid
   local checkout_config=()
   object_dir="$(git -C "$worktree" rev-parse --path-format=absolute --git-path objects)" || return 1
   object_format="$(git -C "$worktree" rev-parse --show-object-format)" || return 1
   shallow_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path shallow)" || return 1
+  graft_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path info/grafts)" || return 1
   # Git-based checks need the same tags and replacement objects as the source.
   refs="$(git -C "$worktree" for-each-ref --format='create %(refname) %(objectname)' refs/tags "${GIT_REPLACE_REF_BASE-refs/replace/}*")" || return 1
   # Apply Git's built-in checkout and replacement settings.
@@ -495,6 +523,10 @@ checkout_preflight_tree() (
     git -C "$snapshot" init -q --template= --object-format="$object_format" || return 1
     if [[ -f "$shallow_file" ]]; then
       cp -- "$shallow_file" "$snapshot/.git/shallow" || return 1
+    fi
+    if [[ -f "$graft_file" ]]; then
+      mkdir -p -- "$snapshot/.git/info" &&
+        cp -- "$graft_file" "$snapshot/.git/info/grafts" || return 1
     fi
     while (( ${#checkout_config[@]} )); do
       git -C "$snapshot" config --local "${checkout_config[0]}" "${checkout_config[1]}" || return 1
