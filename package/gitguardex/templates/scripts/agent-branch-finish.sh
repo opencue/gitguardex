@@ -243,6 +243,7 @@ import sys
 os.chdir(sys.argv[1])
 index = subprocess.check_output(["git", "ls-files", "-v", "--stage", "-z"])
 fingerprint = hashlib.sha256(index)
+snapshot_stamp = hashlib.sha256()
 stamps = {}
 
 def stamp(info):
@@ -287,7 +288,14 @@ for entry in index.split(b"\0")[:-1]:
 for name, original in stamps.items():
     if original != stamp(os.lstat(name)):
         sys.exit(1)
-print(fingerprint.hexdigest())
+    if sys.argv[2] == "snapshot":
+        snapshot_stamp.update(repr(original).encode("ascii") + b"\0")
+if sys.argv[2] == "snapshot":
+    # Bind this private instance, not the live tree or reusable receipt, to
+    # file metadata too. A write followed by restoration still changes ctime.
+    print(fingerprint.hexdigest(), snapshot_stamp.hexdigest())
+else:
+    print(fingerprint.hexdigest())
 PY
 }
 
@@ -307,11 +315,19 @@ preflight_snapshot_revision() (
 )
 
 preflight_snapshot_matches() (
-  local snapshot="$1" git_context="$2" expected_bytes="$3"
+  local snapshot="$1" git_context="$2" expected_fingerprint="$3"
   [[ "$(preflight_snapshot_revision "$snapshot" "$git_context")" == "$pinned_revision" ]] || return 1
   clear_preflight_git_context "$git_context"
-  [[ "$(preflight_tracked_fingerprint "$snapshot" snapshot)" == "$expected_bytes" ]]
+  [[ "$(preflight_tracked_fingerprint "$snapshot" snapshot)" == "$expected_fingerprint" ]]
 )
+
+require_unmodified_preflight_snapshot() {
+  [[ -z "$1" ]] || preflight_snapshot_matches "$@" || {
+    finish_progress failed preflight "preflight snapshot changed"
+    echo "[agent-branch-finish] Pre-flight snapshot changed; refusing push." >&2
+    return 1
+  }
+}
 
 make_preflight_snapshot() (
   local worktree="$1" snapshot="$2" git_context="$3"
@@ -562,7 +578,7 @@ run_preflight() (
   local preflight_env_fingerprint=""
   local cache_opt_in=0
   local stable_inputs=0
-  local tracked_script="" snapshot_bytes
+  local tracked_script="" snapshot_fingerprint=""
   local snapshot="" snapshot_root="" snapshot_git_context=""
   local execution_script="$script_path"
   if [[ "${PREFLIGHT_CACHE_ENABLED:-1}" -eq 1 && "$PREFLIGHT_REQUIRED" -ne 1 ]] &&
@@ -634,8 +650,8 @@ run_preflight() (
         if [[ -n "$cache_context" && -n "$tracked_script" ]]; then
           if snapshot_git_context="$(git -C "$worktree" rev-parse --local-env-vars)" &&
             snapshot_root="$(mktemp -d "${cache_receipt_path%/*}/snapshot.XXXXXX" 2>/dev/null)" &&
-            snapshot_bytes="$(make_preflight_snapshot "$worktree" "$snapshot_root" "$snapshot_git_context" 2>/dev/null)" &&
-            [[ "$snapshot_bytes" == "${cache_context##*:}" && -x "$snapshot_root/$tracked_script" && ! -L "$snapshot_root/$tracked_script" ]] &&
+            snapshot_fingerprint="$(make_preflight_snapshot "$worktree" "$snapshot_root" "$snapshot_git_context" 2>/dev/null)" &&
+            [[ "${snapshot_fingerprint%% *}" == "${cache_context##*:}" && -x "$snapshot_root/$tracked_script" && ! -L "$snapshot_root/$tracked_script" ]] &&
             grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v2' "$snapshot_root/$tracked_script"; then
             snapshot="$snapshot_root"
             execution_script="$snapshot/$tracked_script"
@@ -669,7 +685,7 @@ run_preflight() (
         if [[ "$confirmed_key" == "$cache_input_key" &&
           "$(preflight_cache_context "$worktree" "$script_path" normal)" == "$cache_context" &&
           "$(preflight_revision "$worktree" 2>/dev/null)" == "$pinned_revision" ]] &&
-          preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "${cache_context##*:}"; then
+          preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint"; then
           finish_progress complete preflight "cached pass"
           echo "[agent-branch-finish] Pre-flight unchanged; reusing cached successful result." >&2
           return 0
@@ -685,6 +701,7 @@ run_preflight() (
       fi
     fi
   fi
+  require_unmodified_preflight_snapshot "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" || return 1
   finish_progress running preflight "final verification before publish"
   echo "[agent-branch-finish] Running pre-flight: ${script_path}" >&2
   local preflight_status=0
@@ -731,9 +748,7 @@ run_preflight() (
     if [[ -n "$final_input_key" && "$final_input_key" != "$expected_input_key" ]] ||
       [[ -n "$used_input_key" && "$used_input_key" != "$expected_input_key" ]] ||
       [[ -n "$final_cache_context" && "$final_cache_context" != "$cache_context" ]] ||
-      { [[ -n "$snapshot" ]] &&
-        { [[ "$final_cache_context" != "$cache_context" ]] ||
-          [[ "$(preflight_snapshot_revision "$snapshot" "$snapshot_git_context")" != "$pinned_revision" ]]; }; } ||
+      { [[ -n "$snapshot" ]] && [[ "$final_cache_context" != "$cache_context" ]]; } ||
       [[ -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]] ||
       { { [[ "$waited" -eq 1 && "$tracked_clean_before_lock" -eq 1 ]] ||
           [[ -n "$cache_context" && -z "$final_cache_context" ]]; } &&
@@ -742,9 +757,9 @@ run_preflight() (
       echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
       return 1
     fi
-    # A receipt requires matching keys, unchanged snapshot bytes, and clean trees.
+    require_unmodified_preflight_snapshot "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" || return 1
+    # A receipt requires matching keys, the unchanged snapshot, and clean trees.
     if [[ -n "$snapshot" && -n "$used_input_key" && "$used_input_key" == "$final_input_key" ]] &&
-      preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "${cache_context##*:}" &&
       (clear_preflight_git_context "$snapshot_git_context" && preflight_worktree_clean "$snapshot") &&
       preflight_worktree_clean "$worktree"; then
       write_preflight_cache_receipt "$cache_receipt_path" "$cache_context $used_input_key"

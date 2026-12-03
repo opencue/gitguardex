@@ -109,6 +109,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '# guardex-preflight-cache-key-v2',
       stableInputMarker,
       'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then',
+      '  if [[ "${PREFLIGHT_PATCH_SNAPSHOT:-}" == probe ]]; then printf corrected > tracked-input; fi',
       '  if [[ -n "${PREFLIGHT_PROBE_FAIL:-}" && -f "$PREFLIGHT_PROBE_FAIL" ]]; then exit 75; fi',
       '  if [[ -n "${PREFLIGHT_INPUT:-}" ]]; then',
       '    git hash-object --no-filters "$PREFLIGHT_INPUT" || exit 1',
@@ -147,6 +148,13 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '  echo fixture-v1 > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"',
       'fi',
       'if [[ -n "${PREFLIGHT_TRACKED_CHECK:-}" ]]; then [[ "$(cat tracked-input)" == "expected" ]] || status=1; fi',
+      'case "${PREFLIGHT_PATCH_SNAPSHOT:-}" in',
+      '  fresh|restore)',
+      '    original="$(cat tracked-input)"',
+      '    printf corrected > tracked-input',
+      '    [[ "$(cat tracked-input)" == corrected ]] || status=1',
+      '    if [[ "$PREFLIGHT_PATCH_SNAPSHOT" == restore ]]; then printf "%s" "$original" > tracked-input; fi ;;',
+      'esac',
       'if [[ -n "${PREFLIGHT_CRLF_CHECK:-}" ]]; then [[ "$(cat checkout-input)" == $\'expected\\r\' ]] || status=1; fi',
       'if [[ -n "${PREFLIGHT_LIVE_PAYLOAD:-}" ]]; then',
       '  mv "$PREFLIGHT_LIVE_PAYLOAD" "$PREFLIGHT_BACKUP" || exit 80',
@@ -241,6 +249,15 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /could not prepare a stable-input private checkout/i);
     assert.equal(fs.existsSync(invocation), false);
+  });
+
+  await t.test('a probe or fresh check cannot approve changes to pinned tracked inputs', () => {
+    for (const mode of ['probe', 'fresh', 'restore']) {
+      const result = run({ PREFLIGHT_PATCH_SNAPSHOT: mode });
+      assert.equal(result.status, 1, `${mode}: ${result.stderr}`);
+      assert.match(result.stderr, /snapshot.*changed/i);
+      assert.equal(fs.readFileSync(trackedInput, 'utf8'), 'committed input');
+    }
   });
 
   await t.test('a temporary live directory swap cannot pass a pinned preflight', () => {
