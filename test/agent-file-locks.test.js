@@ -650,16 +650,17 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     assert.equal(oldOwner.status, 1, oldOwner.stderr || oldOwner.stdout);
   });
 
-  test('an interrupted acquisition restores the source claim after the destination moves', {
-    skip: process.platform === 'win32',
-  }, () => {
+  function checkInterruptedAcquisition(change) {
     const branch = 'agent/a';
-    const repo = initRepo({ branch });
+    const main = initRepo({ branch: 'main' });
+    let repo = path.join(main, 'source-worktree');
+    let sibling = path.join(main, 'next-worktree');
+    seedCommit(main);
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', branch, repo], main).status, 0);
     const file = writeFile(repo, 'changing.txt');
     const clean = writeFile(repo, 'clean.txt');
     seedCommit(repo);
-    let sibling = path.join(repo, 'next-worktree');
-    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', sibling], repo).status, 0);
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', sibling], main).status, 0);
     assert.equal(locksAt(repo, ['claim', '--branch', branch, file, clean], {
       CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
     }).status, 0);
@@ -692,19 +693,59 @@ runpy.run_path(script, run_name='__main__')
       timeout: 5000,
     });
     assert.equal(worker.signal, 'SIGKILL', worker.stderr);
-    const moved = path.join(repo, 'moved-worktree');
-    const move = runHumanCmd('git', ['worktree', 'move', sibling, moved], repo);
-    assert.equal(move.status, 0, move.stderr);
-    sibling = moved;
+    const moved = path.join(main, 'moved-worktree');
+    if (change === 'destination moves') {
+      const move = runHumanCmd('git', ['worktree', 'move', sibling, moved], main);
+      assert.equal(move.status, 0, move.stderr);
+      sibling = moved;
+    } else if (change === 'source is copied and repaired') {
+      fs.cpSync(repo, moved, { recursive: true });
+      assert.notEqual(fs.statSync(repo).ino, fs.statSync(moved).ino);
+      fs.rmSync(repo, { recursive: true });
+      const blocked = locksAt(sibling, ['release', '--branch', 'agent/b', file]);
+      assert.equal(blocked.status, 2, blocked.stderr);
+      assert.match(blocked.stderr, /worktree is unavailable/i);
+      const repair = runHumanCmd('git', ['worktree', 'repair', moved], main);
+      assert.equal(repair.status, 0, repair.stderr);
+      repo = moved;
+    } else {
+      const unrelated = path.join(main, 'unrelated-worktree');
+      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/c', unrelated], main).status, 0);
+      fs.renameSync(unrelated, moved);
+      const remove = runHumanCmd('git', ['worktree', 'remove', '--force', sibling], main);
+      assert.equal(remove.status, 0, remove.stderr);
+      const recovered = locksAt(repo, ['release', '--branch', branch, clean]);
+      assert.equal(recovered.status, 0, recovered.stderr);
+      assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 0);
+      assert.equal(fs.existsSync(path.join(main, '.git/agent-file-locks.pending.json')), false);
+      return;
+    }
     // The next claimant recovers the interrupted transfer even without a status probe.
     const retried = locksAt(sibling, ['claim', '--branch', 'agent/b', clean]);
+    if (change === 'source is copied and repaired') {
+      // Copying also changes the clean file's stamp, so its original claim stays.
+      assert.equal(retried.status, 1, retried.stderr);
+      assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
+      assert.deepEqual(listedLocks(sibling, '--branch', branch).sort(), [file, clean].sort());
+      assert.equal(locksAt(repo, ['validate', '--branch', branch, file, clean]).status, 0);
+      return;
+    }
     assert.equal(retried.status, 0, retried.stderr);
     assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), [clean]);
     assert.deepEqual(listedLocks(sibling, '--branch', branch), [file]);
     assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 0);
     assert.equal(locksAt(sibling, ['claim', '--branch', 'agent/b', file]).status, 1);
     assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', clean]).status, 0);
-  });
+  }
+  for (const change of [
+    'destination moves',
+    'source is copied and repaired',
+    'destination is removed while another checkout is offline',
+  ]) {
+    test(`an interrupted acquisition restores the source claim after the ${change}`, {
+      skip: process.platform === 'win32',
+    }, () => checkInterruptedAcquisition(change));
+  }
 
   test('an interrupted acquisition with a removed worktree does not block release', () => {
     const branch = 'agent/a';
@@ -791,7 +832,7 @@ runpy.run_path(script, run_name='__main__')
     assert.deepEqual(JSON.parse(fs.readFileSync(sourceRegistry, 'utf8')), original);
   });
 
-  function checkReclaimRace(change, acrossWorktrees = false) {
+  function checkReclaimRace(change, acrossWorktrees = false, pass = 1) {
     const repo = initRepo({ branch: 'agent/a' });
     const first = writeFile(repo, 'a-first.txt');
     const later = writeFile(repo, 'z-later.txt');
@@ -818,17 +859,18 @@ runpy.run_path(script, run_name='__main__')
     const result = cp.spawnSync('python3', ['-c', `
 from pathlib import Path
 import runpy, subprocess, sys
-script, source, first, later, change = sys.argv[1:]
+script, source, first, later, change, pass_number = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', first, later]
 main = runpy.run_path(script)['main']
 original = main.__globals__['session_release_ready']
 journal = Path(source) / '.git/agent-file-locks.pending.json'
-changed = False
+checks = 0
 def ready(root, name, entry, *, check_clean=False):
-    global changed
+    global checks
     result = original(root, name, entry, check_clean=check_clean)
-    if not changed and name == later and not check_clean and journal.exists():
-        changed = True
+    if name == later and not check_clean and journal.exists():
+        checks += 1
+    if name == later and not check_clean and journal.exists() and checks == int(pass_number):
         if change == 'staged edit':
             blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'],
                                            cwd=source, input=b'staged only').decode().strip()
@@ -841,7 +883,7 @@ def ready(root, name, entry, *, check_clean=False):
     return result
 main.__globals__['session_release_ready'] = ready
 raise SystemExit(main())
-`, LOCK_PY, repo, first, later, change], {
+`, LOCK_PY, repo, first, later, change, String(pass)], {
       cwd: next,
       encoding: 'utf8',
       timeout: 5000,
@@ -863,6 +905,9 @@ raise SystemExit(main())
   }
   test('a batch rechecks the first worktree if its HEAD changes while reading another', () => {
     checkReclaimRace('soft reset', true);
+  });
+  test('an edit during the second reclaim pass preserves the earlier source claim', () => {
+    checkReclaimRace('unstaged edit', true, 2);
   });
 
   test('reclaim preserves a source claim if tracking executable changes is enabled during transfer', {

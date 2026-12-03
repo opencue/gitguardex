@@ -644,6 +644,36 @@ def worktree_directory_id(root: Path) -> tuple[int, int]:
     return directory.st_dev, directory.st_ino
 
 
+def worktree_git_dir(root: Path) -> Path:
+    return Path(run_git(['rev-parse', '--absolute-git-dir'], cwd=root)).resolve()
+
+
+def claim_recovery_root(repo_root: Path, common: Path, registration: dict[str, Any]) -> Path | None:
+    relative = Path(registration['git_dir'])
+    if relative == Path('.'):
+        root = repo_root
+        if worktree_git_dir(root) != common:
+            root = list_worktree_roots(repo_root, git_dir=common)[0]
+        git_dir = common
+    elif len(relative.parts) == 2 and relative.parent == Path('worktrees') and relative.name != '..':
+        git_dir = common / relative
+        try:
+            identity = worktree_directory_id(git_dir)
+        except FileNotFoundError:
+            return None
+        if list(identity) != registration['id']:
+            return None  # The old Git registration was replaced.
+        # Git updates this backlink on worktree move or repair, including
+        # when the checkout's device and inode change.
+        marker = git_dir / os.fsdecode((git_dir / 'gitdir').read_bytes().removesuffix(b'\n'))
+        root = marker.parent.resolve()
+    else:
+        raise ValueError('invalid worktree registration')
+    if not (root / '.git').exists() or worktree_git_dir(root) != git_dir:
+        raise LockError('cannot recover the interrupted claim: a worktree is unavailable')
+    return root
+
+
 def recover_claim(repo_root: Path, journal: Path) -> None:
     try:
         original = json.loads(journal.read_text())['registries']
@@ -655,7 +685,8 @@ def recover_claim(repo_root: Path, journal: Path) -> None:
     try:
         roots_by_path = {}
         roots_by_id = {}
-        registered = list_worktree_roots(repo_root, git_dir=journal.parent)
+        registered = (list_worktree_roots(repo_root, git_dir=journal.parent)
+                      if any(not isinstance(worktree, dict) for worktree, _ in original) else [])
         for root in registered:
             try:
                 identity = worktree_directory_id(root)
@@ -668,7 +699,12 @@ def recover_claim(repo_root: Path, journal: Path) -> None:
         # An offline worktree may return with its source claim still removed.
         restore = []
         for worktree, state in reversed(original):
-            # Older journals only recorded paths. New ones follow a moved checkout.
+            if isinstance(worktree, dict):
+                root = claim_recovery_root(repo_root, journal.parent, worktree)
+                if root is not None:
+                    restore.append((root, worktree_directory_id(root), state))
+                continue
+            # Legacy journals recorded a checkout path or directory inode.
             if isinstance(worktree, str):
                 target = roots_by_path.get(worktree)
             else:
@@ -698,7 +734,7 @@ def recover_claim(repo_root: Path, journal: Path) -> None:
         if any(worktree_directory_id(root) != identity for root, identity, _ in restore):
             raise LockError('cannot recover the interrupted claim: a worktree moved')
         journal.unlink()
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LockError(f'cannot recover the interrupted claim: {exc}') from exc
 
 
@@ -927,9 +963,13 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
     if reusable:
         try:
             worktree_ids = {root: worktree_directory_id(root) for root in original}
-            write_json(journal, {'registries': [
-                (worktree_ids[root], snapshot) for root, snapshot in original.items()
-            ]})
+            registries = []
+            for root, snapshot in original.items():
+                git_dir = worktree_git_dir(root)
+                registration = {'git_dir': str(git_dir.relative_to(journal.parent)),
+                                'id': worktree_directory_id(git_dir)}
+                registries.append((registration, snapshot))
+            write_json(journal, {'registries': registries})
             # Publish while the journal is visible, before any registry changes.
             write_json(journal.with_suffix('.generation'), {'id': uuid4().hex})
         except OSError as exc:
@@ -946,6 +986,12 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             for root, identity in worktree_ids.items():
                 if worktree_directory_id(root) != identity:
                     raise LockError(f'worktree moved during claim: {root}')
+            # Check every source after the last Git call in the batch.
+            changed = [(file_path, entry) for root, candidates in releases.items()
+                       for file_path, entry in candidates
+                       if list(session_file_stamp(root / file_path) or ()) != entry['session_release']['file']]
+            if changed:
+                raise ClaimConflict(changed, claim_agent, False)
             journal.unlink()
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
         if reusable:
