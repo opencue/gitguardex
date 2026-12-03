@@ -329,6 +329,7 @@ make_preflight_snapshot() (
     fi
   done
   clear_preflight_git_context "$git_context"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   git -C "$snapshot" init -q --template= --object-format="$object_format" || return 1
   while (( ${#checkout_config[@]} )); do
     git -C "$snapshot" config --local "${checkout_config[0]}" "${checkout_config[1]}" || return 1
@@ -560,21 +561,34 @@ run_preflight() (
   local pinned_revision=""
   local preflight_env_fingerprint=""
   local cache_opt_in=0
+  local stable_inputs=0
   local tracked_script="" snapshot_bytes
   local snapshot="" snapshot_root="" snapshot_git_context=""
   local execution_script="$script_path"
   if [[ "${PREFLIGHT_CACHE_ENABLED:-1}" -eq 1 && "$PREFLIGHT_REQUIRED" -ne 1 ]] &&
     grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path"; then
     if grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v2' "$script_path"; then
-      local index_entries
-      index_entries="$(git -C "$worktree" ls-files --stage)" || return 1
-      if grep -q '^160000 ' <<< "$index_entries"; then
-        finish_progress failed preflight "private checkout does not support submodules"
-        echo "[agent-branch-finish] Stable-input pre-flight requires a private checkout, which does not support submodules; refusing push." >&2
-        return 1
-      fi
+      stable_inputs=1
       if [[ ! -L "$script_path" ]]; then
         IFS= read -r -d '' tracked_script < <(git -C "$worktree" --literal-pathspecs ls-files -z --full-name --error-unmatch -- "$script_path" 2>/dev/null) || tracked_script=""
+        if [[ -z "$tracked_script" && "$PREFLIGHT_SCRIPT_RAW" == /* && "$script_path" != "$worktree/"* ]]; then
+          # An explicitly external executable may run as an uncached check.
+          local real_worktree real_script
+          if real_worktree="$(cd -P -- "$worktree" && pwd -P)" &&
+            real_script="$(realpath -e -- "$script_path" 2>/dev/null)" &&
+            [[ "$real_script" != "$real_worktree/"* ]]; then
+            stable_inputs=0
+          fi
+        fi
+      fi
+      if [[ -n "$tracked_script" ]]; then
+        local index_entries
+        index_entries="$(git -C "$worktree" ls-files --stage)" || return 1
+        if grep -q '^160000 ' <<< "$index_entries"; then
+          finish_progress failed preflight "private checkout does not support submodules"
+          echo "[agent-branch-finish] Stable-input pre-flight requires a private checkout, which does not support submodules; refusing push." >&2
+          return 1
+        fi
       fi
     fi
     trap '
@@ -641,7 +655,7 @@ run_preflight() (
         cache_opt_in=0
       fi
     fi
-    if [[ -n "$tracked_script" && -z "$snapshot" ]]; then
+    if [[ "$stable_inputs" -eq 1 && -z "$snapshot" ]]; then
       finish_progress failed preflight "could not prepare a stable-input private checkout"
       echo "[agent-branch-finish] Could not prepare a stable-input private checkout for pre-flight; refusing push." >&2
       return 1
