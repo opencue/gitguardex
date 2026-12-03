@@ -229,16 +229,18 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   assert.equal(git('rev-parse', 'main'), base);
   assert.equal(git('rev-parse', 'agent/overlap'), head);
 
-  await t.test('a preflight outside the tracked tree never publishes a reusable pass', () => {
+  await t.test('an external stable-input preflight refuses to run without a private checkout', () => {
     const external = path.join(root, 'external-preflight.sh');
-    fs.copyFileSync(preflightPath, external);
-    const options = { GUARDEX_FINISH_PREFLIGHT_SCRIPT: external };
-    const first = run(options);
-    assert.equal(first.status, 0, first.stderr);
-    const next = run(options);
-    assert.equal(next.status, 0, next.stderr);
-    assert.match(next.stderr, /running pre-flight/i);
-    assert.doesNotMatch(next.stderr, /reusing cached successful result/i);
+    const invocation = path.join(root, 'external-invocation');
+    fs.writeFileSync(
+      external,
+      `#!/usr/bin/env bash\n# guardex-preflight-cache-key-v2\n${stableInputMarker}\ntouch "$PREFLIGHT_INVOCATION"\necho fixture-v1\n`,
+      { mode: 0o755 }
+    );
+    const result = run({ GUARDEX_FINISH_PREFLIGHT_SCRIPT: external, PREFLIGHT_INVOCATION: invocation });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /could not prepare a stable-input private checkout/i);
+    assert.equal(fs.existsSync(invocation), false);
   });
 
   await t.test('a temporary live directory swap cannot pass a pinned preflight', () => {

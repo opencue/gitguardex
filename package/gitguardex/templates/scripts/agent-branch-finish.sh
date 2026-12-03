@@ -571,15 +571,6 @@ run_preflight() (
       stable_inputs=1
       if [[ ! -L "$script_path" ]]; then
         IFS= read -r -d '' tracked_script < <(git -C "$worktree" --literal-pathspecs ls-files -z --full-name --error-unmatch -- "$script_path" 2>/dev/null) || tracked_script=""
-        if [[ -z "$tracked_script" && "$PREFLIGHT_SCRIPT_RAW" == /* && "$script_path" != "$worktree/"* ]]; then
-          # An explicitly external executable may run as an uncached check.
-          local real_worktree real_script
-          if real_worktree="$(cd -P -- "$worktree" && pwd -P)" &&
-            real_script="$(realpath -e -- "$script_path" 2>/dev/null)" &&
-            [[ "$real_script" != "$real_worktree/"* ]]; then
-            stable_inputs=0
-          fi
-        fi
       fi
       if [[ -n "$tracked_script" ]]; then
         local index_entries
