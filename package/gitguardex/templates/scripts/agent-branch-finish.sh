@@ -560,6 +560,7 @@ run_preflight() (
   local pinned_revision=""
   local preflight_env_fingerprint=""
   local cache_opt_in=0
+  local tracked_script="" snapshot_bytes
   local snapshot="" snapshot_root="" snapshot_git_context=""
   local execution_script="$script_path"
   if [[ "${PREFLIGHT_CACHE_ENABLED:-1}" -eq 1 && "$PREFLIGHT_REQUIRED" -ne 1 ]] &&
@@ -571,6 +572,9 @@ run_preflight() (
         finish_progress failed preflight "private checkout does not support submodules"
         echo "[agent-branch-finish] Stable-input pre-flight requires a private checkout, which does not support submodules; refusing push." >&2
         return 1
+      fi
+      if [[ ! -L "$script_path" ]]; then
+        IFS= read -r -d '' tracked_script < <(git -C "$worktree" --literal-pathspecs ls-files -z --full-name --error-unmatch -- "$script_path" 2>/dev/null) || tracked_script=""
       fi
     fi
     trap '
@@ -622,10 +626,7 @@ run_preflight() (
       # The script at the configured path may have changed while waiting.
       if grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path"; then
         cache_context="$(preflight_cache_context "$worktree" "$script_path" normal)" || cache_context=""
-        local tracked_script snapshot_bytes
-        if [[ -n "$cache_context" && ! -L "$script_path" ]] &&
-          grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v2' "$script_path" &&
-          IFS= read -r -d '' tracked_script < <(git -C "$worktree" --literal-pathspecs ls-files -z --full-name --error-unmatch -- "$script_path" 2>/dev/null); then
+        if [[ -n "$cache_context" && -n "$tracked_script" ]]; then
           if snapshot_git_context="$(git -C "$worktree" rev-parse --local-env-vars)" &&
             snapshot_root="$(mktemp -d "${cache_receipt_path%/*}/snapshot.XXXXXX" 2>/dev/null)" &&
             snapshot_bytes="$(make_preflight_snapshot "$worktree" "$snapshot_root" "$snapshot_git_context" 2>/dev/null)" &&
@@ -634,15 +635,18 @@ run_preflight() (
             snapshot="$snapshot_root"
             execution_script="$snapshot/$tracked_script"
             preflight_cwd="$snapshot"
-          else
-            finish_progress failed preflight "could not prepare a stable-input private checkout"
-            echo "[agent-branch-finish] Could not prepare a stable-input private checkout for pre-flight; refusing push." >&2
-            return 1
           fi
         fi
       else
         cache_opt_in=0
       fi
+    fi
+    if [[ -n "$tracked_script" && -z "$snapshot" ]]; then
+      finish_progress failed preflight "could not prepare a stable-input private checkout"
+      echo "[agent-branch-finish] Could not prepare a stable-input private checkout for pre-flight; refusing push." >&2
+      return 1
+    fi
+    if [[ -n "$cache_receipt_path" ]]; then
       if [[ -n "$cache_context" ]]; then
         cache_input_key="$(preflight_input_key "${snapshot:-$worktree}" "$execution_script" "$snapshot_git_context")"
         if [[ -n "$snapshot" && -n "$cache_input_key" && -f "$cache_receipt_path" ]]; then

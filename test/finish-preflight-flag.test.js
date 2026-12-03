@@ -362,7 +362,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
             await Promise.all(processes),
             worktreeChange || changedInput ? [1, 1] : [Number(exit), Number(waiterExit)]
           );
-          assert.equal(count(), worktreeChange || exit !== '0' || waiterExit !== '0' ? 2 : 1);
+          assert.equal(count(), !worktreeChange && (exit !== '0' || waiterExit !== '0') ? 2 : 1);
           if (exit === waiterExit && exit === '1') {
             const retry = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision });
             assert.equal(retry.status, 0, retry.stderr);
@@ -651,9 +651,9 @@ test('successful preflight is reused only while source and base commits are unch
       encoding: 'utf8',
       env: { ...process.env, PREFLIGHT_COUNTER: counterPath }
     });
-    assert.equal(dirty.status, 0, dirty.stderr);
-    assert.equal(fs.readFileSync(counterPath, 'utf8'), '7\n');
-    assert.doesNotMatch(dirty.stderr, /cached successful result/i);
+    assert.equal(dirty.status, 1, dirty.stderr);
+    assert.match(dirty.stderr, /could not prepare a stable-input private checkout/i);
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '5\n');
     const dirtyWaiter = cp.spawnSync('bash', ['-ec', command.replace(
       'run_preflight "$1"\nrun_preflight "$1"',
       'preflight_lock() { [[ "$1" != 0 ]] || return 200; }\nrun_preflight "$1"'
@@ -661,10 +661,10 @@ test('successful preflight is reused only while source and base commits are unch
       encoding: 'utf8',
       env: { ...process.env, PREFLIGHT_COUNTER: `${counterPath}.waiter` }
     });
-    assert.equal(dirtyWaiter.status, 0, dirtyWaiter.stderr);
+    assert.equal(dirtyWaiter.status, 1, dirtyWaiter.stderr);
     assert.match(dirtyWaiter.stderr, /waiting for concurrent preflight/i);
-    assert.doesNotMatch(dirtyWaiter.stderr, /cached successful result/i);
-    assert.equal(fs.readFileSync(`${counterPath}.waiter`, 'utf8'), '1\n');
+    assert.match(dirtyWaiter.stderr, /could not prepare a stable-input private checkout/i);
+    assert.equal(fs.existsSync(`${counterPath}.waiter`), false);
 
     fs.writeFileSync(path.join(repoDir, 'change.txt'), 'ready for report\n');
     commitAll(repoDir, 'agent change three');
@@ -682,7 +682,13 @@ test('successful preflight is reused only while source and base commits are unch
     assert.equal(afterReport.status, 0, afterReport.stderr);
     assert.doesNotMatch(afterReport.stderr, /cached successful result/i);
     fs.unlinkSync(reportPath);
-    assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\n', 'untracked reports must not create a reusable receipt');
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '7\n', 'untracked reports must not create a reusable receipt');
+    fs.writeFileSync(reportPath, 'untracked preflight input\n');
+    const untracked = checkOnce();
+    assert.equal(untracked.status, 1, untracked.stderr);
+    assert.match(untracked.stderr, /could not prepare a stable-input private checkout/i);
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '7\n');
+    fs.unlinkSync(reportPath);
 
     const runTwice = (script) => cp.spawnSync('bash', ['-ec', script, 'cache-input-test', repoDir], {
       encoding: 'utf8',
@@ -694,14 +700,15 @@ test('successful preflight is reused only while source and base commits are unch
       'preflight_helper() { echo two; }; export -f preflight_helper\nrun_preflight "$1"'
     ));
     assert.equal(withFunctions.status, 0, withFunctions.stderr);
-    assert.equal(fs.readFileSync(counterPath, 'utf8'), '11\n');
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\n');
 
     cp.execFileSync('git', ['update-index', '--assume-unchanged', 'change.txt'], { cwd: repoDir });
     fs.writeFileSync(path.join(repoDir, 'change.txt'), 'hidden tracked edit\n');
+    assert.equal(cp.execFileSync('git', ['status', '--porcelain'], { cwd: repoDir, encoding: 'utf8' }), '');
     const hiddenEdit = runTwice(command);
-    assert.equal(hiddenEdit.status, 0, hiddenEdit.stderr);
-    assert.doesNotMatch(hiddenEdit.stderr, /cached successful result/i);
-    assert.equal(fs.readFileSync(counterPath, 'utf8'), '13\n');
+    assert.equal(hiddenEdit.status, 1, hiddenEdit.stderr);
+    assert.match(hiddenEdit.stderr, /could not prepare a stable-input private checkout/i);
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\n');
     cp.execFileSync('git', ['update-index', '--no-assume-unchanged', 'change.txt'], { cwd: repoDir });
     cp.execFileSync('git', ['restore', 'change.txt'], { cwd: repoDir });
 
@@ -709,9 +716,9 @@ test('successful preflight is reused only while source and base commits are unch
       'run_preflight "$1"\nrun_preflight "$1"',
       'preflight_revision() { return 1; }\nrun_preflight "$1"\nrun_preflight "$1"'
     ));
-    assert.equal(unpinned.status, 0, unpinned.stderr);
-    assert.doesNotMatch(unpinned.stderr, /cached successful result/i);
-    assert.equal(fs.readFileSync(counterPath, 'utf8'), '15\n');
+    assert.equal(unpinned.status, 1, unpinned.stderr);
+    assert.match(unpinned.stderr, /could not prepare a stable-input private checkout/i);
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\n');
 
     fs.writeFileSync(preflightPath, [
       '#!/usr/bin/env bash',
@@ -731,7 +738,7 @@ test('successful preflight is reused only while source and base commits are unch
       }
     });
     assert.equal(opaque.status, 0, opaque.stderr);
-    assert.equal(fs.readFileSync(counterPath, 'utf8'), '15\nexecuted\nexecuted\n');
+    assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\nexecuted\nexecuted\n');
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(counterPath, { force: true });
