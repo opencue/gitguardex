@@ -96,7 +96,10 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   fs.writeFileSync(trackedInput, 'committed input');
   fs.mkdirSync(path.join(repoDir, 'payload'));
   fs.writeFileSync(path.join(repoDir, 'payload', 'value'), 'rejected');
-  fs.writeFileSync(path.join(repoDir, '.gitattributes'), 'tracked-input text eol=lf\n');
+  fs.writeFileSync(
+    path.join(repoDir, '.gitattributes'),
+    '.gitattributes text eol=lf\nscripts/agent-preflight.sh text eol=lf\ntracked-input text eol=lf\n'
+  );
   const preflightPath = path.join(repoDir, 'scripts/agent-preflight.sh');
   const stableInputMarker = '# guardex-preflight-cache-stable-inputs-v2';
   fs.writeFileSync(
@@ -144,6 +147,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '  echo fixture-v1 > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"',
       'fi',
       'if [[ -n "${PREFLIGHT_TRACKED_CHECK:-}" ]]; then [[ "$(cat tracked-input)" == "expected" ]] || status=1; fi',
+      'if [[ -n "${PREFLIGHT_CRLF_CHECK:-}" ]]; then [[ "$(cat checkout-input)" == $\'expected\\r\' ]] || status=1; fi',
       'if [[ -n "${PREFLIGHT_LIVE_PAYLOAD:-}" ]]; then',
       '  mv "$PREFLIGHT_LIVE_PAYLOAD" "$PREFLIGHT_BACKUP" || exit 80',
       '  mkdir "$PREFLIGHT_LIVE_PAYLOAD" || exit 81',
@@ -456,6 +460,32 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     } finally {
       fs.writeFileSync(trackedInput, 'expected\n');
       git('config', '--unset', 'core.trustctime');
+    }
+  });
+
+  await t.test('snapshot preserves CRLF from local Git checkout settings', () => {
+    const checkoutInput = path.join(repoDir, 'checkout-input');
+    git('config', 'core.autocrlf', 'true');
+    try {
+      fs.writeFileSync(checkoutInput, 'expected\r\n');
+      git('add', 'checkout-input');
+      git('commit', '-qm', 'track input checked out with CRLF');
+      assert.equal(git('show', 'HEAD:checkout-input'), 'expected');
+      assert.equal(git('status', '--porcelain'), '');
+      const extra = {
+        GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
+        PREFLIGHT_CRLF_CHECK: '1'
+      };
+      const first = run(extra);
+      assert.equal(first.status, 0, first.stderr);
+      const second = run(extra);
+      assert.equal(second.status, 0, second.stderr);
+      assert.match(second.stderr, /reusing cached successful result/i);
+    } finally {
+      git('config', '--unset', 'core.autocrlf');
+      fs.writeFileSync(checkoutInput, 'expected\n');
+      git('add', 'checkout-input');
+      assert.equal(git('status', '--porcelain'), '');
     }
   });
 

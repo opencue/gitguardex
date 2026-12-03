@@ -315,15 +315,26 @@ preflight_snapshot_matches() (
 
 make_preflight_snapshot() (
   local worktree="$1" snapshot="$2" git_context="$3"
-  local object_dir object_format head_commit base_commit
+  local object_dir object_format head_commit base_commit setting value
+  local checkout_config=()
   close_preflight_lock || return 1
   object_dir="$(git -C "$worktree" rev-parse --path-format=absolute --git-path objects)" || return 1
   object_format="$(git -C "$worktree" rev-parse --show-object-format)" || return 1
   IFS=$'\n' read -r head_commit <<< "$pinned_revision"
   base_commit="${pinned_revision##*$'\n'}"
+  # Apply Git's built-in line-ending rules, not filters or arbitrary source config.
+  for setting in core.autocrlf core.eol; do
+    if value="$(git -C "$worktree" config --get "$setting")"; then
+      checkout_config+=("$setting" "$value")
+    fi
+  done
   clear_preflight_git_context "$git_context"
-  git -C "$snapshot" init -q --template= --object-format="$object_format" &&
-    printf '%s\n' "$object_dir" > "$snapshot/.git/objects/info/alternates" &&
+  git -C "$snapshot" init -q --template= --object-format="$object_format" || return 1
+  while (( ${#checkout_config[@]} )); do
+    git -C "$snapshot" config --local "${checkout_config[0]}" "${checkout_config[1]}" || return 1
+    checkout_config=("${checkout_config[@]:2}")
+  done
+  printf '%s\n' "$object_dir" > "$snapshot/.git/objects/info/alternates" &&
     git -C "$snapshot" update-ref --no-deref HEAD "$head_commit" &&
     git -C "$snapshot" update-ref refs/guardex/preflight-base "$base_commit" &&
     git -C "$snapshot" read-tree --reset -u "$head_commit" &&
