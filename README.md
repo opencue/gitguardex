@@ -251,7 +251,7 @@ preserve the lane command's result. `gx doctor` reports the local configuration 
 
 ## Star History
 
-<a href="https://github.com/opencue/gitguardex/stargazers">
+<a href="https://www.star-history.com/?repos=opencue%2Fgitguardex&amp;type=date">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=opencue/gitguardex&amp;type=Date&amp;theme=dark">
     <img alt="GitHub Star History for opencue/gitguardex" src="https://api.star-history.com/svg?repos=opencue/gitguardex&amp;type=Date">
