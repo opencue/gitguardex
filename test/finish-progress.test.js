@@ -254,10 +254,15 @@ test('agent-quiet finish emits live structured heartbeats without narrative outp
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line));
-  assert.ok(events.some((event) => event.kind === 'heartbeat' && event.stage === 'review'
-    && event.state === 'running' && event.elapsedMs >= 25), 'quiet mode must keep the HUD heartbeat live');
-  assert.equal(events.at(-1).stage, 'review');
-  assert.equal(events.at(-1).state, 'complete');
+  const heartbeat = events.find((event) => event.kind === 'heartbeat' && event.stage === 'review'
+    && event.state === 'running' && event.elapsedMs >= 25);
+  assert.ok(heartbeat, 'quiet mode must keep the HUD heartbeat live');
+  const lastStage = events.filter((event) => event.kind !== 'heartbeat').at(-1);
+  assert.equal(lastStage.stage, 'review');
+  assert.equal(lastStage.state, 'complete');
+
+  // The worker can finish an in-flight write after the main process settles the stage.
+  fs.appendFileSync(eventFile, JSON.stringify(heartbeat) + '\n');
 
   assert.deepEqual(summarizeFinishRun({
     eventFile: progress.eventEnv.GUARDEX_FINISH_EVENT_FILE,

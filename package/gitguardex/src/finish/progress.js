@@ -369,7 +369,9 @@ function summarizeFinishRun({
   const events = readFinishEvents(eventFile);
   const latest = new Map();
   for (const event of events) {
-    if (event && event.stage && event.stage !== 'finish') latest.set(event.stage, event);
+    // An in-flight heartbeat may arrive after the stage completes; it is not a transition.
+    if (!event?.stage || event.stage === 'finish' || event.kind === 'heartbeat') continue;
+    latest.set(event.stage, event);
   }
   const stages = {};
   for (const [id] of STAGES) {
