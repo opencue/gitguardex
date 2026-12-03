@@ -76,6 +76,45 @@ run_verification_command() {
     "$@"
 }
 
+summarize_failed_tests() {
+  node -e '
+    const fs = require("node:fs");
+    const { stripVTControlCharacters } = require("node:util");
+    const names = new Set();
+    for (const line of fs.readFileSync(0, "utf8").split("\n")) {
+      const match = stripVTControlCharacters(line).match(/^[ \t]*not ok[ \t]+\d+[ \t]+-[ \t]+(.+)/);
+      if (!match || /\s+#\s*(?:TODO|SKIP)(?:\s|$)/i.test(match[1])) continue;
+      const name = match[1].replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
+      if (name) names.add(name);
+    }
+    if (!names.size) process.exit(0);
+    const failedTests = [...names].slice(0, 4)
+      .map(name => name.length > 160 ? Array.from(name).slice(0, 157).join("") + "…" : name);
+    const omitted = names.size - failedTests.length;
+    const detail = "Failed tests: " + failedTests.join("; ") + (omitted ? " (+" + omitted + " more)" : "");
+    console.error("[agent-preflight] " + detail);
+
+    // Supplemental diagnostics only: the parent still records the gate outcome.
+    const { GUARDEX_FINISH_EVENT_FILE: file, GUARDEX_FINISH_RUN_ID: runId,
+      GUARDEX_FINISH_EVENT_BRANCH: branch, GUARDEX_FINISH_EVENT_BASE: baseBranch } = process.env;
+    if (!file || !runId) process.exit(0);
+    try {
+      const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW);
+      try {
+        fs.writeSync(fd, JSON.stringify({
+          schemaVersion: 1, runId, timestamp: new Date().toISOString(), branch, baseBranch,
+          stage: "preflight", state: "failed", index: 2, total: 8, label: "Local preflight",
+          kind: "preflight-test-summary", detail, failedTests, omitted,
+        }) + "\n");
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // A missing event stream must not change the result of the check.
+    }
+  '
+}
+
 run_step() {
   local label="$1"
   shift
@@ -104,6 +143,9 @@ run_step() {
   else
     echo "[agent-preflight] FAIL: $label (exit $rc) — last ${GUARDEX_PREFLIGHT_FAIL_TAIL} lines:" >&2
     printf '%s\n' "$out" | tail -n "$GUARDEX_PREFLIGHT_FAIL_TAIL" >&2
+    if [[ "$label" == *" test" ]] && command -v node >/dev/null 2>&1; then
+      printf '%s\n' "$out" | summarize_failed_tests || true
+    fi
     fail=1
   fi
 }

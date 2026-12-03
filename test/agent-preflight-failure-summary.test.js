@@ -1,0 +1,68 @@
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+
+test('quiet preflight names failing TAP tests even when the tail omits them', (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-preflight-summary-'));
+  t.after(() => fs.rmSync(cwd, { force: true, recursive: true }));
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd }).status, 0);
+  fs.writeFileSync(
+    path.join(cwd, 'package.json'),
+    JSON.stringify({ scripts: { test: 'node fixture.cjs' } })
+  );
+  fs.writeFileSync(path.join(cwd, 'package-lock.json'), '{}');
+  const eventFile = path.join(cwd, 'finish.jsonl');
+  fs.writeFileSync(eventFile, '');
+  fs.writeFileSync(
+    path.join(cwd, 'fixture.cjs'),
+    `
+if (process.env.GUARDEX_FINISH_EVENT_FILE) throw new Error('finish journal leaked into tests');
+console.log('TAP version 13');
+console.log('not ok 1 - installs the Abide hook without a host package');
+console.log('    not ok 1 - finds no host package');
+console.log('not ok 2 - downloads the pinned version');
+console.log('not ok 9 - known failure # TODO optional');
+console.log('not ok 2 - downloads the pinned version');
+for (let i = 3; i <= 85; i++) console.log('ok ' + i + ' - fixture filler ' + i);
+process.exitCode = 1;
+`
+  );
+  const script = path.resolve(
+    __dirname,
+    '../package/gitguardex/templates/scripts/agent-preflight.sh'
+  );
+  const result = spawnSync('bash', [script], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 60000,
+    env: {
+      ...process.env,
+      GUARDEX_PREFLIGHT_VERBOSE: '0',
+      GUARDEX_PREFLIGHT_FAIL_TAIL: '4',
+      GUARDEX_FINISH_EVENT_FILE: eventFile,
+      GUARDEX_FINISH_RUN_ID: 'fixture-run'
+    }
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1, result.stderr);
+  const detail =
+    'Failed tests: installs the Abide hook without a host package; finds no host package; downloads the pinned version';
+  assert.ok(result.stderr.split('\n').includes('[agent-preflight] ' + detail), result.stderr);
+  assert.doesNotMatch(result.stderr, /fixture filler 3\b/);
+  const event = JSON.parse(fs.readFileSync(eventFile, 'utf8'));
+  assert.equal(event.schemaVersion, 1);
+  assert.equal(event.runId, 'fixture-run');
+  assert.equal(event.stage, 'preflight');
+  assert.equal(event.state, 'failed');
+  assert.equal(event.kind, 'preflight-test-summary');
+  assert.equal(event.detail, detail);
+  assert.deepEqual(event.failedTests, [
+    'installs the Abide hook without a host package',
+    'finds no host package',
+    'downloads the pinned version'
+  ]);
+  assert.equal(event.omitted, 0);
+});
