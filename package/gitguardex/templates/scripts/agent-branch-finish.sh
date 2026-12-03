@@ -830,6 +830,7 @@ run_preflight() (
     local used_input_key=""
     local final_cache_context=""
     if [[ -n "$cache_input_key" ]]; then
+      require_unmodified_preflight_snapshot "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" || return 1
       final_input_key="$(preflight_input_key "$preflight_cwd" "$execution_script" "$snapshot_git_context")"
     fi
     if [[ -n "$used_key_path" && -f "$used_key_path" && ! -L "$used_key_path" && -s "$used_key_path" ]]; then
