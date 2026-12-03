@@ -894,10 +894,15 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                 write_state(root, update, lambda: check_releases(candidates))
             else:
                 write_state(root, update)
-        # Worktree writes do not take the registry mutex. Catch edits that
-        # raced publication before another lock command can use the new claim.
         if reusable:
             check_releases(reusable)
+            # A later Git cleanliness check can wait on a filter while an
+            # earlier file changes. Recheck all file stamps without running Git.
+            changed = [(file_path, entry) for file_path, entry in reusable
+                       if list(session_file_stamp(Path(entry['_worktree']) / file_path) or ())
+                       != entry['session_release']['file']]
+            if changed:
+                raise ClaimConflict(changed, claim_agent, False)
             journal.unlink()
     except (ClaimConflict, LockError, OSError) as exc:
         if reusable:
@@ -1765,10 +1770,10 @@ def main() -> int:
             if not math.isfinite(cutoff):
                 raise LockError('Invalid session-end cutoff')
             return cmd_session_end(args.client, repo_root, cutoff)
-        if args.command == 'status':
-            return cmd_status(args, repo_root)
-        # Recover interrupted claims before running commands that enforce lock ownership.
+        # Recover interrupted claims before reading or changing ownership.
         with cross_worktree_lock(repo_root) as journal:
+            if args.command == 'status':
+                return cmd_status(args, repo_root)
             if args.command == 'claim':
                 with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
                     return cmd_claim(args, repo_root, adaptive_owner, journal)
