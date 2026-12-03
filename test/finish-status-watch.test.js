@@ -193,6 +193,13 @@ test('watch recovers a live update behind an oversized incomplete append', (t) =
   assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for Codex');
 });
 
+test('watch keeps a live run after a record with an invalid timestamp object', (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({ detail: 'waiting for Codex' });
+  emit({ timestamp: { toString: null } });
+  assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for Codex');
+});
+
 test('watch honors an oversized complete finish record while the writer still owns the journal', (t) => {
   const { root, now, emit } = fixture(t);
   emit({});
@@ -228,6 +235,20 @@ test('watch keeps a recent failure outside the tail after its writer exits', (t)
   const read = createFinishStatusReader(root);
   assert.equal(read(now)?.failureDetail, detail);
   assert.equal(read(now + 60_001), null);
+});
+
+test('watch recovers a failed run heartbeat outside the journal tail', (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  const failure = { stage: 'preflight', state: 'failed', index: 2, label: 'Local preflight' };
+  emit({ kind: 'heartbeat' });
+  fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
+  emit({ ...failure, kind: 'preflight-test-summary', detail: 'Failed tests: fixture' });
+  emit(failure);
+
+  const run = createFinishStatusReader(root)(now + 100);
+  assert.equal(run.state, 'failed');
+  assert.equal(run.lastHeartbeatAt, new Date(now).toISOString());
+  assert.equal(run.lastHeartbeatAgeMs, 100);
 });
 
 test('native Windows watch explains the WSL requirement instead of waiting forever', () => {

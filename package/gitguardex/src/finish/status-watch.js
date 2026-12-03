@@ -75,6 +75,7 @@ function summarizeRun(events, now, includeActive) {
   let lastHeartbeatAt = null;
   const stages = new Map();
   for (const event of events) {
+    if (typeof event.timestamp !== 'string') continue;
     const timestamp = Date.parse(event.timestamp);
     if (!Number.isFinite(timestamp)) continue;
     if (event.kind === 'preflight-test-summary') {
@@ -211,10 +212,10 @@ function createFinishStatusReader(repoRoot) {
         if (
           truncated &&
           run !== FINISHED &&
-          run?.state !== 'failed' &&
+          (run?.state !== 'failed' || run.lastHeartbeatAt === null) &&
           (recent || (checkActive && (ownsFile = ownsJournal(candidate))))
         ) {
-          // A failure can fall outside the tail even after its writer exits.
+          // A failure or its last heartbeat can fall outside the tail.
           run = readEventHistory(root, id, (history) => summarizeRun(history, now, checkActive));
         }
         if (run === FINISHED) continue;
