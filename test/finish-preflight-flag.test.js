@@ -213,6 +213,18 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   assert.equal(git('rev-parse', 'main'), base);
   assert.equal(git('rev-parse', 'agent/overlap'), head);
 
+  await t.test('a preflight outside the tracked tree never publishes a reusable pass', () => {
+    const external = path.join(root, 'external-preflight.sh');
+    fs.copyFileSync(preflightPath, external);
+    const options = { GUARDEX_FINISH_PREFLIGHT_SCRIPT: external };
+    const first = run(options);
+    assert.equal(first.status, 0, first.stderr);
+    const next = run(options);
+    assert.equal(next.status, 0, next.stderr);
+    assert.match(next.stderr, /running pre-flight/i);
+    assert.doesNotMatch(next.stderr, /reusing cached successful result/i);
+  });
+
   const fallbackBin = path.join(root, 'fallback-bin');
   fs.mkdirSync(fallbackBin);
   fs.writeFileSync(path.join(fallbackBin, 'flock'), '#!/bin/sh\nexit 127\n', { mode: 0o755 });

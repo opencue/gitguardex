@@ -287,9 +287,9 @@ PY
 # GUARDEX_PREFLIGHT_USED_KEY_FILE, derived from the exact inputs it consumed,
 # not by probing paths again. If it cannot attest that, leave the file empty.
 # Checks must not depend on internal progress routing or the key file's name.
-# Receipt reuse also requires "# guardex-preflight-cache-stable-inputs-v1":
-# the script guarantees that inputs represented by its key cannot change
-# between a key probe and acceptance of a cached pass.
+# Receipt reuse also requires a tracked executable and the marker
+# "# guardex-preflight-cache-stable-inputs-v1": inputs represented by its key
+# cannot change between a key probe and acceptance of a cached pass.
 preflight_input_key() {
   local worktree="$1"
   local script_path="$2"
@@ -538,7 +538,11 @@ run_preflight() (
     if [[ -n "$cache_receipt_path" ]]; then
       # The script at the configured path may have changed while waiting.
       if grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path"; then
-        if grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v1' "$script_path"; then
+        # An external or symlinked executable is outside the tracked file
+        # identity checks. Run it normally without writing or reusing a pass.
+        if [[ ! -L "$script_path" ]] &&
+          git -C "$worktree" --literal-pathspecs ls-files --error-unmatch -- "$script_path" >/dev/null 2>&1 &&
+          grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v1' "$script_path"; then
           cache_inputs_stable=1
         fi
         cache_context="$(preflight_cache_context "$worktree" "$script_path" normal)" || cache_context=""
