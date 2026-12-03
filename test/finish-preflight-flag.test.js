@@ -569,6 +569,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     subGit('add', 'input');
     subGit('-c', 'user.name=Guardex Test', '-c', 'user.email=guardex@example.test', 'commit', '-qm', 'submodule');
     git('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submodule, 'nested');
+    fs.chmodSync(path.join(repoDir, 'nested'), 0o700);
     git('commit', '-qm', 'add submodule');
     const extra = {
       GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
@@ -644,8 +645,8 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   });
 });
 
-test('successful preflight is reused only while source and base commits are unchanged', () => {
-  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-preflight-cache-'));
+test('a checkout path containing a newline reuses success only while both commits are unchanged', () => {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-preflight-cache\n-'));
   const counterPath = path.join(
     os.tmpdir(),
     `guardex-preflight-counter-${process.pid}-${Date.now()}`

@@ -292,11 +292,12 @@ for flag, mode, oid, stage, name, root in tracked_entries():
             stamps[parent] = stamp(directory)
             parent = os.path.dirname(parent) or b"."
     info = os.lstat(name)
-    if sys.argv[3] and stat.S_ISREG(info.st_mode):
+    if sys.argv[3] and (stat.S_ISREG(info.st_mode) or
+                        (mode == b"160000" and stat.S_ISDIR(info.st_mode))):
         source = os.lstat(os.path.join(os.fsencode(sys.argv[3]), name))
-        if not stat.S_ISREG(source.st_mode):
+        if stat.S_IFMT(source.st_mode) != stat.S_IFMT(info.st_mode):
             sys.exit(1)
-        if source.st_size < info.st_size:
+        if stat.S_ISREG(info.st_mode) and source.st_size < info.st_size:
             # A checkout setting change can leave committed LF bytes in the
             # live tree. Recover those bytes only from the pinned blob.
             blob = git_at(root, child_env, "cat-file", "blob", oid)
@@ -308,7 +309,7 @@ for flag, mode, oid, stage, name, root in tracked_entries():
                         file.write(blob)
                     entry = mode + b" " + oid + b"\t" + os.path.relpath(name, root)
                     reset_entries.setdefault(root, []).append(entry + b"\0")
-        # Git tracks only the executable bit; preserve other ordinary permissions
+        # Preserve ordinary permissions on files and gitlink directories
         # so the private check sees the modes included in the live fingerprint.
         os.chmod(name, source.st_mode & 0o777, follow_symlinks=False)
         info = os.lstat(name)
@@ -409,7 +410,11 @@ checkout_preflight_tree() (
       git -C "$snapshot" config --local "${checkout_config[0]}" "${checkout_config[1]}" || return 1
       checkout_config=("${checkout_config[@]:2}")
     done
-    printf '%s\n' "$object_dir" > "$snapshot/.git/objects/info/alternates" &&
+    # Alternates are line-delimited; Git reads C-style quoted entries.
+    object_dir="${object_dir//\\/\\\\}"
+    object_dir="${object_dir//\"/\\\"}"
+    object_dir="${object_dir//$'\n'/\\n}"
+    printf '"%s"\n' "$object_dir" > "$snapshot/.git/objects/info/alternates" &&
       git -C "$snapshot" update-ref --no-deref HEAD "$head_commit" &&
       { [[ -z "$base_commit" ]] || git -C "$snapshot" update-ref refs/guardex/preflight-base "$base_commit"; } &&
       git -C "$snapshot" read-tree --reset -u "$head_commit"
