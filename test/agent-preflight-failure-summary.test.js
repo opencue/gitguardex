@@ -25,7 +25,11 @@ console.log('not ok 1 - installs the Abide hook without a host package');
 console.log('    not ok 1 - finds no host package');
 console.log('not ok 2 - downloads the pinned version');
 console.log('not ok 9 - known failure # TODO optional');
+console.log('    not ok 1 - expected child failure');
+console.log('not ok 10 - known suite failure # TODO optional');
 console.log('not ok 2 - downloads the pinned version');
+console.log('not ok ' + '🪲'.repeat(100));
+console.log('not ok 11 fails without a hyphen\\r');
 for (let i = 3; i <= 85; i++) console.log('ok ' + i + ' - fixture filler ' + i);
 process.exitCode = 1;
 `
@@ -48,8 +52,7 @@ process.exitCode = 1;
   });
   assert.ifError(result.error);
   assert.equal(result.status, 1, result.stderr);
-  const detail =
-    'Failed tests: installs the Abide hook without a host package; finds no host package; downloads the pinned version';
+  const detail = `Failed tests: installs the Abide hook without a host package; finds no host package; downloads the pinned version; ${'🪲'.repeat(100)} (+1 more)`;
   assert.ok(result.stderr.split('\n').includes('[agent-preflight] ' + detail), result.stderr);
   assert.doesNotMatch(result.stderr, /fixture filler 3\b/);
   const event = JSON.parse(fs.readFileSync(eventFile, 'utf8'));
@@ -62,7 +65,8 @@ process.exitCode = 1;
   assert.deepEqual(event.failedTests, [
     'installs the Abide hook without a host package',
     'finds no host package',
-    'downloads the pinned version'
+    'downloads the pinned version',
+    '🪲'.repeat(100)
   ]);
-  assert.equal(event.omitted, 0);
+  assert.equal(event.omitted, 1);
 });

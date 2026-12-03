@@ -80,16 +80,26 @@ summarize_failed_tests() {
   node -e '
     const fs = require("node:fs");
     const { stripVTControlCharacters } = require("node:util");
-    const names = new Set();
+    const results = [];
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
-      const match = stripVTControlCharacters(line).match(/^[ \t]*not ok[ \t]+\d+[ \t]+-[ \t]+(.+)/);
-      if (!match || /\s+#\s*(?:TODO|SKIP)(?:\s|$)/i.test(match[1])) continue;
-      const name = match[1].replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
-      if (name) names.add(name);
+      const match = stripVTControlCharacters(line).trimEnd().match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/);
+      if (!match) continue;
+      const [, indent, status, description = ""] = match;
+      const name = description.replace(/^\d+(?:[ \t]+|$)/, "").replace(/^-(?:[ \t]+|$)/, "");
+      const expected = /(?:^|[ \t])#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(name);
+      // The result for an enclosing TAP subtest follows its children.
+      if (expected) while (results.at(-1)?.depth > indent.length) results.pop();
+      results.push({
+        depth: indent.length,
+        name: status === "not ok" && !expected ? name.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim() : "",
+      });
     }
+    const names = new Set(results.map(result => result.name).filter(Boolean));
     if (!names.size) process.exit(0);
-    const failedTests = [...names].slice(0, 4)
-      .map(name => name.length > 160 ? Array.from(name).slice(0, 157).join("") + "…" : name);
+    const failedTests = [...names].slice(0, 4).map(name => {
+      const characters = Array.from(name);
+      return characters.length > 160 ? characters.slice(0, 159).join("") + "…" : name;
+    });
     const omitted = names.size - failedTests.length;
     const detail = "Failed tests: " + failedTests.join("; ") + (omitted ? " (+" + omitted + " more)" : "");
     console.error("[agent-preflight] " + detail);
