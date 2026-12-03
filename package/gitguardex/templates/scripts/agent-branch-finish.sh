@@ -244,6 +244,7 @@ os.chdir(sys.argv[1])
 fingerprint = hashlib.sha256()
 snapshot_stamp = hashlib.sha256()
 stamps = {}
+reset_entries = {}
 
 def git_at(directory, env, *args):
     return subprocess.check_output(["git", "-C", directory, *args], env=env)
@@ -259,7 +260,7 @@ def tracked_entries(root=b".", env=None):
         fields, path = entry.split(b"\t", 1)
         name = os.path.normpath(os.path.join(root, path))
         flag, mode, oid, stage = fields.split()
-        yield flag, mode, oid, stage, name
+        yield flag, mode, oid, stage, name, root
         if mode == b"160000":
             # Match both the pinned commit and raw contents of initialized submodules.
             if not os.listdir(name):
@@ -275,7 +276,7 @@ def stamp(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns)
 
-for flag, mode, oid, stage, name in tracked_entries():
+for flag, mode, oid, stage, name, root in tracked_entries():
     if flag != b"H" or stage != b"0":
         sys.exit(1)
     if sys.argv[2] == "snapshot":
@@ -292,6 +293,18 @@ for flag, mode, oid, stage, name in tracked_entries():
         source = os.lstat(os.path.join(os.fsencode(sys.argv[3]), name))
         if not stat.S_ISREG(source.st_mode):
             sys.exit(1)
+        if source.st_size < info.st_size:
+            # A checkout setting change can leave committed LF bytes in the
+            # live tree. Recover those bytes only from the pinned blob.
+            blob = git_at(root, child_env, "cat-file", "blob", oid)
+            if len(blob) == source.st_size:
+                with open(name, "rb") as file:
+                    crlf_checkout = file.read() == blob.replace(b"\n", b"\r\n")
+                if crlf_checkout:
+                    with open(name, "wb") as file:
+                        file.write(blob)
+                    entry = mode + b" " + oid + b"\t" + os.path.relpath(name, root)
+                    reset_entries.setdefault(root, []).append(entry + b"\0")
         # Git tracks only the executable bit; preserve other ordinary permissions
         # so the private check sees the modes included in the live fingerprint.
         os.chmod(name, source.st_mode & 0o777, follow_symlinks=False)
@@ -317,6 +330,12 @@ for flag, mode, oid, stage, name in tracked_entries():
     stamps[name] = stamp(info)
     fingerprint.update(info.st_mode.to_bytes(4, "big"))
     fingerprint.update(content.digest())
+
+# Discard the stat data recorded for the CRLF checkout while keeping its index entries.
+for root, entries in reset_entries.items():
+    subprocess.run(["git", "-C", root, "update-index", "-z", "--index-info"],
+                   input=b"".join(entries), check=True,
+                   env=dict(child_env, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1"))
 
 # Recheck early entries after reading later files.
 for name, original in stamps.items():
@@ -711,8 +730,10 @@ run_preflight() (
       cache_context="$(preflight_cache_context "$worktree" "$script_path" normal)" || cache_context=""
     fi
     if [[ -n "$cache_context" && -n "$tracked_script" ]]; then
+      local snapshot_tmpdir="${TMPDIR:-/tmp}"
+      [[ "$snapshot_tmpdir" == /* ]] || snapshot_tmpdir="$PWD/$snapshot_tmpdir"
       if snapshot_git_context="$(git -C "$worktree" rev-parse --local-env-vars)" &&
-        snapshot_root="$(mktemp -d "${TMPDIR:-/tmp}/guardex-preflight-snapshot.XXXXXX" 2>/dev/null)" &&
+        snapshot_root="$(mktemp -d "$snapshot_tmpdir/guardex-preflight-snapshot.XXXXXX" 2>/dev/null)" &&
         snapshot_fingerprint="$(make_preflight_snapshot "$worktree" "$snapshot_root" "$snapshot_git_context" 2>/dev/null)" &&
         [[ "${snapshot_fingerprint%% *}" == "${cache_context##*:}" && -x "$snapshot_root/$tracked_script" && ! -L "$snapshot_root/$tracked_script" ]] &&
         grep -Fxq -- "$snapshot_marker" "$snapshot_root/$tracked_script"; then
@@ -729,9 +750,9 @@ run_preflight() (
       return 1
     fi
     if [[ -n "$cache_receipt_path" ]]; then
-      if [[ "$cache_opt_in" -eq 1 && -n "$cache_context" ]]; then
-        cache_input_key="$(preflight_input_key "${snapshot:-$worktree}" "$execution_script" "$snapshot_git_context")"
-        if [[ -n "$snapshot" && -n "$cache_input_key" && -f "$cache_receipt_path" ]]; then
+      if [[ "$cache_opt_in" -eq 1 && -n "$snapshot" ]]; then
+        cache_input_key="$(preflight_input_key "$snapshot" "$execution_script" "$snapshot_git_context")"
+        if [[ -n "$cache_input_key" && -f "$cache_receipt_path" ]]; then
           cached_fingerprint="$(head -n 1 "$cache_receipt_path" 2>/dev/null || true)"
         fi
       fi
@@ -793,7 +814,7 @@ run_preflight() (
     local used_input_key=""
     local final_cache_context=""
     if [[ -n "$cache_input_key" ]]; then
-      final_input_key="$(preflight_input_key "${snapshot:-$worktree}" "$execution_script" "$snapshot_git_context")"
+      final_input_key="$(preflight_input_key "$snapshot" "$execution_script" "$snapshot_git_context")"
     fi
     if [[ -n "$used_key_path" && -f "$used_key_path" && ! -L "$used_key_path" && -s "$used_key_path" ]]; then
       used_input_key="$(git -C "$worktree" hash-object --stdin < "$used_key_path" 2>/dev/null || true)"
