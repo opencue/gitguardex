@@ -35,17 +35,12 @@ function ownsJournal({ pid, file }) {
       }
     });
   }
-  // A live PID alone cannot establish ownership on platforms without /proc.
-  if (process.platform === 'win32') return false;
-  const result = spawnSync(
-    'lsof',
-    ['-nP', '-a', '-p', String(pid), '-Ffa', '--', file],
-    {
-      encoding: 'utf8',
-      env: { ...process.env, PATH: '/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin' },
-      timeout: 500
-    }
-  );
+  // macOS lacks /proc; a live PID alone cannot establish ownership.
+  const result = spawnSync('lsof', ['-nP', '-a', '-p', String(pid), '-Ffa', '--', file], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: '/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin' },
+    timeout: 500
+  });
   return result.status === 0 && /^a[wu]$/m.test(result.stdout);
 }
 
@@ -209,23 +204,27 @@ function createFinishStatusReader(repoRoot) {
       const checkActive = selected.has(candidate);
       try {
         // Recent failures are eligible independently of the rotating PID budget.
-        if (!checkActive && now - fs.lstatSync(file).mtimeMs > FAILURE_MAX_AGE_MS + 5_000) continue;
+        const recent = now - fs.lstatSync(file).mtimeMs <= FAILURE_MAX_AGE_MS + 5_000;
+        if (!checkActive && !recent) continue;
         const { events, truncated } = readEventTail(root, id);
         let run = summarizeRun(events, now, checkActive);
-        if (checkActive && run?.state !== 'failed' && (run || truncated)) {
-          if (
-            (run && active && Date.parse(run.updatedAt) <= Date.parse(active.updatedAt)) ||
-            !ownsJournal(candidate)
-          )
-            continue;
-          // A truncated tail can omit stage context or the entire last update.
-          if (truncated)
-            run = readEventHistory(root, id, (history) => summarizeRun(history, now, true));
+        let ownsFile;
+        if (
+          truncated &&
+          run?.state !== 'failed' &&
+          (recent || (checkActive && (ownsFile = ownsJournal(candidate))))
+        ) {
+          // A failure can fall outside the tail even after its writer exits.
+          run = readEventHistory(root, id, (history) => summarizeRun(history, now, checkActive));
         }
         if (run?.state === 'failed') {
           if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
             recentFailure = run;
-        } else if (run && (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt))) {
+        } else if (
+          run &&
+          (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) &&
+          (ownsFile ?? ownsJournal(candidate))
+        ) {
           active = run;
           activeFile = file;
         }
@@ -251,6 +250,7 @@ function renderFinishStatus(run, detailSeparator = ' · ') {
 }
 
 async function watchFinishStatus({ target, json }) {
+  if (process.platform === 'win32') throw new Error('gx status --watch: use WSL on Windows');
   const read = createFinishStatusReader(resolveRepoRoot(target));
   const controller = new AbortController();
   const stdout = process.stdout;

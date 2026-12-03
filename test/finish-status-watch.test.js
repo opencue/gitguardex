@@ -186,6 +186,43 @@ test('watch recovers a live update behind an oversized incomplete append', (t) =
   assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for Codex');
 });
 
+test('watch keeps a recent failure outside the tail after its writer exits', (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  const failure = { stage: 'preflight', state: 'failed', index: 2, label: 'Local preflight' };
+  const detail = 'Failed tests: detects the failing test';
+  emit({ ...failure, kind: 'preflight-test-summary', detail });
+  fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
+  emit({ ...failure, detail: 'local preflight failed' });
+
+  const read = createFinishStatusReader(root);
+  assert.equal(read(now)?.failureDetail, detail);
+  assert.equal(read(now + 60_001), null);
+});
+
+test('native Windows watch explains the WSL requirement instead of waiting forever', () => {
+  const result = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `
+    require(${JSON.stringify(require.resolve('../src/git'))}).resolveRepoRoot = () => {
+      throw new Error('repository access attempted');
+    };
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    const { watchFinishStatus } = require(${JSON.stringify(require.resolve('../src/finish/status-watch'))});
+    watchFinishStatus({ json: true }).catch((error) => {
+      console.error(error.message);
+      process.exitCode = 1;
+    });
+  `
+    ],
+    { encoding: 'utf8', timeout: 1000 }
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /use WSL on Windows/);
+});
+
 test('interactive watch clips wide characters before they can wrap', () => {
   assert.equal(clipWatchLine('abc漢字', 6), 'abc漢…');
   assert.equal(clipWatchLine('漢字', 4), '漢字');
