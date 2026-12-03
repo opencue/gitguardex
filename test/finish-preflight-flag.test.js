@@ -94,12 +94,14 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   fs.mkdirSync(path.join(repoDir, 'scripts'));
   const trackedInput = path.join(repoDir, 'tracked-input');
   fs.writeFileSync(trackedInput, 'committed input');
+  fs.writeFileSync(path.join(repoDir, '.gitattributes'), 'tracked-input text eol=lf\n');
   fs.writeFileSync(
     path.join(repoDir, 'scripts/agent-preflight.sh'),
     [
       '#!/usr/bin/env bash',
-      '# guardex-preflight-cache-key-v1',
+      '# guardex-preflight-cache-key-v2',
       'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then',
+      '  if [[ -n "${PREFLIGHT_PROBE_FAIL:-}" && -f "$PREFLIGHT_PROBE_FAIL" ]]; then exit 75; fi',
       '  if [[ -n "${PREFLIGHT_INPUT:-}" ]]; then',
       '    git hash-object --no-filters "$PREFLIGHT_INPUT" || exit 1',
       '    if [[ -n "${PREFLIGHT_PROBE_RACE:-}" && -f "$PREFLIGHT_PROBE_RACE" ]]; then',
@@ -112,7 +114,22 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '[[ ! -v GUARDEX_FINISH_PREFLIGHT_ONLY ]] || exit 77',
       '[[ "${GUARDEX_FINISH_RUN_ID:-}" == "${PREFLIGHT_EXPECTED_RUN_ID:-}" && "${GUARDEX_FINISH_EVENT_FILE:-}" == "${PREFLIGHT_EXPECTED_EVENT_FILE:-}" ]] || exit 78',
       'status="${PREFLIGHT_EXIT:-0}"',
-      'if [[ -n "${PREFLIGHT_INPUT:-}" ]]; then status="$(cat "$PREFLIGHT_INPUT")"; fi',
+      'if [[ -n "${PREFLIGHT_INPUT:-}" ]]; then',
+      '  if [[ -n "${PREFLIGHT_ABA:-}" && -f "$PREFLIGHT_ABA" ]]; then',
+      '    rm -- "$PREFLIGHT_ABA"',
+      '    original="$(cat "$PREFLIGHT_INPUT")"',
+      '    printf "0\\n" > "$PREFLIGHT_INPUT"',
+      '  fi',
+      '  input="$(cat "$PREFLIGHT_INPUT")"; status="$input"',
+      '  if [[ -v original ]]; then printf "%s\\n" "$original" > "$PREFLIGHT_INPUT"; fi',
+      '  if [[ -n "${GUARDEX_PREFLIGHT_USED_KEY_FILE:-}" ]]; then',
+      '    printf "%s\\n" "$input" | git hash-object --stdin > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"',
+      '  fi',
+      'elif [[ -n "${GUARDEX_PREFLIGHT_USED_KEY_FILE:-}" ]]; then',
+      '  echo fixture-v1 > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"',
+      'fi',
+      'if [[ -n "${PREFLIGHT_TRACKED_CHECK:-}" ]]; then [[ "$(cat tracked-input)" == "expected" ]] || status=1; fi',
+      'if [[ -n "${PREFLIGHT_PROBE_FAIL:-}" ]]; then touch "$PREFLIGHT_PROBE_FAIL"; fi',
       'if [[ -n "${PREFLIGHT_RETRY:-}" && ! -s "$PREFLIGHT_COUNTER" ]]; then status=1; fi',
       'echo checked >> "$PREFLIGHT_COUNTER"',
       'while [[ -n "${PREFLIGHT_RELEASE:-}" && ! -f "$PREFLIGHT_RELEASE" ]]; do sleep 0.05; done',
@@ -284,7 +301,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     );
   }
   await t.test('optional preflight runs and caches a pass without a lock backend', () => {
-    fs.writeFileSync(path.join(fallbackBin, 'python3'), '#!/bin/sh\nexit 127\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(fallbackBin, 'python3'), '#!/bin/sh\n[ "$2" = -c ] && exit 127\nPATH="${PATH#*:}" exec python3 "$@"\n', { mode: 0o755 });
     fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
     const extra = {
       PATH: `${fallbackBin}${path.delimiter}${env.PATH}`,
@@ -334,6 +351,70 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.doesNotMatch(stale.stderr, /reusing cached successful result/i);
   });
 
+  await t.test('raw tracked changes invalidate a pass even when Git reports clean', () => {
+    git('config', 'core.trustctime', 'false');
+    const stamp = new Date('2020-01-01T00:00:00Z');
+    fs.writeFileSync(trackedInput, 'expected\n');
+    fs.utimesSync(trackedInput, stamp, stamp);
+    git('add', 'tracked-input');
+    git('commit', '-qm', 'track input with fixed mtime');
+    const extra = {
+      GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
+      PREFLIGHT_TRACKED_CHECK: '1'
+    };
+    try {
+      const seed = run(extra);
+      assert.equal(seed.status, 0, seed.stderr);
+      for (const [contents, preserveMtime] of [['expected\r\n', false], ['modified\n', true]]) {
+        fs.writeFileSync(trackedInput, 'expected\n');
+        fs.utimesSync(trackedInput, stamp, stamp);
+        git('add', 'tracked-input');
+        assert.equal(run(extra).status, 0);
+        fs.writeFileSync(trackedInput, contents);
+        fs.utimesSync(trackedInput, stamp, stamp);
+        if (!preserveMtime) git('add', 'tracked-input'); // Records the stat, but the normalized blob is unchanged.
+        assert.equal(git('status', '--porcelain'), '');
+        const changed = run(extra);
+        assert.equal(changed.status, 1, changed.stderr);
+        assert.doesNotMatch(changed.stderr, /reusing cached successful result/i);
+      }
+    } finally {
+      fs.writeFileSync(trackedInput, 'expected\n');
+      git('config', '--unset', 'core.trustctime');
+    }
+  });
+
+  await t.test('an unavailable final key does not block a fresh pass or seed reuse', () => {
+    const failProbe = path.join(root, 'fail-probe');
+    const extra = {
+      GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
+      PREFLIGHT_PROBE_FAIL: failProbe
+    };
+    for (let i = 0; i < 2; i++) {
+      fs.rmSync(failProbe, { force: true });
+      const result = run(extra);
+      assert.equal(result.status, 0, result.stderr);
+      assert.doesNotMatch(result.stderr, /reusing cached successful result/i);
+    }
+  });
+
+  await t.test('a temporarily replaced ignored input cannot seed a pass for the original', () => {
+    const arm = path.join(root, 'aba');
+    const extra = {
+      GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
+      PREFLIGHT_INPUT: ignoredInput,
+      PREFLIGHT_ABA: arm
+    };
+    fs.writeFileSync(ignoredInput, '1\n');
+    fs.writeFileSync(arm, '');
+    const swapped = run(extra);
+    assert.equal(swapped.status, 1, swapped.stderr);
+    assert.equal(fs.readFileSync(ignoredInput, 'utf8'), '1\n');
+    const original = run(extra);
+    assert.equal(original.status, 1, original.stderr);
+    assert.doesNotMatch(original.stderr, /reusing cached successful result/i);
+  });
+
   await t.test('a submodule with hidden edits prevents reuse', () => {
     const submodule = path.join(root, 'submodule');
     fs.mkdirSync(submodule);
@@ -372,7 +453,7 @@ test('successful preflight is reused only while source and base commits are unch
     fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
     fs.writeFileSync(
       preflightPath,
-      '#!/usr/bin/env bash\n# guardex-preflight-cache-key-v1\nif [[ "${1:-}" == "--guardex-preflight-cache-key" ]]; then echo fixture-v1; exit 0; fi\nif [[ "${1:-}" == "--guardex-capabilities" ]]; then printf "%s\\n" guardex-target-worktree-v1; exit 0; fi\ncount=0\n[[ -f "$PREFLIGHT_COUNTER" ]] && count="$(cat "$PREFLIGHT_COUNTER")"\nprintf "%s\\n" "$((count + 1))" > "$PREFLIGHT_COUNTER"\nif [[ -n "${PREFLIGHT_REPORT:-}" ]]; then touch "$PREFLIGHT_REPORT"; fi\n',
+      '#!/usr/bin/env bash\n# guardex-preflight-cache-key-v2\nif [[ "${1:-}" == "--guardex-preflight-cache-key" ]]; then echo fixture-v1; exit 0; fi\nif [[ "${1:-}" == "--guardex-capabilities" ]]; then printf "%s\\n" guardex-target-worktree-v1; exit 0; fi\ncount=0\n[[ -f "$PREFLIGHT_COUNTER" ]] && count="$(cat "$PREFLIGHT_COUNTER")"\nprintf "%s\\n" "$((count + 1))" > "$PREFLIGHT_COUNTER"\nif [[ -n "${GUARDEX_PREFLIGHT_USED_KEY_FILE:-}" ]]; then echo fixture-v1 > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"; fi\nif [[ -n "${PREFLIGHT_REPORT:-}" ]]; then touch "$PREFLIGHT_REPORT"; fi\n',
       { mode: 0o755 },
     );
     fs.writeFileSync(path.join(repoDir, 'base.txt'), 'base\n');
