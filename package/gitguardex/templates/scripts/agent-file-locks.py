@@ -1047,12 +1047,16 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
         if reusable:
             check_releases()
             # Recheck source metadata across the batch while the journal is pending.
-            metadata = set()
-            for root, candidates in releases.items():
-                inputs = prepared[(root, candidates[0][0])][1]
-                for path in claim_metadata_paths(root, journal.parent, candidates, inputs.config):
-                    metadata.add((path, session_file_stamp(path)))
-                metadata.update(inputs.ref_stamps.items())
+            def read_metadata():
+                metadata = set()
+                for root, candidates in releases.items():
+                    inputs = prepared[(root, candidates[0][0])][1]
+                    for path in claim_metadata_paths(root, journal.parent, candidates, inputs.config):
+                        metadata.add((path, session_file_stamp(path)))
+                    metadata.update(inputs.ref_stamps.items())
+                return metadata
+
+            metadata = read_claim_input(read_metadata, 'source metadata')
             check_releases()
             # Detect changes to Git's inputs after an earlier source was checked,
             # without starting more Git subprocesses in the sweep.
@@ -1067,12 +1071,16 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                                 or list(session_file_stamp(path) or ()) != entry['session_release']['file']):
                             changed.append((file_path, entry))
 
-            read_claim_contents(check_source_contents)
+            read_claim_input(check_source_contents)
             if changed:
                 raise ClaimConflict(changed, claim_agent, False)
-            if (any(session_file_stamp(path) != stamp for path, stamp in metadata)
-                    or any(list(session_file_stamp(root / file_path) or ()) != entry['session_release']['file']
-                           for root, candidates in releases.items() for file_path, entry in candidates)):
+
+            def metadata_changed() -> bool:
+                return (any(session_file_stamp(path) != stamp for path, stamp in metadata)
+                        or any(list(session_file_stamp(root / file_path) or ()) != entry['session_release']['file']
+                               for root, candidates in releases.items() for file_path, entry in candidates))
+
+            if read_claim_input(metadata_changed, 'source metadata'):
                 raise ClaimConflict(reusable, claim_agent, False)
             for root, identity in worktree_ids.items():
                 if worktree_directory_id(root) != identity:
@@ -1409,7 +1417,8 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
     if not head:
         return not tracked and session_file_stamp(root / file_path) is None
     if tracked:
-        entry = run_git(['--literal-pathspecs', 'ls-tree', '-z', head, '--', file_path], cwd=root)
+        entry = run_git(['--literal-pathspecs', 'ls-tree', '-z', head, '--', file_path],
+                        cwd=root, timeout=check_timeout)
         if not entry.startswith(('100644 blob ', '100755 blob ', '120000 blob ')):
             return False
         if tracked in (f'S {file_path}\0', f's {file_path}\0') and not os.path.lexists(root / file_path):
@@ -1435,7 +1444,8 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
         return False
     parents = [parent.as_posix() for parent in Path(file_path).parents if parent != Path('.')]
     if parents:
-        entries = run_git(['--literal-pathspecs', 'ls-tree', '-z', head, '--', *parents], cwd=root)
+        entries = run_git(['--literal-pathspecs', 'ls-tree', '-z', head, '--', *parents],
+                          cwd=root, timeout=check_timeout)
         if any(entry.startswith('160000 commit ') for entry in entries.split('\0')):
             return False
     return True
@@ -1471,7 +1481,7 @@ def session_file_content(path: Path) -> bytes | None:
 ContentResult = TypeVar('ContentResult')
 
 
-def read_claim_contents(read: Callable[[], ContentResult]) -> ContentResult:
+def read_claim_input(read: Callable[[], ContentResult], description: str = 'source file contents') -> ContentResult:
     result: ContentResult
     read_error = None
 
@@ -1482,18 +1492,18 @@ def read_claim_contents(read: Callable[[], ContentResult]) -> ContentResult:
         except Exception as exc:
             read_error = exc
 
-    # A regular-file read can stall even with O_NONBLOCK. The read-only daemon
-    # can be left behind while the claim exits.
+    # Filesystem metadata and regular-file reads can stall. The read-only
+    # daemon can be left behind while the claim exits.
     reader = Thread(target=run, daemon=True)
     try:
         reader.start()
     except RuntimeError as exc:
-        raise LockError(f'cannot start checking source file contents: {exc}') from exc
+        raise LockError(f'cannot start checking {description}: {exc}') from exc
     reader.join(CLAIM_CONTENT_TIMEOUT)
     if reader.is_alive():
-        raise LockError('timed out checking source file contents')
+        raise LockError(f'timed out checking {description}')
     if read_error is not None:
-        raise LockError(f'cannot check source file contents: {read_error}') from read_error
+        raise LockError(f'cannot check {description}: {read_error}') from read_error
     return result
 
 
@@ -1631,10 +1641,10 @@ def session_clean_inputs(root: Path, file_path: str,
         # Coarse timestamps can miss an in-place edit after Git reads the file.
         path = root / file_path
         try:
-            content = read_claim_contents(lambda: session_file_content(path))
+            content = read_claim_input(lambda: session_file_content(path))
             if (session_release_ready(root, file_path, entry, check_clean=True)
                     and before == session_release_inputs(root, file_path)
-                    and content == read_claim_contents(lambda: session_file_content(path))):
+                    and content == read_claim_input(lambda: session_file_content(path))):
                 return before, content
         except (LockError, OSError):
             pass
