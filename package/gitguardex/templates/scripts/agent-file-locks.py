@@ -1486,8 +1486,9 @@ def session_release_inputs(root: Path, file_path: str) -> SessionReleaseInputs |
         # Snapshot both ref backends before checking cleanliness. Directory
         # stamps also let the final sweep detect newly created loose refs.
         common = common_git_dir(root)
+        packed = common / 'packed-refs'
         tables = common / 'reftable' / 'tables.list'
-        ref_stamps = {tables: session_file_stamp(tables)}
+        ref_stamps = {packed: session_file_stamp(packed), tables: session_file_stamp(tables)}
         pending = [common / 'refs' / 'replace']
         while pending:
             path = pending.pop()

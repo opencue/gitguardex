@@ -858,7 +858,7 @@ runpy.run_path(script, run_name='__main__')
     const first = writeFile(repo, 'a-first.txt', change === 'attributes edit' ? 'x\r\n' : 'x\n');
     const later = writeFile(repo, 'z-later.txt');
     seedCommit(repo);
-    if (change === 'soft reset' || change === 'loose replacement ref') {
+    if (['soft reset', 'loose replacement ref', 'packed replacement ref'].includes(change)) {
       writeFile(repo, first, 'committed change\n');
       seedCommit(repo);
     }
@@ -919,12 +919,17 @@ def ready(root, name, entry, *, check_clean=False):
     return result
 def inputs(root, name):
     result = original_inputs(root, name)
-    if change == 'loose replacement ref' and name == later and journal.exists() and checks == int(pass_number):
+    if change in ('loose replacement ref', 'packed replacement ref') and name == later and journal.exists() and checks == int(pass_number):
         head, replacement = subprocess.check_output(['git', 'rev-parse', 'HEAD', 'HEAD^'],
                                                      cwd=source, text=True).splitlines()
-        ref = Path(source) / '.git' / 'refs' / 'replace' / head
-        ref.parent.mkdir(exist_ok=True)
-        ref.write_text(replacement + '\\n')
+        git_dir = Path(source) / '.git'
+        if change == 'packed replacement ref':
+            with (git_dir / 'packed-refs').open('a') as refs:
+                refs.write(f'{replacement} refs/replace/{head}\\n')
+        else:
+            ref = git_dir / 'refs' / 'replace' / head
+            ref.parent.mkdir(exist_ok=True)
+            ref.write_text(replacement + '\\n')
     return result
 main.__globals__['session_release_ready'] = ready
 main.__globals__['session_release_inputs'] = inputs
@@ -966,6 +971,9 @@ raise SystemExit(main())
   });
   test('a loose replacement ref during the second reclaim pass preserves the earlier source claim', () => {
     checkReclaimRace('loose replacement ref', true, 2);
+  });
+  test('a packed replacement ref before the final metadata snapshot preserves the earlier source claim', () => {
+    checkReclaimRace('packed replacement ref', true);
   });
 
   test('reclaim preserves a source claim if tracking executable changes is enabled during transfer', {
