@@ -225,9 +225,12 @@ preflight_worktree_clean() {
 
 preflight_index_verifiable() {
   local index_flags
-  # Outer status cannot prove that a hidden index change or submodule is clean.
+  # Git status can miss changes hidden by index flags, including inside submodules.
   index_flags="$(git -C "$1" ls-files -v --stage 2>/dev/null)" || return 1
-  ! grep -qE '^[a-zS] |^[A-Z] 160000 ' <<< "$index_flags"
+  ! grep -qE '^[a-zS] ' <<< "$index_flags" || return 1
+  if grep -qE '^[A-Z] 160000 ' <<< "$index_flags"; then
+    preflight_tracked_fingerprint "$1" >/dev/null
+  fi
 }
 
 # Git's stat cache and clean filters can both hide changes to the bytes a

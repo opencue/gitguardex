@@ -600,6 +600,29 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.doesNotMatch(second.stderr, /reusing cached successful result/i);
     fs.writeFileSync(path.join(repoDir, 'nested', 'input'), 'committed\n');
     git('-C', 'nested', 'update-index', '--no-assume-unchanged', 'input');
+
+    fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
+    const waiter = cp.spawnSync('bash', ['-c', [
+      extractPreflightFunctions(),
+      'finish_progress() { :; }',
+      'PREFLIGHT_ENABLED=1 PREFLIGHT_REQUIRED=0 PREFLIGHT_CACHE_ENABLED=1',
+      'SOURCE_BRANCH=agent/overlap start_ref=main PREFLIGHT_SCRIPT_RAW="$2"',
+      'submodule="$1/nested"',
+      'preflight_lock() {',
+      '  [[ "$1" != 0 ]] || return 200',
+      '  git -C "$submodule" update-index --assume-unchanged input &&',
+      '    printf "hidden edit\\n" > "$submodule/input"',
+      '}',
+      'run_preflight "$1"'
+    ].join('\n'),
+    'submodule-waiter', repoDir, mutablePreflight.GUARDEX_FINISH_PREFLIGHT_SCRIPT], { env, encoding: 'utf8' });
+    assert.equal(git('status', '--porcelain', '--ignore-submodules=none'), '');
+    fs.writeFileSync(path.join(repoDir, 'nested', 'input'), 'committed\n');
+    git('-C', 'nested', 'update-index', '--no-assume-unchanged', 'input');
+    assert.match(waiter.stderr, /waiting for concurrent preflight/i);
+    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\n');
+    assert.equal(waiter.status, 1, waiter.stderr);
+    assert.match(waiter.stderr, /pre-flight inputs changed/i);
   });
 
   await t.test('stable verification uses a private checkout when the receipt directory is unavailable', () => {
