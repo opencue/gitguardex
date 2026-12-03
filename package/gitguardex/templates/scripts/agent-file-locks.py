@@ -667,7 +667,7 @@ def recover_claim(repo_root: Path, journal: Path) -> None:
         # Find every rollback target before withdrawing the destination claim.
         # An offline worktree may return with its source claim still removed.
         restore = []
-        for position, (worktree, state) in reversed(list(enumerate(original))):
+        for worktree, state in reversed(original):
             # Older journals only recorded paths. New ones follow a moved checkout.
             if isinstance(worktree, str):
                 target = roots_by_path.get(worktree)
@@ -677,16 +677,15 @@ def recover_claim(repo_root: Path, journal: Path) -> None:
                     raise ValueError('invalid worktree directory ID')
                 target = roots_by_id.get((device, inode))
             if target is None:
-                if state == {'locks': {}}:
-                    if isinstance(worktree, str) and Path(worktree) not in registered:
+                if isinstance(worktree, str):
+                    if state == {'locks': {}} and Path(worktree) not in registered:
                         continue
-                    # The destination is written first. If every registered
-                    # checkout is present, its missing ID cannot be offline.
-                    if (not isinstance(worktree, str) and position == 0
-                            and all(str(root) in roots_by_path
-                                    and (root == journal.parent or (root / '.git').exists())
-                                    for root in registered)):
-                        continue
+                # If every registered checkout is present, the missing ID
+                # belongs to an unregistered checkout.
+                elif all(str(root) in roots_by_path
+                         and (root == journal.parent or (root / '.git').exists())
+                         for root in registered):
+                    continue
                 raise LockError('cannot recover the interrupted claim: a worktree is unavailable')
             root, identity = target
             restore.append((root, identity, state))
@@ -927,26 +926,26 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
 
     if reusable:
         try:
-            destination_id = worktree_directory_id(repo_root)
+            worktree_ids = {root: worktree_directory_id(root) for root in original}
             write_json(journal, {'registries': [
-                (destination_id if root == repo_root else worktree_directory_id(root), snapshot)
-                for root, snapshot in original.items()
+                (worktree_ids[root], snapshot) for root, snapshot in original.items()
             ]})
             # Publish while the journal is visible, before any registry changes.
             write_json(journal.with_suffix('.generation'), {'id': uuid4().hex})
         except OSError as exc:
             raise LockError(f'cannot write the claim journal: {exc}') from exc
     try:
-        if reusable and worktree_directory_id(repo_root) != destination_id:
-            raise LockError('destination worktree moved during claim')
         for root, update in updates.items():
+            if reusable and worktree_directory_id(root) != worktree_ids[root]:
+                raise LockError(f'worktree moved during claim: {root}')
             write_state(root, update)
         if reusable:
             check_releases()
             # Recheck source metadata across the batch while the journal is pending.
             check_releases()
-            if worktree_directory_id(repo_root) != destination_id:
-                raise LockError('destination worktree moved during claim')
+            for root, identity in worktree_ids.items():
+                if worktree_directory_id(root) != identity:
+                    raise LockError(f'worktree moved during claim: {root}')
             journal.unlink()
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
         if reusable:
