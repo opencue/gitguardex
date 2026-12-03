@@ -151,10 +151,25 @@ function readEventHistory(repoRoot, runId, summarize) {
   return withEventFile(repoRoot, runId, (fd, { size }) => {
     function* events() {
       const buffer = Buffer.alloc(Math.min(MAX_READ_BYTES, size));
+      // Find the last complete record without retaining any of the unfinished suffix.
+      let completeSize = size;
+      while (completeSize > 0) {
+        const start = Math.max(0, completeSize - buffer.length);
+        const count = fs.readSync(fd, buffer, 0, completeSize - start, start);
+        const end = buffer.subarray(0, count).lastIndexOf(10) + 1;
+        completeSize = start + end;
+        if (end) break;
+      }
       let offset = 0;
       const fragments = [];
-      while (offset < size) {
-        const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
+      while (offset < completeSize) {
+        const count = fs.readSync(
+          fd,
+          buffer,
+          0,
+          Math.min(buffer.length, completeSize - offset),
+          offset
+        );
         if (!count) break;
         offset += count;
         const bytes = buffer.subarray(0, count);

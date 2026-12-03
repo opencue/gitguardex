@@ -115,7 +115,7 @@ function summarizeRun(events, now, includeActive) {
       !Number.isSafeInteger(event.total) ||
       event.index < 1 ||
       event.index > event.total ||
-      !event.label ||
+      !displayText(event.label, 80) ||
       !VISIBLE_STATES.has(event.state)
     )
       continue;
@@ -241,12 +241,15 @@ function createFinishStatusReader(repoRoot) {
 function renderFinishStatus(run, detailSeparator = ' · ') {
   if (!run) return 'GITGUARDEX FINISH · no active run';
   const heading = `GITGUARDEX FINISH ${run.index}/${run.total} · ${run.label}`;
-  if (run.failureDetail) return `${heading} failed${detailSeparator}${run.failureDetail}`;
-  const elapsed = run.stageElapsedMs === null ? '—' : formatElapsed(run.stageElapsedMs);
   const heartbeat =
     run.lastHeartbeatAgeMs === null
       ? 'not yet reported'
       : `${formatElapsed(run.lastHeartbeatAgeMs)} ago`;
+  if (run.failureDetail) {
+    const lastHeartbeat = run.lastHeartbeatAgeMs === null ? '' : ` · heartbeat ${heartbeat}`;
+    return `${heading} failed${lastHeartbeat}${detailSeparator}${run.failureDetail}`;
+  }
+  const elapsed = run.stageElapsedMs === null ? '—' : formatElapsed(run.stageElapsedMs);
   const detail = run.state === 'running' ? run.waitingFor || 'wait reason not reported' : run.state;
   return `${heading} · elapsed ${elapsed} · heartbeat ${heartbeat}${detailSeparator}${detail}`;
 }

@@ -60,13 +60,17 @@ test('watch keeps a short preflight failure behind newer successful runs', (t) =
     fs.renameSync(finished.file, path.join(path.dirname(file), path.basename(finished.file)));
   }
   const read = createFinishStatusReader(root);
-  const failure = read(now + 100);
+  const failure = read(now + 2_000);
   assert.equal(failure.state, 'failed');
   assert.equal(failure.failureDetail, detail);
-  assert.equal(failure.lastHeartbeatAgeMs, 100);
+  assert.equal(failure.lastHeartbeatAgeMs, 2_000);
   assert.match(
     renderFinishStatus(failure),
-    /Failed tests: missing host package; fetches pinned Abide/
+    /heartbeat 00:02 ago · Failed tests: missing host package; fetches pinned Abide/
+  );
+  assert.match(
+    renderFinishStatus(failure, '\n  '),
+    /heartbeat 00:02 ago\n  Failed tests: missing host package; fetches pinned Abide/
   );
   assert.equal(read(now + 60_001), null);
 });
@@ -189,8 +193,22 @@ test('watch keeps stage timing when older events fall outside the journal tail',
 test('watch recovers a live update behind an oversized incomplete append', (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({ detail: 'waiting for Codex' });
-  fs.appendFileSync(file, '{"partial":"' + 'x'.repeat(256 * 1024));
+  fs.appendFileSync(file, '{"partial":"' + 'x'.repeat(3 * 256 * 1024));
+  const from = Buffer.from;
+  let copiedBytes = 0;
+  t.mock.method(Buffer, 'from', (...args) => {
+    if (Buffer.isBuffer(args[0])) copiedBytes += args[0].length;
+    return from(...args);
+  });
   assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for Codex');
+  assert.ok(copiedBytes <= 256 * 1024, `copied ${copiedBytes} bytes of unfinished data`);
+});
+
+test('watch keeps a valid running label after a malformed update', (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({});
+  emit({ label: { text: 'invalid' } });
+  assert.equal(createFinishStatusReader(root)(now)?.label, 'AI review');
 });
 
 test('watch keeps a live run after a record with an invalid timestamp object', (t) => {
