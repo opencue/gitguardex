@@ -68,7 +68,9 @@ function runWorker(rawConfig) {
     const slot = Math.floor(elapsedMs / intervalMs);
     if (slot <= lastSlot) return;
     lastSlot = slot;
-    process.stderr.write(`${renderHeartbeat({ ...config, elapsedMs, frame: slot - 1 })}\n`);
+    if (config.terminalOutput !== false) {
+      process.stderr.write(`${renderHeartbeat({ ...config, elapsedMs, frame: slot - 1 })}\n`);
+    }
     if (config.eventFd === 3 && config.event) {
       try {
         fs.writeSync(config.eventFd, `${JSON.stringify({
@@ -108,6 +110,7 @@ function startHeartbeat({
   startAt = Date.now(),
   eventDescriptor,
   event,
+  terminalOutput = true,
   spawn = spawnProcess,
 } = {}) {
   const config = {
@@ -119,8 +122,9 @@ function startHeartbeat({
     detail: String(detail || ''),
     intervalMs: normalizePositiveInteger(intervalMs, DEFAULT_INTERVAL_MS),
     startAt: Number.isFinite(Number(startAt)) ? Number(startAt) : Date.now(),
+    terminalOutput,
   };
-  const stdio = ['ignore', 'ignore', 'inherit'];
+  const stdio = ['ignore', 'ignore', terminalOutput ? 'inherit' : 'ignore'];
   if (Number.isInteger(eventDescriptor) && eventDescriptor >= 0 && event) {
     config.eventFd = 3;
     config.event = {
