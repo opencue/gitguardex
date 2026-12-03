@@ -1380,7 +1380,7 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
 def session_file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     try:
         info = path.lstat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
     return info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
