@@ -71,9 +71,9 @@ test('watch keeps a short preflight failure behind newer successful runs', (t) =
   assert.equal(read(now + 60_001), null);
 });
 
-test('watch ignores an abandoned journal whose PID belongs to another process', (t) => {
-  const { root, file, now, emit } = fixture(t, process.pid, Date.now() - 600_000);
-  emit({ timestamp: new Date(now - 600_000).toISOString() });
+test('watch ignores a replaced journal even when its writer PID is still alive', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({});
   // Replace the file so the live process no longer owns its writable descriptor.
   fs.renameSync(file, file + '.old');
   fs.copyFileSync(file + '.old', file);
@@ -149,11 +149,15 @@ test('a live finish with a fresh heartbeat outranks a recent failure even after 
 
 test('keeps a finish entry that starts on the journal tail boundary', (t) => {
   const { root, file, now, emit } = fixture(t);
-  emit({ kind: 'heartbeat', detail: 'heartbeat at the tail boundary' });
+  emit({
+    kind: 'heartbeat',
+    detail: 'heartbeat at the tail boundary',
+    payload: 'x'.repeat(70 * 1024)
+  });
   const event = fs.readFileSync(file, 'utf8');
   fs.writeFileSync(
     file,
-    '{}\n' + event + ' '.repeat(64 * 1024 - Buffer.byteLength(event) - 1) + '\n'
+    '{}\n' + event + ' '.repeat(256 * 1024 - Buffer.byteLength(event) - 1) + '\n'
   );
   assert.equal(createFinishStatusReader(root)(now).lastHeartbeatAt, new Date(now).toISOString());
 });

@@ -12,7 +12,7 @@ const FAILURE_MAX_AGE_MS = 60_000;
 const PID_PROBE_BUDGET = 40;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 
-function ownsJournal({ pid, file, startedAt }) {
+function ownsJournal({ pid, file }) {
   try {
     process.kill(pid, 0);
   } catch (error) {
@@ -35,30 +35,18 @@ function ownsJournal({ pid, file, startedAt }) {
       }
     });
   }
-  const windows = process.platform === 'win32';
+  // A live PID alone cannot establish ownership on platforms without /proc.
+  if (process.platform === 'win32') return false;
   const result = spawnSync(
-    windows
-      ? path.join(
-          process.env.SystemRoot || 'C:\\Windows',
-          'System32',
-          'WindowsPowerShell',
-          'v1.0',
-          'powershell.exe'
-        )
-      : '/bin/ps',
-    windows
-      ? [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString('o')`
-        ]
-      : ['-p', String(pid), '-o', 'lstart='],
-    { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' }, timeout: 500 }
+    'lsof',
+    ['-nP', '-a', '-p', String(pid), '-Ffa', '--', file],
+    {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: '/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin' },
+      timeout: 500
+    }
   );
-  if (result.status !== 0 || !result.stdout.trim()) return false;
-  const birth = Date.parse(result.stdout.trim() + (windows ? '' : ' UTC'));
-  return birth <= startedAt;
+  return result.status === 0 && /^a[wu]$/m.test(result.stdout);
 }
 
 function displayText(value, maxLength) {
@@ -259,6 +247,8 @@ async function watchFinishStatus({ target, json }) {
   let drawn = false;
   const interrupt = () => {
     process.exitCode = 130;
+    // A queued pipe write can keep the process alive even after aborting the loop.
+    if (stdout.writableLength > 0) process.exit(130);
     controller.abort();
   };
   const onOutputError = (error) => {

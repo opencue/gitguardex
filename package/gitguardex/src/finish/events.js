@@ -124,7 +124,7 @@ function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
 
 function readEventTail(repoRoot, runId) {
   return withEventFile(repoRoot, runId, (fd, stat) => {
-    const tailBytes = 64 * 1024;
+    const tailBytes = MAX_READ_BYTES;
     // Include the byte before the tail so a newline there preserves the first full entry.
     const bytes = Buffer.alloc(Math.min(tailBytes + 1, stat.size));
     const offset = stat.size - bytes.length;
