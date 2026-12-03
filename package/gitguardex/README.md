@@ -33,8 +33,10 @@ current and writable, its title gets an `[I63 R21]`-style prefix.
 
 Run `gx codex install` or `gx claude install` to wire session-close cleanup.
 In Codex, accept the new hook in `/hooks`. A supported client’s `SessionEnd`
-event releases clean local claims made under that client’s session ID, not on
-every completed turn. Dirty files, directory claims (including checked-out
+event makes clean local claims made under that client’s session ID available
+for another explicit claim, not on every completed turn. Guardex revalidates
+the source checkout on acquisition; if it changed after the close check, the
+old claim still protects it. Dirty files, directory claims (including checked-out
 submodules), pending handoffs, shared Git locks, and claims without an
 unambiguous owner session stay locked. If the client cannot deliver the close
 hook (for example after a forced kill), the normal lock maintenance commands

@@ -56,7 +56,11 @@ defineSpawnSuite('agent-file-locks agent identity', () => {
       for (const file of clean) writeFile(repoDir, file);
       seedCommit(repoDir);
       const claim = (id, ...files) => {
-        const result = runLockTool(['claim', '--branch', branch, ...files], repoDir, { [idEnv]: id });
+        const result = runLockTool(['claim', '--branch', branch, ...files], repoDir, {
+          CODEX_THREAD_ID: '',
+          CLAUDE_CODE_SESSION_ID: '',
+          [idEnv]: id,
+        });
         assert.equal(result.status, 0, result.stderr);
       };
       claim('closing', 'clean.txt', 'dirty.txt', 'staged.txt', 'shared.txt', 'untracked.txt', 'hidden.txt');
@@ -83,7 +87,7 @@ defineSpawnSuite('agent-file-locks agent identity', () => {
       assert.equal(locks(), before);
       event('SessionEnd');
       const after = locks();
-      assert.deepEqual(Object.keys(JSON.parse(after).locks).sort(), [
+      assert.deepEqual(listedLocks(repoDir), [
         'dirty.txt', 'hidden.txt', 'legacy.txt', 'live.txt', 'shared.txt', 'staged.txt', 'untracked.txt',
       ]);
       event('SessionEnd');
@@ -236,6 +240,13 @@ function locksAt(cwd, args, env = {}) {
   });
 }
 
+function listedLocks(cwd, ...args) {
+  const result = locksAt(cwd, ['status', ...args], { GUARDEX_AGENT_ID: '' });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.split('\n').filter((line) => line.startsWith('  - '))
+    .map((line) => line.slice(4).split(' | ')[0]);
+}
+
 defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
   test('session end keeps a same-size edit hidden by cached Git stat data', () => {
     const branch = 'agent/a';
@@ -261,8 +272,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
       hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
     });
 
-    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), [changed]);
+    assert.deepEqual(listedLocks(repo), [changed]);
   });
 
   test('session end keeps a submodule claim even when clean or removed', () => {
@@ -284,8 +294,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
       hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
     });
 
-    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), ['sub']);
+    assert.deepEqual(listedLocks(repo), ['sub']);
 
     const removed = runHumanCmd('git', ['rm', 'sub'], repo);
     assert.equal(removed.status, 0, removed.stderr);
@@ -296,7 +305,30 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     fireSessionHook(repo, 'codex', {
       hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
     });
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), ['sub']);
+    assert.deepEqual(listedLocks(repo), ['sub']);
+  });
+
+  test('session end keeps a directory and submodule claimed after their deletions were staged', () => {
+    const sub = makeRepo();
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const clean = writeFile(repo, 'clean.txt');
+    writeFile(repo, 'dir/tracked.txt');
+    seedCommit(repo);
+    assert.equal(runHumanCmd('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', sub, 'sub'], repo).status, 0);
+    assert.equal(runHumanCmd('git', ['commit', '-m', 'add submodule'], repo).status, 0);
+    assert.equal(runHumanCmd('git', ['rm', '-r', 'dir', 'sub'], repo).status, 0);
+    const claim = locksAt(repo, ['claim', '--branch', branch, clean, 'dir', 'sub'], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    });
+    assert.equal(claim.status, 0, claim.stderr);
+    assert.equal(runHumanCmd('git', ['commit', '-m', 'remove directory and submodule'], repo).status, 0);
+
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+
+    assert.deepEqual(listedLocks(repo), ['dir', 'sub']);
   });
 
   test('session end keeps claims on edited and deleted files inside a submodule', () => {
@@ -325,8 +357,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
       hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
     });
 
-    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), [deleted, nested]);
+    assert.deepEqual(listedLocks(repo), [deleted, nested]);
   });
 
   test('session end releases a sparse-excluded claim and keeps an edited included claim', () => {
@@ -349,8 +380,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
       hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
     });
 
-    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), [included]);
+    assert.deepEqual(listedLocks(repo), [included]);
   });
 
   test('session end keeps a planned claim that becomes a FIFO', { skip: process.platform === 'win32' }, () => {
@@ -368,8 +398,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
       hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
     });
 
-    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), ['pipe']);
+    assert.deepEqual(listedLocks(repo), ['pipe']);
   });
 
   test('session end ignores Git overrides and keeps claims in a corrupt worktree', () => {
@@ -393,11 +422,8 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
       hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
     }, { GIT_DIR: path.join(repo, '.git'), GIT_WORK_TREE: repo, GIT_INDEX_FILE: alternateIndex });
 
-    const files = (root) => Object.keys(JSON.parse(
-      fs.readFileSync(path.join(root, '.omx/state/agent-file-locks.json'), 'utf8'),
-    ).locks);
-    assert.deepEqual(files(repo), ['corrupt.txt']);
-    assert.deepEqual(files(linked), ['dirty.txt']);
+    assert.deepEqual(listedLocks(linked, '--branch', 'agent/a'), ['corrupt.txt']);
+    assert.deepEqual(listedLocks(linked, '--branch', 'agent/b'), ['dirty.txt']);
     assert.match(fs.readFileSync(path.join(repo, '.git', 'worktrees', 'next-worktree',
       'guardex-session-end.log'), 'utf8'), /corrupt\.txt.*index/);
   });
@@ -430,8 +456,7 @@ esac
 
     assert.equal(fs.readFileSync(path.join(repo, file), 'utf8'), 'x\n');
     assert.match(runHumanCmd('git', ['status', '--porcelain', '--', file], repo).stdout, /^D  cached\.txt/m);
-    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), [file]);
+    assert.deepEqual(listedLocks(repo), [file]);
   });
 
   test('session end keeps a claim when a soft reset makes it dirty after the status check', () => {
@@ -471,8 +496,7 @@ esac
     const status = runHumanCmd('git', ['status', '--porcelain', '--', changed], repo);
     assert.equal(status.status, 0, status.stderr);
     assert.match(status.stdout, /^M  changed\.txt/m);
-    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), [changed]);
+    assert.deepEqual(listedLocks(repo), [changed]);
   });
 
   test('an interrupted final session-end check leaves the original claim on disk', { skip: process.platform === 'win32' }, () => {
@@ -517,6 +541,60 @@ PATH="$GUARDEX_TEST_REAL_PATH" exec git "$@"
     assert.equal(other.status, 1, other.stderr || other.stdout);
   });
 
+  test('session end preserves a claim edited at registry publication, even if the worker dies', {
+    skip: process.platform === 'win32',
+  }, () => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const file = writeFile(repo, 'changing.txt');
+    const clean = writeFile(repo, 'clean.txt');
+    const later = writeFile(repo, 'later.txt');
+    seedCommit(repo);
+    const sibling = path.join(repo, 'next-worktree');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', sibling], repo).status, 0);
+    assert.equal(locksAt(repo, ['claim', '--branch', branch, file, clean, later], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    }).status, 0);
+
+    const worker = cp.spawnSync('python3', ['-c', `
+from pathlib import Path
+import os, runpy, signal, sys
+scope = runpy.run_path(sys.argv[1])['cmd_session_end'].__globals__
+replace = Path.replace
+def publish(src, dest):
+    final = dest.name == 'agent-file-locks.json'
+    if final:
+        Path('changing.txt').write_text('edited at registry publication\\n')
+    res = replace(src, dest)
+    if final:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return res
+Path.replace = publish
+scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
+`, LOCK_PY], {
+      cwd: repo,
+      encoding: 'utf8',
+      input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }),
+      timeout: 5000,
+    });
+    assert.equal(worker.signal, 'SIGKILL', worker.stderr);
+    const denied = locksAt(sibling, ['claim', '--branch', 'agent/b', file]);
+    assert.equal(denied.status, 1, denied.stderr || denied.stdout);
+    assert.match(denied.stderr, /already locked by another owner/);
+
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+    assert.deepEqual(listedLocks(repo), [file]);
+    writeFile(repo, later, 'edited after session close\n');
+    const changed = locksAt(sibling, ['claim', '--branch', 'agent/b', later]);
+    assert.equal(changed.status, 1, changed.stderr || changed.stdout);
+    const acquired = locksAt(sibling, ['claim', '--branch', 'agent/b', clean]);
+    assert.equal(acquired.status, 0, acquired.stderr);
+    const oldOwner = locksAt(repo, ['claim', '--branch', branch, clean]);
+    assert.equal(oldOwner.status, 1, oldOwner.stderr || oldOwner.stdout);
+  });
+
   test('session end retains a timed-out claim and rechecks HEAD at publication', () => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
@@ -541,7 +619,7 @@ def git(args, cwd, **kw):
     return run_git(args, cwd, **kw)
 def publish(src, dest):
     if src.name == 'agent-file-locks.json.tmp' and not Path('reset-once').exists():
-        if 'changed.txt' not in json.loads(src.read_text())['locks']:
+        if json.loads(src.read_text())['locks']['changed.txt'].get('session_release'):
             Path('reset-once').touch()
             subprocess.run(['git', 'reset', '--soft', 'HEAD^'], check=True)
     return replace(src, dest)
@@ -556,8 +634,7 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stderr, /blocked\.txt.*timed out/);
-    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks), files.slice(0, 2));
+    assert.deepEqual(listedLocks(repo), files.slice(0, 2));
   });
 
   test('session end exits under lock contention and finishes cleanup after release', { timeout: 10000 }, async (t) => {
@@ -598,7 +675,7 @@ exit "$result"
     assert.equal(String((await once(holder.stdout, 'data'))[0]).trim(), 'ready');
 
     const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    const heldFiles = () => Object.keys(JSON.parse(fs.readFileSync(registry, 'utf8')).locks).sort();
+    const heldFiles = () => listedLocks(repo);
     const stderrPath = path.join(repo, '.git', 'session-end-hook.stderr');
     const stderrFd = fs.openSync(stderrPath, 'w');
     t.after(() => fs.closeSync(stderrFd));

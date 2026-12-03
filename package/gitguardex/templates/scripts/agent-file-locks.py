@@ -31,7 +31,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -229,15 +228,15 @@ def load_state(repo_root: Path) -> dict[str, Any]:
             'allow_delete': allow_delete,
             'agent': agent,
             'pane': pane,
-            **{key: entry[key] for key in ('handoff_id', 'handoff_commit', 'handoff_check', 'session_owner')
+            **{key: entry[key] for key in ('handoff_id', 'handoff_commit', 'handoff_check',
+                                           'session_owner', 'session_release')
                if key in entry},
         }
 
     return {'locks': normalized_locks}
 
 
-def write_state(repo_root: Path, state: dict[str, Any], *,
-                can_replace: Callable[[], bool] | None = None) -> bool:
+def write_state(repo_root: Path, state: dict[str, Any]) -> None:
     # Preserve an interrupted transfer's receipt before the recipient can
     # release, reap, or replace its only durable completion marker.
     for file_path, existing in load_state(repo_root)['locks'].items():
@@ -255,25 +254,15 @@ def write_state(repo_root: Path, state: dict[str, Any], *,
         source_entry = load_state(source)['locks'].get(file_path)
         if not source_entry or (source == repo_root and source_entry.get('handoff_id') == request_id):
             record_handoff(receipt, request, existing)
-    return write_json(lock_file_path(repo_root), state, can_replace=can_replace)
+    write_json(lock_file_path(repo_root), state)
 
 
-def write_json(path: Path, state: dict[str, Any], *,
-               can_replace: Callable[[], bool] | None = None) -> bool:
+def write_json(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + '.tmp')
     tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n')
     try:
-        if can_replace is not None:
-            if not can_replace():
-                return False
-            # Stage the candidate on the same filesystem and keep the live
-            # registry intact until the final validation succeeds.
-            tmp = tmp.replace(path.with_suffix(path.suffix + '.pending'))
-            if not can_replace():
-                return False
         tmp.replace(path)
-        return True
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -758,8 +747,20 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
     ttl_seconds = resolve_ttl_hours(args) * 3600.0
     now = now_epoch()
     any_stale = False
-    for file_path in files:
-        foreign = [e for e in all_locks.get(file_path, []) if not owner_matches(e, args.branch, claim_agent)]
+    reusable: list[tuple[str, dict[str, Any]]] = []
+    pending = None
+    for file_path in dict.fromkeys(files):
+        foreign = []
+        for entry in all_locks.get(file_path, []):
+            root = Path(entry['_worktree'])
+            if entry.get('session_release'):
+                if pending is None:
+                    pending = session_pending_handoffs(repo_root)
+                if (str(root), file_path) not in pending and session_release_ready(root, file_path, entry):
+                    reusable.append((file_path, entry))
+                    continue
+            if not owner_matches(entry, args.branch, claim_agent):
+                foreign.append(entry)
         if foreign:
             conflicts.append((file_path, foreign[0]))
             claimed = parse_iso_epoch(str(foreign[0].get('claimed_at', '')))
@@ -769,8 +770,10 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
     if conflicts:
         raise ClaimConflict(conflicts, claim_agent, any_stale)
 
+    before_claims = dict(locks)
+    local_releases = {file_path for file_path, entry in reusable if Path(entry['_worktree']) == repo_root}
     for file_path in files:
-        existing = locks.get(file_path, {})
+        existing = {} if file_path in local_releases else locks.get(file_path, {})
         existing_allow_delete = bool(existing.get('allow_delete', False))
         # A named claim adopts/upgrades the entry's agent; an anonymous claim
         # keeps any existing agent rather than silently downgrading it.
@@ -795,12 +798,36 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
                     if any(entry.startswith('160000 ') or entry.partition('\t')[2] != file_path
                            for entry in tracked.split('\0') if entry):
                         continue  # An absent directory or gitlink can still be tracked.
+                    # The index has no entry once deletion is staged. Remember
+                    # the committed type while HEAD can still distinguish it.
+                    committed = run_git(['--literal-pathspecs', 'ls-tree', '-z', 'HEAD',
+                                         '--', file_path], cwd=repo_root)
+                    if committed.startswith(('040000 tree ', '160000 commit ')):
+                        continue
             except (LockError, OSError):
                 continue  # Keep the claim out of session cleanup if its type is unknown.
             if stamp is None or stat.S_ISREG(stamp[0]) or stat.S_ISLNK(stamp[0]):
                 locks[file_path]['session_owner'] = session_owner
 
+    def changed(candidates: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
+        return [(file_path, entry) for file_path, entry in candidates
+                if not session_release_ready(Path(entry['_worktree']), file_path, entry)]
+
+    if conflicts := changed(reusable):
+        raise ClaimConflict(conflicts, claim_agent, False)
     write_state(repo_root, state)
+    # Across registries publish the new claim first. An interruption can
+    # leave both records, but never a gap without an owner. Revalidate the
+    # unchanged source after that publication before dropping its record.
+    transfers = [(file_path, entry) for file_path, entry in reusable if Path(entry['_worktree']) != repo_root]
+    if conflicts := changed(transfers):
+        write_state(repo_root, {'locks': before_claims})
+        raise ClaimConflict(conflicts, claim_agent, False)
+    for file_path, entry in transfers:
+        root = Path(entry['_worktree'])
+        source = load_state(root)
+        del source['locks'][file_path]
+        write_state(root, source)
     delete_note = ' (delete-approved)' if args.allow_delete else ''
     agent_note = f' as {claim_agent}' if claim_agent else ''
     print(f"[agent-file-locks] Claimed {len(files)} file(s) for {args.branch}{agent_note}{delete_note}.")
@@ -1047,6 +1074,7 @@ def cmd_allow_delete(args: argparse.Namespace, repo_root: Path) -> int:
             foreign.append((file_path, owner_label(entry)))
             continue
         entry['allow_delete'] = True
+        entry.pop('session_release', None)
         if entry.get('session_owner') != session_owner:
             entry.pop('session_owner', None)
 
@@ -1151,6 +1179,32 @@ def session_file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     return info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
+def session_index_entry(root: Path, file_path: str) -> str:
+    # A Git status can refresh unrelated index stat data. Compare this path's
+    # staged object and flags instead of treating every index write as an edit.
+    return run_git(['--literal-pathspecs', '-c', 'core.sparseCheckout=false',
+                    'ls-files', '-v', '--stage', '-z', '--', file_path], cwd=root, timeout=5)
+
+
+def session_release_ready(root: Path, file_path: str, entry: dict[str, Any]) -> bool:
+    proof = entry.get('session_release')
+    if not isinstance(proof, dict):
+        return False
+    try:
+        # A caller's alternate index or worktree must never prove that the
+        # source checkout can give up its claim.
+        overrides = run_git(['rev-parse', '--local-env-vars'], cwd=root, timeout=5).splitlines()
+        if any(name in os.environ for name in overrides):
+            return False
+        branch = run_git(['symbolic-ref', '--quiet', 'HEAD'], cwd=root, timeout=5)
+        head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5)
+        return (branch == proof.get('branch') and head == proof.get('head')
+                and session_index_entry(root, file_path) == proof.get('index')
+                and list(session_file_stamp(root / file_path) or ()) == proof.get('file'))
+    except (LockError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def session_pending_handoffs(repo_root: Path) -> set[tuple[str, str]]:
     pending = set()
     try:
@@ -1177,6 +1231,7 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
         head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root)
         index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root))
         index_before = session_file_stamp(index)
+        tracked = session_index_entry(root, file_path)
 
         # Git status can wait on a clean filter. Inspect outside the shared mutex.
         if not session_file_is_clean(root, file_path, head):
@@ -1186,21 +1241,25 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
                     '--no-renames', '-z', 'HEAD', '--', file_path], cwd=root):
             return
 
-        def stamps_match() -> bool:
-            # A soft reset changes neither the index nor the working file.
-            return (run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5) == head
-                    and session_file_stamp(index) == index_before
-                    and session_file_stamp(path) == before)
-
         with cross_worktree_lock(repo_root):
             state = load_state(root)
             locks = state['locks']
             if (locks.get(file_path) != claim
                     or (str(root), file_path) in session_pending_handoffs(repo_root)
-                    or not get_worktree_branch(root)):
+                    or session_file_stamp(index) != index_before):
                 return
-            del locks[file_path]
-            write_state(root, state, can_replace=stamps_match)
+            # Publishing an intent, not deleting a claim, lets the next
+            # acquirer reject it if an edit races this rename or the worker dies.
+            proof = {
+                'branch': run_git(['symbolic-ref', '--quiet', 'HEAD'], cwd=root, timeout=5),
+                'head': head,
+                'index': tracked,
+                'file': list(before or ()),
+            }
+            candidate = {**claim, 'session_release': proof}
+            if candidate != claim and session_release_ready(root, file_path, candidate):
+                locks[file_path] = candidate
+                write_state(root, state)
     except (LockError, OSError, subprocess.TimeoutExpired) as exc:
         print(f'[agent-file-locks] Keeping {file_path!r} in {root}: {exc}', file=sys.stderr)
 
@@ -1356,6 +1415,7 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
     agent_filter = resolve_agent(args)
     roots = list_worktree_roots(repo_root)
     known_branches = known_branch_names(repo_root)
+    pending = None
 
     rows: list[tuple[str, str, str, str, bool, str]] = []
     for root in roots:
@@ -1375,6 +1435,11 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
             agent = str(entry.get('agent', ''))
             if agent_filter and agent != agent_filter:
                 continue
+            if entry.get('session_release'):
+                if pending is None:
+                    pending = session_pending_handoffs(repo_root)
+                if (str(root), file_path) not in pending and session_release_ready(root, file_path, entry):
+                    continue
             claimed_at = str(entry.get('claimed_at', ''))
             allow_delete = bool(entry.get('allow_delete', False))
             rows.append((file_path, branch, agent, claimed_at, allow_delete, str(root)))
