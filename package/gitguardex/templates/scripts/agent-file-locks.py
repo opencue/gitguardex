@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Thread
-from typing import Any
+from typing import Any, Callable, TypeVar
 from uuid import uuid4
 
 try:
@@ -845,6 +845,12 @@ def adaptive_direct_owner_lock(repo_root: Path):
 def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, journal: Path,
               all_locks: dict[str, list[dict[str, Any]]],
               prepared: dict[tuple[Path, str], tuple[dict[str, Any], SessionReleaseInputs, bytes | None]]) -> int:
+    worktree_ids = {}
+    if prepared:
+        try:
+            worktree_ids[repo_root] = worktree_directory_id(repo_root)
+        except OSError as exc:
+            raise LockError(f'cannot identify the destination worktree: {exc}') from exc
     state = load_state(repo_root)
     locks: dict[str, dict[str, Any]] = state['locks']
 
@@ -956,29 +962,35 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
         if changed:
             raise ClaimConflict(changed, claim_agent, False)
 
-    check_releases()
     # Keep the original registries recoverable until publication and final
     # validation succeed. The next lock holder rolls back an interrupted claim.
     original = {repo_root: {'locks': before_claims}}
     updates = {repo_root: state}
-    for root, candidates in releases.items():
-        if root == repo_root:
-            continue
-        original[root] = load_state(root)
-        remaining = dict(original[root]['locks'])
-        for file_path, _ in candidates:
-            del remaining[file_path]
-        updates[root] = {'locks': remaining}
 
     if reusable:
         try:
-            worktree_ids = {root: worktree_directory_id(root) for root in original}
+            for root in releases:
+                if root != repo_root:
+                    worktree_ids[root] = worktree_directory_id(root)
+            check_releases()
+            for root in releases:
+                if root == repo_root:
+                    continue
+                original[root] = load_state(root)
             registries = []
             for root, snapshot in original.items():
                 git_dir = worktree_git_dir(root)
                 registration = {'git_dir': str(git_dir.relative_to(journal.parent)),
                                 'id': worktree_directory_id(git_dir)}
+                # Bind the rollback registration to the checkout we read.
+                if worktree_directory_id(root) != worktree_ids[root]:
+                    raise LockError(f'worktree moved during claim: {root}')
                 registries.append((registration, snapshot))
+                if root != repo_root:
+                    remaining = dict(snapshot['locks'])
+                    for file_path, _ in releases[root]:
+                        del remaining[file_path]
+                    updates[root] = {'locks': remaining}
             write_json(journal, {'registries': registries})
             # Publish while the journal is visible, before any registry changes.
             write_json(journal.with_suffix('.generation'), {'id': uuid4().hex})
@@ -1005,33 +1017,17 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             # Detect changes to Git's inputs after an earlier source was checked,
             # without starting more Git subprocesses in the sweep.
             changed = []
-            read_error = None
 
             def check_source_contents() -> None:
-                nonlocal read_error
-                try:
-                    for root, candidates in releases.items():
-                        for file_path, entry in candidates:
-                            path = root / file_path
-                            _, _, content = prepared[(root, file_path)]
-                            if (session_file_content(path) != content
-                                    or list(session_file_stamp(path) or ()) != entry['session_release']['file']):
-                                changed.append((file_path, entry))
-                except Exception as exc:
-                    read_error = exc
+                for root, candidates in releases.items():
+                    for file_path, entry in candidates:
+                        path = root / file_path
+                        _, _, content = prepared[(root, file_path)]
+                        if (session_file_content(path) != content
+                                or list(session_file_stamp(path) or ()) != entry['session_release']['file']):
+                            changed.append((file_path, entry))
 
-            # A regular-file read can stall even with O_NONBLOCK. The read-only
-            # daemon can be left behind while the claim rolls back and exits.
-            reader = Thread(target=check_source_contents, daemon=True)
-            try:
-                reader.start()
-            except RuntimeError as exc:
-                raise LockError(f'cannot start checking source file contents: {exc}') from exc
-            reader.join(CLAIM_CONTENT_TIMEOUT)
-            if reader.is_alive():
-                raise LockError('timed out checking source file contents')
-            if read_error is not None:
-                raise LockError(f'cannot check source file contents: {read_error}') from read_error
+            read_claim_contents(check_source_contents)
             if changed:
                 raise ClaimConflict(changed, claim_agent, False)
             if (any(session_file_stamp(path) != stamp for path, stamp in metadata)
@@ -1426,6 +1422,35 @@ def session_file_content(path: Path) -> bytes | None:
     return digest.digest()
 
 
+ContentResult = TypeVar('ContentResult')
+
+
+def read_claim_contents(read: Callable[[], ContentResult]) -> ContentResult:
+    result: ContentResult
+    read_error = None
+
+    def run() -> None:
+        nonlocal result, read_error
+        try:
+            result = read()
+        except Exception as exc:
+            read_error = exc
+
+    # A regular-file read can stall even with O_NONBLOCK. The read-only daemon
+    # can be left behind while the claim exits.
+    reader = Thread(target=run, daemon=True)
+    try:
+        reader.start()
+    except RuntimeError as exc:
+        raise LockError(f'cannot start checking source file contents: {exc}') from exc
+    reader.join(CLAIM_CONTENT_TIMEOUT)
+    if reader.is_alive():
+        raise LockError('timed out checking source file contents')
+    if read_error is not None:
+        raise LockError(f'cannot check source file contents: {read_error}') from read_error
+    return result
+
+
 def claim_metadata_paths(root: Path, common: Path, candidates: list[tuple[str, dict[str, Any]]],
                          config: str) -> set[Path]:
     git_dir = worktree_git_dir(root)
@@ -1560,10 +1585,10 @@ def session_clean_inputs(root: Path, file_path: str,
         # Coarse timestamps can miss an in-place edit after Git reads the file.
         path = root / file_path
         try:
-            content = session_file_content(path)
+            content = read_claim_contents(lambda: session_file_content(path))
             if (session_release_ready(root, file_path, entry, check_clean=True)
                     and before == session_release_inputs(root, file_path)
-                    and content == session_file_content(path)):
+                    and content == read_claim_contents(lambda: session_file_content(path))):
                 return before, content
         except (LockError, OSError):
             pass
