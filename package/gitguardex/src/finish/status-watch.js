@@ -7,6 +7,7 @@ const { finishEventDirectory, readEventTail } = require('./events');
 const { formatElapsed } = require('./heartbeat');
 
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 
 function livePid(pid) {
   try {
@@ -42,27 +43,30 @@ function summarizeRun(events, now) {
       event.index < 1 ||
       event.index > event.total ||
       !event.label ||
-      event.state === 'pending'
+      !VISIBLE_STATES.has(event.state)
     )
       continue;
+    const previous = stages.get(event.stage);
     if (event.kind === 'heartbeat') {
-      const previous = stages.get(event.stage);
       if (previous && previous.state !== 'running') continue;
       lastHeartbeatAt = event.timestamp;
     }
+    const elapsed =
+      event.kind === 'heartbeat' && Number.isFinite(event.elapsedMs)
+        ? Math.max(0, event.elapsedMs)
+        : 0;
+    const startedAt = Math.min(
+      timestamp - elapsed,
+      previous?.state === 'running' ? previous.startedAt : timestamp
+    );
     latest = event;
-    stages.set(event.stage, event);
+    stages.set(event.stage, { ...event, startedAt });
   }
   if (!latest || now - Date.parse(latest.timestamp) > MAX_AGE_MS) return null;
   const event =
     [...stages.values()]
       .filter((item) => item.state === 'running')
       .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))[0] || latest;
-  const eventAt = Date.parse(event.timestamp);
-  const elapsedAtEvent =
-    event.kind === 'heartbeat' && Number.isFinite(event.elapsedMs)
-      ? Math.max(0, event.elapsedMs)
-      : 0;
   return {
     runId: event.runId,
     stage: event.stage,
@@ -71,7 +75,7 @@ function summarizeRun(events, now) {
     total: event.total,
     label: displayText(event.label, 80),
     updatedAt: latest.timestamp,
-    stageElapsedMs: event.state === 'running' ? Math.max(0, now - eventAt + elapsedAtEvent) : null,
+    stageElapsedMs: event.state === 'running' ? Math.max(0, now - event.startedAt) : null,
     lastHeartbeatAt,
     lastHeartbeatAgeMs: lastHeartbeatAt ? Math.max(0, now - Date.parse(lastHeartbeatAt)) : null,
     waitingFor: event.state === 'running' ? displayText(event.detail, 180) || null : null

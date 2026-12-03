@@ -55,6 +55,11 @@ test('watch reports elapsed time, last heartbeat, and exact wait reason from the
     /elapsed 00:17 · heartbeat 00:02 ago · round 1 via Codex/
   );
   fs.appendFileSync(file, 'true}\n');
+  emit({ detail: 'round 2 via Codex', timestamp: new Date(now + 16_000).toISOString() });
+  emit({ state: '\x1b[2J', timestamp: new Date(now + 16_500).toISOString() });
+  const updated = read(now + 17_000);
+  assert.equal(updated.stageElapsedMs, 17_000);
+  assert.equal(updated.waitingFor, 'round 2 via Codex');
   emit({ state: 'complete', timestamp: new Date(now + 17_000).toISOString() });
   emit({
     stage: 'ci',
@@ -97,15 +102,21 @@ test(
     t.after(() => child.kill());
     const reader = createInterface({ input: child.stdout });
     const closed = once(child, 'close');
-    const position = await Promise.race([
-      once(reader, 'line').then(([line]) => JSON.parse(line)),
-      closed.then(([code]) => {
-        throw new Error(`watch exited early (${code})`);
-      })
-    ]);
+    const snapshot = () =>
+      Promise.race([
+        once(reader, 'line').then(([line]) => JSON.parse(line)),
+        closed.then(([code]) => {
+          throw new Error(`watch exited early (${code})`);
+        })
+      ]);
+    const position = await snapshot();
     assert.equal(position.finish.stage, 'review');
     assert.equal(position.finish.lastHeartbeatAt, null);
     assert.equal(position.finish.waitingFor, null);
+    emit({ detail: 'waiting for Codex', kind: 'heartbeat', elapsedMs: 200 });
+    const refreshed = await snapshot();
+    assert.equal(refreshed.finish.waitingFor, 'waiting for Codex');
+    assert.ok(refreshed.finish.lastHeartbeatAt);
     child.kill('SIGINT');
     assert.deepEqual(await closed, [130, null]);
   }
