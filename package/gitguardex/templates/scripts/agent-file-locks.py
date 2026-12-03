@@ -1328,18 +1328,18 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
                        'ls-files', '-v', '-z', '--', file_path], cwd=root)
     if not head:
         return not tracked and session_file_stamp(root / file_path) is None
-    if tracked in (f'S {file_path}\0', f's {file_path}\0') and not os.path.lexists(root / file_path):
-        try:
-            if session_sparse_excluded(root, file_path):
-                return True
-        except LockError:
-            pass  # Keep the HEAD check when sparse rules cannot be verified.
     if tracked:
-        # Index flags and cached stat data can hide edits. Seed a fresh index
-        # for the claimed path, preserving Git's staged attribute fallback.
         entry = run_git(['--literal-pathspecs', 'ls-tree', '-z', head, '--', file_path], cwd=root)
         if not entry.startswith(('100644 blob ', '100755 blob ', '120000 blob ')):
             return False
+        if tracked in (f'S {file_path}\0', f's {file_path}\0') and not os.path.lexists(root / file_path):
+            try:
+                if session_sparse_excluded(root, file_path):
+                    return True
+            except LockError:
+                pass  # Fall back to the fresh index when sparse rules cannot be verified.
+        # Index flags and cached stat data can hide edits. Seed a fresh index
+        # for the claimed path, preserving Git's staged attribute fallback.
         attr_paths = [(parent / '.gitattributes').as_posix() for parent in Path(file_path).parents]
         attrs = run_git(['--literal-pathspecs', '-c', 'core.sparseCheckout=false',
                          'ls-files', '--stage', '-z', '--', *attr_paths], cwd=root, timeout=5)
@@ -1374,7 +1374,8 @@ def claim_metadata_paths(root: Path, common: Path, candidates: list[tuple[str, d
     git_dir = worktree_git_dir(root)
     paths = {git_dir / 'HEAD', git_dir / 'index', common / 'packed-refs',
              git_dir / 'reftable' / 'tables.list', common / 'reftable' / 'tables.list',
-             common / 'config', git_dir / 'config.worktree', common / 'info' / 'attributes'}
+             common / 'config', git_dir / 'config.worktree', common / 'info' / 'attributes',
+             git_dir / 'info' / 'sparse-checkout'}
     # Config origins cover files Git read. Include directives also name files
     # that could gain settings during the sweep (including empty or absent files).
     fields = config.split('\0')
