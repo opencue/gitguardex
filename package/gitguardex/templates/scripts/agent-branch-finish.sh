@@ -613,8 +613,13 @@ run_preflight() (
     if [[ -n "$cache_context" ]]; then
       final_cache_context="$(preflight_cache_context "$worktree" "$script_path" no)" || final_cache_context=""
     fi
-    if [[ -n "$final_input_key" && "$final_input_key" != "$cache_input_key" ]] ||
-      [[ -n "$used_input_key" && "$used_input_key" != "$cache_input_key" ]] ||
+    local expected_input_key="$cache_input_key"
+    # A fresh mutable check may refresh its inputs before validating them.
+    if [[ "$cache_inputs_stable" -ne 1 && -n "$final_input_key" ]]; then
+      expected_input_key="$final_input_key"
+    fi
+    if [[ -n "$final_input_key" && "$final_input_key" != "$expected_input_key" ]] ||
+      [[ -n "$used_input_key" && "$used_input_key" != "$expected_input_key" ]] ||
       [[ -n "$final_cache_context" && "${final_cache_context% *}" != "${cache_context% *}" ]] ||
       [[ -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]] ||
       { { [[ "$waited" -eq 1 && "$tracked_clean_before_lock" -eq 1 ]] ||
