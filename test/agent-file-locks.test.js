@@ -265,6 +265,36 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     assert.deepEqual(listedLocks(repo), []);
   });
 
+  test('session end releases an absent planned file on an unborn branch', () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const owner = { CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '' };
+    const claim = locksAt(repo, ['claim', '--branch', 'agent/a', 'planned.txt', 'staged.txt'], owner);
+    assert.equal(claim.status, 0, claim.stderr);
+    writeFile(repo, 'staged.txt');
+    assert.equal(runHumanCmd('git', ['add', 'staged.txt'], repo).status, 0);
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+    const acquired = locksAt(repo, ['claim', '--branch', 'agent/b', 'planned.txt']);
+    assert.equal(acquired.status, 0, acquired.stderr);
+    assert.deepEqual(listedLocks(repo, '--branch', 'agent/a'), ['staged.txt']);
+  });
+
+  test('a second session with the same owner can reclaim and release a clean file', () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const file = writeFile(repo, 'clean.txt');
+    seedCommit(repo);
+    for (const session of ['first', 'second']) {
+      const claim = locksAt(repo, ['claim', '--branch', 'agent/a', '--agent', 'alice', file], {
+        CODEX_THREAD_ID: session, CLAUDE_CODE_SESSION_ID: '',
+      });
+      assert.equal(claim.status, 0, claim.stderr);
+      assert.deepEqual(listedLocks(repo), [file]);
+      fireSessionHook(repo, 'codex', { hook_event_name: 'SessionEnd', session_id: session, reason: 'other' });
+      assert.deepEqual(listedLocks(repo), []);
+    }
+  });
+
   test('session end keeps a same-size edit hidden by cached Git stat data', () => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
@@ -681,13 +711,35 @@ runpy.run_path(script, run_name='__main__')
     const repo = initRepo({ branch });
     const file = writeFile(repo, 'clean.txt');
     seedCommit(repo);
+    const destination = path.join(repo, 'destination');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', destination], repo).status, 0);
     assert.equal(locksAt(repo, ['claim', '--branch', branch, file]).status, 0);
     const journal = path.join(repo, '.git/agent-file-locks.pending.json');
     const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+    const snapshot = JSON.parse(fs.readFileSync(registry, 'utf8'));
+    const identity = (root) => {
+      const { dev, ino } = fs.statSync(root);
+      return [dev, ino];
+    };
     fs.writeFileSync(journal, JSON.stringify({
-      registries: [[repo, JSON.parse(fs.readFileSync(registry, 'utf8'))],
-        [path.join(repo, 'removed-worktree'), { locks: {} }]],
+      registries: [[identity(destination), { locks: {} }], [identity(repo), snapshot]],
     }));
+    fs.writeFileSync(registry, JSON.stringify({ locks: {} }));
+    const offline = path.join(repo, 'offline-destination');
+    fs.renameSync(destination, offline);
+    fs.mkdirSync(destination);
+    try {
+      assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 2);
+      assert.equal(fs.existsSync(journal), true);
+    } finally {
+      fs.rmdirSync(destination);
+      fs.renameSync(offline, destination);
+    }
+    const removed = runHumanCmd('git', ['worktree', 'remove', destination], repo);
+    assert.equal(removed.status, 0, removed.stderr);
+    const recovered = locksAt(repo, ['validate', '--branch', branch, file]);
+    assert.equal(recovered.status, 0, recovered.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(registry, 'utf8')), snapshot);
     const released = locksAt(repo, ['release', '--branch', branch, file]);
     assert.equal(released.status, 0, released.stderr);
     assert.equal(fs.existsSync(journal), false);

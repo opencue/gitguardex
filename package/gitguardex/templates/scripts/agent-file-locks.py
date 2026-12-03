@@ -667,16 +667,26 @@ def recover_claim(repo_root: Path, journal: Path) -> None:
         # Find every rollback target before withdrawing the destination claim.
         # An offline worktree may return with its source claim still removed.
         restore = []
-        for worktree, state in reversed(original):
+        for position, (worktree, state) in reversed(list(enumerate(original))):
             # Older journals only recorded paths. New ones follow a moved checkout.
-            target = (roots_by_path.get(worktree) if isinstance(worktree, str)
-                      else roots_by_id.get(tuple(worktree)))
+            if isinstance(worktree, str):
+                target = roots_by_path.get(worktree)
+            else:
+                device, inode = worktree
+                if type(device) is not int or type(inode) is not int:
+                    raise ValueError('invalid worktree directory ID')
+                target = roots_by_id.get((device, inode))
             if target is None:
-                # The only ignorable case is a legacy, unregistered path with
-                # no saved claims to restore.
-                if (isinstance(worktree, str) and Path(worktree) not in registered
-                        and state == {'locks': {}}):
-                    continue
+                if state == {'locks': {}}:
+                    if isinstance(worktree, str) and Path(worktree) not in registered:
+                        continue
+                    # The destination is written first. If every registered
+                    # checkout is present, its missing ID cannot be offline.
+                    if (not isinstance(worktree, str) and position == 0
+                            and all(str(root) in roots_by_path
+                                    and (root == journal.parent or (root / '.git').exists())
+                                    for root in registered)):
+                        continue
                 raise LockError('cannot recover the interrupted claim: a worktree is unavailable')
             root, identity = target
             restore.append((root, identity, state))
@@ -821,8 +831,6 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
         for entry in all_locks.get(file_path, []):
             root = Path(entry['_worktree'])
             compatible = owner_matches(entry, args.branch, claim_agent)
-            if root == repo_root and compatible:
-                continue  # Refresh the local claim without transferring it.
             if (candidate := prepared.get((root, file_path))) and candidate[0] == entry:
                 if pending is None:
                     pending = session_pending_handoffs(repo_root)
@@ -843,11 +851,13 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
     before_claims = dict(locks)
     local_releases = {file_path for file_path, entry in reusable if Path(entry['_worktree']) == repo_root}
     for file_path in files:
-        existing = {} if file_path in local_releases else locks.get(file_path, {})
+        previous = locks.get(file_path, {})
+        existing = {} if file_path in local_releases else previous
         existing_allow_delete = bool(existing.get('allow_delete', False))
         # A named claim adopts/upgrades the entry's agent; an anonymous claim
         # keeps any existing agent rather than silently downgrading it.
-        resolved_owner_agent = claim_agent or str(existing.get('agent', ''))
+        compatible_owner = previous if owner_matches(previous, args.branch, claim_agent) else existing
+        resolved_owner_agent = claim_agent or str(compatible_owner.get('agent', ''))
         resolved_owner_pane = claim_pane or str(existing.get('pane', ''))
         locks[file_path] = LockEntry(
             branch=args.branch,
@@ -874,17 +884,12 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                         committed = run_git(['--literal-pathspecs', 'ls-tree', '-z', 'HEAD',
                                              '--', file_path], cwd=repo_root)
                     except LockError:
-                        branch_ref = run_git(['symbolic-ref', '--quiet', 'HEAD'], cwd=repo_root)
-                        ref = subprocess.run(
-                            ['git', 'for-each-ref', '--format=%(refname)', branch_ref],
-                            cwd=repo_root, capture_output=True,
-                        )
-                        if ref.returncode or ref.stdout or ref.stderr:
-                            raise  # HEAD is unreadable rather than unborn.
+                        if session_head(repo_root)[1]:
+                            raise
                         committed = ''
                     if committed.startswith(('040000 tree ', '160000 commit ')):
                         continue
-            except (LockError, OSError):
+            except (LockError, OSError, subprocess.TimeoutExpired):
                 continue  # Keep the claim out of session cleanup if its type is unknown.
             if stamp is None or stat.S_ISREG(stamp[0]) or stat.S_ISLNK(stamp[0]):
                 locks[file_path]['session_owner'] = session_owner
@@ -1268,6 +1273,8 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
         return False
     tracked = run_git(['--literal-pathspecs', '-c', 'core.sparseCheckout=false',
                        'ls-files', '-v', '-z', '--', file_path], cwd=root)
+    if not head:
+        return not tracked and session_file_stamp(root / file_path) is None
     if tracked in (f'S {file_path}\0', f's {file_path}\0') and not os.path.lexists(root / file_path):
         try:
             if session_sparse_excluded(root, file_path):
@@ -1315,6 +1322,20 @@ def session_index_entry(root: Path, file_path: str) -> str:
                     'ls-files', '-v', '--stage', '-z', '--', file_path], cwd=root, timeout=5)
 
 
+def session_head(root: Path) -> tuple[str, str]:
+    try:
+        branch = run_git(['rev-parse', '--symbolic-full-name', '--verify', 'HEAD'], cwd=root, timeout=5)
+        head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5)
+        return branch, head
+    except LockError:
+        branch = run_git(['symbolic-ref', '--quiet', 'HEAD'], cwd=root, timeout=5)
+        ref = subprocess.run(['git', 'for-each-ref', '--format=%(refname)', branch],
+                             cwd=root, capture_output=True, timeout=5)
+        if ref.returncode or ref.stdout or ref.stderr:
+            raise
+        return branch, ''
+
+
 def session_release_ready(root: Path, file_path: str, entry: dict[str, Any],
                           *, check_clean: bool = False) -> bool:
     proof = entry.get('session_release')
@@ -1327,11 +1348,10 @@ def session_release_ready(root: Path, file_path: str, entry: dict[str, Any],
         if any(name in os.environ for name in overrides):
             return False
         if check_clean:
-            head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5)
+            _, head = session_head(root)
             if head != proof.get('head') or not session_file_is_clean(root, file_path, head):
                 return False
-        branch = run_git(['rev-parse', '--symbolic-full-name', '--verify', 'HEAD'], cwd=root, timeout=5)
-        head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5)
+        branch, head = session_head(root)
         if branch != proof.get('branch') or head != proof.get('head'):
             return False
         index = session_index_entry(root, file_path)
@@ -1383,11 +1403,15 @@ def prepare_claim_releases(
     with cross_worktree_lock(repo_root):
         all_locks = load_all_locks(repo_root)
     agent = resolve_agent(args)
+    session_owner = session_lock_owner()
     prepared = {}
     for file_path in {normalize_repo_path(repo_root, file) for file in args.files}:
         for entry in all_locks.get(file_path, []):
             root = Path(entry['_worktree'])
-            if not entry.get('session_release') or (root == repo_root and owner_matches(entry, args.branch, agent)):
+            if not entry.get('session_release'):
+                continue
+            if (root == repo_root and owner_matches(entry, args.branch, agent)
+                    and (not session_owner or entry.get('session_owner') == session_owner)):
                 continue
             inputs = session_clean_inputs(root, file_path, entry)
             if inputs is not None:
@@ -1417,9 +1441,7 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
         # Git cannot verify special files or directories (including submodules).
         if before is not None and not (stat.S_ISREG(before[0]) or stat.S_ISLNK(before[0])):
             return
-        # An unborn or unreadable HEAD cannot establish a clean baseline.
-        branch = run_git(['rev-parse', '--symbolic-full-name', '--verify', 'HEAD'], cwd=root, timeout=5)
-        head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root)
+        branch, head = session_head(root)
         index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root))
         index_before = session_file_stamp(index)
         tracked = session_index_entry(root, file_path)
@@ -1429,7 +1451,7 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
             return
         # Check the live staged diff in case a soft reset raced the HEAD read.
         if run_git(['--literal-pathspecs', 'diff', '--cached', '--name-only',
-                    '--no-renames', '-z', 'HEAD', '--', file_path], cwd=root):
+                    '--no-renames', '-z', *(['HEAD'] if head else []), '--', file_path], cwd=root):
             return
 
         with cross_worktree_lock(repo_root):
