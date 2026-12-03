@@ -36,6 +36,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Thread
 from typing import Any
 from uuid import uuid4
 
@@ -62,6 +63,7 @@ LOCK_NOW_EPOCH_ENV = 'GUARDEX_LOCK_NOW_EPOCH'
 # Generous default so an active long-running lane is never reaped; `reap` is an
 # explicit, opt-in maintenance command, not an automatic background sweep.
 DEFAULT_LOCK_TTL_HOURS = 168.0  # 7 days
+CLAIM_CONTENT_TIMEOUT = 5.0
 ADAPTIVE_SESSION_LEASE_SECONDS_ENV = 'GUARDEX_ADAPTIVE_SESSION_LEASE_SEC'
 DEFAULT_ADAPTIVE_SESSION_LEASE_SECONDS = 900.0
 # Override the `gh` binary path for testing or non-PATH installations.
@@ -1003,13 +1005,33 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             # Detect changes to Git's inputs after an earlier source was checked,
             # without starting more Git subprocesses in the sweep.
             changed = []
-            for root, candidates in releases.items():
-                for file_path, entry in candidates:
-                    path = root / file_path
-                    _, _, content = prepared[(root, file_path)]
-                    if (session_file_content(path) != content
-                            or list(session_file_stamp(path) or ()) != entry['session_release']['file']):
-                        changed.append((file_path, entry))
+            read_error = None
+
+            def check_source_contents() -> None:
+                nonlocal read_error
+                try:
+                    for root, candidates in releases.items():
+                        for file_path, entry in candidates:
+                            path = root / file_path
+                            _, _, content = prepared[(root, file_path)]
+                            if (session_file_content(path) != content
+                                    or list(session_file_stamp(path) or ()) != entry['session_release']['file']):
+                                changed.append((file_path, entry))
+                except Exception as exc:
+                    read_error = exc
+
+            # A regular-file read can stall even with O_NONBLOCK. The read-only
+            # daemon can be left behind while the claim rolls back and exits.
+            reader = Thread(target=check_source_contents, daemon=True)
+            try:
+                reader.start()
+            except RuntimeError as exc:
+                raise LockError(f'cannot start checking source file contents: {exc}') from exc
+            reader.join(CLAIM_CONTENT_TIMEOUT)
+            if reader.is_alive():
+                raise LockError('timed out checking source file contents')
+            if read_error is not None:
+                raise LockError(f'cannot check source file contents: {read_error}') from read_error
             if changed:
                 raise ClaimConflict(changed, claim_agent, False)
             if (any(session_file_stamp(path) != stamp for path, stamp in metadata)

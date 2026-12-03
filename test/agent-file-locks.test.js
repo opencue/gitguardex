@@ -889,14 +889,23 @@ runpy.run_path(script, run_name='__main__')
 
     const result = cp.spawnSync('python3', ['-c', `
 from pathlib import Path
+from threading import Event
 import runpy, subprocess, sys
 script, source, first, later, change, pass_number = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', first, later]
 main = runpy.run_path(script)['main']
 original = main.__globals__['session_release_ready']
 original_inputs = main.__globals__['session_release_inputs']
+original_content = main.__globals__['session_file_content']
 journal = Path(source) / '.git/agent-file-locks.pending.json'
 checks = 0
+def content(path):
+    if path.name == first and journal.exists():
+        Event().wait()
+    return original_content(path)
+if change == 'stalled read':
+    main.__globals__['session_file_content'] = content
+    main.__globals__['CLAIM_CONTENT_TIMEOUT'] = 0.1
 def ready(root, name, entry, *, check_clean=False):
     global checks
     result = original(root, name, entry, check_clean=check_clean)
@@ -939,9 +948,15 @@ raise SystemExit(main())
       encoding: 'utf8',
       timeout: 5000,
     });
-    assert.equal(result.status, 1, result.error?.message || result.stderr);
-    assert.match(result.stderr, /Cannot claim files already locked by another owner/);
-    const expected = change === 'soft reset' && !acrossWorktrees ? [first, later] : [first];
+    assert.equal(result.status, change === 'stalled read' ? 2 : 1, result.error?.message || result.stderr);
+    if (change === 'stalled read') {
+      assert.match(result.stderr, /timed out checking source file contents/);
+      assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.json')), false);
+    } else {
+      assert.match(result.stderr, /Cannot claim files already locked by another owner/);
+    }
+    const expected = change === 'stalled read' ? []
+      : change === 'soft reset' && !acrossWorktrees ? [first, later] : [first];
     assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), expected);
     assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
     const registry = '.omx/state/agent-file-locks.json';
@@ -951,10 +966,17 @@ raise SystemExit(main())
       const laterLocks = JSON.parse(fs.readFileSync(path.join(laterRoot, registry), 'utf8')).locks;
       assert.equal(laterLocks[later].branch, 'agent/c');
     }
+    if (change === 'stalled read') {
+      const unrelated = locksAt(next, ['claim', '--branch', 'agent/b', 'unrelated.txt'], {}, 2000);
+      assert.equal(unrelated.status, 0, unrelated.error?.message || unrelated.stderr);
+    }
   }
   for (const change of ['staged edit', 'unstaged edit', 'soft reset']) {
     test(`${change} during the final reclaim check preserves the source claim`, () => checkReclaimRace(change));
   }
+  test('a stalled final reclaim read rolls back the transfer and releases the mutex', () => {
+    checkReclaimRace('stalled read');
+  });
   test('a batch rechecks the first worktree if its HEAD changes while reading another', () => {
     checkReclaimRace('soft reset', true);
   });
