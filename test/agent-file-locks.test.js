@@ -249,6 +249,22 @@ function listedLocks(cwd, ...args) {
 }
 
 defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
+  test('session end releases a file claimed before the first commit', () => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const file = 'new.txt';
+    const claim = locksAt(repo, ['claim', '--branch', branch, file], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    });
+    assert.equal(claim.status, 0, claim.stderr);
+    writeFile(repo, file);
+    seedCommit(repo);
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+    assert.deepEqual(listedLocks(repo), []);
+  });
+
   test('session end keeps a same-size edit hidden by cached Git stat data', () => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
@@ -823,6 +839,53 @@ raise SystemExit(main())
     assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), [file]);
   });
 
+  for (const change of ['destination move', 'clean filter change']) {
+    test(`reclaim preserves the source claim after a ${change} during publication`, () => {
+      const repo = initRepo({ branch: 'agent/a' });
+      const file = writeFile(repo, 'clean.txt');
+      if (change === 'clean filter change') {
+        writeFile(repo, '.gitattributes', 'clean.txt filter=example\n');
+        const filter = 'if test -f .git/filter-changed; then printf dirty; else cat; fi';
+        assert.equal(runHumanCmd('git', ['config', 'filter.example.clean', filter], repo).status, 0);
+      }
+      seedCommit(repo);
+      const next = path.join(repo, 'next-worktree');
+      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
+      assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+        CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+      }).status, 0);
+      fireSessionHook(repo, 'codex', {
+        hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      });
+      assert.deepEqual(listedLocks(repo), []);
+
+      const moved = path.join(repo, 'moved-worktree');
+      const result = cp.spawnSync('python3', ['-c', `
+from pathlib import Path
+import runpy, subprocess, sys
+script, source, destination, moved, file, change = sys.argv[1:]
+sys.argv = [script, 'claim', '--branch', 'agent/b', file]
+main = runpy.run_path(script)['main']
+write_json = main.__globals__['write_json']
+def publish(path, state):
+    write_json(path, state)
+    if path.suffix == '.generation':
+        if change == 'destination move':
+            subprocess.check_call(['git', 'worktree', 'move', destination, moved], cwd=source)
+        else:
+            (Path(source) / '.git/filter-changed').touch()
+main.__globals__['write_json'] = publish
+raise SystemExit(main())
+`, LOCK_PY, repo, next, moved, file, change], { cwd: next, encoding: 'utf8', timeout: 5000 });
+      assert.equal(result.status, change === 'destination move' ? 2 : 1,
+        result.error?.message || result.stderr || result.stdout);
+      const registry = '.omx/state/agent-file-locks.json';
+      assert.equal(JSON.parse(fs.readFileSync(path.join(repo, registry), 'utf8')).locks[file].branch, 'agent/a');
+      assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.json')), false);
+      assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), []);
+    });
+  }
+
   test('status detects a transfer completed between worktree registry reads', () => {
     const repo = initRepo({ branch: 'agent/a' });
     const file = writeFile(repo, 'clean.txt');
@@ -990,10 +1053,11 @@ exit "$result"
     assert.deepEqual(exit, [0, null], stderr);
     assert.equal(holder.exitCode, null, 'the hook returned before the mutex owner released it');
     assert.equal(holder.signalCode, null);
-    assert.deepEqual(heldFiles(), [...files].sort());
+    const readRegistry = () => JSON.parse(fs.readFileSync(registry, 'utf8'));
+    assert.deepEqual(Object.keys(readRegistry().locks).sort(), files);
+    assert.ok(Object.values(readRegistry().locks).every((entry) => !entry.session_release));
     assert.match(stderr, /Session-end cleanup is still running/);
     // Simulate a claim refreshed by the current mutex holder after the close hook started.
-    const readRegistry = () => JSON.parse(fs.readFileSync(registry, 'utf8'));
     const renewed = readRegistry();
     renewed.locks['resumed.txt'].claimed_at = new Date().toISOString();
     fs.writeFileSync(registry, JSON.stringify(renewed));

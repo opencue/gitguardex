@@ -507,7 +507,7 @@ def staged_changes(repo_root: Path) -> list[tuple[str, str]]:
     return results
 
 
-def list_worktree_roots(repo_root: Path) -> list[Path]:
+def list_worktree_roots(repo_root: Path, *, git_dir: Path | None = None) -> list[Path]:
     """Every worktree path for this repo (porcelain), ALWAYS including the
     caller's own repo_root. Submodules checked out inside a LINKED worktree
     report their gitdir (<parent>/.git/worktrees/<wt>/modules/<sub>) as the
@@ -516,7 +516,8 @@ def list_worktree_roots(repo_root: Path) -> list[Path]:
     or claim/validate/status never see this checkout's own lock file. Lock
     enforcement fails closed when Git cannot enumerate every sibling."""
     try:
-        out = run_git(['worktree', 'list', '--porcelain'], cwd=repo_root)
+        git_args = [f'--git-dir={git_dir}'] if git_dir is not None else []
+        out = run_git([*git_args, 'worktree', 'list', '--porcelain'], cwd=git_dir or repo_root)
     except LockError as exc:
         raise LockError(
             'cannot safely enumerate sibling worktrees; lock operation blocked'
@@ -654,7 +655,7 @@ def recover_claim(repo_root: Path, journal: Path) -> None:
     try:
         roots_by_path = {}
         roots_by_id = {}
-        for root in list_worktree_roots(repo_root):
+        for root in list_worktree_roots(repo_root, git_dir=journal.parent):
             try:
                 identity = worktree_directory_id(root)
             except (FileNotFoundError, NotADirectoryError):
@@ -851,8 +852,18 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                         continue  # An absent directory or gitlink can still be tracked.
                     # The index has no entry once deletion is staged. Remember
                     # the committed type while HEAD can still distinguish it.
-                    committed = run_git(['--literal-pathspecs', 'ls-tree', '-z', 'HEAD',
-                                         '--', file_path], cwd=repo_root)
+                    try:
+                        committed = run_git(['--literal-pathspecs', 'ls-tree', '-z', 'HEAD',
+                                             '--', file_path], cwd=repo_root)
+                    except LockError:
+                        branch_ref = run_git(['symbolic-ref', '--quiet', 'HEAD'], cwd=repo_root)
+                        ref = subprocess.run(
+                            ['git', 'for-each-ref', '--format=%(refname)', branch_ref],
+                            cwd=repo_root, capture_output=True,
+                        )
+                        if ref.returncode or ref.stdout or ref.stderr:
+                            raise  # HEAD is unreadable rather than unborn.
+                        committed = ''
                     if committed.startswith(('040000 tree ', '160000 commit ')):
                         continue
             except (LockError, OSError):
@@ -864,12 +875,16 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
     for file_path, entry in reusable:
         releases.setdefault(Path(entry['_worktree']), []).append((file_path, entry))
 
-    def check_releases() -> None:
+    def check_releases(*, publishing: bool = False) -> None:
         changed = []
         for root, candidates in releases.items():
             for file_path, entry in candidates:
-                if (not session_release_ready(root, file_path, entry)
-                        or session_release_inputs(root, file_path) != prepared[(root, file_path)][1]):
+                inputs = prepared[(root, file_path)][1]
+                # An external filter can change output while its Git inputs
+                # stay the same. Recheck filtered paths with bounded Git status.
+                has_filter = 'filter' in inputs[1].split('\0')[1::3]
+                if (not session_release_ready(root, file_path, entry, check_clean=publishing and has_filter)
+                        or session_release_inputs(root, file_path) != inputs):
                     changed.append((file_path, entry))
         if changed:
             raise ClaimConflict(changed, claim_agent, False)
@@ -890,22 +905,28 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
 
     if reusable:
         try:
+            destination_id = worktree_directory_id(repo_root)
             write_json(journal, {'registries': [
-                (worktree_directory_id(root), snapshot) for root, snapshot in original.items()
+                (destination_id if root == repo_root else worktree_directory_id(root), snapshot)
+                for root, snapshot in original.items()
             ]})
             # Publish while the journal is visible, before any registry changes.
             write_json(journal.with_suffix('.generation'), {'id': uuid4().hex})
         except OSError as exc:
             raise LockError(f'cannot write the claim journal: {exc}') from exc
     try:
+        if reusable and worktree_directory_id(repo_root) != destination_id:
+            raise LockError('destination worktree moved during claim')
         for root, update in updates.items():
             write_state(root, update)
         if reusable:
-            check_releases()
+            check_releases(publishing=True)
             # The successful claim observes its sources at one logical point
             # between the scans, not when each source happened to be read.
             # All Guardex lock operations still see the journal as pending.
-            check_releases()
+            check_releases(publishing=True)
+            if worktree_directory_id(repo_root) != destination_id:
+                raise LockError('destination worktree moved during claim')
             journal.unlink()
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
         if reusable:
