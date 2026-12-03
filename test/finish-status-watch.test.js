@@ -179,6 +179,13 @@ test('watch keeps stage timing when older events fall outside the journal tail',
   assert.equal(run.waitingFor, 'round 2 via Codex');
 });
 
+test('watch recovers a live update behind an oversized incomplete append', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({ detail: 'waiting for Codex' });
+  fs.appendFileSync(file, '{"partial":"' + 'x'.repeat(256 * 1024));
+  assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for Codex');
+});
+
 test('interactive watch clips wide characters before they can wrap', () => {
   assert.equal(clipWatchLine('abc漢字', 6), 'abc漢…');
   assert.equal(clipWatchLine('漢字', 4), '漢字');
@@ -228,7 +235,6 @@ test('watch reports elapsed time, last heartbeat, and exact wait reason from the
   const { root, file, now, emit } = fixture(t);
   emit({ detail: 'round 1 via Codex' });
   emit({
-    detail: 'round 1 via Codex',
     kind: 'heartbeat',
     elapsedMs: 15_000,
     timestamp: new Date(now + 15_000).toISOString()

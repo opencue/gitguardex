@@ -136,9 +136,13 @@ function summarizeRun(events, now, includeActive) {
       timestamp - elapsed,
       previous?.state === 'running' ? previous.startedAt : timestamp
     );
+    const waitingFor =
+      displayText(event.detail, 180) ||
+      (event.kind === 'heartbeat' ? previous?.waitingFor : null) ||
+      null;
     latest = event;
     stages.delete(event.stage);
-    stages.set(event.stage, { ...event, startedAt });
+    stages.set(event.stage, { ...event, startedAt, waitingFor });
   }
   if (failure || !includeActive || !latest || now - Date.parse(latest.timestamp) > MAX_AGE_MS)
     return failure;
@@ -158,7 +162,7 @@ function summarizeRun(events, now, includeActive) {
     stageElapsedMs: event.state === 'running' ? Math.max(0, now - event.startedAt) : null,
     lastHeartbeatAt,
     lastHeartbeatAgeMs: lastHeartbeatAt ? Math.max(0, now - Date.parse(lastHeartbeatAt)) : null,
-    waitingFor: event.state === 'running' ? displayText(event.detail, 180) || null : null
+    waitingFor: event.state === 'running' ? event.waitingFor : null
   };
 }
 
@@ -208,13 +212,13 @@ function createFinishStatusReader(repoRoot) {
         if (!checkActive && now - fs.lstatSync(file).mtimeMs > FAILURE_MAX_AGE_MS + 5_000) continue;
         const { events, truncated } = readEventTail(root, id);
         let run = summarizeRun(events, now, checkActive);
-        if (run && run.state !== 'failed') {
+        if (checkActive && run?.state !== 'failed' && (run || truncated)) {
           if (
-            (active && Date.parse(run.updatedAt) <= Date.parse(active.updatedAt)) ||
+            (run && active && Date.parse(run.updatedAt) <= Date.parse(active.updatedAt)) ||
             !ownsJournal(candidate)
           )
             continue;
-          // A running update can outlive both its stage start and heartbeat in the tail.
+          // A truncated tail can omit stage context or the entire last update.
           if (truncated)
             run = readEventHistory(root, id, (history) => summarizeRun(history, now, true));
         }
