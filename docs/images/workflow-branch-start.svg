@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1400" height="860" viewBox="0 0 1400 860" role="img" aria-labelledby="title desc">
-  <title id="title">guardex branch start workflow screenshot</title>
+  <title id="title">gx branch start workflow example</title>
   <desc id="desc">Illustrative terminal screenshot showing branch start script creating isolated agent branch and worktree.</desc>
   <defs>
     <linearGradient id="bg" x1="0" x2="0" y1="0" y2="1">
@@ -15,7 +15,7 @@
   <text x="130" y="53" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">branch start protocol</text>
 
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="21" fill="#e2e8f0">
-    <text x="44" y="100">deadpool@ksskkfb03:~/repo$ bash scripts/agent-branch-start.sh "billing-limit-fix" "agent-anna"</text>
+    <text x="44" y="100">deadpool@ksskkfb03:~/repo$ gx branch start "billing-limit-fix" "agent-anna"</text>
     <text x="44" y="142" fill="#67e8f9">[agent-branch-start] Syncing dev from origin/dev...</text>
     <text x="44" y="182" fill="#67e8f9">[agent-branch-start] Creating branch: agent/agent-anna/billing-limit-fix-20260410-0040</text>
     <text x="44" y="222" fill="#67e8f9">[agent-branch-start] Creating worktree: ../worktrees/agent-anna-billing-limit-fix</text>
@@ -23,9 +23,9 @@
 
     <text x="44" y="332">Next safe commands:</text>
     <text x="70" y="372">cd ../worktrees/agent-anna-billing-limit-fix</text>
-    <text x="70" y="412">python3 scripts/agent-file-locks.py claim --branch "$(git rev-parse --abbrev-ref HEAD)" frontend/src/account.tsx</text>
+    <text x="70" y="412">gx locks claim --branch "$(git rev-parse --abbrev-ref HEAD)" frontend/src/account.tsx</text>
     <text x="70" y="452">git add -A &amp;&amp; git commit -m "Implement billing limit fix"</text>
-    <text x="70" y="492">bash scripts/agent-branch-finish.sh --branch "$(git rev-parse --abbrev-ref HEAD)"</text>
+    <text x="70" y="492">gx branch finish --branch "$(git rev-parse --abbrev-ref HEAD)"</text>
 
     <text x="44" y="562">Why this matters:</text>
     <text x="70" y="602" fill="#cbd5e1">• each agent gets isolated branch/worktree</text>

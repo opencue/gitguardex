@@ -6,13 +6,13 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-const cockpit = require('../src/cockpit');
+const cockpit = require('../package/gitguardex/src/cockpit');
 const {
   applyCockpitAction,
   runSelectedLaneAction,
-} = require('../src/cockpit/control');
-const { createKittyCockpitPlan } = require('../src/cockpit/kitty-layout');
-const { buildLaneMenu } = require('../src/cockpit/menu');
+} = require('../package/gitguardex/src/cockpit/control');
+const { createKittyCockpitPlan } = require('../package/gitguardex/src/cockpit/kitty-layout');
+const { buildLaneMenu } = require('../package/gitguardex/src/cockpit/menu');
 const {
   initRepo,
   runNodeWithEnv,

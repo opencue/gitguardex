@@ -61,7 +61,7 @@ const {
   defineSpawnSuite,
 } = require('./helpers/install-test-helpers');
 const { EventEmitter } = require('node:events');
-const { createEventStream } = require('../src/finish/progress');
+const { createEventStream } = require('../package/gitguardex/src/finish/progress');
 const {
   captureWorktreeIdentity,
   hasLiveProcessInWorktree,
@@ -70,7 +70,7 @@ const {
   probeLiveProcessInWorktree,
   scheduleFinishedDetachedWorktreeCleanup,
   worktreeIdentityMatches,
-} = require('../src/finish/post-branch-finish-cleanup');
+} = require('../package/gitguardex/src/finish/post-branch-finish-cleanup');
 
 test('post-finish cleanup preserves ignored user data but permits generated agent directories', () => {
   assert.equal(hasUnsafeWorktreeChanges(''), false);

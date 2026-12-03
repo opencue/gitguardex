@@ -4,8 +4,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { projectSourceMap } = require('../src/review/source-map');
-const { runPrReview } = require('../src/pr-review');
+const { projectSourceMap } = require('../package/gitguardex/src/review/source-map');
+const { runPrReview } = require('../package/gitguardex/src/pr-review');
 
 function fixture(t, changeMap = (text) => text) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-review-map-test-'));
@@ -27,7 +27,7 @@ function fixture(t, changeMap = (text) => text) {
   const map = (source, mapping) =>
     JSON.stringify({
       version: 3,
-      sources: ['../src/index.ts'],
+      sources: ['../package/gitguardex/src/index.ts'],
       sourcesContent: [stable + source],
       mappings: 'AAAA;'.repeat(300) + mapping,
       names: []

@@ -22,7 +22,7 @@ set -euo pipefail
 # ---- locate repo + CLI ----------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd -P)"
-CLI_ENTRY="${REPO_ROOT}/bin/multiagent-safety.js"
+CLI_ENTRY="${REPO_ROOT}/package/gitguardex/bin/multiagent-safety.js"
 if [[ ! -f "${CLI_ENTRY}" ]]; then
   echo "FAIL: CLI entry not found at ${CLI_ENTRY}" >&2
   exit 1
@@ -47,7 +47,7 @@ export GUARDEX_NODE_BIN="${NODE_BIN}"
 
 # Helper: run `gx ...` with a sanitized env. This script is intended to run
 # both from GitHub-hosted runners (clean env) AND locally from inside a
-# Guardex agent worktree. In the latter case the inherited shell carries
+# GitGuardex agent worktree. In the latter case the inherited shell carries
 # `CLAUDECODE`, `CODEX_THREAD_ID`, `GUARDEX_AGENT_*`, etc., which would make
 # the CLI think we are reusing the parent worktree's session. Strip those.
 run_gx() {

@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { renderSidebar } = require('../src/cockpit/sidebar');
+const { renderSidebar } = require('../package/gitguardex/src/cockpit/sidebar');
 
 function lines(output) {
   return output.trimEnd().split('\n');

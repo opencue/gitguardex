@@ -3,8 +3,8 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { renderWelcomePage } = require('../src/cockpit/welcome');
-const { stripAnsi } = require('../src/cockpit/theme');
+const { renderWelcomePage } = require('../package/gitguardex/src/cockpit/welcome');
+const { stripAnsi } = require('../package/gitguardex/src/cockpit/theme');
 
 test('renderWelcomePage snapshots the empty cockpit welcome strings', () => {
   const output = renderWelcomePage({

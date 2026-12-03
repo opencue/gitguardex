@@ -1,5 +1,5 @@
 const test = require('node:test');
-const { createPrObservationCache } = require('../src/cli/commands/watch');
+const { createPrObservationCache } = require('../package/gitguardex/src/cli/commands/watch');
 
 test('PR observations share in-flight requests, expire and do not cache unknown/error', async () => {
   let now = 0;
@@ -88,7 +88,7 @@ const {
   render,
   ghPrStatus,
   parseWatchArgs
-} = require('../src/cli/commands/watch');
+} = require('../package/gitguardex/src/cli/commands/watch');
 
 function fixture(size) {
   let active = 0;

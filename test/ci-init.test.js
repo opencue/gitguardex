@@ -13,7 +13,7 @@ const {
   formatCiInitReport,
   renderCiInitHelp,
   listWorkflowTemplates,
-} = require('../src/ci-init');
+} = require('../package/gitguardex/src/ci-init');
 
 function makeTempRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'gx-ci-init-test-'));

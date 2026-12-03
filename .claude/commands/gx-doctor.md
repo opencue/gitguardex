@@ -3,7 +3,7 @@
 Run repo repair + verification.
 
 Steps:
-1. `gx doctor` — installs/refreshes Guardex scaffolding, prunes stale worktrees, auto-finishes ready PRs.
+1. `gx doctor` — installs/refreshes GitGuardex scaffolding, prunes stale worktrees, auto-finishes ready PRs.
 2. If issues remain, surface them with the relevant fix command (`gx setup`, `gx claude install`, `gx locks claim`, etc.).
 3. Report final state as `Repo is fully safe` or list outstanding errors/warnings.
 

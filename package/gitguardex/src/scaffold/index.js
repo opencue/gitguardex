@@ -441,14 +441,14 @@ function removeLegacyPackageScripts(repoRoot, dryRun) {
   }
 
   if (!changed) {
-    return { status: 'unchanged', file: 'package.json', note: 'no Guardex-managed agent:* scripts found' };
+    return { status: 'unchanged', file: 'package.json', note: 'no GitGuardex-managed agent:* scripts found' };
   }
 
   if (!dryRun) {
     fs.writeFileSync(packagePath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
   }
 
-  return { status: dryRun ? 'would-update' : 'updated', file: 'package.json', note: 'removed Guardex-managed agent:* scripts' };
+  return { status: dryRun ? 'would-update' : 'updated', file: 'package.json', note: 'removed GitGuardex-managed agent:* scripts' };
 }
 
 function installUserLevelAsset(asset, options = {}) {
@@ -735,7 +735,7 @@ function buildRepoVscodeSettings(existingSettings = {}) {
     nextSettings['git.autoRepositoryDetection'] = 'subFolders';
   }
   // Repository scan ignores do not affect VS Code's separate Git worktree
-  // detector. Disable it for the primary checkout so a removed Guardex
+  // detector. Disable it for the primary checkout so a removed GitGuardex
   // worktree cannot remain registered as an endlessly syncing SCM provider.
   nextSettings['git.detectWorktrees'] = false;
   nextSettings[REPO_SCAN_IGNORED_FOLDERS_SETTING] = uniqueStringList([
@@ -767,7 +767,7 @@ function ensureRepoVscodeSettings(repoRoot, dryRun) {
   return {
     status: destinationExists ? 'updated' : 'created',
     file: SHARED_VSCODE_SETTINGS_RELATIVE,
-    note: 'shared VS Code repo scan ignores for Guardex worktrees',
+    note: 'shared VS Code repo scan ignores for GitGuardex worktrees',
   };
 }
 

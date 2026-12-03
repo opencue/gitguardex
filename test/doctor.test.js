@@ -173,7 +173,7 @@ Trailing project notes after managed block.
   const currentAgents = fs.readFileSync(path.join(repoDir, 'AGENTS.md'), 'utf8');
   assert.match(currentAgents, /Project-specific guidance before managed block\./);
   assert.match(currentAgents, /Trailing project notes after managed block\./);
-  assert.match(currentAgents, /Guardex is enabled by default/);
+  assert.match(currentAgents, /GitGuardex is enabled by default/);
   assert.match(currentAgents, /GUARDEX_ON=0/);
   // Default refresh installs the minimal block (full contract is opt-in via --contract).
   assert.match(currentAgents, /## Multi-Agent Safety \(minimal\)/);
@@ -1725,7 +1725,7 @@ test('gx doctor preserves stranded worktrees when GUARDEX_SKIP_AUTO_WORKTREE_PRU
 // as pending — anything else sends the doctor sandbox cleanup after a live held
 // PR, force-deleting its worktree, local branch, and remote branch.
 test('doctorFinishFlowIsPending treats a held merge as pending', () => {
-  const { doctorFinishFlowIsPending } = require('../src/doctor');
+  const { doctorFinishFlowIsPending } = require('../package/gitguardex/src/doctor');
   assert.equal(doctorFinishFlowIsPending('prelude\nMERGE_HELD=1\n'), true);
   assert.equal(
     doctorFinishFlowIsPending('[agent-branch-finish] Merge hold active; worktree retained.'),
