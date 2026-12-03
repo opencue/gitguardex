@@ -28,9 +28,9 @@ function fixture(t, pid = process.pid, startedAt = Date.now()) {
     descriptor ??= fs.openSync(file, 'a', 0o600);
     return descriptor;
   };
-  const emit = (fields) =>
+  const emit = (fields, keepOpen = pid === process.pid) =>
     fs.appendFileSync(
-      pid === process.pid ? open() : file,
+      keepOpen ? open() : file,
       JSON.stringify({
         schemaVersion: 1,
         runId,
@@ -82,6 +82,20 @@ test('watch ignores a replaced journal even when its writer PID is still alive',
   fs.renameSync(file, file + '.old');
   fs.copyFileSync(file + '.old', file);
   assert.equal(createFinishStatusReader(root)(now), null);
+});
+
+test('watch requires write access and append mode on the same descriptor', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({}, false);
+  const writable = fs.openSync(file, 'r+');
+  const readOnlyAppend = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_APPEND);
+  t.after(() => fs.closeSync(writable));
+  t.after(() => fs.closeSync(readOnlyAppend));
+  const read = createFinishStatusReader(root);
+  assert.equal(read(now), null);
+  const append = fs.openSync(file, 'a');
+  t.after(() => fs.closeSync(append));
+  assert.equal(read(now)?.runId, path.basename(file, '.jsonl'));
 });
 
 test('watch favors the last appended running stage when timestamps tie', (t) => {
@@ -158,6 +172,20 @@ test('a live finish with a fresh heartbeat outranks a recent failure even after 
   });
   fs.renameSync(exited.file, path.join(path.dirname(file), path.basename(exited.file)));
   assert.equal(createFinishStatusReader(root)(later + 20).waitingFor, 'waiting for Codex');
+});
+
+test('watch retains the freshest verified writer when discovery rotates past it', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({ detail: 'freshest writer', timestamp: new Date(now + 100).toISOString() });
+  for (let offset = -45; offset <= 19; offset += 1) {
+    if (offset === 0) continue;
+    const writer = fixture(t, offset > 0 ? process.pid : 2147483647, now + offset);
+    writer.emit({});
+    fs.renameSync(writer.file, path.join(path.dirname(file), path.basename(writer.file)));
+  }
+  const read = createFinishStatusReader(root);
+  assert.equal(read(now + 100)?.waitingFor, 'freshest writer');
+  assert.equal(read(now + 101)?.waitingFor, 'freshest writer');
 });
 
 test('watch keeps a stale heartbeat while the writer still owns the journal', (t) => {
@@ -262,6 +290,22 @@ test('watch keeps a recent failure outside the tail after its writer exits', (t)
   const read = createFinishStatusReader(root);
   assert.equal(read(now)?.failureDetail, detail);
   assert.equal(read(now + 60_001), null);
+});
+
+test('a later finish closes a failed run in both short and truncated journals', (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  const failure = { stage: 'preflight', state: 'failed' };
+  emit({ ...failure, kind: 'preflight-test-summary', detail: 'Failed tests: fixture' });
+  emit(failure);
+  const read = createFinishStatusReader(root);
+  assert.equal(read(now)?.state, 'failed');
+  const prior = fs.readFileSync(file, 'utf8');
+  emit({ state: 'finished' });
+  const short = read(now);
+  fs.writeFileSync(file, prior + ' '.repeat(256 * 1024) + '\n');
+  emit({ state: 'finished' });
+  assert.equal(read(now), null);
+  assert.equal(short, null);
 });
 
 test('watch recovers a failed run heartbeat outside the journal tail', (t) => {

@@ -36,12 +36,18 @@ function ownsJournal({ pid, file }) {
     });
   }
   // macOS lacks /proc; a live PID alone cannot establish ownership.
-  const result = spawnSync('lsof', ['-nP', '-a', '-p', String(pid), '-Ffa', '--', file], {
+  const result = spawnSync('lsof', ['-nP', '-a', '-p', String(pid), '+fG', '-FfaG', '--', file], {
     encoding: 'utf8',
     env: { ...process.env, PATH: '/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin' },
     timeout: 500
   });
-  return result.status === 0 && /^a[wu]$/m.test(result.stdout);
+  return (
+    result.status === 0 &&
+    result.stdout.split(/^f/m).some((descriptor) => {
+      const flags = Number.parseInt(descriptor.match(/^G0x([0-9a-f]+)/im)?.[1], 16);
+      return /^a[wu]$/m.test(descriptor) && (flags & fs.constants.O_APPEND) !== 0;
+    })
+  );
 }
 
 function displayText(value, maxLength) {
@@ -72,12 +78,15 @@ function clipWatchLine(line, width) {
 function summarizeRun(events, now, includeActive) {
   let latest = null;
   let failure = null;
+  let failed = false;
   let lastHeartbeatAt = null;
   const stages = new Map();
   for (const event of events) {
     if (typeof event.timestamp !== 'string') continue;
     const timestamp = Date.parse(event.timestamp);
     if (!Number.isFinite(timestamp)) continue;
+    if (event.state === 'finished') return FINISHED;
+    if (failed) continue;
     if (event.kind === 'preflight-test-summary') {
       const age = now - timestamp;
       const failureDetail = displayText(event.detail, 680);
@@ -107,8 +116,10 @@ function summarizeRun(events, now, includeActive) {
       }
       continue;
     }
-    if (event.state === 'finished') return FINISHED;
-    if (event.state === 'failed' || event.kind === 'guard-failure') return failure;
+    if (event.state === 'failed' || event.kind === 'guard-failure') {
+      failed = true;
+      continue;
+    }
     if (event.stage === 'preflight' && event.state === 'complete') failure = null;
     if (
       !Number.isSafeInteger(event.index) ||
@@ -140,7 +151,7 @@ function summarizeRun(events, now, includeActive) {
     stages.delete(event.stage);
     stages.set(event.stage, { ...event, startedAt, waitingFor });
   }
-  if (failure || !includeActive || !latest) return failure;
+  if (failed || failure || !includeActive || !latest) return failure;
   const event =
     [...stages.values()]
       .reverse()
@@ -168,6 +179,7 @@ function createFinishStatusReader(repoRoot) {
   return (now = Date.now()) => {
     const candidates = [];
     let active = null;
+    let activeFile;
     let recentFailure = null;
     for (const root of roots) {
       try {
@@ -223,14 +235,18 @@ function createFinishStatusReader(repoRoot) {
           if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
             recentFailure = run;
         } else if (run && (ownsFile ?? ownsJournal(candidate))) {
-          // Recheck known writers while reserving at least half the budget for discovery.
-          if (activeFiles.size < PID_PROBE_BUDGET / 2 - 1) activeFiles.add(file);
-          if (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) active = run;
+          // Reserve one retained slot for the displayed writer and half the probes for discovery.
+          if (activeFiles.size < PID_PROBE_BUDGET / 2 - 2) activeFiles.add(file);
+          if (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) {
+            active = run;
+            activeFile = file;
+          }
         }
       } catch {
         // Finish journals can rotate or disappear independently of each other.
       }
     }
+    if (activeFile) activeFiles.add(activeFile);
     return active ?? recentFailure;
   };
 }
