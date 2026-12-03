@@ -83,6 +83,7 @@ summarize_failed_tests() {
     const results = [];
     let streamStart = 0;
     let hasTapMarker = false;
+    let hasLeadingPlan = false;
     let seenTopLevelResult = false;
     let diagnosticIndent = null;
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
@@ -91,6 +92,7 @@ summarize_failed_tests() {
         // An explicit header takes precedence over unmarked output before it.
         if (!hasTapMarker && streamStart !== null) results.length = streamStart;
         hasTapMarker = true;
+        hasLeadingPlan = false;
         streamStart = results.length;
         seenTopLevelResult = false;
         diagnosticIndent = null;
@@ -110,18 +112,26 @@ summarize_failed_tests() {
         diagnosticIndent = null;
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
-        if (!hasTapMarker) results.length = streamStart;
         streamStart = null;
         continue;
       }
       const plan = text.match(/^1\.\.(\d+)(?:[ \t]+#.*)?$/);
       if (plan) {
+        // A stream with a leading plan already has its plan.
+        if (hasLeadingPlan) {
+          streamStart = results.length;
+          seenTopLevelResult = false;
+        }
+        if (plan[1] === "0") results.length = streamStart;
         hasTapMarker = true;
         // A trailing or empty plan ends this stream. The next one may omit its header.
         if (seenTopLevelResult || plan[1] === "0") {
           streamStart = results.length;
           hasTapMarker = false;
           seenTopLevelResult = false;
+          hasLeadingPlan = false;
+        } else {
+          hasLeadingPlan = true;
         }
         continue;
       }
