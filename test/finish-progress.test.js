@@ -3,6 +3,7 @@ const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const { runReviewGate } = require('../package/gitguardex/src/finish/review-gate');
 const { readEventPage, readStatePage } = require('../package/gitguardex/src/finish/events');
 const { createFinishProgress, summarizeFinishRun } = require('../package/gitguardex/src/finish/progress');
@@ -219,37 +220,49 @@ test('an unsafe primary state directory does not stop worktree finish tracking',
   assert.deepEqual(fs.readdirSync(target), []);
 });
 
-test('agent-quiet finish suppresses narrative transitions but keeps structured events', (t) => {
+test('agent-quiet finish emits live structured heartbeats without narrative output', async (t) => {
   const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-finish-quiet-'));
   t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
   const lines = [];
-  let heartbeatCalls = 0;
   const progress = createFinishProgress({
     repoRoot,
     branch: 'agent/test/quiet',
     baseBranch: 'main',
     quiet: true,
     write: (line) => lines.push(line),
-    heartbeat: () => {
-      heartbeatCalls += 1;
-      return () => {};
-    },
+    heartbeat: () => lines.push('custom heartbeat output'),
+    heartbeatIntervalMs: 25,
   });
 
   progress.start('review', 'round 1/2');
-  progress.complete('review', 'clean');
+  const eventFile = progress.eventEnv.GUARDEX_FINISH_EVENT_FILE;
+  const deadline = Date.now() + 3_000;
+  try {
+    assert.equal(lines.length, 1, 'quiet mode must not call the custom heartbeat');
+    while (!fs.readFileSync(eventFile, 'utf8').includes('"kind":"heartbeat"') && Date.now() < deadline) {
+      await delay(25);
+    }
+  } finally {
+    progress.complete('review', 'clean');
+  }
 
   assert.equal(lines.length, 1, 'quiet mode exposes its run once, without a narrative checklist');
   const started = JSON.parse(lines[0].replace('[gx:finish] ', ''));
   assert.equal(started.runId, progress.eventEnv.GUARDEX_FINISH_RUN_ID);
   assert.equal(started.eventFile, path.relative(repoRoot, progress.eventEnv.GUARDEX_FINISH_EVENT_FILE));
-  assert.equal(heartbeatCalls, 0, 'quiet mode must not create transcript heartbeats');
-  const events = fs.readFileSync(progress.eventEnv.GUARDEX_FINISH_EVENT_FILE, 'utf8')
+  const events = fs.readFileSync(eventFile, 'utf8')
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line));
-  assert.equal(events.at(-1).stage, 'review');
-  assert.equal(events.at(-1).state, 'complete');
+  const heartbeat = events.find((event) => event.kind === 'heartbeat' && event.stage === 'review'
+    && event.state === 'running' && event.elapsedMs >= 25);
+  assert.ok(heartbeat, 'quiet mode must keep the HUD heartbeat live');
+  const lastStage = events.filter((event) => event.kind !== 'heartbeat').at(-1);
+  assert.equal(lastStage.stage, 'review');
+  assert.equal(lastStage.state, 'complete');
+
+  // The worker can finish an in-flight write after the main process settles the stage.
+  fs.appendFileSync(eventFile, JSON.stringify(heartbeat) + '\n');
 
   assert.deepEqual(summarizeFinishRun({
     eventFile: progress.eventEnv.GUARDEX_FINISH_EVENT_FILE,
@@ -264,6 +277,29 @@ test('agent-quiet finish suppresses narrative transitions but keeps structured e
     stages: { review: 'complete: clean' },
     pr: 'https://github.com/acme/repo/pull/42',
   });
+});
+
+test('agent-quiet finish heartbeat worker writes nothing to stderr', (t) => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-finish-quiet-stderr-'));
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, ['-e', `
+    const { readFileSync } = require('node:fs');
+    const { createFinishProgress } = require(process.argv[1]);
+    const progress = createFinishProgress({
+      repoRoot: process.argv[2], branch: 'agent/test/quiet', baseBranch: 'main',
+      quiet: true, write: () => {}, heartbeatIntervalMs: 25,
+    });
+    progress.start('review', 'waiting for heartbeat');
+    const timer = setInterval(() => {
+      if (!readFileSync(progress.eventEnv.GUARDEX_FINISH_EVENT_FILE, 'utf8').includes('"kind":"heartbeat"')) return;
+      clearInterval(timer);
+      progress.complete('review', 'clean');
+    }, 25);
+  `, require.resolve('../package/gitguardex/src/finish/progress'), repoRoot], { encoding: 'utf8', timeout: 5_000 });
+
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
 });
 
 test('agent-quiet failure summaries keep only a bounded output tail', () => {
