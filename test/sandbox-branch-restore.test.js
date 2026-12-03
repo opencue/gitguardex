@@ -14,10 +14,10 @@ const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 
-const repoRoot = path.resolve(__dirname, '..');
+const cliRoot = path.resolve(__dirname, '../package/gitguardex');
 
 function stub(relPath, stubExports) {
-  const resolved = require.resolve(path.join(repoRoot, relPath));
+  const resolved = require.resolve(path.join(cliRoot, relPath));
   require.cache[resolved] = {
     id: resolved,
     filename: resolved,
@@ -52,7 +52,7 @@ function loadSandboxWithMocks({
     prepareAgentWorktree: () => []
   });
 
-  const sandboxPath = require.resolve(path.join(repoRoot, 'src/sandbox/index.js'));
+  const sandboxPath = require.resolve(path.join(cliRoot, 'src/sandbox/index.js'));
   delete require.cache[sandboxPath];
 
   try {

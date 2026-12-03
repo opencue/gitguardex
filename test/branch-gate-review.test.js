@@ -32,7 +32,7 @@ function loadBranchWithStubs({ gateThrows = false, gateResult } = {}) {
   // Mirrors the real resolveFinishBaseBranch: explicit --base wins, otherwise the
   // per-branch `branch.<name>.guardexBase`, otherwise the repo default.
   const perBranchBase = { 'agent/claude/on-dev': 'dev' };
-  stub('src/git/index.js', {
+  stub('package/gitguardex/src/git/index.js', {
     resolveRepoRoot: () => {
       calls.repoResolution.push('root');
       return '/fake/repo';
@@ -47,7 +47,7 @@ function loadBranchWithStubs({ gateThrows = false, gateResult } = {}) {
       return [];
     },
   });
-  stub('src/core/runtime.js', {
+  stub('package/gitguardex/src/core/runtime.js', {
     run: () => {},
     extractTargetedArgs: (args) => ({ target: undefined, passthrough: args }),
     runPackageAsset: (asset, args, options) => {
@@ -56,26 +56,26 @@ function loadBranchWithStubs({ gateThrows = false, gateResult } = {}) {
     },
     invokePackageAsset: (asset, args, options) => calls.script.push({ asset, args, options }),
   });
-  stub('src/finish/review-gate.js', {
+  stub('package/gitguardex/src/finish/review-gate.js', {
     runReviewGate: (opts) => {
       calls.gate.push(opts);
       if (gateThrows) throw new Error('AI review found a CRITICAL finding');
       return gateResult;
     },
   });
-  stub('src/finish/index.js', {
+  stub('package/gitguardex/src/finish/index.js', {
     autoCommitWorktreeForFinish: (...args) => {
       calls.autoCommit.push(args);
       return { changed: false, committed: false };
     },
   });
-  stub('src/cli/commands/finish.js', {
+  stub('package/gitguardex/src/cli/commands/finish.js', {
     finish: (args) => calls.finish.push(args),
     merge: () => {},
   });
 
-  delete require.cache[require.resolve(path.join(repoRoot, 'src/cli/commands/branch.js'))];
-  const { branch, ship } = require(path.join(repoRoot, 'src/cli/commands/branch.js'));
+  delete require.cache[require.resolve(path.join(repoRoot, 'package/gitguardex/src/cli/commands/branch.js'))];
+  const { branch, ship } = require(path.join(repoRoot, 'package/gitguardex/src/cli/commands/branch.js'));
   return { branch, ship, calls };
 }
 

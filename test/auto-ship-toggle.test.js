@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { parseFinishArgs } = require('../src/cli/args');
+const { parseFinishArgs } = require('../package/gitguardex/src/cli/args');
 
 // Run `fn` with GUARDEX_AUTO_SHIP forced to `value` (or deleted when null),
 // restoring the prior value afterwards so tests stay isolated.

@@ -1,7 +1,7 @@
 <!-- multiagent-safety:START -->
 ## Multi-Agent Safety (minimal)
 
-Guardex is enabled by default. Disable via repo-root `.env` with `GUARDEX_ON=0`.
+GitGuardex is enabled by default. Disable via repo-root `.env` with `GUARDEX_ON=0`.
 Worktrees default to strict `always` mode. Repositories that prefer a faster
 single-agent path may opt in with `GUARDEX_WORKTREE_MODE=adaptive` in `.env` (or
 `git config --local multiagent.worktreeMode adaptive`).

@@ -9,7 +9,7 @@ const {
   withGuardexHome
 } = require('./helpers/install-test-helpers');
 
-const packageRoot = path.resolve(__dirname, '..');
+const packageRoot = path.resolve(__dirname, '../package/gitguardex');
 const hooksModule = path.join(packageRoot, 'src/worktree/hooks.js');
 const finishModule = path.join(packageRoot, 'src/finish/index.js');
 

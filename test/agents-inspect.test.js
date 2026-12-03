@@ -97,7 +97,7 @@ test('agents locks lists locks owned by the selected branch', () => {
 });
 
 const { runHumanCmd } = require('./helpers/install-test-helpers');
-const { resolveBaseBranch: inspectResolveBaseBranch } = require('../src/agents/inspect');
+const { resolveBaseBranch: inspectResolveBaseBranch } = require('../package/gitguardex/src/agents/inspect');
 
 test('agents inspect resolveBaseBranch infers base from history without persisting it', () => {
   // Set up: main → station03 (1 commit) → agent branch (1 commit)

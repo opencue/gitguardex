@@ -1,1 +1,1 @@
-../templates/scripts/agent-worktree-prune.sh
+../package/gitguardex/templates/scripts/agent-worktree-prune.sh

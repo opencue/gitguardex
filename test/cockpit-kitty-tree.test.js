@@ -10,8 +10,8 @@ const {
   flattenOsWindow,
   pickOsWindow,
   readKittyTree,
-} = require('../src/cockpit/kitty-tree');
-const { renderSidebar } = require('../src/cockpit/sidebar');
+} = require('../package/gitguardex/src/cockpit/kitty-tree');
+const { renderSidebar } = require('../package/gitguardex/src/cockpit/sidebar');
 
 function stripAnsi(value) {
   return String(value).replace(/\x1b\[[0-9;]*m/g, '');

@@ -15,7 +15,7 @@ const {
 } = require('./helpers/install-test-helpers');
 const cp = require('node:child_process');
 
-const SCRIPT = path.join(__dirname, '../templates/scripts/agent-branch-finish.sh');
+const SCRIPT = path.join(__dirname, '../package/gitguardex/templates/scripts/agent-branch-finish.sh');
 const runFinishScript = (args, cwd) =>
   cp.spawnSync('bash', [SCRIPT, ...args], { cwd, encoding: 'utf8', timeout: 30000 });
 

@@ -1056,7 +1056,7 @@ test('adaptive rewritten commit completes through the installed pre-commit hook'
 test('adaptive lease helper rejects a stale same-session lease during foreign lock ownership', () => {
   const repoDir = initRepoOnBranch('main');
   seedCommit(repoDir);
-  const helper = path.resolve(__dirname, '..', 'templates', 'scripts', 'guardex-env.sh');
+  const helper = path.resolve(__dirname, '..', 'package/gitguardex/templates', 'scripts', 'guardex-env.sh');
   const commonDirResult = runCmd('git', ['rev-parse', '--git-common-dir'], repoDir);
   assert.equal(commonDirResult.status, 0, commonDirResult.stderr || commonDirResult.stdout);
   const commonDir = path.resolve(repoDir, commonDirResult.stdout.trim());
@@ -1085,7 +1085,7 @@ test('adaptive lease helper rejects a stale same-session lease during foreign lo
 test('adaptive lease helper rejects isolated claims while holding the shared lock', () => {
   const repoDir = initRepoOnBranch('main');
   seedCommit(repoDir);
-  const helper = path.resolve(__dirname, '..', 'templates', 'scripts', 'guardex-env.sh');
+  const helper = path.resolve(__dirname, '..', 'package/gitguardex/templates', 'scripts', 'guardex-env.sh');
   const otherWorktree = path.join(repoDir, 'other-lane');
   let result = runCmd('git', ['worktree', 'add', '-q', '-b', 'agent/other/lane', otherWorktree], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
@@ -1232,7 +1232,7 @@ test('adaptive worktree hooks fail closed when the competition helper is unavail
 
 test('adaptive worktree detection fails closed when the worktree list is unavailable', () => {
   const repoRoot = path.resolve(__dirname, '..');
-  const helper = path.join(repoRoot, 'templates', 'scripts', 'guardex-env.sh');
+  const helper = path.join(repoRoot, 'package/gitguardex/templates', 'scripts', 'guardex-env.sh');
   const result = runCmd(
     'bash',
     [
@@ -1259,7 +1259,7 @@ test('adaptive worktree detection fails closed when the sibling lock parser is u
   fs.mkdirSync(stateDir, { recursive: true });
   fs.writeFileSync(path.join(stateDir, 'agent-file-locks.json'), '{"locks":{}}\n', 'utf8');
 
-  const helper = path.resolve(__dirname, '..', 'templates', 'scripts', 'guardex-env.sh');
+  const helper = path.resolve(__dirname, '..', 'package/gitguardex/templates', 'scripts', 'guardex-env.sh');
   result = runCmd(
     'bash',
     [
@@ -1284,7 +1284,7 @@ test('adaptive worktree detection ignores the current linked worktree by path', 
   assert.equal(result.status, 0, result.stderr || result.stdout);
   fs.writeFileSync(path.join(linkedWorktree, 'current-dirty.txt'), 'current lane work\n', 'utf8');
 
-  const helper = path.resolve(__dirname, '..', 'templates', 'scripts', 'guardex-env.sh');
+  const helper = path.resolve(__dirname, '..', 'package/gitguardex/templates', 'scripts', 'guardex-env.sh');
   result = runCmd(
     'bash',
     ['-lc', `source '${helper}'; guardex_repo_has_competing_worktree_activity '${linkedWorktree}' node`],
@@ -1437,7 +1437,7 @@ test('adaptive shared-state detection fails closed when no timeout utility is av
   const repoDir = initRepoOnBranch('main');
   seedCommit(repoDir);
   const marker = path.join(repoDir, 'unbounded-remote-probe');
-  const helper = path.resolve(__dirname, '..', 'templates', 'scripts', 'guardex-env.sh');
+  const helper = path.resolve(__dirname, '..', 'package/gitguardex/templates', 'scripts', 'guardex-env.sh');
   const result = runCmd(
     'bash',
     [
@@ -1629,7 +1629,7 @@ test('repo .env GUARDEX_ON=false disables bootstrap scripts and git hook enforce
 
   result = runBranchStart(['disabled-toggle', 'bot', 'dev'], repoDir);
   assert.notEqual(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stderr, /Guardex is disabled for this repo/);
+  assert.match(result.stderr, /GitGuardex is disabled for this repo/);
 
   const preCommitResult = runCmd('bash', ['.githooks/pre-commit'], repoDir, {
     CODEX_THREAD_ID: 'test-thread',
@@ -1706,7 +1706,7 @@ test('post-merge auto-runs cleanup on base branch and skips non-base branches', 
       "if (marker) fs.appendFileSync(marker, process.argv.slice(2).join(' ') + '\\n', 'utf8');\n",
     'utf8',
   );
-  const postMergeAsset = path.join(__dirname, '..', 'templates', 'githooks', 'post-merge');
+  const postMergeAsset = path.join(__dirname, '..', 'package/gitguardex/templates', 'githooks', 'post-merge');
   const hookDispatchEnv = {
     GUARDEX_POST_MERGE_MARKER: markerPath,
     GUARDEX_CLI_ENTRY: path.join(repoDir, 'bin', 'multiagent-safety.js'),

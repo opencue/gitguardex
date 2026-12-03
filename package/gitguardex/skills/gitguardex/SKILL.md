@@ -5,10 +5,16 @@ description: "Use for GitGuardex branch/worktree safety, agent coordination, fil
 
 Use when a GitGuardex-managed repository needs safe edits or multi-agent coordination.
 
-`gx status` -> `gx doctor` -> `gx status --strict`
+## Quick start
 
-Bootstrap: `gx setup`
-Ops: `gx branch start "<task>" "<agent>"`, `gx locks claim --branch "<agent-branch>" <file...>`, `gx branch finish --branch "<agent-branch>" --base <base> --via-pr --wait-for-merge --cleanup`, `gx finish --all`, `gx cleanup`
+1. Run `gx status` first. Use `gx setup` only if the repo isn't set up; use
+   `gx doctor` if status reports drift, then verify with `gx status --strict`.
+2. Follow the repo's worktree policy below. For an isolated lane, run
+   `gx branch start "<task>" "<agent>" --base "<base>" --no-transfer`,
+   enter the printed worktree, and run
+   `gx locks claim --branch "<agent-branch>" <file...>` before editing.
+3. Run focused checks, then use the repo's gated finish workflow. Use
+   `gx branch start --help` or `gx ship --help` to see the available options.
 
 On Linux, use `gx run-heavy -- <command> [args...]` for foreground builds,
 typechecks and full test suites. Codex and Claude share the same local RAM-based

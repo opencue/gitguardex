@@ -10,12 +10,12 @@ const {
   seedCommit,
   defineSpawnSuite,
 } = require('./helpers/install-test-helpers');
-const prReview = require('../src/pr-review');
+const prReview = require('../package/gitguardex/src/pr-review');
 const {
   openImpactHistory, improvementItems, improvementMarker, readPublishedImprovements,
-} = require('../src/pull-request/value-history');
-const { parsePrReviewArgs } = require('../src/cli/args');
-const { codexReviewEffort } = require('../src/provider-binary');
+} = require('../package/gitguardex/src/pull-request/value-history');
+const { parsePrReviewArgs } = require('../package/gitguardex/src/cli/args');
+const { codexReviewEffort } = require('../package/gitguardex/src/provider-binary');
 const CODEX_REVIEW_GUARD_ARGS = [
   '--skip-git-repo-check', '--sandbox', 'read-only', '--disable', 'shell_tool',
 ];

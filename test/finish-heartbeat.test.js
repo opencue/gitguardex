@@ -7,8 +7,8 @@ const {
   formatElapsed,
   renderHeartbeat,
   startHeartbeat,
-} = require('../src/finish/heartbeat');
-const { createFinishProgress } = require('../src/finish/progress');
+} = require('../package/gitguardex/src/finish/heartbeat');
+const { createFinishProgress } = require('../package/gitguardex/src/finish/progress');
 
 test('finish heartbeat formats short and long elapsed durations', () => {
   assert.equal(formatElapsed(0), '00:00');
@@ -32,7 +32,7 @@ test('finish heartbeat renders a rotating review progress line', () => {
 });
 
 test('finish heartbeat stays visible and persists structured events while the parent blocks', (t) => {
-  const modulePath = path.resolve(__dirname, '../src/finish/heartbeat.js');
+  const modulePath = path.resolve(__dirname, '../package/gitguardex/src/finish/heartbeat.js');
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-heartbeat-events-'));
   const eventFile = path.join(directory, 'events.jsonl');
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));

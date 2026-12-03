@@ -12,12 +12,12 @@ function loadStartWithMocks({
   currentBranchName,
   listAgentSessions = () => [],
 }) {
-  const startPath = require.resolve('../src/agents/start');
-  const runtimePath = require.resolve('../src/core/runtime');
+  const startPath = require.resolve('../package/gitguardex/src/agents/start');
+  const runtimePath = require.resolve('../package/gitguardex/src/core/runtime');
   const worktreeStartPath = require.resolve('../package/gitguardex/src/worktree/start');
-  const sessionsPath = require.resolve('../src/agents/sessions');
-  const terminalPath = require.resolve('../src/agents/terminal');
-  const gitPath = require.resolve('../src/git');
+  const sessionsPath = require.resolve('../package/gitguardex/src/agents/sessions');
+  const terminalPath = require.resolve('../package/gitguardex/src/agents/terminal');
+  const gitPath = require.resolve('../package/gitguardex/src/git');
   const originalLoad = Module._load;
 
   delete require.cache[startPath];

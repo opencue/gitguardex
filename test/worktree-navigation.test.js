@@ -9,7 +9,7 @@ const {
   resolveWorktree,
   shellIntegration
 } = require('../package/gitguardex/src/worktree/navigation');
-const { switchWorktree } = require('../src/cli/commands/worktree-navigation');
+const { switchWorktree } = require('../package/gitguardex/src/cli/commands/worktree-navigation');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-navigation-'));

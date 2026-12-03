@@ -133,30 +133,19 @@ test('README documents gx release as README-driven GitHub release writer', () =>
   assert.match(readme, /finds the last published GitHub release, and writes one grouped GitHub release body/);
 });
 
-test('README advertises the repo skills installer path and root skills stay in sync with shipped templates', () => {
+test('README uses the bundled skill installer and its catalog matches the setup templates', () => {
   const readme = fs.readFileSync(readmePath, 'utf8');
-  assert.match(readme, /npx skills add recodee\//);
-  assert.match(readme, /npx skills add recodee\/gitguardex/);
-  assert.match(readme, /does not auto-run `npx skills add \.\.\.`/);
-  assert.match(readme, /picker does not show a separate `guardex` skill, that is expected/);
+  assert.match(readme, /^gx install-agent-skills$/m);
 
-  const pairs = [
-    ['templates/codex/skills/gitguardex/SKILL.md', 'skills/gitguardex/SKILL.md'],
-    ['templates/codex/skills/guardex-merge-skills-to-dev/SKILL.md', 'skills/guardex-merge-skills-to-dev/SKILL.md'],
-  ];
-
-  for (const [templatePath, rootSkillPath] of pairs) {
-    const template = fs.readFileSync(path.join(repoRoot, templatePath), 'utf8');
-    const rootSkill = fs.readFileSync(path.join(repoRoot, rootSkillPath), 'utf8');
-    assert.equal(
-      rootSkill,
-      template,
-      `${rootSkillPath} diverged from ${templatePath}; keep the repo-root skills catalog aligned with shipped templates`,
-    );
+  const cli = path.join(repoRoot, 'package/gitguardex');
+  for (const skill of ['gitguardex', 'guardex-merge-skills-to-dev']) {
+    const template = fs.readFileSync(path.join(cli, 'templates/codex/skills', skill, 'SKILL.md'), 'utf8');
+    const bundled = fs.readFileSync(path.join(cli, 'skills', skill, 'SKILL.md'), 'utf8');
+    assert.equal(bundled, template, skill);
   }
 
   const gitguardexSkill = fs.readFileSync(
-    path.join(repoRoot, 'skills/gitguardex/SKILL.md'),
+    path.join(repoRoot, 'package/gitguardex/skills/gitguardex/SKILL.md'),
     'utf8',
   );
   assert.match(gitguardexSkill, /Finish checklist/);
@@ -309,11 +298,11 @@ test('frontend mirror workflow skips cleanly when the mirror PAT is missing', ()
 
 test('critical runtime helper scripts stay in sync with templates', () => {
   const pairs = [
-    ['templates/scripts/agent-branch-start.sh', 'scripts/agent-branch-start.sh'],
-    ['templates/scripts/agent-branch-finish.sh', 'scripts/agent-branch-finish.sh'],
-    ['templates/scripts/codex-agent.sh', 'scripts/codex-agent.sh'],
-    ['templates/scripts/openspec/init-plan-workspace.sh', 'scripts/openspec/init-plan-workspace.sh'],
-    ['templates/scripts/openspec/init-change-workspace.sh', 'scripts/openspec/init-change-workspace.sh'],
+    ['package/gitguardex/templates/scripts/agent-branch-start.sh', 'scripts/agent-branch-start.sh'],
+    ['package/gitguardex/templates/scripts/agent-branch-finish.sh', 'scripts/agent-branch-finish.sh'],
+    ['package/gitguardex/templates/scripts/codex-agent.sh', 'scripts/codex-agent.sh'],
+    ['package/gitguardex/templates/scripts/openspec/init-plan-workspace.sh', 'scripts/openspec/init-plan-workspace.sh'],
+    ['package/gitguardex/templates/scripts/openspec/init-change-workspace.sh', 'scripts/openspec/init-change-workspace.sh'],
   ];
 
   for (const [templatePath, runtimePath] of pairs) {
@@ -350,7 +339,7 @@ test('agent-branch-finish pivots out of active agent cwd before every prune path
 });
 
 test('thin CLI entrypoint delegates to src/cli runtime', () => {
-  const entryPath = path.join(repoRoot, 'bin', 'multiagent-safety.js');
+  const entryPath = path.join(repoRoot, 'package/gitguardex/bin', 'multiagent-safety.js');
   const entrySource = fs.readFileSync(entryPath, 'utf8');
   assert.match(entrySource, /require\('\.\.\/src\/cli\/main'\)/);
   assert.match(entrySource, /runFromBin\(\)/);
@@ -370,10 +359,10 @@ test('package manifest ships repo skills for npx skills installer', () => {
 });
 
 test('doctor CLI parser stays in src/cli args while the main doctor command stays routable and dead legacy audit stubs stay removed', () => {
-  const argsSource = fs.readFileSync(path.join(repoRoot, 'src', 'cli', 'args.js'), 'utf8');
-  const cliSource = fs.readFileSync(path.join(repoRoot, 'src', 'cli', 'main.js'), 'utf8');
+  const argsSource = fs.readFileSync(path.join(repoRoot, 'package/gitguardex/src', 'cli', 'args.js'), 'utf8');
+  const cliSource = fs.readFileSync(path.join(repoRoot, 'package/gitguardex/src', 'cli', 'main.js'), 'utf8');
   const doctorCmdSource = fs.readFileSync(
-    path.join(repoRoot, 'src', 'cli', 'commands', 'doctor.js'),
+    path.join(repoRoot, 'package/gitguardex/src', 'cli', 'commands', 'doctor.js'),
     'utf8',
   );
   assert.match(argsSource, /function parseDoctorArgs\(rawArgs(?:, options = \{\})?\)/);
@@ -387,21 +376,21 @@ test('doctor CLI parser stays in src/cli args while the main doctor command stay
 });
 
 test('cli main delegates extracted seams and keeps doctor single-source', () => {
-  const cliSource = fs.readFileSync(path.join(repoRoot, 'src', 'cli', 'main.js'), 'utf8');
+  const cliSource = fs.readFileSync(path.join(repoRoot, 'package/gitguardex/src', 'cli', 'main.js'), 'utf8');
   const doctorCmdSource = fs.readFileSync(
-    path.join(repoRoot, 'src', 'cli', 'commands', 'doctor.js'),
+    path.join(repoRoot, 'package/gitguardex/src', 'cli', 'commands', 'doctor.js'),
     'utf8',
   );
   const finishCmdSource = fs.readFileSync(
-    path.join(repoRoot, 'src', 'cli', 'commands', 'finish.js'),
+    path.join(repoRoot, 'package/gitguardex/src', 'cli', 'commands', 'finish.js'),
     'utf8',
   );
   const sandboxSharedSource = fs.readFileSync(
-    path.join(repoRoot, 'src', 'cli', 'shared', 'sandbox.js'),
+    path.join(repoRoot, 'package/gitguardex/src', 'cli', 'shared', 'sandbox.js'),
     'utf8',
   );
   const miscCmdSource = fs.readFileSync(
-    path.join(repoRoot, 'src', 'cli', 'commands', 'misc.js'),
+    path.join(repoRoot, 'package/gitguardex/src', 'cli', 'commands', 'misc.js'),
     'utf8',
   );
   // main.js must not redefine the dispatch entrypoints — they live in the
@@ -422,7 +411,7 @@ test('cli main delegates extracted seams and keeps doctor single-source', () => 
 });
 
 test('cli main module loads after extracted arg and dispatch seams move out', () => {
-  const result = cp.spawnSync(process.execPath, ['-e', "require('./src/cli/main.js')"], {
+  const result = cp.spawnSync(process.execPath, ['-e', "require('./package/gitguardex/src/cli/main.js')"], {
     cwd: repoRoot,
     encoding: 'utf8',
   });
@@ -434,6 +423,6 @@ test('cli main module loads after extracted arg and dispatch seams move out', ()
 });
 
 test('worktree-change detection uses normal untracked-file mode', () => {
-  const gitSource = fs.readFileSync(path.join(repoRoot, 'src', 'git', 'index.js'), 'utf8');
+  const gitSource = fs.readFileSync(path.join(repoRoot, 'package/gitguardex/src', 'git', 'index.js'), 'utf8');
   assert.match(gitSource, /'status',\s*'--porcelain',\s*'--untracked-files=normal',\s*'--'/s);
 });

@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const cliPath = path.resolve(__dirname, '../src/cli/commands/worktree-hooks.js');
+const cliPath = path.resolve(__dirname, '../package/gitguardex/src/cli/commands/worktree-hooks.js');
 // Use the real argv parser and lifecycle runner. Only the interactive consent
 // boundary is injected; subprocesses otherwise have no TTY or automatic consent.
 const wrapper = `

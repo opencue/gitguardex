@@ -1,8 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const cockpit = require('../src/cockpit');
-const cliMain = require('../src/cli/main');
+const cockpit = require('../package/gitguardex/src/cockpit');
+const cliMain = require('../package/gitguardex/src/cli/main');
 const {
   initRepo,
   runNodeWithEnv,

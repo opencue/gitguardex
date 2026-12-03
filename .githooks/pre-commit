@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # When run inside the gitguardex repo itself, also enforce the
-# scripts/ <-> templates/scripts/ symlink parity invariant locally.
+# parity check for links to the CLI's script templates and shared hooks.
 # CI (.github/workflows/ci.yml) runs the same check; this gives
 # instant local feedback on broken symlinks instead of waiting for
 # the PR check to fail minutes later. Consumer repos don't have
@@ -11,7 +11,7 @@ set -euo pipefail
 hook_repo_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
 if [[ -n "$hook_repo_root" && -x "${hook_repo_root}/scripts/check-script-symlinks.sh" ]]; then
   if ! "${hook_repo_root}/scripts/check-script-symlinks.sh"; then
-    echo "[gitguardex-shim] scripts/<->templates/scripts/ symlink parity check failed; aborting commit." >&2
+    echo "[gitguardex-shim] Symlink parity check failed; aborting commit." >&2
     exit 1
   fi
 fi

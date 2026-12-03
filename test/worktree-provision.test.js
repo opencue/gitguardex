@@ -11,7 +11,7 @@ const {
   seedCommit,
   extractCreatedWorktree
 } = require('./helpers/install-test-helpers');
-const { saveApproval } = require('../src/scaffold/provision-approvals');
+const { saveApproval } = require('../package/gitguardex/src/scaffold/provision-approvals');
 
 test('explicit docs/minimal modes skip dependencies and approved build hooks', () => {
   const repo = initRepo();

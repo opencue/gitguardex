@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { applyCockpitAction, renderControlFrame } = require('../src/cockpit/control');
+const { applyCockpitAction, renderControlFrame } = require('../package/gitguardex/src/cockpit/control');
 
 function snapshot(sessions = []) {
   return { repoPath: '/repo/gitguardex', baseBranch: 'main', sessions };

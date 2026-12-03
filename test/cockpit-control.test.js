@@ -4,14 +4,14 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const test = require('node:test');
 
-const cockpit = require('../src/cockpit');
+const cockpit = require('../package/gitguardex/src/cockpit');
 const {
   applyCockpitAction,
   applyCockpitKey,
   renderControlFrame,
   startCockpitControl,
-} = require('../src/cockpit/control');
-const { stripAnsi } = require('../src/cockpit/theme');
+} = require('../package/gitguardex/src/cockpit/control');
+const { stripAnsi } = require('../package/gitguardex/src/cockpit/theme');
 
 function snapshot(sessions, overrides = {}) {
   return {
@@ -179,7 +179,7 @@ test('p opens projects when no lane is selected, but PR action when a lane is se
 });
 
 test('renderControlFrame surfaces the dmux-style logs and projects shortcut row', () => {
-  const { renderControlFrame } = require('../src/cockpit/control');
+  const { renderControlFrame } = require('../package/gitguardex/src/cockpit/control');
   const baseState = applyCockpitAction({}, {
     type: 'refresh',
     cockpitState: snapshot([]),

@@ -7,8 +7,8 @@ const {
   commandExists,
   dispatchPaneAction,
   operationContext,
-} = require('../src/cockpit/pane-actions');
-const { PANE_MENU_ACTION_IDS } = require('../src/cockpit/pane-menu');
+} = require('../package/gitguardex/src/cockpit/pane-actions');
+const { PANE_MENU_ACTION_IDS } = require('../package/gitguardex/src/cockpit/pane-menu');
 
 function mockContext(overrides = {}) {
   const calls = [];

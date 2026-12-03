@@ -9,7 +9,7 @@ const {
   initRepo,
   seedCommit,
 } = require('./helpers/install-test-helpers');
-const { createAgentSession } = require('../src/agents/sessions');
+const { createAgentSession } = require('../package/gitguardex/src/agents/sessions');
 
 test('TTY agent status emits its header before Git collection and each row before the next probe', () => {
   const repo = makeRepo();
@@ -17,7 +17,7 @@ test('TTY agent status emits its header before Git collection and each row befor
   const chunks = [];
   const stream = { isTTY: true, write: (text) => chunks.push(text) };
   let probes = 0;
-  const status = require('../src/agents/status');
+  const status = require('../package/gitguardex/src/agents/status');
   status.writeStatusCommand(repo, {}, stream, {
     listWorktrees: () => {
       assert.match(chunks.join(''), /Agent sessions: 2/);
@@ -40,7 +40,7 @@ test('TTY agent status emits its header before Git collection and each row befor
 test('streamed status preserves JSON and redirected output byte for byte', () => {
   const repo = makeRepo();
   createAgentSession(repo, { id: 'only', agent: 'codex', branch: 'dev', worktreePath: repo });
-  const status = require('../src/agents/status');
+  const status = require('../package/gitguardex/src/agents/status');
   for (const options of [{}, { json: true }]) {
     let output = '';
     status.writeStatusCommand(repo, options, { isTTY: Boolean(options.json), write: (text) => { output += text; } });
@@ -87,7 +87,7 @@ test('status probes each branch once and reuses Git config and shared base refs'
   assert.equal(probes.filter((line) => line.includes(' diff --name-only ')).length, 2);
   assert.equal(probes.filter((line) => line.includes(' ls-files --others ')).length, 2);
 
-  const { buildAgentsStatusPayload } = require('../src/agents/status');
+  const { buildAgentsStatusPayload } = require('../package/gitguardex/src/agents/status');
   assert.deepEqual(buildAgentsStatusPayload(repo).sessions[0].changedFiles, ['one.txt']);
   fs.writeFileSync(path.join(repo, '.omx', first, 'later.txt'), 'arrived after the first snapshot');
   assert.deepEqual(buildAgentsStatusPayload(repo).sessions[0].changedFiles, ['later.txt', 'one.txt']);

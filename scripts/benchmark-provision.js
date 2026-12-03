@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { randomBytes } = require('node:crypto');
 const assert = require('node:assert/strict');
-const { applyCopy, applySymlink } = require('../src/scaffold/provision-config');
+const { applyCopy, applySymlink } = require('../package/gitguardex/src/scaffold/provision-config');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-copy-bench-'));
 try {

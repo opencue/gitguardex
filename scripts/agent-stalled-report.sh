@@ -1,1 +1,1 @@
-../templates/scripts/agent-stalled-report.sh
+../package/gitguardex/templates/scripts/agent-stalled-report.sh

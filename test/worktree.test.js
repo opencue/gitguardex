@@ -436,7 +436,7 @@ test('worktree prune skips managed worktree containing forwarded active cwd', ()
 });
 
 
-test('worktree prune preserves worktrees with active Guardex file locks', () => {
+test('worktree prune preserves worktrees with active GitGuardex file locks', () => {
   const repoDir = initRepo();
   let result = runNode(['setup', '--target', repoDir, '--no-global-install'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
@@ -519,7 +519,7 @@ test('worktree prune releases self-owned locks when retiring a terminal managed 
 });
 
 
-test('worktree prune serializes removal with Guardex lock claims', async () => {
+test('worktree prune serializes removal with GitGuardex lock claims', async () => {
   const repoDir = initRepo();
   let result = runNode(['setup', '--target', repoDir, '--no-global-install'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
@@ -553,7 +553,7 @@ test('worktree prune serializes removal with Guardex lock claims', async () => {
   while (!fs.existsSync(readyFile) && Date.now() < readyDeadline) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  assert.equal(fs.existsSync(readyFile), true, 'lock holder should acquire the shared Guardex mutex');
+  assert.equal(fs.existsSync(readyFile), true, 'lock holder should acquire the shared GitGuardex mutex');
 
   let stdout = '';
   let stderr = '';
@@ -567,7 +567,7 @@ test('worktree prune serializes removal with Guardex lock claims', async () => {
   prune.stderr.on('data', (chunk) => { stderr += chunk; });
 
   await new Promise((resolve) => setTimeout(resolve, 400));
-  assert.equal(prune.exitCode, null, 'prune should wait while a Guardex claim mutex is held');
+  assert.equal(prune.exitCode, null, 'prune should wait while a GitGuardex claim mutex is held');
   assert.equal(fs.existsSync(worktreePath), true, 'worktree must remain while claim mutex is held');
 
   const pruneStatus = await new Promise((resolve, reject) => {
@@ -581,7 +581,7 @@ test('worktree prune serializes removal with Guardex lock claims', async () => {
       holder.once('error', reject);
       holder.once('close', resolve);
     });
-  assert.equal(holderStatus, 0, 'lock holder should release the shared Guardex mutex');
+  assert.equal(holderStatus, 0, 'lock holder should release the shared GitGuardex mutex');
   assert.equal(fs.existsSync(worktreePath), false, 'worktree should be pruned after mutex release');
 });
 

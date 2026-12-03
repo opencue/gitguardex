@@ -1,6 +1,6 @@
 # Git Workflow & Contribution
 
-1. **Important**: For multi-agent execution, always create an isolated per-agent branch first using `scripts/agent-branch-start.sh`.
+1. **Important**: For multi-agent execution, always create an isolated per-agent worktree first with `gx branch start`.
 2. **Branch Naming**: Use prefixes like `feature/`, `fix/`, `chore/` (e.g., `feature/add-login`).
 3. **Commit Messages**: Follow [Conventional Commits](https://www.conventionalcommits.org/).
    - Format: `<type>(<scope>): <description>`
@@ -43,20 +43,20 @@
 7. **Agent Branch Flow (Required in multi-agent runs)**:
 
    ```bash
-   # start isolated work branch + worktree from dev
-   bash scripts/agent-branch-start.sh "<task-or-plan>" "<agent-name>"
+   # start an isolated worktree from the verified base
+   gx branch start "<task-or-plan>" "<agent-name>" --base "<base>" --no-transfer
 
    # claim files before edits/commit
-   python3 scripts/agent-file-locks.py claim --branch "<agent-branch>" path/to/file1 path/to/file2
-   # if main.rs is touched, claim main.rs lock too (integrator branch only by default)
-   python3 scripts/main_rs_lock.py claim --owner "<agent-name>" --branch "<agent-branch>"
+   gx locks claim --branch "<agent-branch>" path/to/file1 path/to/file2
+   # If a file has additional ownership rules, follow the repository contract.
 
    # ... implement, verify, commit on that branch ...
 
-   # finish flow: merge into dev, push, delete branch
-   bash scripts/agent-branch-finish.sh --branch "<agent-branch>"
+   # deliver through a gated PR against the same base
+   gx branch finish --branch "<agent-branch>" --base "<base>" \
+     --via-pr --wait-for-merge --cleanup --gate-review --gate-autofix
    ```
 
-   Start/finish scripts refresh `dev` from `origin/dev`, and finish performs a conflict preflight against latest `origin/dev` before merge.
+   Enter the worktree printed by `gx branch start` before claiming files or editing.
 
 8. **Best Practices**: Commit often in small units. Do not commit directly to `main`. Always check `git diff` before pushing.
