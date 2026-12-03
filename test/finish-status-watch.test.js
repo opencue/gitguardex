@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync, spawn } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const { once } = require('node:events');
 const {
@@ -20,9 +20,17 @@ function fixture(t, pid = process.pid, startedAt = Date.now()) {
   const now = Date.now();
   const runId = `finish-${startedAt.toString(36)}-${pid}-aabb1122`;
   const file = path.join(dir, `${runId}.jsonl`);
+  let descriptor;
+  t.after(() => {
+    if (descriptor !== undefined) fs.closeSync(descriptor);
+  });
+  const open = () => {
+    descriptor ??= fs.openSync(file, 'a', 0o600);
+    return descriptor;
+  };
   const emit = (fields) =>
     fs.appendFileSync(
-      file,
+      pid === process.pid ? open() : file,
       JSON.stringify({
         schemaVersion: 1,
         runId,
@@ -39,16 +47,23 @@ function fixture(t, pid = process.pid, startedAt = Date.now()) {
   return { root, file, now, emit };
 }
 
-test('watch keeps a short preflight failure after the finish process exits', (t) => {
-  const { root, now, emit } = fixture(t, 2147483647);
+test('watch keeps a short preflight failure behind newer successful runs', (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
   const preflight = { stage: 'preflight', state: 'failed', index: 2, label: 'Local preflight' };
   const detail = 'Failed tests: missing host package; fetches pinned Abide';
+  emit({ kind: 'heartbeat' });
   emit({ ...preflight, kind: 'preflight-test-summary', detail });
   emit({ ...preflight, detail: 'preflight exited with status 1' });
+  for (let offset = 1; offset <= 40; offset += 1) {
+    const finished = fixture(t, 2147483647, now + offset);
+    finished.emit({ state: 'finished' });
+    fs.renameSync(finished.file, path.join(path.dirname(file), path.basename(finished.file)));
+  }
   const read = createFinishStatusReader(root);
   const failure = read(now + 100);
   assert.equal(failure.state, 'failed');
   assert.equal(failure.failureDetail, detail);
+  assert.equal(failure.lastHeartbeatAgeMs, 100);
   assert.match(
     renderFinishStatus(failure),
     /Failed tests: missing host package; fetches pinned Abide/
@@ -56,19 +71,80 @@ test('watch keeps a short preflight failure after the finish process exits', (t)
   assert.equal(read(now + 60_001), null);
 });
 
+test('watch ignores an abandoned journal whose PID belongs to another process', (t) => {
+  const { root, file, now, emit } = fixture(t, process.pid, Date.now() - 600_000);
+  emit({ timestamp: new Date(now - 600_000).toISOString() });
+  // Replace the file so the live process no longer owns its writable descriptor.
+  fs.renameSync(file, file + '.old');
+  fs.copyFileSync(file + '.old', file);
+  assert.equal(createFinishStatusReader(root)(now), null);
+});
+
+test('watch favors the last appended running stage when timestamps tie', (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({ detail: 'earlier review' });
+  emit({ stage: 'ci', detail: 'earlier checks' });
+  emit({ detail: 'waiting for Codex' });
+  emit({ stage: 'ci', detail: 'latest checks' });
+  assert.equal(createFinishStatusReader(root)(now).waitingFor, 'latest checks');
+});
+
+test('watch rotates through thousands of exited journals within its PID probe budget', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({ detail: 'older live run' });
+  const dir = path.dirname(file);
+  const exitedAt = (now - 90_000) / 1000;
+  for (let offset = 0; offset < 2048; offset += 1) {
+    const runId = `finish-${(now + offset + 1).toString(36)}-2147483647-aabb1122`;
+    const deadFile = path.join(dir, `${runId}.jsonl`);
+    const event = {
+      schemaVersion: 1,
+      runId,
+      stage: 'review',
+      index: 4,
+      total: 8,
+      label: 'AI review',
+      state: 'running',
+      timestamp: new Date(exitedAt * 1000).toISOString()
+    };
+    fs.writeFileSync(deadFile, JSON.stringify(event) + '\n', { mode: 0o600 });
+    fs.utimesSync(deadFile, exitedAt, exitedAt);
+  }
+  const kill = process.kill;
+  let probes = 0;
+  t.mock.method(process, 'kill', (...args) => {
+    probes += 1;
+    return kill(...args);
+  });
+  const read = createFinishStatusReader(root);
+  let run;
+  for (let refresh = 0; refresh < 60 && !run; refresh += 1) {
+    probes = 0;
+    run = read(now + refresh * 1000);
+    assert.ok(probes <= 40, `refresh ${refresh} made ${probes} PID probes`);
+  }
+  assert.equal(run?.waitingFor, 'older live run');
+  assert.equal(read(now).waitingFor, 'older live run');
+});
+
 test('a live finish with a fresh heartbeat outranks a recent failure even after a day', (t) => {
-  const { root, file, now, emit } = fixture(t, process.pid, Date.now() - 25 * 60 * 60 * 1000);
-  emit({ kind: 'heartbeat', detail: 'waiting for Codex' });
+  const { root, file, now, emit } = fixture(t);
+  const later = now + 25 * 60 * 60 * 1000;
+  emit({
+    kind: 'heartbeat',
+    detail: 'waiting for Codex',
+    timestamp: new Date(later).toISOString()
+  });
   const exited = fixture(t, 2147483647);
   exited.emit({
     kind: 'preflight-test-summary',
     stage: 'preflight',
     state: 'failed',
     detail: 'Failed tests: fixture',
-    timestamp: new Date(now + 10).toISOString()
+    timestamp: new Date(later + 10).toISOString()
   });
   fs.renameSync(exited.file, path.join(path.dirname(file), path.basename(exited.file)));
-  assert.equal(createFinishStatusReader(root)(now + 20).waitingFor, 'waiting for Codex');
+  assert.equal(createFinishStatusReader(root)(later + 20).waitingFor, 'waiting for Codex');
 });
 
 test('keeps a finish entry that starts on the journal tail boundary', (t) => {
@@ -88,7 +164,6 @@ test('interactive watch clips wide characters before they can wrap', () => {
 });
 
 test('watch rejects combinations with strict and verbose scan options', () => {
-  const { spawnSync } = require('node:child_process');
   for (const flag of ['--strict', '--verbose']) {
     const result = spawnSync(
       process.execPath,
@@ -98,6 +173,34 @@ test('watch rejects combinations with strict and verbose scan options', () => {
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stderr, /--watch cannot be combined with --(strict|verbose)/);
   }
+});
+
+test('watch keeps exit status 130 when a pending stdout write fails after Ctrl-C', () => {
+  const result = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `
+    const { Writable } = require('node:stream');
+    require(${JSON.stringify(require.resolve('../src/git'))}).resolveRepoRoot = () => process.cwd();
+    const { watchFinishStatus } = require(${JSON.stringify(require.resolve('../src/finish/status-watch'))});
+    const stdout = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, callback) {
+        setImmediate(() => {
+          process.emit('SIGINT');
+          setImmediate(() => callback(Object.assign(new Error('broken pipe'), { code: 'EPIPE' })));
+        });
+      }
+    });
+    Object.defineProperty(process, 'stdout', { value: stdout });
+    watchFinishStatus({ json: true });
+  `
+    ],
+    { stdio: 'inherit', timeout: 5000 }
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 130);
 });
 
 test('watch reports elapsed time, last heartbeat, and exact wait reason from the journal', (t) => {

@@ -1,5 +1,6 @@
 const fs = require('node:fs');
-const { once } = require('node:events');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { resolveRepoRoot } = require('../git');
 const { FINISH_RUN_ID_RE, primaryCheckout } = require('./event-location');
@@ -8,15 +9,56 @@ const { formatElapsed } = require('./heartbeat');
 
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const FAILURE_MAX_AGE_MS = 60_000;
+const PID_PROBE_BUDGET = 40;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 
-function livePid(pid) {
+function ownsJournal({ pid, file, startedAt }) {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
-    return error.code === 'EPERM';
+    if (error.code !== 'EPERM') return false;
   }
+  if (process.platform === 'linux') {
+    // The writer holds the journal open for its lifetime.
+    const descriptors = `/proc/${pid}/fd`;
+    return fs.readdirSync(descriptors).some((fd) => {
+      try {
+        if (fs.readlinkSync(path.join(descriptors, fd)) !== file) return false;
+        const info = fs.readFileSync(`/proc/${pid}/fdinfo/${fd}`, 'utf8');
+        const flags = Number.parseInt(info.match(/^flags:\s+([0-7]+)/m)?.[1], 8);
+        return (
+          (flags & fs.constants.O_APPEND) !== 0 &&
+          (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) !== 0
+        );
+      } catch {
+        return false; // The descriptor may have closed during the scan.
+      }
+    });
+  }
+  const windows = process.platform === 'win32';
+  const result = spawnSync(
+    windows
+      ? path.join(
+          process.env.SystemRoot || 'C:\\Windows',
+          'System32',
+          'WindowsPowerShell',
+          'v1.0',
+          'powershell.exe'
+        )
+      : '/bin/ps',
+    windows
+      ? [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().ToString('o')`
+        ]
+      : ['-p', String(pid), '-o', 'lstart='],
+    { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' }, timeout: 500 }
+  );
+  if (result.status !== 0 || !result.stdout.trim()) return false;
+  const birth = Date.parse(result.stdout.trim() + (windows ? '' : ' UTC'));
+  return birth <= startedAt;
 }
 
 function displayText(value, maxLength) {
@@ -44,7 +86,7 @@ function clipWatchLine(line, width) {
   return text;
 }
 
-function summarizeRun(events, now, alive) {
+function summarizeRun(events, now, includeActive) {
   let latest = null;
   let failure = null;
   let lastHeartbeatAt = null;
@@ -72,7 +114,9 @@ function summarizeRun(events, now, alive) {
           updatedAt: event.timestamp,
           stageElapsedMs: null,
           lastHeartbeatAt,
-          lastHeartbeatAgeMs: null,
+          lastHeartbeatAgeMs: lastHeartbeatAt
+            ? Math.max(0, now - Date.parse(lastHeartbeatAt))
+            : null,
           waitingFor: null,
           failureDetail
         };
@@ -105,12 +149,14 @@ function summarizeRun(events, now, alive) {
       previous?.state === 'running' ? previous.startedAt : timestamp
     );
     latest = event;
+    stages.delete(event.stage);
     stages.set(event.stage, { ...event, startedAt });
   }
-  if (failure || !alive || !latest || now - Date.parse(latest.timestamp) > MAX_AGE_MS)
+  if (failure || !includeActive || !latest || now - Date.parse(latest.timestamp) > MAX_AGE_MS)
     return failure;
   const event =
     [...stages.values()]
+      .reverse()
       .filter((item) => item.state === 'running')
       .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))[0] || latest;
   return {
@@ -130,48 +176,62 @@ function summarizeRun(events, now, alive) {
 
 function createFinishStatusReader(repoRoot) {
   const roots = [...new Set([repoRoot, primaryCheckout(repoRoot)])];
+  let cursor = 0;
+  let activeFile;
   return (now = Date.now()) => {
+    const candidates = [];
     let active = null;
     let recentFailure = null;
     for (const root of roots) {
-      let candidates;
       try {
-        candidates = fs
-          .readdirSync(finishEventDirectory(root), { withFileTypes: true })
-          .filter((entry) => entry.isFile() && entry.name.endsWith('.jsonl'))
-          .map((entry) => entry.name.slice(0, -6))
-          .filter((id) => FINISH_RUN_ID_RE.test(id))
-          .map((id) => {
-            const [, time, pid] = id.split('-');
-            return { id, startedAt: Number.parseInt(time, 36), pid: Number(pid) };
-          })
-          .filter(
-            ({ startedAt, pid }) =>
-              Number.isSafeInteger(startedAt) && Number.isSafeInteger(pid) && pid > 0
-          )
-          .sort((a, b) => b.startedAt - a.startedAt);
+        const directory = finishEventDirectory(root);
+        for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+          const id = entry.name.slice(0, -6);
+          if (!FINISH_RUN_ID_RE.test(id)) continue;
+          const [, time, processId] = id.split('-');
+          const startedAt = Number.parseInt(time, 36);
+          const pid = Number(processId);
+          if (!Number.isSafeInteger(startedAt) || !Number.isSafeInteger(pid) || pid <= 0) continue;
+          candidates.push({ root, id, startedAt, pid, file: path.join(directory, entry.name) });
+        }
       } catch {
         continue;
       }
-      let liveReads = 0;
-      let exitedReads = 0;
-      for (const { id, pid } of candidates) {
-        if (liveReads === 32 && exitedReads === 8) break;
-        const alive = livePid(pid);
-        if (alive ? liveReads === 32 : exitedReads === 8) continue;
-        if (alive) liveReads += 1;
-        else exitedReads += 1;
-        try {
-          const run = summarizeRun(readEventTail(root, id), now, alive);
-          if (run?.state === 'failed') {
-            if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
-              recentFailure = run;
-          } else if (run && (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt))) {
-            active = run;
-          }
-        } catch {
-          // Finish journals can rotate or disappear independently of each other.
+    }
+    candidates.sort((a, b) => b.startedAt - a.startedAt || a.file.localeCompare(b.file));
+    const selected = new Set(candidates.slice(0, 1));
+    const previous = candidates.find(({ file }) => file === activeFile);
+    if (previous) selected.add(previous);
+    for (
+      let scanned = 0;
+      scanned < candidates.length && selected.size < PID_PROBE_BUDGET;
+      scanned += 1
+    ) {
+      cursor %= candidates.length;
+      selected.add(candidates[cursor++]);
+    }
+    activeFile = undefined;
+    for (const candidate of candidates) {
+      const { root, id, file } = candidate;
+      const checkActive = selected.has(candidate);
+      try {
+        // Recent failures are eligible independently of the rotating PID budget.
+        if (!checkActive && now - fs.lstatSync(file).mtimeMs > FAILURE_MAX_AGE_MS + 5_000) continue;
+        const run = summarizeRun(readEventTail(root, id), now, checkActive);
+        if (run?.state === 'failed') {
+          if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
+            recentFailure = run;
+        } else if (
+          run &&
+          (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) &&
+          ownsJournal(candidate)
+        ) {
+          active = run;
+          activeFile = file;
         }
+      } catch {
+        // Finish journals can rotate or disappear independently of each other.
       }
     }
     return active ?? recentFailure;
@@ -202,9 +262,10 @@ async function watchFinishStatus({ target, json }) {
     controller.abort();
   };
   const onOutputError = (error) => {
-    if (error.code !== 'EPIPE') process.exitCode = 1;
+    if (error.code !== 'EPIPE' && process.exitCode !== 130) process.exitCode = 1;
     controller.abort();
   };
+  const write = (output) => new Promise((resolve) => stdout.write(output, resolve));
   process.once('SIGINT', interrupt);
   stdout.on('error', onOutputError);
   try {
@@ -220,14 +281,16 @@ async function watchFinishStatus({ target, json }) {
       } else {
         output = `${json ? JSON.stringify({ finish: run }) : renderFinishStatus(run)}\n`;
       }
-      if (!stdout.write(output)) await once(stdout, 'drain', { signal: controller.signal });
+      await write(output);
       await delay(1000, undefined, { signal: controller.signal });
     }
   } catch (error) {
     if (!controller.signal.aborted) throw error;
   } finally {
     process.removeListener('SIGINT', interrupt);
-    if (interactive && process.exitCode === 130) stdout.write('\n');
+    if (interactive && process.exitCode === 130 && !stdout.destroyed) await write('\n');
+    // A failed write's callback can run before the stream emits its error.
+    await new Promise((resolve) => setImmediate(resolve));
     stdout.removeListener('error', onOutputError);
   }
 }
