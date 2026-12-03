@@ -650,11 +650,13 @@ runpy.run_path(script, run_name='__main__')
     const move = runHumanCmd('git', ['worktree', 'move', sibling, moved], repo);
     assert.equal(move.status, 0, move.stderr);
     sibling = moved;
-    assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
+    // The next claimant recovers the interrupted transfer even without a status probe.
+    const retried = locksAt(sibling, ['claim', '--branch', 'agent/b', clean]);
+    assert.equal(retried.status, 0, retried.stderr);
+    assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), [clean]);
     assert.deepEqual(listedLocks(sibling, '--branch', branch), [file]);
     assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 0);
     assert.equal(locksAt(sibling, ['claim', '--branch', 'agent/b', file]).status, 1);
-    assert.equal(locksAt(sibling, ['claim', '--branch', 'agent/b', clean]).status, 0);
     assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', clean]).status, 0);
   });
 
@@ -676,7 +678,7 @@ runpy.run_path(script, run_name='__main__')
     assert.deepEqual(listedLocks(repo), []);
   });
 
-  function checkReclaimRace(change) {
+  function checkReclaimRace(change, acrossWorktrees = false) {
     const repo = initRepo({ branch: 'agent/a' });
     const first = writeFile(repo, 'a-first.txt');
     const later = writeFile(repo, 'z-later.txt');
@@ -687,9 +689,14 @@ runpy.run_path(script, run_name='__main__')
     }
     const next = path.join(repo, 'next-worktree');
     assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
-    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', first, later], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    }).status, 0);
+    const laterRoot = acrossWorktrees ? path.join(repo, 'later-worktree') : repo;
+    const ownerEnv = { CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '' };
+    if (acrossWorktrees) {
+      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/c', laterRoot], repo).status, 0);
+      assert.equal(locksAt(laterRoot, ['claim', '--branch', 'agent/c', later], ownerEnv).status, 0);
+    }
+    const firstFiles = acrossWorktrees ? [first] : [first, later];
+    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', ...firstFiles], ownerEnv).status, 0);
     fireSessionHook(repo, 'codex', {
       hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
     });
@@ -702,14 +709,13 @@ script, source, first, later, change = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', first, later]
 main = runpy.run_path(script)['main']
 original = main.__globals__['session_release_ready']
-checks = 0
+journal = Path(source) / '.git/agent-file-locks.pending.json'
+changed = False
 def ready(root, name, entry, *, check_clean=False):
-    global checks
+    global changed
     result = original(root, name, entry, check_clean=check_clean)
-    if name == later and not check_clean:
-        checks += 1
-        if checks != 2:
-            return result
+    if not changed and name == later and not check_clean and journal.exists():
+        changed = True
         if change == 'staged edit':
             blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'],
                                            cwd=source, input=b'staged only').decode().strip()
@@ -728,12 +734,94 @@ raise SystemExit(main())
       timeout: 5000,
     });
     assert.equal(result.status, 1, result.error?.message || result.stderr);
-    assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), change === 'soft reset' ? [first, later] : [first]);
+    const expected = change === 'soft reset' && !acrossWorktrees ? [first, later] : [first];
+    assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), expected);
     assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
+    const registry = '.omx/state/agent-file-locks.json';
+    const sourceLocks = JSON.parse(fs.readFileSync(path.join(repo, registry), 'utf8')).locks;
+    assert.deepEqual(Object.keys(sourceLocks).sort(), firstFiles);
+    if (acrossWorktrees) {
+      const laterLocks = JSON.parse(fs.readFileSync(path.join(laterRoot, registry), 'utf8')).locks;
+      assert.equal(laterLocks[later].branch, 'agent/c');
+    }
   }
   for (const change of ['staged edit', 'unstaged edit', 'soft reset']) {
     test(`${change} during the final reclaim check preserves the source claim`, () => checkReclaimRace(change));
   }
+  test('a batch rechecks the first worktree if its HEAD changes while reading another', () => {
+    checkReclaimRace('soft reset', true);
+  });
+
+  test('reclaim preserves a source claim if tracking executable changes is enabled during transfer', {
+    skip: process.platform === 'win32',
+  }, () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const file = writeFile(repo, 'script.sh');
+    seedCommit(repo);
+    assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'false'], repo).status, 0);
+    fs.chmodSync(path.join(repo, file), 0o755);
+    const next = path.join(repo, 'next-worktree');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
+    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    }).status, 0);
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+    assert.deepEqual(listedLocks(repo), []);
+
+    const result = cp.spawnSync('python3', ['-c', `
+from pathlib import Path
+import runpy, subprocess, sys
+script, source, file = sys.argv[1:]
+sys.argv = [script, 'claim', '--branch', 'agent/b', file]
+main = runpy.run_path(script)['main']
+original = main.__globals__['session_release_ready']
+journal = Path(source) / '.git/agent-file-locks.pending.json'
+def ready(root, name, entry, *, check_clean=False):
+    allowed = original(root, name, entry, check_clean=check_clean)
+    if allowed and journal.exists() and not check_clean:
+        subprocess.check_call(['git', 'config', 'core.fileMode', 'true'], cwd=source)
+    return allowed
+main.__globals__['session_release_ready'] = ready
+raise SystemExit(main())
+`, LOCK_PY, repo, file], { cwd: next, encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 1, result.error?.message || result.stderr);
+    assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), [file]);
+    assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
+  });
+
+  test('reclaim can run Git clean filters without holding the common lock', () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const file = writeFile(repo, 'clean.txt');
+    seedCommit(repo);
+    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    }).status, 0);
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+
+    const result = cp.spawnSync('python3', ['-c', `
+from pathlib import Path
+import fcntl, runpy, sys
+script, file = sys.argv[1:]
+sys.argv = [script, 'claim', '--branch', 'agent/b', file]
+main = runpy.run_path(script)['main']
+original = main.__globals__['session_file_is_clean']
+def check(root, name, head):
+    # A Git clean filter can itself need the common lock.
+    with (root / '.git/agent-file-locks.lock').open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    (root / '.git/checked-outside-lock').touch()
+    return original(root, name, head)
+main.__globals__['session_file_is_clean'] = check
+raise SystemExit(main())
+`, LOCK_PY, file], { cwd: repo, encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 0, result.error?.message || result.stderr);
+    assert.ok(fs.existsSync(path.join(repo, '.git/checked-outside-lock')));
+    assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), [file]);
+  });
 
   test('status detects a transfer completed between worktree registry reads', () => {
     const repo = initRepo({ branch: 'agent/a' });
@@ -846,7 +934,7 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     const branch = 'agent/a';
     const repo = initRepo({ branch });
     const next = path.join(repo, 'next-worktree');
-    const files = ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt', 'clean.txt'];
+    const files = ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt', 'zz-clean.txt'];
     for (const file of files) writeFile(repo, file);
     seedCommit(repo);
     const worktree = runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/b', next], repo);
@@ -913,15 +1001,19 @@ exit "$result"
     assert.deepEqual(await holderExit, [0, null]);
     const until = Date.now() + 2000;
     // The clean claim is processed last, so its release proves the worker reached the end.
-    while (!readRegistry().locks['clean.txt'].session_release && Date.now() < until) await delay(25);
+    while (!readRegistry().locks['zz-clean.txt'].session_release && Date.now() < until) await delay(25);
     const after = readRegistry().locks;
-    assert.ok(after['clean.txt'].session_release);
+    assert.ok(after['zz-clean.txt'].session_release);
     assert.deepEqual(after['dirty.txt'], renewed.locks['dirty.txt']);
     assert.deepEqual(after['pending.txt'], renewed.locks['pending.txt']);
     assert.equal(fs.readFileSync(path.join(repo, 'changed.txt'), 'utf8'), 'edited after status\n');
     assert.deepEqual(heldFiles(), ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt']);
-    const acquired = locksAt(next, ['claim', '--branch', 'agent/b', 'clean.txt']);
+    const acquired = locksAt(next, ['claim', '--branch', 'agent/b', 'zz-clean.txt']);
     assert.equal(acquired.status, 0, acquired.stderr);
+    assert.deepEqual(readRegistry().locks, Object.fromEntries(
+      Object.entries(renewed.locks).filter(([name]) => name !== 'zz-clean.txt'),
+    ));
+    assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), ['zz-clean.txt']);
   });
 
   test('claim ignores a lock whose deleted lane pane has moved to another branch', () => {

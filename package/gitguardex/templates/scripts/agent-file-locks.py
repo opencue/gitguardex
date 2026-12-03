@@ -31,7 +31,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -237,8 +236,7 @@ def load_state(repo_root: Path) -> dict[str, Any]:
     return {'locks': normalized_locks}
 
 
-def write_state(repo_root: Path, state: dict[str, Any],
-                before_replace: Callable[[], None] | None = None) -> None:
+def write_state(repo_root: Path, state: dict[str, Any]) -> None:
     # Preserve an interrupted transfer's receipt before the recipient can
     # release, reap, or replace its only durable completion marker.
     for file_path, existing in load_state(repo_root)['locks'].items():
@@ -256,17 +254,14 @@ def write_state(repo_root: Path, state: dict[str, Any],
         source_entry = load_state(source)['locks'].get(file_path)
         if not source_entry or (source == repo_root and source_entry.get('handoff_id') == request_id):
             record_handoff(receipt, request, existing)
-    write_json(lock_file_path(repo_root), state, before_replace)
+    write_json(lock_file_path(repo_root), state)
 
 
-def write_json(path: Path, state: dict[str, Any],
-               before_replace: Callable[[], None] | None = None) -> None:
+def write_json(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + '.tmp')
     tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n')
     try:
-        if before_replace is not None:
-            before_replace()
         tmp.replace(path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -773,7 +768,8 @@ def adaptive_direct_owner_lock(repo_root: Path):
             handle.close()
 
 
-def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, journal: Path) -> int:
+def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, journal: Path,
+              prepared: dict[tuple[Path, str], tuple[dict[str, Any], tuple[str, str]]]) -> int:
     state = load_state(repo_root)
     locks: dict[str, dict[str, Any]] = state['locks']
 
@@ -808,10 +804,10 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             compatible = owner_matches(entry, args.branch, claim_agent)
             if root == repo_root and compatible:
                 continue  # Refresh the local claim without transferring it.
-            if entry.get('session_release'):
+            if (candidate := prepared.get((root, file_path))) and candidate[0] == entry:
                 if pending is None:
                     pending = session_pending_handoffs(repo_root)
-                if (str(root), file_path) not in pending and session_release_ready(root, file_path, entry):
+                if (str(root), file_path) not in pending:
                     reusable.append((file_path, entry))
                     continue
             if not compatible:
@@ -868,13 +864,17 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
     for file_path, entry in reusable:
         releases.setdefault(Path(entry['_worktree']), []).append((file_path, entry))
 
-    def check_releases(candidates: list[tuple[str, dict[str, Any]]], *, check_clean: bool = True) -> None:
-        changed = [(file_path, entry) for file_path, entry in candidates
-                   if not session_release_ready(Path(entry['_worktree']), file_path, entry,
-                                                check_clean=check_clean)]
+    def check_releases() -> None:
+        changed = []
+        for root, candidates in releases.items():
+            for file_path, entry in candidates:
+                if (not session_release_ready(root, file_path, entry)
+                        or session_release_inputs(root, file_path) != prepared[(root, file_path)][1]):
+                    changed.append((file_path, entry))
         if changed:
             raise ClaimConflict(changed, claim_agent, False)
 
+    check_releases()
     # Keep the original registries recoverable until publication and final
     # validation succeed. The next lock holder rolls back an interrupted claim.
     original = {repo_root: {'locks': before_claims}}
@@ -899,34 +899,13 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             raise LockError(f'cannot write the claim journal: {exc}') from exc
     try:
         for root, update in updates.items():
-            candidates = releases.get(root)
-            if candidates:
-                # Check after reading the registry and staging its replacement.
-                write_state(root, update, lambda: check_releases(candidates))
-            else:
-                write_state(root, update)
+            write_state(root, update)
         if reusable:
-            check_releases(reusable)
-            # A later clean filter can wait while an earlier path's file,
-            # index entry or HEAD changes. Recheck the proofs without filters.
-            indexes = {root: Path(run_git(
-                ['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root,
-            )) for root in releases}
-            index_stamps = {root: session_file_stamp(index) for root, index in indexes.items()}
-            check_releases(reusable, check_clean=False)
-            # HEAD, the index, and earlier files can change during the proof checks.
-            heads = {root: run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5)
-                     for root in releases}
-            changed = []
-            for root, candidates in releases.items():
-                index_changed = session_file_stamp(indexes[root]) != index_stamps[root]
-                for file_path, entry in candidates:
-                    proof = entry['session_release']
-                    if (index_changed or heads[root] != proof['head']
-                            or list(session_file_stamp(root / file_path) or ()) != proof['file']):
-                        changed.append((file_path, entry))
-            if changed:
-                raise ClaimConflict(changed, claim_agent, False)
+            check_releases()
+            # The successful claim observes its sources at one logical point
+            # between the scans, not when each source happened to be read.
+            # All Guardex lock operations still see the journal as pending.
+            check_releases()
             journal.unlink()
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
         if reusable:
@@ -1325,6 +1304,49 @@ def session_release_ready(root: Path, file_path: str, entry: dict[str, Any],
         return False
 
 
+def session_release_inputs(root: Path, file_path: str) -> tuple[str, str] | None:
+    # Git cleanliness can change without a new HEAD, index, or file stamp.
+    # Read effective config (including worktree/global includes) and attributes
+    # without invoking a clean filter.
+    try:
+        return (
+            run_git(['config', '--null', '--includes', '--list'], cwd=root, timeout=5),
+            run_git(['check-attr', '--all', '-z', '--', file_path], cwd=root, timeout=5),
+        )
+    except (LockError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def session_clean_inputs(root: Path, file_path: str, entry: dict[str, Any]) -> tuple[str, str] | None:
+    if not session_release_ready(root, file_path, entry):
+        return None
+    before = session_release_inputs(root, file_path)
+    if (before is not None and session_release_ready(root, file_path, entry, check_clean=True)
+            and before == session_release_inputs(root, file_path)):
+        return before
+    return None
+
+
+def prepare_claim_releases(
+    args: argparse.Namespace, repo_root: Path,
+) -> dict[tuple[Path, str], tuple[dict[str, Any], tuple[str, str]]]:
+    # Recover an interrupted transfer before reading the candidates. Drop the
+    # mutex before Git status, which can run external filters that need it.
+    with cross_worktree_lock(repo_root):
+        all_locks = load_all_locks(repo_root)
+    agent = resolve_agent(args)
+    prepared = {}
+    for file_path in {normalize_repo_path(repo_root, file) for file in args.files}:
+        for entry in all_locks.get(file_path, []):
+            root = Path(entry['_worktree'])
+            if not entry.get('session_release') or (root == repo_root and owner_matches(entry, args.branch, agent)):
+                continue
+            inputs = session_clean_inputs(root, file_path, entry)
+            if inputs is not None:
+                prepared[(root, file_path)] = (entry, inputs)
+    return prepared
+
+
 def session_pending_handoffs(repo_root: Path) -> set[tuple[str, str]]:
     pending = set()
     try:
@@ -1577,7 +1599,7 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
                 if pending is None:
                     pending = session_pending_handoffs(repo_root)
                 if ((str(root), file_path) not in pending
-                        and session_release_ready(root, file_path, entry, check_clean=True)):
+                        and session_clean_inputs(root, file_path, entry) is not None):
                     continue
             claimed_at = str(entry.get('claimed_at', ''))
             allow_delete = bool(entry.get('allow_delete', False))
@@ -1816,11 +1838,13 @@ def main() -> int:
             return cmd_session_end(args.client, repo_root, cutoff)
         if args.command == 'status':
             return cmd_status(args, repo_root)
-        # Recover interrupted claims before changing or enforcing ownership.
-        with cross_worktree_lock(repo_root) as journal:
-            if args.command == 'claim':
+        if args.command == 'claim':
+            prepared = prepare_claim_releases(args, repo_root)
+            with cross_worktree_lock(repo_root) as journal:
                 with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
-                    return cmd_claim(args, repo_root, adaptive_owner, journal)
+                    return cmd_claim(args, repo_root, adaptive_owner, journal, prepared)
+        # Recover interrupted claims before changing or enforcing ownership.
+        with cross_worktree_lock(repo_root):
             if args.command == 'handoff-approve':
                 with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
                     if adaptive_owner:
