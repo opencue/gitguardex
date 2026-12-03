@@ -124,22 +124,50 @@ function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
 
 function readEventTail(repoRoot, runId) {
   return withEventFile(repoRoot, runId, (fd, stat) => {
-    const tailBytes = MAX_READ_BYTES;
+    const truncated = stat.size > MAX_READ_BYTES;
     // Include the byte before the tail so a newline there preserves the first full entry.
-    const bytes = Buffer.alloc(Math.min(tailBytes + 1, stat.size));
+    const bytes = Buffer.alloc(Math.min(MAX_READ_BYTES + 1, stat.size));
     const offset = stat.size - bytes.length;
     const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
     const lines = bytes.toString('utf8', 0, count).split('\n');
     lines.pop(); // The writer may still be appending the last record.
-    if (stat.size > tailBytes) lines.shift();
-    return lines.flatMap((line) => {
-      try {
-        const event = JSON.parse(line);
-        return event?.runId === runId && event.schemaVersion === 1 ? [event] : [];
-      } catch {
-        return [];
+    if (truncated) lines.shift();
+    return { events: watchEvents(lines, runId), truncated };
+  });
+}
+
+function* watchEvents(lines, runId) {
+  for (const line of lines) {
+    try {
+      const event = JSON.parse(line);
+      if (event?.runId === runId && event.schemaVersion === 1) yield event;
+    } catch {
+      // Ignore malformed records in the watch view.
+    }
+  }
+}
+
+function readEventHistory(repoRoot, runId, summarize) {
+  return withEventFile(repoRoot, runId, (fd, { size }) => {
+    function* events() {
+      const buffer = Buffer.alloc(Math.min(MAX_READ_BYTES, size));
+      let offset = 0;
+      let skipping = false;
+      while (offset < size) {
+        const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
+        if (!count) break;
+        const bytes = buffer.subarray(0, count);
+        const end = bytes.lastIndexOf(10) + 1;
+        if (end) {
+          const start = skipping ? bytes.indexOf(10) + 1 : 0;
+          yield* watchEvents(bytes.toString('utf8', start, end).split('\n').slice(0, -1), runId);
+        }
+        // Re-read partial records at the start of the next page. Skip oversized lines.
+        skipping = end === 0;
+        offset += end || count;
       }
-    });
+    }
+    return summarize(events());
   });
 }
 
@@ -304,6 +332,7 @@ async function finishEvents(args) {
 module.exports = {
   finishEventDirectory,
   readEventTail,
+  readEventHistory,
   readEventPage,
   readStatePage,
   waitForEvents,

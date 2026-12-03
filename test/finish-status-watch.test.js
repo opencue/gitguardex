@@ -162,6 +162,23 @@ test('keeps a finish entry that starts on the journal tail boundary', (t) => {
   assert.equal(createFinishStatusReader(root)(now).lastHeartbeatAt, new Date(now).toISOString());
 });
 
+test('watch keeps stage timing when older events fall outside the journal tail', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({});
+  emit({
+    kind: 'heartbeat',
+    elapsedMs: 15_000,
+    timestamp: new Date(now + 15_000).toISOString()
+  });
+  fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
+  emit({ detail: 'round 2 via Codex', timestamp: new Date(now + 16_000).toISOString() });
+
+  const run = createFinishStatusReader(root)(now + 17_000);
+  assert.equal(run.stageElapsedMs, 17_000);
+  assert.equal(run.lastHeartbeatAgeMs, 2000);
+  assert.equal(run.waitingFor, 'round 2 via Codex');
+});
+
 test('interactive watch clips wide characters before they can wrap', () => {
   assert.equal(clipWatchLine('abc漢字', 6), 'abc漢…');
   assert.equal(clipWatchLine('漢字', 4), '漢字');

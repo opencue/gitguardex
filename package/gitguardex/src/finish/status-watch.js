@@ -4,7 +4,7 @@ const { spawnSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { resolveRepoRoot } = require('../git');
 const { FINISH_RUN_ID_RE, primaryCheckout } = require('./event-location');
-const { finishEventDirectory, readEventTail } = require('./events');
+const { finishEventDirectory, readEventTail, readEventHistory } = require('./events');
 const { formatElapsed } = require('./heartbeat');
 
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -206,15 +206,22 @@ function createFinishStatusReader(repoRoot) {
       try {
         // Recent failures are eligible independently of the rotating PID budget.
         if (!checkActive && now - fs.lstatSync(file).mtimeMs > FAILURE_MAX_AGE_MS + 5_000) continue;
-        const run = summarizeRun(readEventTail(root, id), now, checkActive);
+        const { events, truncated } = readEventTail(root, id);
+        let run = summarizeRun(events, now, checkActive);
+        if (run && run.state !== 'failed') {
+          if (
+            (active && Date.parse(run.updatedAt) <= Date.parse(active.updatedAt)) ||
+            !ownsJournal(candidate)
+          )
+            continue;
+          // A running update can outlive both its stage start and heartbeat in the tail.
+          if (truncated)
+            run = readEventHistory(root, id, (history) => summarizeRun(history, now, true));
+        }
         if (run?.state === 'failed') {
           if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
             recentFailure = run;
-        } else if (
-          run &&
-          (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) &&
-          ownsJournal(candidate)
-        ) {
+        } else if (run && (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt))) {
           active = run;
           activeFile = file;
         }
