@@ -875,15 +875,14 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
     for file_path, entry in reusable:
         releases.setdefault(Path(entry['_worktree']), []).append((file_path, entry))
 
-    def check_releases(*, publishing: bool = False) -> None:
+    def check_releases() -> None:
         changed = []
         for root, candidates in releases.items():
             for file_path, entry in candidates:
                 inputs = prepared[(root, file_path)][1]
-                # An external filter can change output while its Git inputs
-                # stay the same. Recheck filtered paths with bounded Git status.
-                has_filter = 'filter' in inputs[1].split('\0')[1::3]
-                if (not session_release_ready(root, file_path, entry, check_clean=publishing and has_filter)
+                # Git status ran before taking the mutex. A clean filter may
+                # need that same mutex, so only recheck its Git inputs here.
+                if (not session_release_ready(root, file_path, entry)
                         or session_release_inputs(root, file_path) != inputs):
                     changed.append((file_path, entry))
         if changed:
@@ -920,11 +919,9 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
         for root, update in updates.items():
             write_state(root, update)
         if reusable:
-            check_releases(publishing=True)
-            # The successful claim observes its sources at one logical point
-            # between the scans, not when each source happened to be read.
-            # All Guardex lock operations still see the journal as pending.
-            check_releases(publishing=True)
+            check_releases()
+            # Recheck source metadata across the batch while the journal is pending.
+            check_releases()
             if worktree_directory_id(repo_root) != destination_id:
                 raise LockError('destination worktree moved during claim')
             journal.unlink()
@@ -1261,14 +1258,17 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
             pass  # Keep the HEAD check when sparse rules cannot be verified.
     if tracked:
         # Index flags and cached stat data can hide edits. Seed a fresh index
-        # with just the claimed path, rather than rebuilding the whole HEAD index.
+        # for the claimed path, preserving Git's staged attribute fallback.
         entry = run_git(['--literal-pathspecs', 'ls-tree', '-z', head, '--', file_path], cwd=root)
         if not entry.startswith(('100644 blob ', '100755 blob ', '120000 blob ')):
             return False
+        attr_paths = [(parent / '.gitattributes').as_posix() for parent in Path(file_path).parents]
+        attrs = run_git(['--literal-pathspecs', '-c', 'core.sparseCheckout=false',
+                         'ls-files', '--stage', '-z', '--', *attr_paths], cwd=root, timeout=5)
         with tempfile.TemporaryDirectory() as temp_dir:
             env = {**os.environ, 'GIT_INDEX_FILE': str(Path(temp_dir) / 'index')}
             settings = ['-c', 'core.sparseCheckout=false', '-c', 'core.splitIndex=false']
-            run_git([*settings, 'update-index', '-z', '--index-info'], cwd=root, env=env, stdin=entry)
+            run_git([*settings, 'update-index', '-z', '--index-info'], cwd=root, env=env, stdin=attrs + entry)
             return not run_git([*settings, *status_args], cwd=root, env=env, timeout=status_timeout)
     # A superproject pathspec does not inspect files inside a submodule.
     # Keep existing unindexed paths and absent paths below a committed gitlink.

@@ -810,6 +810,8 @@ raise SystemExit(main())
   test('reclaim can run Git clean filters without holding the common lock', () => {
     const repo = initRepo({ branch: 'agent/a' });
     const file = writeFile(repo, 'clean.txt');
+    writeFile(repo, '.gitattributes', 'clean.txt filter=example\n');
+    assert.equal(runHumanCmd('git', ['config', 'filter.example.clean', 'cat'], repo).status, 0);
     seedCommit(repo);
     assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
       CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
@@ -839,52 +841,64 @@ raise SystemExit(main())
     assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), [file]);
   });
 
-  for (const change of ['destination move', 'clean filter change']) {
-    test(`reclaim preserves the source claim after a ${change} during publication`, () => {
-      const repo = initRepo({ branch: 'agent/a' });
-      const file = writeFile(repo, 'clean.txt');
-      if (change === 'clean filter change') {
-        writeFile(repo, '.gitattributes', 'clean.txt filter=example\n');
-        const filter = 'if test -f .git/filter-changed; then printf dirty; else cat; fi';
-        assert.equal(runHumanCmd('git', ['config', 'filter.example.clean', filter], repo).status, 0);
-      }
-      seedCommit(repo);
-      const next = path.join(repo, 'next-worktree');
-      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
-      assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
-        CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-      }).status, 0);
-      fireSessionHook(repo, 'codex', {
-        hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
-      });
-      assert.deepEqual(listedLocks(repo), []);
+  test('reclaim preserves a claim when an index-only attribute selects a dirty clean filter', () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const file = writeFile(repo, 'nested/clean.txt');
+    writeFile(repo, 'nested/.gitattributes', 'clean.txt filter=example\n');
+    const filter = 'if test -f .git/filter-changed; then printf dirty; else cat; fi';
+    assert.equal(runHumanCmd('git', ['config', 'filter.example.clean', filter], repo).status, 0);
+    seedCommit(repo);
+    fs.unlinkSync(path.join(repo, 'nested/.gitattributes'));
+    assert.equal(runHumanCmd('git', ['update-index', '--assume-unchanged', file], repo).status, 0);
+    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    }).status, 0);
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+    assert.deepEqual(listedLocks(repo), []);
 
-      const moved = path.join(repo, 'moved-worktree');
-      const result = cp.spawnSync('python3', ['-c', `
-from pathlib import Path
+    writeFile(repo, '.git/filter-changed');
+    const result = locksAt(repo, ['claim', '--branch', 'agent/b', file]);
+    assert.equal(result.status, 1, result.error?.message || result.stderr || result.stdout);
+    assert.deepEqual(listedLocks(repo, '--branch', 'agent/a'), [file]);
+    assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), []);
+  });
+
+  test('reclaim preserves the source claim after a destination move during publication', () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const file = writeFile(repo, 'clean.txt');
+    seedCommit(repo);
+    const next = path.join(repo, 'next-worktree');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
+    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    }).status, 0);
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+    assert.deepEqual(listedLocks(repo), []);
+
+    const moved = path.join(repo, 'moved-worktree');
+    const result = cp.spawnSync('python3', ['-c', `
 import runpy, subprocess, sys
-script, source, destination, moved, file, change = sys.argv[1:]
+script, source, destination, moved, file = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', file]
 main = runpy.run_path(script)['main']
 write_json = main.__globals__['write_json']
 def publish(path, state):
     write_json(path, state)
     if path.suffix == '.generation':
-        if change == 'destination move':
-            subprocess.check_call(['git', 'worktree', 'move', destination, moved], cwd=source)
-        else:
-            (Path(source) / '.git/filter-changed').touch()
+        subprocess.check_call(['git', 'worktree', 'move', destination, moved], cwd=source)
 main.__globals__['write_json'] = publish
 raise SystemExit(main())
-`, LOCK_PY, repo, next, moved, file, change], { cwd: next, encoding: 'utf8', timeout: 5000 });
-      assert.equal(result.status, change === 'destination move' ? 2 : 1,
-        result.error?.message || result.stderr || result.stdout);
-      const registry = '.omx/state/agent-file-locks.json';
-      assert.equal(JSON.parse(fs.readFileSync(path.join(repo, registry), 'utf8')).locks[file].branch, 'agent/a');
-      assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.json')), false);
-      assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), []);
-    });
-  }
+`, LOCK_PY, repo, next, moved, file], { cwd: next, encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 2, result.error?.message || result.stderr || result.stdout);
+    const registry = '.omx/state/agent-file-locks.json';
+    assert.equal(JSON.parse(fs.readFileSync(path.join(repo, registry), 'utf8')).locks[file].branch, 'agent/a');
+    assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.json')), false);
+    assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), []);
+  });
 
   test('status detects a transfer completed between worktree registry reads', () => {
     const repo = initRepo({ branch: 'agent/a' });
