@@ -880,8 +880,8 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
         for root, candidates in releases.items():
             for file_path, entry in candidates:
                 inputs = prepared[(root, file_path)][1]
-                # Git status ran before taking the mutex. A clean filter may
-                # need that same mutex, so only recheck its Git inputs here.
+                # Git status ran before taking the mutex. Recheck the inputs
+                # that made its result safe to use during publication.
                 if (not session_release_ready(root, file_path, entry)
                         or session_release_inputs(root, file_path) != inputs):
                     changed.append((file_path, entry))
@@ -1312,7 +1312,7 @@ def session_release_ready(root: Path, file_path: str, entry: dict[str, Any],
             head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5)
             if head != proof.get('head') or not session_file_is_clean(root, file_path, head):
                 return False
-        branch = run_git(['symbolic-ref', '--quiet', 'HEAD'], cwd=root, timeout=5)
+        branch = run_git(['rev-parse', '--symbolic-full-name', '--verify', 'HEAD'], cwd=root, timeout=5)
         head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5)
         if branch != proof.get('branch') or head != proof.get('head'):
             return False
@@ -1330,10 +1330,19 @@ def session_release_inputs(root: Path, file_path: str) -> tuple[str, str] | None
     # Read effective config (including worktree/global includes) and attributes
     # without invoking a clean filter.
     try:
-        return (
-            run_git(['config', '--null', '--includes', '--list'], cwd=root, timeout=5),
-            run_git(['check-attr', '--all', '-z', '--', file_path], cwd=root, timeout=5),
-        )
+        config = run_git(['config', '--null', '--includes', '--list'], cwd=root, timeout=5)
+        attrs = run_git(['check-attr', '--all', '-z', '--', file_path], cwd=root, timeout=5)
+        fields = attrs.split('\0')
+        driver = dict(zip(fields[1::3], fields[2::3])).get('filter')
+        if driver is not None:
+            commands = (f'filter.{driver}.clean', f'filter.{driver}.process')
+            # External filters can read arbitrary state, including staged files
+            # outside the temporary index, so their result cannot prove a release.
+            for item in config.split('\0'):
+                key, _, value = item.partition('\n')
+                if key in commands and value:
+                    return None
+        return config, attrs
     except (LockError, OSError, subprocess.TimeoutExpired):
         return None
 
@@ -1391,13 +1400,14 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
         if before is not None and not (stat.S_ISREG(before[0]) or stat.S_ISLNK(before[0])):
             return
         # An unborn or unreadable HEAD cannot establish a clean baseline.
+        branch = run_git(['rev-parse', '--symbolic-full-name', '--verify', 'HEAD'], cwd=root, timeout=5)
         head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root)
         index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root))
         index_before = session_file_stamp(index)
         tracked = session_index_entry(root, file_path)
 
-        # Git status can wait on a clean filter. Inspect outside the shared mutex.
-        if not session_file_is_clean(root, file_path, head):
+        # Inspect Git status outside the shared mutex.
+        if session_release_inputs(root, file_path) is None or not session_file_is_clean(root, file_path, head):
             return
         # Check the live staged diff in case a soft reset raced the HEAD read.
         if run_git(['--literal-pathspecs', 'diff', '--cached', '--name-only',
@@ -1414,7 +1424,7 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
             # Publishing an intent, not deleting a claim, lets the next
             # acquirer reject it if an edit races this rename or the worker dies.
             proof = {
-                'branch': run_git(['symbolic-ref', '--quiet', 'HEAD'], cwd=root, timeout=5),
+                'branch': branch,
                 'head': head,
                 'index': tracked,
                 'file': list(before or ()),
@@ -1453,8 +1463,7 @@ def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
                     if claimed_at is not None and claimed_at < cutoff:
                         candidates.append((root, file_path, entry))
     for root, file_path, claim in candidates:
-        if get_worktree_branch(root):
-            session_release_file(repo_root, root, file_path, claim)
+        session_release_file(repo_root, root, file_path, claim)
     return 0
 
 

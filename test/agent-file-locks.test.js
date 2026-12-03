@@ -807,11 +807,12 @@ raise SystemExit(main())
     assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
   });
 
-  test('reclaim can run Git clean filters without holding the common lock', () => {
+  test('reclaim preserves a claim when a clean filter input can change during publication', () => {
     const repo = initRepo({ branch: 'agent/a' });
     const file = writeFile(repo, 'clean.txt');
     writeFile(repo, '.gitattributes', 'clean.txt filter=example\n');
-    assert.equal(runHumanCmd('git', ['config', 'filter.example.clean', 'cat'], repo).status, 0);
+    const filter = 'if test -f .git/filter-changed; then printf dirty; else cat; fi';
+    assert.equal(runHumanCmd('git', ['config', 'filter.example.clean', filter], repo).status, 0);
     seedCommit(repo);
     assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
       CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
@@ -822,47 +823,62 @@ raise SystemExit(main())
 
     const result = cp.spawnSync('python3', ['-c', `
 from pathlib import Path
-import fcntl, runpy, sys
+import runpy, sys
 script, file = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', file]
 main = runpy.run_path(script)['main']
-original = main.__globals__['session_file_is_clean']
-def check(root, name, head):
-    # A Git clean filter can itself need the common lock.
-    with (root / '.git/agent-file-locks.lock').open() as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    (root / '.git/checked-outside-lock').touch()
-    return original(root, name, head)
-main.__globals__['session_file_is_clean'] = check
+write_json = main.__globals__['write_json']
+def publish(path, state):
+    write_json(path, state)
+    if path.suffix == '.generation':
+        Path('.git/filter-changed').touch()
+main.__globals__['write_json'] = publish
 raise SystemExit(main())
 `, LOCK_PY, file], { cwd: repo, encoding: 'utf8', timeout: 5000 });
-    assert.equal(result.status, 0, result.error?.message || result.stderr);
-    assert.ok(fs.existsSync(path.join(repo, '.git/checked-outside-lock')));
-    assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), [file]);
+    assert.equal(result.status, 1, result.error?.message || result.stderr);
+    assert.deepEqual(listedLocks(repo, '--branch', 'agent/a'), [file]);
+    assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), []);
   });
 
-  test('reclaim preserves a claim when an index-only attribute selects a dirty clean filter', () => {
+  test('reclaim preserves a claim when an index-only clean filter reads another staged file', () => {
     const repo = initRepo({ branch: 'agent/a' });
     const file = writeFile(repo, 'nested/clean.txt');
     writeFile(repo, 'nested/.gitattributes', 'clean.txt filter=example\n');
-    const filter = 'if test -f .git/filter-changed; then printf dirty; else cat; fi';
+    const filter = 'if git cat-file -e :filter-input 2>/dev/null; then cat; else printf "x\\n"; fi';
     assert.equal(runHumanCmd('git', ['config', 'filter.example.clean', filter], repo).status, 0);
     seedCommit(repo);
     fs.unlinkSync(path.join(repo, 'nested/.gitattributes'));
     assert.equal(runHumanCmd('git', ['update-index', '--assume-unchanged', file], repo).status, 0);
+    writeFile(repo, 'filter-input');
+    assert.equal(runHumanCmd('git', ['add', 'filter-input'], repo).status, 0);
+    writeFile(repo, file, 'dirty\n');
     assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
       CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
     }).status, 0);
     fireSessionHook(repo, 'codex', {
       hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
     });
-    assert.deepEqual(listedLocks(repo), []);
-
-    writeFile(repo, '.git/filter-changed');
     const result = locksAt(repo, ['claim', '--branch', 'agent/b', file]);
     assert.equal(result.status, 1, result.error?.message || result.stderr || result.stdout);
     assert.deepEqual(listedLocks(repo, '--branch', 'agent/a'), [file]);
     assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), []);
+  });
+
+  test('reclaim transfers a clean claim after its owner exits with detached HEAD', () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const file = writeFile(repo, 'clean.txt');
+    seedCommit(repo);
+    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    }).status, 0);
+    assert.equal(runHumanCmd('git', ['switch', '--detach'], repo).status, 0);
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+
+    const result = locksAt(repo, ['claim', '--branch', 'agent/b', file]);
+    assert.equal(result.status, 0, result.error?.message || result.stderr);
+    assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), [file]);
   });
 
   test('reclaim preserves the source claim after a destination move during publication', () => {
