@@ -112,7 +112,6 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '  if [[ "${PREFLIGHT_PATCH_SNAPSHOT:-}" == probe ]]; then printf corrected > tracked-input; fi',
       '  if [[ -n "${PREFLIGHT_PROBE_FAIL:-}" && -f "$PREFLIGHT_PROBE_FAIL" ]]; then exit 75; fi',
       '  if [[ -n "${PREFLIGHT_INPUT:-}" ]]; then',
-      '    git hash-object --no-filters "$PREFLIGHT_INPUT" || exit 1',
       '    if [[ -n "${PREFLIGHT_PROBE_RACE:-}" && -f "$PREFLIGHT_PROBE_RACE" ]]; then',
       '      if [[ -s "$PREFLIGHT_PROBE_RACE" ]]; then',
       '        : > "$PREFLIGHT_PROBE_RACE"',
@@ -121,6 +120,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '        printf "1\\n" > "$PREFLIGHT_INPUT"',
       '      fi',
       '    fi',
+      '    git hash-object --no-filters "$PREFLIGHT_INPUT" || exit 1',
       '  else echo fixture-v1; fi',
       '  exit $?',
       'fi',
@@ -156,6 +156,10 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '    if [[ "$PREFLIGHT_PATCH_SNAPSHOT" == restore ]]; then printf "%s" "$original" > tracked-input; fi ;;',
       'esac',
       'if [[ -n "${PREFLIGHT_CRLF_CHECK:-}" ]]; then [[ "$(cat checkout-input)" == $\'expected\\r\' ]] || status=1; fi',
+      'if [[ -n "${PREFLIGHT_LIVE_ROOT:-}" && "$PWD" == "$PREFLIGHT_LIVE_ROOT" ]]; then status=1; fi',
+      'if [[ -n "${PREFLIGHT_SUBMODULE_CHECK:-}" ]]; then',
+      '  [[ "$(cat nested/input)" == committed && "$(git -C nested rev-parse --show-toplevel)" == "$PWD/nested" ]] || status=1',
+      'fi',
       'if [[ -n "${PREFLIGHT_LIVE_PAYLOAD:-}" ]]; then',
       '  mv "$PREFLIGHT_LIVE_PAYLOAD" "$PREFLIGHT_BACKUP" || exit 80',
       '  mkdir "$PREFLIGHT_LIVE_PAYLOAD" || exit 81',
@@ -432,16 +436,17 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\nchecked\n');
   });
 
-  await t.test('a matching key cannot hide an ignored edit after the confirmation read', () => {
+  await t.test('a matching receipt is rejected when an ignored input changes before confirmation', () => {
     const arm = path.join(root, 'probe-race');
     const extra = {
       GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
-      ...mutablePreflight,
+      PREFLIGHT_INPUT: ignoredInput,
       PREFLIGHT_PROBE_RACE: arm
     };
     fs.writeFileSync(ignoredInput, '0\n');
     const seed = run(extra);
     assert.equal(seed.status, 0, seed.stderr);
+    assert.match(run(extra).stderr, /reusing cached successful result/i);
     fs.writeFileSync(arm, 'skip first probe');
     const stale = run(extra);
     assert.equal(stale.status, 1, stale.stderr);
@@ -539,7 +544,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.doesNotMatch(original.stderr, /reusing cached successful result/i);
   });
 
-  await t.test('a submodule prevents stable-input preflight from running in the live checkout', () => {
+  await t.test('an initialized submodule is checked in the private checkout and hidden edits invalidate receipts', () => {
     const submodule = path.join(root, 'submodule');
     fs.mkdirSync(submodule);
     const subGit = (...args) => cp.execFileSync('git', args, { cwd: submodule, env, stdio: 'pipe' });
@@ -549,23 +554,54 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     subGit('-c', 'user.name=Guardex Test', '-c', 'user.email=guardex@example.test', 'commit', '-qm', 'submodule');
     git('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submodule, 'nested');
     git('commit', '-qm', 'add submodule');
-    const extra = { GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD') };
+    const extra = {
+      GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
+      PREFLIGHT_LIVE_ROOT: repoDir,
+      PREFLIGHT_SUBMODULE_CHECK: '1'
+    };
     assert.equal(git('status', '--porcelain', '--ignore-submodules=none'), '');
     fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
     const seed = run(extra);
-    assert.equal(seed.status, 1, seed.stderr);
-    assert.match(seed.stderr, /private checkout.*does not support submodules/i);
-    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), '');
+    assert.equal(seed.status, 0, seed.stderr);
+    const cached = run(extra);
+    assert.equal(cached.status, 0, cached.stderr);
+    assert.match(cached.stderr, /reusing cached successful result/i);
+    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\n');
     git('-C', 'nested', 'update-index', '--assume-unchanged', 'input');
     fs.writeFileSync(path.join(repoDir, 'nested', 'input'), 'hidden edit\n');
     assert.equal(git('status', '--porcelain', '--ignore-submodules=none'), '');
+    const hidden = run(extra);
+    assert.equal(hidden.status, 1, hidden.stderr);
+    assert.doesNotMatch(hidden.stderr, /reusing cached successful result/i);
     const second = run({
       ...extra,
-      GUARDEX_FINISH_PREFLIGHT_SCRIPT: mutablePreflight.GUARDEX_FINISH_PREFLIGHT_SCRIPT
+      GUARDEX_FINISH_PREFLIGHT_SCRIPT: mutablePreflight.GUARDEX_FINISH_PREFLIGHT_SCRIPT,
+      PREFLIGHT_SUBMODULE_CHECK: '',
+      PREFLIGHT_LIVE_ROOT: ''
     });
     assert.equal(second.status, 0, second.stderr);
     assert.match(second.stderr, /running pre-flight/i);
     assert.doesNotMatch(second.stderr, /reusing cached successful result/i);
+    fs.writeFileSync(path.join(repoDir, 'nested', 'input'), 'committed\n');
+    git('-C', 'nested', 'update-index', '--no-assume-unchanged', 'input');
+  });
+
+  await t.test('stable verification uses a private checkout when the receipt directory is unavailable', () => {
+    const receipts = path.join(repoDir, '.git', 'guardex', 'preflight-cache');
+    fs.renameSync(receipts, `${receipts}.saved`);
+    fs.writeFileSync(receipts, 'not a directory');
+    try {
+      const result = run({
+        GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
+        PREFLIGHT_LIVE_ROOT: repoDir
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stderr, /running pre-flight/i);
+      assert.doesNotMatch(result.stderr, /reusing cached successful result/i);
+    } finally {
+      fs.unlinkSync(receipts);
+      fs.renameSync(`${receipts}.saved`, receipts);
+    }
   });
 });
 

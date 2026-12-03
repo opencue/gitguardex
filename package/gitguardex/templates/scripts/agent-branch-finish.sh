@@ -225,7 +225,7 @@ preflight_worktree_clean() {
 
 preflight_index_verifiable() {
   local index_flags
-  # Outer status cannot prove hidden index changes in this tree or a submodule clean.
+  # Outer status cannot prove that a hidden index change or submodule is clean.
   index_flags="$(git -C "$1" ls-files -v --stage 2>/dev/null)" || return 1
   ! grep -qE '^[a-zS] |^[A-Z] 160000 ' <<< "$index_flags"
 }
@@ -241,18 +241,41 @@ import subprocess
 import sys
 
 os.chdir(sys.argv[1])
-index = subprocess.check_output(["git", "ls-files", "-v", "--stage", "-z"])
-fingerprint = hashlib.sha256(index)
+fingerprint = hashlib.sha256()
 snapshot_stamp = hashlib.sha256()
 stamps = {}
+
+def git_at(directory, env, *args):
+    return subprocess.check_output(["git", "-C", directory, *args], env=env)
+
+child_env = os.environ.copy()
+for var in git_at(b".", None, "rev-parse", "--local-env-vars").decode().splitlines():
+    child_env.pop(var, None)
+
+def tracked_entries(root=b".", env=None):
+    index = git_at(root, env, "ls-files", "-v", "--stage", "-z")
+    fingerprint.update(len(root).to_bytes(4, "big") + root + len(index).to_bytes(8, "big") + index)
+    for entry in index.split(b"\0")[:-1]:
+        fields, path = entry.split(b"\t", 1)
+        name = os.path.normpath(os.path.join(root, path))
+        flag, mode, oid, stage = fields.split()
+        yield flag, mode, oid, stage, name
+        if mode == b"160000":
+            # Match both the pinned commit and raw contents of initialized submodules.
+            if not os.listdir(name):
+                fingerprint.update(b"uninitialized\0")
+                continue
+            metadata = os.lstat(os.path.join(name, b".git"))
+            if (not (stat.S_ISDIR(metadata.st_mode) or stat.S_ISREG(metadata.st_mode)) or
+                git_at(name, child_env, "rev-parse", "--verify", "HEAD^{commit}").strip() != oid):
+                sys.exit(1)
+            yield from tracked_entries(name, child_env)
 
 def stamp(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns)
 
-for entry in index.split(b"\0")[:-1]:
-    fields, name = entry.split(b"\t", 1)
-    flag, mode, _, stage = fields.split()
+for flag, mode, oid, stage, name in tracked_entries():
     if flag != b"H" or stage != b"0":
         sys.exit(1)
     if sys.argv[2] == "snapshot":
@@ -274,7 +297,9 @@ for entry in index.split(b"\0")[:-1]:
         os.chmod(name, source.st_mode & 0o777, follow_symlinks=False)
         info = os.lstat(name)
     content = hashlib.sha256()
-    if mode == b"120000" and stat.S_ISLNK(info.st_mode):
+    if mode == b"160000" and stat.S_ISDIR(info.st_mode):
+        content.update(oid)
+    elif mode == b"120000" and stat.S_ISLNK(info.st_mode):
         target = os.readlink(name)
         if sys.argv[2] == "snapshot":
             root = os.getcwdb()
@@ -338,37 +363,55 @@ require_unmodified_preflight_snapshot() {
   }
 }
 
-make_preflight_snapshot() (
-  local worktree="$1" snapshot="$2" git_context="$3"
-  local object_dir object_format shallow_file head_commit base_commit setting value
+checkout_preflight_tree() (
+  local worktree="$1" snapshot="$2" git_context="$3" head_commit="$4" base_commit="${5:-}"
+  local object_dir object_format shallow_file setting value entry fields name oid
   local checkout_config=()
-  close_preflight_lock || return 1
   object_dir="$(git -C "$worktree" rev-parse --path-format=absolute --git-path objects)" || return 1
   object_format="$(git -C "$worktree" rev-parse --show-object-format)" || return 1
   shallow_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path shallow)" || return 1
-  IFS=$'\n' read -r head_commit <<< "$pinned_revision"
-  base_commit="${pinned_revision##*$'\n'}"
   # Apply Git's built-in line-ending rules, not filters or arbitrary source config.
   for setting in core.autocrlf core.eol; do
     if value="$(git -C "$worktree" config --get "$setting")"; then
       checkout_config+=("$setting" "$value")
     fi
   done
+  (
+    clear_preflight_git_context "$git_context"
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+    git -C "$snapshot" init -q --template= --object-format="$object_format" || return 1
+    if [[ -f "$shallow_file" ]]; then
+      cp -- "$shallow_file" "$snapshot/.git/shallow" || return 1
+    fi
+    while (( ${#checkout_config[@]} )); do
+      git -C "$snapshot" config --local "${checkout_config[0]}" "${checkout_config[1]}" || return 1
+      checkout_config=("${checkout_config[@]:2}")
+    done
+    printf '%s\n' "$object_dir" > "$snapshot/.git/objects/info/alternates" &&
+      git -C "$snapshot" update-ref --no-deref HEAD "$head_commit" &&
+      { [[ -z "$base_commit" ]] || git -C "$snapshot" update-ref refs/guardex/preflight-base "$base_commit"; } &&
+      git -C "$snapshot" read-tree --reset -u "$head_commit"
+  ) || return 1
+
   clear_preflight_git_context "$git_context"
-  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-  git -C "$snapshot" init -q --template= --object-format="$object_format" || return 1
-  if [[ -f "$shallow_file" ]]; then
-    cp -- "$shallow_file" "$snapshot/.git/shallow" || return 1
-  fi
-  while (( ${#checkout_config[@]} )); do
-    git -C "$snapshot" config --local "${checkout_config[0]}" "${checkout_config[1]}" || return 1
-    checkout_config=("${checkout_config[@]:2}")
-  done
-  printf '%s\n' "$object_dir" > "$snapshot/.git/objects/info/alternates" &&
-    git -C "$snapshot" update-ref --no-deref HEAD "$head_commit" &&
-    git -C "$snapshot" update-ref refs/guardex/preflight-base "$base_commit" &&
-    git -C "$snapshot" read-tree --reset -u "$head_commit" &&
-    preflight_tracked_fingerprint "$snapshot" snapshot "$worktree"
+  while IFS= read -r -d '' entry; do
+    fields="${entry%%$'\t'*}"
+    [[ "$fields" == '160000 '* ]] || continue
+    name="${entry#*$'\t'}"
+    oid="${fields#160000 }"
+    oid="${oid%% *}"
+    [[ -e "$worktree/$name/.git" ]] || continue
+    checkout_preflight_tree "$worktree/$name" "$snapshot/$name" "$git_context" "$oid" || return 1
+  done < <(git -C "$snapshot" ls-files --stage -z)
+)
+
+make_preflight_snapshot() (
+  local worktree="$1" snapshot="$2" git_context="$3" head_commit
+  close_preflight_lock || return 1
+  IFS=$'\n' read -r head_commit <<< "$pinned_revision"
+  checkout_preflight_tree "$worktree" "$snapshot" "$git_context" "$head_commit" "${pinned_revision##*$'\n'}" || return 1
+  clear_preflight_git_context "$git_context"
+  preflight_tracked_fingerprint "$snapshot" snapshot "$worktree"
 )
 
 # Optional preflights opt in with "# guardex-preflight-cache-key-v2".
@@ -413,7 +456,7 @@ preflight_cache_context() {
   preflight_worktree_clean "$worktree" "$untracked" || return 1
   script_sha="$(git -C "$worktree" hash-object --no-filters "$script_path" 2>/dev/null)" || return 1
   context="$(
-    printf 'guardex-preflight-cache-v18\n%s\n%s\n%s\n%s\n%s\n' \
+    printf 'guardex-preflight-cache-v19\n%s\n%s\n%s\n%s\n%s\n' \
       "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
       | git -C "$worktree" hash-object --stdin 2>/dev/null
   )" || return 1
@@ -662,25 +705,14 @@ run_preflight() (
     local snapshot_marker='# guardex-preflight-cache-key-v2'
     if [[ "$stable_inputs" -eq 1 ]]; then
       snapshot_marker='# guardex-preflight-cache-stable-inputs-v2'
-      if [[ -n "$tracked_script" ]]; then
-        local index_entries
-        index_entries="$(git -C "$worktree" ls-files --stage)" || return 1
-        if grep -q '^160000 ' <<< "$index_entries"; then
-          finish_progress failed preflight "private checkout does not support submodules"
-          echo "[agent-branch-finish] Stable-input pre-flight requires a private checkout, which does not support submodules; refusing push." >&2
-          return 1
-        fi
-      fi
     fi
     if [[ ( -n "$cache_receipt_path" && "$cache_opt_in" -eq 1 ) ||
       ( -n "$pinned_revision" && -n "$tracked_script" ) ]]; then
       cache_context="$(preflight_cache_context "$worktree" "$script_path" normal)" || cache_context=""
     fi
     if [[ -n "$cache_context" && -n "$tracked_script" ]]; then
-      local snapshot_parent="${cache_receipt_path%/*}"
-      snapshot_parent="${snapshot_parent:-${TMPDIR:-/tmp}}"
       if snapshot_git_context="$(git -C "$worktree" rev-parse --local-env-vars)" &&
-        snapshot_root="$(mktemp -d "$snapshot_parent/snapshot.XXXXXX" 2>/dev/null)" &&
+        snapshot_root="$(mktemp -d "${TMPDIR:-/tmp}/guardex-preflight-snapshot.XXXXXX" 2>/dev/null)" &&
         snapshot_fingerprint="$(make_preflight_snapshot "$worktree" "$snapshot_root" "$snapshot_git_context" 2>/dev/null)" &&
         [[ "${snapshot_fingerprint%% *}" == "${cache_context##*:}" && -x "$snapshot_root/$tracked_script" && ! -L "$snapshot_root/$tracked_script" ]] &&
         grep -Fxq -- "$snapshot_marker" "$snapshot_root/$tracked_script"; then
