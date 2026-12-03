@@ -94,9 +94,15 @@ summarize_failed_tests() {
           diagnosticIndent = null;
           continue;
         }
-        if (!text || text.startsWith(diagnosticIndent)) continue;
+        if (!text || text.startsWith(diagnosticIndent)) {
+          // Node TAP reports a suite-level error with its own failure type.
+          const failureType = text.slice(diagnosticIndent.length).match(/^failureType:[ \t]+["\x27]?([\w-]+)/)?.[1];
+          if (failureType && failureType !== "subtestsFailed") results.at(-1).duplicate = false;
+          continue;
+        }
         diagnosticIndent = null;
       }
+      if (/^[ \t]*Bail out!/i.test(text)) break;
       const diagnostic = text.match(/^([ \t]+)---$/);
       if (diagnostic && diagnostic[1].length > results.at(-1)?.depth) {
         diagnosticIndent = diagnostic[1];
@@ -109,12 +115,23 @@ summarize_failed_tests() {
       const expected = /(?:^|[ \t])#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(name);
       // The result for an enclosing TAP subtest follows its children.
       if (expected) while (results.at(-1)?.depth > indent.length) results.pop();
+      const failedName = status === "not ok" && !expected ? name.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim() : "";
+      let duplicate = false;
+      if (failedName) {
+        for (let i = results.length - 1; results[i]?.depth > indent.length; i--) {
+          if (results[i].name) {
+            duplicate = true;
+            break;
+          }
+        }
+      }
       results.push({
         depth: indent.length,
-        name: status === "not ok" && !expected ? name.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim() : "",
+        name: failedName,
+        duplicate,
       });
     }
-    const names = results.map(result => result.name).filter(Boolean);
+    const names = results.filter(result => !result.duplicate && result.name).map(result => result.name);
     if (!names.length) process.exit(0);
     const failedTests = names.slice(0, 4).map(name => {
       const characters = Array.from(name);
