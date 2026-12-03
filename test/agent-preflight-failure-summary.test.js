@@ -130,6 +130,10 @@ console.log('  ...');
 console.log('1..1');
 console.log('not ok 1 - failure before bailout');
 console.log('Bail out! stopped before the plan');
+console.log('1..1');
+console.log('ok 1 - completes another leading plan');
+console.log('not ok - unnumbered failure in a headerless stream');
+console.log('1..1');
 process.exitCode = 1;
 `
   );
@@ -138,14 +142,19 @@ process.exitCode = 1;
   assert.equal(interrupted.status, 1, interrupted.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(eventFile, 'utf8')).failedTests, [
     'nested failure in the second stream',
-    'failure before bailout'
+    'failure before bailout',
+    'unnumbered failure in a headerless stream'
   ]);
 
-  for (const line of ['    not ok 1 - indented application output', 'not ok 1 - application output']) {
+  for (const output of [
+    '    not ok 1 - indented application output',
+    'not ok 1 - application output',
+    'ok application started\nnot ok application stopped'
+  ]) {
     fs.writeFileSync(eventFile, '');
     fs.writeFileSync(
       path.join(cwd, 'fixture.cjs'),
-      `console.log(${JSON.stringify(line)}); process.exitCode = 1;`
+      `console.log(${JSON.stringify(output)}); process.exitCode = 1;`
     );
     const noTap = run();
     assert.ifError(noTap.error);

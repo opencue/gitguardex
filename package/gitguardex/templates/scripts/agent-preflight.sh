@@ -86,6 +86,7 @@ summarize_failed_tests() {
     let bailedOut = false;
     let plannedResults = null;
     let topLevelResults = 0;
+    let numberedResults = 0;
     let sequentialResults = true;
     let diagnosticIndent = null;
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
@@ -98,6 +99,7 @@ summarize_failed_tests() {
         plannedResults = null;
         streamStart = results.length;
         topLevelResults = 0;
+        numberedResults = 0;
         sequentialResults = true;
         diagnosticIndent = null;
         continue;
@@ -123,6 +125,7 @@ summarize_failed_tests() {
         hasTapMarker = false;
         plannedResults = null;
         topLevelResults = 0;
+        numberedResults = 0;
         sequentialResults = true;
         continue;
       }
@@ -156,6 +159,7 @@ summarize_failed_tests() {
           plannedResults = planSize;
         }
         topLevelResults = 0;
+        numberedResults = 0;
         sequentialResults = true;
         continue;
       }
@@ -168,17 +172,19 @@ summarize_failed_tests() {
       const [, indent, status, description = ""] = match;
       if (plannedResults !== null && topLevelResults >= plannedResults) {
         // A new stream can report subtest children before its first top-level result.
-        if (!indent && Number(number) !== 1) continue;
+        if (!indent && number && Number(number) !== 1) continue;
         streamStart = results.length;
         hasTapMarker = false;
         plannedResults = null;
         topLevelResults = 0;
+        numberedResults = 0;
         sequentialResults = true;
       }
       if (!indent) {
         const testNumber = number ? Number(number) : topLevelResults + 1;
         if (plannedResults !== null && (testNumber < 1 || testNumber > plannedResults)) continue;
         topLevelResults += 1;
+        if (number) numberedResults += 1;
         if (testNumber !== topLevelResults) sequentialResults = false;
       }
       const name = description.slice(number.length).replace(/^-(?:[ \t]+|$)/, "");
@@ -206,9 +212,9 @@ summarize_failed_tests() {
         duplicate,
       });
     }
-    // Without a header or plan, require a sequence or a completed subtest.
+    // Without a header or plan, require explicit sequence numbers or a completed subtest.
     const hasCompletedSubtest = topLevelResults === 1 && results[streamStart]?.depth > 0;
-    if (!hasTapMarker && (!sequentialResults || (topLevelResults < 2 && !hasCompletedSubtest))) {
+    if (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !hasCompletedSubtest))) {
       results.length = streamStart;
     }
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
