@@ -81,31 +81,37 @@ summarize_failed_tests() {
     const fs = require("node:fs");
     const { stripVTControlCharacters } = require("node:util");
     const results = [];
-    let tapStarted = false;
+    let streamStart = null;
     let diagnosticIndent = null;
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
       const text = stripVTControlCharacters(line).trimEnd();
-      if (!tapStarted) {
-        tapStarted = /^TAP version (?:13|14)$/.test(text);
+      if (/^TAP version (?:13|14)$/.test(text)) {
+        streamStart = results.length;
+        diagnosticIndent = null;
         continue;
       }
+      if (streamStart === null) continue;
       if (diagnosticIndent !== null) {
         if (text === diagnosticIndent + "...") {
           diagnosticIndent = null;
           continue;
         }
         if (!text || text.startsWith(diagnosticIndent)) {
-          // Node TAP reports a suite-level error with its own failure type.
           const failureType = text.slice(diagnosticIndent.length).match(/^failureType:[ \t]+["\x27]?([\w-]+)/)?.[1];
-          if (failureType && failureType !== "subtestsFailed") results.at(-1).duplicate = false;
+          if (failureType) results.at(-1).failureType = failureType;
           continue;
         }
         diagnosticIndent = null;
       }
-      if (/^[ \t]*Bail out!/i.test(text)) break;
+      if (/^[ \t]*Bail out!/i.test(text)) {
+        streamStart = null;
+        continue;
+      }
       const diagnostic = text.match(/^([ \t]+)---$/);
-      if (diagnostic && diagnostic[1].length > results.at(-1)?.depth) {
+      if (diagnostic && results.length > streamStart && diagnostic[1].length > results.at(-1).depth) {
         diagnosticIndent = diagnostic[1];
+        // A diagnostic may describe an independent error even without a failure type.
+        results.at(-1).failureType = null;
         continue;
       }
       const match = text.match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/);
@@ -114,11 +120,13 @@ summarize_failed_tests() {
       const name = description.replace(/^\d+(?:[ \t]+|$)/, "").replace(/^-(?:[ \t]+|$)/, "");
       const expected = /(?:^|[ \t])#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(name);
       // The result for an enclosing TAP subtest follows its children.
-      if (expected) while (results.at(-1)?.depth > indent.length) results.pop();
+      if (expected) {
+        while (results.length > streamStart && results.at(-1).depth > indent.length) results.pop();
+      }
       const failedName = status === "not ok" && !expected ? name.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim() : "";
       let duplicate = false;
       if (failedName) {
-        for (let i = results.length - 1; results[i]?.depth > indent.length; i--) {
+        for (let i = results.length - 1; i >= streamStart && results[i].depth > indent.length; i--) {
           if (results[i].name) {
             duplicate = true;
             break;
@@ -131,7 +139,9 @@ summarize_failed_tests() {
         duplicate,
       });
     }
-    const names = results.filter(result => !result.duplicate && result.name).map(result => result.name);
+    const names = results.filter(({ name, duplicate, failureType }) => {
+      return name && !(duplicate && (failureType === undefined || failureType === "subtestsFailed"));
+    }).map(result => result.name);
     if (!names.length) process.exit(0);
     const failedTests = names.slice(0, 4).map(name => {
       const characters = Array.from(name);
