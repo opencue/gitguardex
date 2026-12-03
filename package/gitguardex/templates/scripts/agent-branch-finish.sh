@@ -259,15 +259,18 @@ def git_at(directory, env, *args):
 
 child_env = os.environ.copy()
 for var in git_at(b".", None, "rev-parse", "--local-env-vars").decode().splitlines():
-    child_env.pop(var, None)
+    if var not in ("GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"):
+        child_env.pop(var, None)
 
 def tracked_entries(root=b".", env=None):
     if sys.argv[2] == "receipt" and git_at(root, env, "ls-files", "-z", "--others", "--exclude-standard"):
         sys.exit(1)
     index = git_at(root, env, "ls-files", "-v", "--stage", "-z")
     fingerprint.update(len(root).to_bytes(4, "big") + root + len(index).to_bytes(8, "big") + index)
-    tags = git_at(root, env, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags")
-    fingerprint.update(len(tags).to_bytes(8, "big") + tags)
+    replace_base = os.environ.get("GIT_REPLACE_REF_BASE", "refs/replace/")
+    refs = git_at(root, env, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags", replace_base + "*")
+    fingerprint.update(len(refs).to_bytes(8, "big") + refs)
+    fingerprint.update(git_at(root, env, "config", "--type=bool", "--default=true", "--get", "core.useReplaceRefs"))
     # Deepening can change the history visible to the check without moving a ref.
     shallow_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "shallow")[:-1]
     try:
@@ -330,6 +333,8 @@ for flag, mode, oid, stage, name, root in tracked_entries():
                     same_bytes = source.st_size == info.st_size and all(
                         block == file.read(len(block)) for block in iter(lambda: live.read(65536), b""))
                 if not same_bytes:
+                    if mode == b"120000":
+                        sys.exit(1)
                     # Preserve the live checkout representation if it cleans to the pinned blob.
                     path = os.path.relpath(name, root)
                     live.seek(0)
@@ -357,7 +362,12 @@ for flag, mode, oid, stage, name, root in tracked_entries():
             if os.path.isabs(target) or os.path.commonpath((root, os.path.realpath(name))) != root:
                 sys.exit(1)
         content.update(target)
-    elif mode in (b"100644", b"100755") and stat.S_ISREG(info.st_mode):
+    elif mode in (b"100644", b"100755", b"120000") and stat.S_ISREG(info.st_mode):
+        if mode == b"120000" and git_at(
+            root, None if root == b"." else child_env,
+            "config", "--type=bool", "--default=true", "--get", "core.symlinks"
+        ) != b"false\n":
+            sys.exit(1)
         with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
             if stamp(info) != stamp(os.fstat(file.fileno())):
                 sys.exit(1)
@@ -430,7 +440,10 @@ PY
 clear_preflight_git_context() {
   local name
   while IFS= read -r name; do
-    [[ -z "$name" ]] || unset "$name"
+    case "$name" in
+      ''|GIT_REPLACE_REF_BASE|GIT_NO_REPLACE_OBJECTS) ;;
+      *) unset "$name" ;;
+    esac
   done <<< "$1"
 }
 
@@ -457,18 +470,22 @@ require_unmodified_preflight_snapshot() {
 
 checkout_preflight_tree() (
   local worktree="$1" snapshot="$2" git_context="$3" head_commit="$4" base_commit="${5:-}"
-  local object_dir object_format shallow_file tags setting value entry fields name oid
+  local object_dir object_format shallow_file refs setting value entry fields name oid
   local checkout_config=()
   object_dir="$(git -C "$worktree" rev-parse --path-format=absolute --git-path objects)" || return 1
   object_format="$(git -C "$worktree" rev-parse --show-object-format)" || return 1
   shallow_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path shallow)" || return 1
-  # Git-based version checks need the same tag names and objects as the source.
-  tags="$(git -C "$worktree" for-each-ref --format='create %(refname) %(objectname)' refs/tags)" || return 1
-  # Apply Git's built-in line-ending rules, not filters or arbitrary source config.
+  # Git-based checks need the same tags and replacement objects as the source.
+  refs="$(git -C "$worktree" for-each-ref --format='create %(refname) %(objectname)' refs/tags "${GIT_REPLACE_REF_BASE-refs/replace/}*")" || return 1
+  # Apply Git's built-in checkout and replacement settings.
   for setting in core.autocrlf core.eol; do
     if value="$(git -C "$worktree" config --get "$setting")"; then
       checkout_config+=("$setting" "$value")
     fi
+  done
+  for setting in core.symlinks core.useReplaceRefs; do
+    value="$(git -C "$worktree" config --type=bool --default=true --get "$setting")" || return 1
+    checkout_config+=("$setting" "$value")
   done
   (
     clear_preflight_git_context "$git_context"
@@ -488,7 +505,7 @@ checkout_preflight_tree() (
     printf '"%s"\n' "$object_dir" > "$snapshot/.git/objects/info/alternates" &&
       git -C "$snapshot" update-ref --no-deref HEAD "$head_commit" &&
       { [[ -z "$base_commit" ]] || git -C "$snapshot" update-ref refs/guardex/preflight-base "$base_commit"; } &&
-      { [[ -z "$tags" ]] || git -C "$snapshot" update-ref --stdin <<< "$tags"; } &&
+      { [[ -z "$refs" ]] || git -C "$snapshot" update-ref --stdin <<< "$refs"; } &&
       git -C "$snapshot" read-tree --reset -u "$head_commit"
   ) || return 1
 
