@@ -1563,7 +1563,7 @@ def session_release_inputs(root: Path, file_path: str) -> SessionReleaseInputs |
                     return None
         # Snapshot both ref backends before checking cleanliness. Directory
         # stamps also let the final sweep detect newly created loose refs.
-        common = common_git_dir(root)
+        common = Path(run_git(['rev-parse', '--path-format=absolute', '--git-common-dir'], cwd=root, timeout=5)).resolve()
         packed = common / 'packed-refs'
         tables = common / 'reftable' / 'tables.list'
         ref_stamps = {packed: session_file_stamp(packed), tables: session_file_stamp(tables)}
