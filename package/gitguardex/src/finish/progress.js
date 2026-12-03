@@ -157,9 +157,9 @@ function createFinishProgress({
   const output = quiet ? () => {} : sink;
   const clock = typeof now === 'function' ? now : Date.now;
   const eventStream = persistEvents ? createEventStream(repoRoot, branch, baseBranch) : null;
-  const heartbeatFactory = quiet && !eventStream
-    ? null
-    : (heartbeat === undefined ? (quiet || !write ? startStageHeartbeat : null) : heartbeat);
+  const heartbeatFactory = quiet
+    ? (eventStream ? startStageHeartbeat : null)
+    : (heartbeat === undefined && !write ? startStageHeartbeat : heartbeat);
   if (quiet && eventStream) {
     sink(`[gx:finish] ${JSON.stringify({ runId: eventStream.runId, eventFile: eventStream.relativePath })}`);
   }

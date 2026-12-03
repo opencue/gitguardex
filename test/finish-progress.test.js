@@ -230,6 +230,7 @@ test('agent-quiet finish emits live structured heartbeats without narrative outp
     baseBranch: 'main',
     quiet: true,
     write: (line) => lines.push(line),
+    heartbeat: () => lines.push('custom heartbeat output'),
     heartbeatIntervalMs: 25,
   });
 
@@ -237,6 +238,7 @@ test('agent-quiet finish emits live structured heartbeats without narrative outp
   const eventFile = progress.eventEnv.GUARDEX_FINISH_EVENT_FILE;
   const deadline = Date.now() + 3_000;
   try {
+    assert.equal(lines.length, 1, 'quiet mode must not call the custom heartbeat');
     while (!fs.readFileSync(eventFile, 'utf8').includes('"kind":"heartbeat"') && Date.now() < deadline) {
       await delay(25);
     }
