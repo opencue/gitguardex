@@ -188,11 +188,13 @@ function maybePromptInstallMissingCompanions(snapshot) {
 }
 
 function status(rawArgs) {
-  const { found: verboseFlag, remaining: afterVerbose } = extractFlag(rawArgs, '--verbose');
+  const watch = extractFlag(rawArgs, '--watch');
+  const { found: verboseFlag, remaining: afterVerbose } = extractFlag(watch.remaining, '--verbose');
   const options = parseCommonArgs(afterVerbose, {
     target: process.cwd(),
     json: false
   });
+  if (watch.found) return require('../../finish/status-watch').watchFinishStatus(options);
   const forceExpand = envFlagIsTruthy(process.env.GUARDEX_VERBOSE_STATUS) || verboseFlag;
   const invokedBasename = getInvokedCliName();
 

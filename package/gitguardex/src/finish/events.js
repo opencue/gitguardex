@@ -6,7 +6,7 @@ const { EVENT_DIRECTORY, FINISH_RUN_ID_RE, primaryCheckout } = require('./event-
 
 const MAX_READ_BYTES = 256 * 1024;
 
-function eventFileInCheckout(repoRoot, runId) {
+function finishEventDirectory(repoRoot) {
   let directory = fs.realpathSync(repoRoot);
   for (const part of EVENT_DIRECTORY) {
     directory = path.join(directory, part);
@@ -15,7 +15,11 @@ function eventFileInCheckout(repoRoot, runId) {
       throw new Error('Unsafe finish event directory');
     }
   }
-  const file = path.join(directory, `${runId}.jsonl`);
+  return directory;
+}
+
+function eventFileInCheckout(repoRoot, runId) {
+  const file = path.join(finishEventDirectory(repoRoot), `${runId}.jsonl`);
   return { file, entry: fs.lstatSync(file) };
 }
 
@@ -34,8 +38,7 @@ function locateEventFile(repoRoot, runId) {
   }
 }
 
-// Observation only: event files never authorize a merge or replace gate checks.
-function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
+function withEventFile(repoRoot, runId, read) {
   if (!FINISH_RUN_ID_RE.test(runId)) throw new Error('Invalid finish run ID');
   const { file, entry } = locateEventFile(repoRoot, runId);
   if (!entry.isFile() || entry.isSymbolicLink()) throw new Error('Unsafe finish event file');
@@ -55,6 +58,15 @@ function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
     ) {
       throw new Error('Unsafe finish event file');
     }
+    return read(fd, stat);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// Observation only: event files never authorize a merge or replace gate checks.
+function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
+  return withEventFile(repoRoot, runId, (fd, stat) => {
     const identity = `${runId}:${stat.dev}:${stat.ino}`;
     let offset = 0;
     if (cursor) {
@@ -107,9 +119,26 @@ function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
         ? { watermark, pageComplete: offset + count >= watermark, anchor: anchorAt(offset + end) }
         : {})
     };
-  } finally {
-    fs.closeSync(fd);
-  }
+  });
+}
+
+function readEventTail(repoRoot, runId) {
+  return withEventFile(repoRoot, runId, (fd, stat) => {
+    const bytes = Buffer.alloc(Math.min(64 * 1024, stat.size));
+    const offset = stat.size - bytes.length;
+    const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
+    const lines = bytes.toString('utf8', 0, count).split('\n');
+    lines.pop(); // The writer may still be appending the last record.
+    if (offset > 0) lines.shift();
+    return lines.flatMap((line) => {
+      try {
+        const event = JSON.parse(line);
+        return event?.runId === runId && event.schemaVersion === 1 ? [event] : [];
+      } catch {
+        return [];
+      }
+    });
+  });
 }
 
 // Bounded observation cursor: only stage fingerprints, never merge authority.
@@ -270,4 +299,11 @@ async function finishEvents(args) {
   }
 }
 
-module.exports = { readEventPage, readStatePage, waitForEvents, finishEvents };
+module.exports = {
+  finishEventDirectory,
+  readEventTail,
+  readEventPage,
+  readStatePage,
+  waitForEvents,
+  finishEvents
+};
