@@ -79,6 +79,13 @@ class LockEntry:
     pane: str = ''
 
 
+@dataclass
+class SessionReleaseInputs:
+    config: str
+    attrs: str
+    replace_refs: dict[Path, tuple[int, int, int, int, int] | None]
+
+
 class LockError(Exception):
     pass
 
@@ -834,7 +841,7 @@ def adaptive_direct_owner_lock(repo_root: Path):
 
 def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, journal: Path,
               all_locks: dict[str, list[dict[str, Any]]],
-              prepared: dict[tuple[Path, str], tuple[dict[str, Any], tuple[str, str]]]) -> int:
+              prepared: dict[tuple[Path, str], tuple[dict[str, Any], SessionReleaseInputs]]) -> int:
     state = load_state(repo_root)
     locks: dict[str, dict[str, Any]] = state['locks']
 
@@ -984,9 +991,10 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             # Recheck source metadata across the batch while the journal is pending.
             metadata = {}
             for root, candidates in releases.items():
-                config, _ = prepared[(root, candidates[0][0])][1]
-                for path in claim_metadata_paths(root, journal.parent, candidates, config):
+                inputs = prepared[(root, candidates[0][0])][1]
+                for path in claim_metadata_paths(root, journal.parent, candidates, inputs.config):
                     metadata[path] = session_file_stamp(path)
+                metadata.update(inputs.replace_refs)
             check_releases()
             for root, identity in worktree_ids.items():
                 if worktree_directory_id(root) != identity:
@@ -1459,10 +1467,9 @@ def session_release_ready(root: Path, file_path: str, entry: dict[str, Any],
         return False
 
 
-def session_release_inputs(root: Path, file_path: str) -> tuple[str, str] | None:
-    # Git cleanliness can change without a new HEAD, index, or file stamp.
-    # Read effective config (including worktree/global includes) and attributes
-    # without invoking a clean filter.
+def session_release_inputs(root: Path, file_path: str) -> SessionReleaseInputs | None:
+    # Config, attributes and replacement refs can change Git cleanliness
+    # without changing the reported HEAD, index entry or file stamp.
     try:
         config = run_git(['config', '--null', '--includes', '--show-origin', '--list'], cwd=root, timeout=5)
         attrs = run_git(['check-attr', '--all', '-z', '--', file_path], cwd=root, timeout=5)
@@ -1476,12 +1483,22 @@ def session_release_inputs(root: Path, file_path: str) -> tuple[str, str] | None
                 key, _, value = item.partition('\n')
                 if key in commands and value:
                     return None
-        return config, attrs
+        # Capture loose refs before checking cleanliness, including directories
+        # so the final metadata sweep can detect refs created during transfer.
+        replace_refs = {}
+        pending = [common_git_dir(root) / 'refs' / 'replace']
+        while pending:
+            path = pending.pop()
+            stamp = session_file_stamp(path)
+            replace_refs[path] = stamp
+            if stamp is not None and stat.S_ISDIR(stamp[0]):
+                pending.extend(path.iterdir())
+        return SessionReleaseInputs(config, attrs, replace_refs)
     except (LockError, OSError, subprocess.TimeoutExpired):
         return None
 
 
-def session_clean_inputs(root: Path, file_path: str, entry: dict[str, Any]) -> tuple[str, str] | None:
+def session_clean_inputs(root: Path, file_path: str, entry: dict[str, Any]) -> SessionReleaseInputs | None:
     if not session_release_ready(root, file_path, entry):
         return None
     before = session_release_inputs(root, file_path)
@@ -1493,7 +1510,7 @@ def session_clean_inputs(root: Path, file_path: str, entry: dict[str, Any]) -> t
 
 def prepare_claim_releases(
     args: argparse.Namespace, repo_root: Path, all_locks: dict[str, list[dict[str, Any]]],
-) -> dict[tuple[Path, str], tuple[dict[str, Any], tuple[str, str]]]:
+) -> dict[tuple[Path, str], tuple[dict[str, Any], SessionReleaseInputs]]:
     # Git status can run external filters; this check must be outside the mutex.
     agent = resolve_agent(args)
     session_owner = session_lock_owner()

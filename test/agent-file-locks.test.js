@@ -858,7 +858,7 @@ runpy.run_path(script, run_name='__main__')
     const first = writeFile(repo, 'a-first.txt', change === 'attributes edit' ? 'x\r\n' : 'x\n');
     const later = writeFile(repo, 'z-later.txt');
     seedCommit(repo);
-    if (change === 'soft reset') {
+    if (change === 'soft reset' || change === 'loose replacement ref') {
       writeFile(repo, first, 'committed change\n');
       seedCommit(repo);
     }
@@ -894,6 +894,7 @@ script, source, first, later, change, pass_number = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', first, later]
 main = runpy.run_path(script)['main']
 original = main.__globals__['session_release_ready']
+original_inputs = main.__globals__['session_release_inputs']
 journal = Path(source) / '.git/agent-file-locks.pending.json'
 checks = 0
 def ready(root, name, entry, *, check_clean=False):
@@ -913,10 +914,20 @@ def ready(root, name, entry, *, check_clean=False):
             subprocess.check_call(['git', 'config', '--worktree', 'core.fileMode', 'true'], cwd=source)
         elif change == 'attributes edit':
             (Path(source) / '.gitattributes').write_text(f'{first} text eol=lf\\n')
-        else:
+        elif change == 'soft reset':
             subprocess.check_call(['git', 'reset', '--soft', 'HEAD^'], cwd=source)
     return result
+def inputs(root, name):
+    result = original_inputs(root, name)
+    if change == 'loose replacement ref' and name == later and journal.exists() and checks == int(pass_number):
+        head, replacement = subprocess.check_output(['git', 'rev-parse', 'HEAD', 'HEAD^'],
+                                                     cwd=source, text=True).splitlines()
+        ref = Path(source) / '.git' / 'refs' / 'replace' / head
+        ref.parent.mkdir(exist_ok=True)
+        ref.write_text(replacement + '\\n')
+    return result
 main.__globals__['session_release_ready'] = ready
+main.__globals__['session_release_inputs'] = inputs
 raise SystemExit(main())
 `, LOCK_PY, repo, first, later, change, String(pass)], {
       cwd: next,
@@ -952,6 +963,9 @@ raise SystemExit(main())
   }, () => checkReclaimRace('worktree config edit', true, 2));
   test('an attributes edit during the second reclaim pass preserves the earlier source claim', () => {
     checkReclaimRace('attributes edit', true, 2);
+  });
+  test('a loose replacement ref during the second reclaim pass preserves the earlier source claim', () => {
+    checkReclaimRace('loose replacement ref', true, 2);
   });
 
   test('reclaim preserves a source claim if tracking executable changes is enabled during transfer', {
