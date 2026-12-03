@@ -94,6 +94,8 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   fs.mkdirSync(path.join(repoDir, 'scripts'));
   const trackedInput = path.join(repoDir, 'tracked-input');
   fs.writeFileSync(trackedInput, 'committed input');
+  fs.mkdirSync(path.join(repoDir, 'payload'));
+  fs.writeFileSync(path.join(repoDir, 'payload', 'value'), 'rejected');
   fs.writeFileSync(path.join(repoDir, '.gitattributes'), 'tracked-input text eol=lf\n');
   const preflightPath = path.join(repoDir, 'scripts/agent-preflight.sh');
   const stableInputMarker = '# guardex-preflight-cache-stable-inputs-v1';
@@ -133,13 +135,23 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '  fi',
       '  input="$(cat "$PREFLIGHT_INPUT")"; status="$input"',
       '  if [[ -v original ]]; then printf "%s\\n" "$original" > "$PREFLIGHT_INPUT"; fi',
-      '  if [[ -n "${GUARDEX_PREFLIGHT_USED_KEY_FILE:-}" ]]; then',
+      '  if [[ -n "${PREFLIGHT_CHANGE_WITHOUT_ATTESTATION:-}" ]]; then',
+      '    printf "1\\n" > "$PREFLIGHT_INPUT"',
+      '  elif [[ -n "${GUARDEX_PREFLIGHT_USED_KEY_FILE:-}" ]]; then',
       '    printf "%s\\n" "$input" | git hash-object --stdin > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"',
       '  fi',
       'elif [[ -n "${GUARDEX_PREFLIGHT_USED_KEY_FILE:-}" ]]; then',
       '  echo fixture-v1 > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"',
       'fi',
       'if [[ -n "${PREFLIGHT_TRACKED_CHECK:-}" ]]; then [[ "$(cat tracked-input)" == "expected" ]] || status=1; fi',
+      'if [[ -n "${PREFLIGHT_LIVE_PAYLOAD:-}" ]]; then',
+      '  mv "$PREFLIGHT_LIVE_PAYLOAD" "$PREFLIGHT_BACKUP" || exit 80',
+      '  mkdir "$PREFLIGHT_LIVE_PAYLOAD" || exit 81',
+      '  echo accepted > "$PREFLIGHT_LIVE_PAYLOAD/value"',
+      '  [[ "$(cat payload/value)" == accepted ]] || status=1',
+      '  rm -r -- "$PREFLIGHT_LIVE_PAYLOAD" && mv "$PREFLIGHT_BACKUP" "$PREFLIGHT_LIVE_PAYLOAD" || exit 82',
+      'fi',
+      'if [[ -n "${PREFLIGHT_TOUCH_LIVE:-}" ]]; then touch "$PREFLIGHT_TOUCH_LIVE"; fi',
       'if [[ -n "${PREFLIGHT_PROBE_FAIL:-}" ]]; then touch "$PREFLIGHT_PROBE_FAIL"; fi',
       'if [[ -n "${PREFLIGHT_RETRY:-}" && ! -s "$PREFLIGHT_COUNTER" ]]; then status=1; fi',
       'echo checked >> "$PREFLIGHT_COUNTER"',
@@ -223,6 +235,36 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.equal(next.status, 0, next.stderr);
     assert.match(next.stderr, /running pre-flight/i);
     assert.doesNotMatch(next.stderr, /reusing cached successful result/i);
+  });
+
+  await t.test('a temporary live directory swap cannot pass a pinned preflight', () => {
+    const livePayload = path.join(repoDir, 'payload');
+    const extra = {
+      PREFLIGHT_LIVE_PAYLOAD: livePayload,
+      PREFLIGHT_BACKUP: path.join(root, 'saved-payload'),
+    };
+    const result = run(extra);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /pre-flight failed/i);
+    assert.equal(fs.readFileSync(path.join(livePayload, 'value'), 'utf8'), 'rejected');
+    assert.equal(run(extra).status, 1, 'a later finish cannot reuse a pass for the substituted bytes');
+  });
+
+  await t.test('a timestamp-only change does not invalidate pinned bytes', () => {
+    const extra = { PREFLIGHT_TOUCH_LIVE: trackedInput };
+    const result = run(extra);
+    assert.equal(result.status, 0, result.stderr);
+    const repeat = run(extra);
+    assert.equal(repeat.status, 0, repeat.stderr);
+    assert.match(repeat.stderr, /reusing cached successful result/i);
+  });
+
+  await t.test('a fresh pass cannot accept a changed external key without attestation', () => {
+    const input = path.join(root, 'unattested-external-input');
+    fs.writeFileSync(input, '0\n');
+    const result = run({ PREFLIGHT_INPUT: input, PREFLIGHT_CHANGE_WITHOUT_ATTESTATION: '1' });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /pre-flight inputs changed/i);
   });
 
   const fallbackBin = path.join(root, 'fallback-bin');
