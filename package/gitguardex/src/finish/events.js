@@ -152,19 +152,27 @@ function readEventHistory(repoRoot, runId, summarize) {
     function* events() {
       const buffer = Buffer.alloc(Math.min(MAX_READ_BYTES, size));
       let offset = 0;
-      let skipping = false;
+      const fragments = [];
       while (offset < size) {
         const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
         if (!count) break;
+        offset += count;
         const bytes = buffer.subarray(0, count);
+        let start = 0;
         const end = bytes.lastIndexOf(10) + 1;
         if (end) {
-          const start = skipping ? bytes.indexOf(10) + 1 : 0;
-          yield* watchEvents(bytes.toString('utf8', start, end).split('\n').slice(0, -1), runId);
+          if (fragments.length) {
+            start = bytes.indexOf(10) + 1;
+            fragments.push(bytes.subarray(0, start - 1));
+            yield* watchEvents([Buffer.concat(fragments).toString('utf8')], runId);
+            fragments.length = 0;
+          }
+          if (start < end) {
+            yield* watchEvents(bytes.toString('utf8', start, end - 1).split('\n'), runId);
+          }
         }
-        // Re-read partial records at the start of the next page. Skip oversized lines.
-        skipping = end === 0;
-        offset += end || count;
+        // Decode across chunk boundaries only once the record has a newline.
+        if (end < count) fragments.push(Buffer.from(bytes.subarray(end)));
       }
     }
     return summarize(events());

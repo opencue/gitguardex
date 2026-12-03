@@ -7,10 +7,10 @@ const { FINISH_RUN_ID_RE, primaryCheckout } = require('./event-location');
 const { finishEventDirectory, readEventTail, readEventHistory } = require('./events');
 const { formatElapsed } = require('./heartbeat');
 
-const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const FAILURE_MAX_AGE_MS = 60_000;
 const PID_PROBE_BUDGET = 40;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
+const FINISHED = Symbol('finished');
 
 function ownsJournal({ pid, file }) {
   try {
@@ -106,7 +106,7 @@ function summarizeRun(events, now, includeActive) {
       }
       continue;
     }
-    if (event.state === 'finished') return null;
+    if (event.state === 'finished') return FINISHED;
     if (event.state === 'failed' || event.kind === 'guard-failure') return failure;
     if (event.stage === 'preflight' && event.state === 'complete') failure = null;
     if (
@@ -139,8 +139,7 @@ function summarizeRun(events, now, includeActive) {
     stages.delete(event.stage);
     stages.set(event.stage, { ...event, startedAt, waitingFor });
   }
-  if (failure || !includeActive || !latest || now - Date.parse(latest.timestamp) > MAX_AGE_MS)
-    return failure;
+  if (failure || !includeActive || !latest) return failure;
   const event =
     [...stages.values()]
       .reverse()
@@ -211,12 +210,14 @@ function createFinishStatusReader(repoRoot) {
         let ownsFile;
         if (
           truncated &&
+          run !== FINISHED &&
           run?.state !== 'failed' &&
           (recent || (checkActive && (ownsFile = ownsJournal(candidate))))
         ) {
           // A failure can fall outside the tail even after its writer exits.
           run = readEventHistory(root, id, (history) => summarizeRun(history, now, checkActive));
         }
+        if (run === FINISHED) continue;
         if (run?.state === 'failed') {
           if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
             recentFailure = run;

@@ -147,6 +147,13 @@ test('a live finish with a fresh heartbeat outranks a recent failure even after 
   assert.equal(createFinishStatusReader(root)(later + 20).waitingFor, 'waiting for Codex');
 });
 
+test('watch keeps a stale heartbeat while the writer still owns the journal', (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({ kind: 'heartbeat' });
+  const age = 25 * 60 * 60 * 1000;
+  assert.equal(createFinishStatusReader(root)(now + age)?.lastHeartbeatAgeMs, age);
+});
+
 test('keeps a finish entry that starts on the journal tail boundary', (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({
@@ -184,6 +191,30 @@ test('watch recovers a live update behind an oversized incomplete append', (t) =
   emit({ detail: 'waiting for Codex' });
   fs.appendFileSync(file, '{"partial":"' + 'x'.repeat(256 * 1024));
   assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for Codex');
+});
+
+test('watch honors an oversized complete finish record while the writer still owns the journal', (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({});
+  emit({ state: 'finished', detail: '界'.repeat(200 * 1024) });
+  assert.equal(createFinishStatusReader(root)(now), null);
+});
+
+test('watch skips history on each refresh when the tail records a successful finish', (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({ detail: 'x'.repeat(256 * 1024) });
+  emit({ state: 'finished' });
+  const readSync = fs.readSync;
+  const positions = [];
+  t.mock.method(fs, 'readSync', (...args) => {
+    positions.push(args[4]);
+    return readSync(...args);
+  });
+  const read = createFinishStatusReader(root);
+  assert.equal(read(now), null);
+  assert.equal(read(now + 1000), null);
+  assert.equal(positions.length, 2);
+  assert.ok(positions.every((position) => position > 0));
 });
 
 test('watch keeps a recent failure outside the tail after its writer exits', (t) => {
