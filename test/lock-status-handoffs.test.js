@@ -8,7 +8,7 @@ const {
   runLockTool
 } = require('./helpers/install-test-helpers');
 
-test('local lock status shows pending handoffs to the owner without an agent session', () => {
+test('bare local lock status leaves handoff requests to the explicit owner listing', () => {
   const owner = initRepo();
   seedCommit(owner);
   const branch = runHumanCmd('git', ['branch', '--show-current'], owner).stdout.trim();
@@ -30,10 +30,18 @@ test('local lock status shows pending handoffs to the owner without an agent ses
 
   const ownerStatus = runLockTool(['status'], owner, env);
   assert.equal(ownerStatus.status, 0, ownerStatus.stderr);
-  assert.match(ownerStatus.stdout, new RegExp(`${id} pending: handover\\.txt`));
-  assert.doesNotMatch(runLockTool(['status'], requester, env).stdout, new RegExp(id));
+  assert.match(ownerStatus.stdout, /handover\.txt/);
+  const handoffNotice = new RegExp(`Pending lock handoffs|${id}`);
+  assert.doesNotMatch(ownerStatus.stdout, handoffNotice);
+  assert.doesNotMatch(ownerStatus.stderr, handoffNotice);
+
+  const pending = runLockTool(['handoffs', '--mine'], owner, env);
+  assert.equal(pending.status, 0, pending.stderr);
+  assert.match(pending.stdout, new RegExp(`${id} pending: handover\\.txt`));
 
   const approval = runLockTool(['handoff-approve', id], owner, env);
   assert.equal(approval.status, 0, approval.stderr);
-  assert.doesNotMatch(runLockTool(['status'], owner, env).stdout, new RegExp(id));
+  const remaining = runLockTool(['handoffs', '--mine'], owner, env);
+  assert.equal(remaining.status, 0, remaining.stderr);
+  assert.doesNotMatch(remaining.stdout, new RegExp(id));
 });
