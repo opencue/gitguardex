@@ -381,6 +381,14 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     });
 
     assert.deepEqual(listedLocks(repo), [included]);
+
+    // Change the rules without refreshing the index or populating the file.
+    const rules = runHumanCmd('git', ['rev-parse', '--git-path', 'info/sparse-checkout'], repo);
+    assert.equal(rules.status, 0, rules.stderr);
+    fs.appendFileSync(path.resolve(repo, rules.stdout.trim()), '/excluded/\n');
+    assert.equal(fs.existsSync(path.join(repo, excluded)), false);
+    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/b', excluded]).status, 1);
+    assert.deepEqual(listedLocks(repo), [excluded, included]);
   });
 
   test('session end keeps a planned claim that becomes a FIFO', { skip: process.platform === 'win32' }, () => {
@@ -593,6 +601,56 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     assert.equal(acquired.status, 0, acquired.stderr);
     const oldOwner = locksAt(repo, ['claim', '--branch', branch, clean]);
     assert.equal(oldOwner.status, 1, oldOwner.stderr || oldOwner.stdout);
+  });
+
+  test('an interrupted acquisition restores the source claim edited during publication', {
+    skip: process.platform === 'win32',
+  }, () => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const file = writeFile(repo, 'changing.txt');
+    const clean = writeFile(repo, 'clean.txt');
+    seedCommit(repo);
+    const sibling = path.join(repo, 'next-worktree');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', sibling], repo).status, 0);
+    assert.equal(locksAt(repo, ['claim', '--branch', branch, file, clean], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    }).status, 0);
+    const closed = cp.spawnSync('python3', [LOCK_PY, 'session-end', 'codex'], {
+      cwd: repo,
+      encoding: 'utf8',
+      input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }),
+    });
+    assert.equal(closed.status, 0, closed.stderr);
+    assert.deepEqual(listedLocks(repo), []);
+
+    const worker = cp.spawnSync('python3', ['-c', `
+from pathlib import Path
+import os, runpy, signal, sys
+script, source, *files = sys.argv[1:]
+sys.argv = [script, 'claim', '--branch', 'agent/b', *files]
+registry = Path(source) / '.omx/state/agent-file-locks.json'
+replace = Path.replace
+def publish(src, dest):
+    if dest != registry:
+        return replace(src, dest)
+    (Path(source) / files[0]).write_text('edited at registry publication\\n')
+    replace(src, dest)
+    os.kill(os.getpid(), signal.SIGKILL)
+Path.replace = publish
+runpy.run_path(script, run_name='__main__')
+`, LOCK_PY, repo, file, clean], {
+      cwd: sibling,
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.equal(worker.signal, 'SIGKILL', worker.stderr);
+    assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 0);
+    assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
+    assert.deepEqual(listedLocks(sibling, '--branch', branch), [file]);
+    assert.equal(locksAt(sibling, ['claim', '--branch', 'agent/b', file]).status, 1);
+    assert.equal(locksAt(sibling, ['claim', '--branch', 'agent/b', clean]).status, 0);
+    assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', clean]).status, 0);
   });
 
   test('session end retains a timed-out claim and rechecks HEAD at publication', () => {

@@ -641,6 +641,27 @@ def common_git_dir(repo_root: Path) -> Path:
     return path.resolve()
 
 
+def recover_claim(journal: Path) -> None:
+    try:
+        original = json.loads(journal.read_text())['registries']
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise LockError(f'cannot read the interrupted claim journal: {exc}') from exc
+
+    try:
+        # Restore source registries before withdrawing the destination claim.
+        for root_name, state in reversed(original):
+            root = Path(root_name)
+            if not root.is_dir():
+                raise LockError(f'cannot recover the interrupted claim in missing worktree {root}')
+            if load_state(root) != state:
+                write_state(root, state)
+        journal.unlink()
+    except (OSError, ValueError, TypeError) as exc:
+        raise LockError(f'cannot recover the interrupted claim: {exc}') from exc
+
+
 @contextmanager
 def cross_worktree_lock(repo_root: Path):
     """Exclusive OS lock shared by ALL worktrees of the repo (it lives in the
@@ -664,7 +685,9 @@ def cross_worktree_lock(repo_root: Path):
             acquired = True
         except OSError as exc:
             raise LockError('cannot acquire the shared worktree lock; operation blocked') from exc
-        yield
+        journal = lock_path.with_suffix('.pending.json')
+        recover_claim(journal)
+        yield journal
     finally:
         try:
             if acquired:
@@ -727,7 +750,7 @@ def adaptive_direct_owner_lock(repo_root: Path):
             handle.close()
 
 
-def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) -> int:
+def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, journal: Path) -> int:
     state = load_state(repo_root)
     locks: dict[str, dict[str, Any]] = state['locks']
 
@@ -826,8 +849,8 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
         if changed:
             raise ClaimConflict(changed, claim_agent, False)
 
-    # Publish the destination first so interruption cannot leave a file unowned.
-    # Retain every original registry until all writes and checks have succeeded.
+    # Keep the original registries recoverable until publication and final
+    # validation succeed. The next lock holder rolls back an interrupted claim.
     original = {repo_root: {'locks': before_claims}}
     updates = {repo_root: state}
     for root, candidates in releases.items():
@@ -839,7 +862,13 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
             del remaining[file_path]
         updates[root] = {'locks': remaining}
 
-    published: list[Path] = []
+    if reusable:
+        try:
+            write_json(journal, {'registries': [
+                (str(root), snapshot) for root, snapshot in original.items()
+            ]})
+        except OSError as exc:
+            raise LockError(f'cannot write the claim journal: {exc}') from exc
     try:
         for root, update in updates.items():
             candidates = releases.get(root)
@@ -848,23 +877,16 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
                 write_state(root, update, lambda: check_releases(candidates))
             else:
                 write_state(root, update)
-            published.append(root)
         # Worktree writes do not take the registry mutex. Catch edits that
         # raced publication before another lock command can use the new claim.
-        check_releases(reusable)
+        if reusable:
+            check_releases(reusable)
+            journal.unlink()
     except (ClaimConflict, LockError, OSError) as exc:
-        rollback_error = None
-        for published_root in reversed(published):
-            if published_root == repo_root and rollback_error is not None:
-                break  # Keep the new claim where a source could not be restored.
-            try:
-                write_state(published_root, original[published_root])
-            except (LockError, OSError) as error:
-                rollback_error = f'cannot restore the lock registry in {published_root}: {error}'
-        if rollback_error is not None:
-            raise LockError(f'{rollback_error} after failed claim') from exc
+        if reusable:
+            recover_claim(journal)
         if isinstance(exc, OSError):
-            raise LockError(f'cannot write the lock registry in {root}: {exc}') from exc
+            raise LockError(f'cannot publish the claim: {exc}') from exc
         raise
     delete_note = ' (delete-approved)' if args.allow_delete else ''
     agent_note = f' as {claim_agent}' if claim_agent else ''
@@ -1167,6 +1189,13 @@ def cmd_release(args: argparse.Namespace, repo_root: Path) -> int:
     return 0
 
 
+def session_sparse_excluded(root: Path, file_path: str) -> bool:
+    return (run_git(['config', '--bool', '--default=false', 'core.sparseCheckout'],
+                    cwd=root, timeout=5) == 'true'
+            and not run_git(['sparse-checkout', 'check-rules', '-z'], cwd=root,
+                            stdin=f'{file_path}\0', timeout=5))
+
+
 def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
     status_args = ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
                    'status', '--porcelain', '--no-renames', '--untracked-files=all',
@@ -1178,11 +1207,9 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
         return False
     tracked = run_git(['--literal-pathspecs', '-c', 'core.sparseCheckout=false',
                        'ls-files', '-v', '-z', '--', file_path], cwd=root)
-    if (tracked in (f'S {file_path}\0', f's {file_path}\0')
-            and not os.path.lexists(root / file_path)
-            and run_git(['config', '--bool', '--default=false', 'core.sparseCheckout'], cwd=root) == 'true'):
+    if tracked in (f'S {file_path}\0', f's {file_path}\0') and not os.path.lexists(root / file_path):
         try:
-            if not run_git(['sparse-checkout', 'check-rules', '-z'], cwd=root, stdin=f'{file_path}\0'):
+            if session_sparse_excluded(root, file_path):
                 return True
         except LockError:
             pass  # Keep the HEAD check when sparse rules cannot be verified.
@@ -1241,9 +1268,13 @@ def session_release_ready(root: Path, file_path: str, entry: dict[str, Any],
                 return False
         branch = run_git(['symbolic-ref', '--quiet', 'HEAD'], cwd=root, timeout=5)
         head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5)
-        return (branch == proof.get('branch') and head == proof.get('head')
-                and session_index_entry(root, file_path) == proof.get('index')
-                and list(session_file_stamp(root / file_path) or ()) == proof.get('file'))
+        if branch != proof.get('branch') or head != proof.get('head'):
+            return False
+        index = session_index_entry(root, file_path)
+        stamp = session_file_stamp(root / file_path)
+        return (index == proof.get('index') and list(stamp or ()) == proof.get('file')
+                and (stamp is not None or not index.startswith(('S ', 's '))
+                     or session_sparse_excluded(root, file_path)))
     except (LockError, OSError, subprocess.TimeoutExpired):
         return False
 
@@ -1718,20 +1749,17 @@ def main() -> int:
             if not math.isfinite(cutoff):
                 raise LockError('Invalid session-end cutoff')
             return cmd_session_end(args.client, repo_root, cutoff)
-        # Serialize mutations and consistent snapshot reads across all worktrees.
-        # The informational status command remains an unlocked read.
-        if args.command in {'claim', 'allow-delete', 'release', 'reap', 'validate', 'handoff-request', 'handoff-ack', 'handoff-approve', 'handoffs'}:
-            with cross_worktree_lock(repo_root):
-                if args.command == 'claim':
-                    with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
-                        return cmd_claim(args, repo_root, adaptive_owner)
-                if args.command == 'handoff-approve':
-                    with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
-                        if adaptive_owner:
-                            raise LockError('Handoff blocked while an adaptive direct session owns the primary checkout')
-                        return cmd_handoff_approve(args, repo_root)
-                return dispatch_command(args, repo_root)
-        return dispatch_command(args, repo_root)
+        # Recover interrupted claims before reading or mutating any registry.
+        with cross_worktree_lock(repo_root) as journal:
+            if args.command == 'claim':
+                with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
+                    return cmd_claim(args, repo_root, adaptive_owner, journal)
+            if args.command == 'handoff-approve':
+                with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
+                    if adaptive_owner:
+                        raise LockError('Handoff blocked while an adaptive direct session owns the primary checkout')
+                    return cmd_handoff_approve(args, repo_root)
+            return dispatch_command(args, repo_root)
     except ClaimConflict as exc:
         return report_claim_conflict(repo_root, exc)
     except LockError as exc:
