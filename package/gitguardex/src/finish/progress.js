@@ -155,13 +155,11 @@ function createFinishProgress({
 } = {}) {
   const sink = write || ((line) => process.stderr.write(`${line}\n`));
   const output = quiet ? () => {} : sink;
-  const heartbeatFactory = quiet
-    ? null
-    : heartbeat === undefined
-      ? (write ? null : startStageHeartbeat)
-    : heartbeat;
   const clock = typeof now === 'function' ? now : Date.now;
   const eventStream = persistEvents ? createEventStream(repoRoot, branch, baseBranch) : null;
+  const heartbeatFactory = quiet
+    ? (eventStream ? startStageHeartbeat : null)
+    : (heartbeat === undefined && !write ? startStageHeartbeat : heartbeat);
   if (quiet && eventStream) {
     sink(`[gx:finish] ${JSON.stringify({ runId: eventStream.runId, eventFile: eventStream.relativePath })}`);
   }
@@ -262,6 +260,7 @@ function createFinishProgress({
         detail: normalizedDetail,
         intervalMs: heartbeatIntervalMs,
         startAt,
+        ...(quiet ? { terminalOutput: false } : {}),
         ...(eventStream ? {
           eventDescriptor: eventStream.descriptor,
           event: { ...eventStream.event, ...recoveryFields(id, 'running', normalizedDetail) },
@@ -370,7 +369,9 @@ function summarizeFinishRun({
   const events = readFinishEvents(eventFile);
   const latest = new Map();
   for (const event of events) {
-    if (event && event.stage && event.stage !== 'finish') latest.set(event.stage, event);
+    // An in-flight heartbeat may arrive after the stage completes; it is not a transition.
+    if (!event?.stage || event.stage === 'finish' || event.kind === 'heartbeat') continue;
+    latest.set(event.stage, event);
   }
   const stages = {};
   for (const [id] of STAGES) {
