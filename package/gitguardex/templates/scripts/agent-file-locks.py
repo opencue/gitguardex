@@ -680,7 +680,7 @@ def recover_claim(repo_root: Path, journal: Path) -> None:
 
 
 @contextmanager
-def cross_worktree_lock(repo_root: Path):
+def cross_worktree_lock(repo_root: Path, *, blocking: bool = True):
     """Exclusive OS lock shared by ALL worktrees of the repo (it lives in the
     common git dir), so concurrent claim/release/validate runs — in the same or
     different worktrees — are serialized. Without it, two claims race on the
@@ -698,8 +698,14 @@ def cross_worktree_lock(repo_root: Path):
     acquired = False
     try:
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(handle.fileno(), mode)
             acquired = True
+        except BlockingIOError as exc:
+            if blocking:
+                raise LockError('cannot acquire the shared worktree lock; operation blocked') from exc
+            yield None
+            return
         except OSError as exc:
             raise LockError('cannot acquire the shared worktree lock; operation blocked') from exc
         journal = lock_path.with_suffix('.pending.json')
@@ -859,10 +865,10 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
     for file_path, entry in reusable:
         releases.setdefault(Path(entry['_worktree']), []).append((file_path, entry))
 
-    def check_releases(candidates: list[tuple[str, dict[str, Any]]]) -> None:
+    def check_releases(candidates: list[tuple[str, dict[str, Any]]], *, check_clean: bool = True) -> None:
         changed = [(file_path, entry) for file_path, entry in candidates
                    if not session_release_ready(Path(entry['_worktree']), file_path, entry,
-                                                check_clean=True)]
+                                                check_clean=check_clean)]
         if changed:
             raise ClaimConflict(changed, claim_agent, False)
 
@@ -896,13 +902,9 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                 write_state(root, update)
         if reusable:
             check_releases(reusable)
-            # A later Git cleanliness check can wait on a filter while an
-            # earlier file changes. Recheck all file stamps without running Git.
-            changed = [(file_path, entry) for file_path, entry in reusable
-                       if list(session_file_stamp(Path(entry['_worktree']) / file_path) or ())
-                       != entry['session_release']['file']]
-            if changed:
-                raise ClaimConflict(changed, claim_agent, False)
+            # A later clean filter can wait while an earlier path's file,
+            # index entry or HEAD changes. Recheck the proofs without filters.
+            check_releases(reusable, check_clean=False)
             journal.unlink()
     except (ClaimConflict, LockError, OSError) as exc:
         if reusable:
@@ -1508,6 +1510,13 @@ def cmd_reap(args: argparse.Namespace, repo_root: Path) -> int:
 def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
     # Union across worktrees so status reflects what claim/validate now enforce —
     # a sibling worktree's claims would otherwise be invisible here.
+    journal = common_git_dir(repo_root) / 'agent-file-locks.pending.json'
+    if journal.exists():
+        # Recover an interrupted transfer, but don't wait on a live claimant
+        # or run the status scan while holding the repository-wide mutex.
+        with cross_worktree_lock(repo_root, blocking=False) as acquired:
+            if acquired is None:
+                raise LockError('claim transfer in progress; retry status')
     agent_filter = resolve_agent(args)
     roots = list_worktree_roots(repo_root)
     known_branches = known_branch_names(repo_root)
@@ -1540,6 +1549,8 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
             claimed_at = str(entry.get('claimed_at', ''))
             allow_delete = bool(entry.get('allow_delete', False))
             rows.append((file_path, branch, agent, claimed_at, allow_delete, str(root)))
+    if journal.exists():
+        raise LockError('claim transfer in progress; retry status')
     rows.sort()
 
     if not rows:
@@ -1770,10 +1781,10 @@ def main() -> int:
             if not math.isfinite(cutoff):
                 raise LockError('Invalid session-end cutoff')
             return cmd_session_end(args.client, repo_root, cutoff)
-        # Recover interrupted claims before reading or changing ownership.
+        if args.command == 'status':
+            return cmd_status(args, repo_root)
+        # Recover interrupted claims before changing or enforcing ownership.
         with cross_worktree_lock(repo_root) as journal:
-            if args.command == 'status':
-                return cmd_status(args, repo_root)
             if args.command == 'claim':
                 with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
                     return cmd_claim(args, repo_root, adaptive_owner, journal)

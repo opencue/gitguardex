@@ -650,9 +650,9 @@ runpy.run_path(script, run_name='__main__')
     const move = runHumanCmd('git', ['worktree', 'move', sibling, moved], repo);
     assert.equal(move.status, 0, move.stderr);
     sibling = moved;
-    assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 0);
     assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
     assert.deepEqual(listedLocks(sibling, '--branch', branch), [file]);
+    assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 0);
     assert.equal(locksAt(sibling, ['claim', '--branch', 'agent/b', file]).status, 1);
     assert.equal(locksAt(sibling, ['claim', '--branch', 'agent/b', clean]).status, 0);
     assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', clean]).status, 0);
@@ -674,6 +674,51 @@ runpy.run_path(script, run_name='__main__')
     assert.equal(released.status, 0, released.stderr);
     assert.equal(fs.existsSync(journal), false);
     assert.deepEqual(listedLocks(repo), []);
+  });
+
+  test('a staged-only edit during the final reclaim check preserves the source claim', () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const first = writeFile(repo, 'a-first.txt');
+    const later = writeFile(repo, 'z-later.txt');
+    seedCommit(repo);
+    const next = path.join(repo, 'next-worktree');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
+    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', first, later], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    }).status, 0);
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+    assert.deepEqual(listedLocks(repo), []);
+
+    const result = cp.spawnSync('python3', ['-c', `
+import runpy, subprocess, sys
+script, source, first, later = sys.argv[1:]
+sys.argv = [script, 'claim', '--branch', 'agent/b', first, later]
+main = runpy.run_path(script)['main']
+original = main.__globals__['session_release_ready']
+checks = 0
+def ready(root, name, entry, *, check_clean=False):
+    global checks
+    result = original(root, name, entry, check_clean=check_clean)
+    if name == later and check_clean:
+        checks += 1
+        if checks == 2:
+            blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'],
+                                           cwd=source, input=b'staged only').decode().strip()
+            subprocess.check_call(['git', 'update-index', '--cacheinfo',
+                                   f'100644,{blob},{first}'], cwd=source)
+    return result
+main.__globals__['session_release_ready'] = ready
+raise SystemExit(main())
+`, LOCK_PY, repo, first, later], {
+      cwd: next,
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.equal(result.status, 1, result.error?.message || result.stderr);
+    assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), [first]);
+    assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
   });
 
   test('status keeps a released claim when core.fileMode exposes a dirty mode', {
