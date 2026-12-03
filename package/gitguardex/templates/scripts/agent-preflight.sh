@@ -83,8 +83,8 @@ summarize_failed_tests() {
     const results = [];
     let streamStart = 0;
     let hasTapMarker = false;
-    let hasLeadingPlan = false;
-    let seenTopLevelResult = false;
+    let plannedResults = null;
+    let topLevelResults = 0;
     let diagnosticIndent = null;
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
       const text = stripVTControlCharacters(line).trimEnd();
@@ -92,9 +92,9 @@ summarize_failed_tests() {
         // An explicit header takes precedence over unmarked output before it.
         if (!hasTapMarker && streamStart !== null) results.length = streamStart;
         hasTapMarker = true;
-        hasLeadingPlan = false;
+        plannedResults = null;
         streamStart = results.length;
-        seenTopLevelResult = false;
+        topLevelResults = 0;
         diagnosticIndent = null;
         continue;
       }
@@ -112,26 +112,27 @@ summarize_failed_tests() {
         diagnosticIndent = null;
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
+        if (!hasTapMarker) results.length = streamStart;
         streamStart = null;
         continue;
       }
       const plan = text.match(/^1\.\.(\d+)(?:[ \t]+#.*)?$/);
       if (plan) {
         // A stream with a leading plan already has its plan.
-        if (hasLeadingPlan) {
+        if (plannedResults !== null) {
           streamStart = results.length;
-          seenTopLevelResult = false;
+          topLevelResults = 0;
         }
         if (plan[1] === "0") results.length = streamStart;
         hasTapMarker = true;
         // A trailing or empty plan ends this stream. The next one may omit its header.
-        if (seenTopLevelResult || plan[1] === "0") {
+        if (topLevelResults || plan[1] === "0") {
           streamStart = results.length;
           hasTapMarker = false;
-          seenTopLevelResult = false;
-          hasLeadingPlan = false;
+          topLevelResults = 0;
+          plannedResults = null;
         } else {
-          hasLeadingPlan = true;
+          plannedResults = Number(plan[1]);
         }
         continue;
       }
@@ -141,9 +142,9 @@ summarize_failed_tests() {
         continue;
       }
       const match = text.match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/);
-      if (!match) continue;
+      if (!match || (plannedResults !== null && topLevelResults >= plannedResults)) continue;
       const [, indent, status, description = ""] = match;
-      if (!indent) seenTopLevelResult = true;
+      if (!indent) topLevelResults += 1;
       const number = description.match(/^\d+(?:[ \t]+|$)/)?.[0] ?? "";
       const name = description.slice(number.length).replace(/^-(?:[ \t]+|$)/, "");
       const expected = /(?:^|[ \t])#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(name);
@@ -174,6 +175,8 @@ summarize_failed_tests() {
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
     const names = results.filter(({ name, duplicate, failureType }) => (
       name && !(duplicate && failureType === "subtestsFailed")
+    )).sort((a, b) => (
+      Number(a.failureType === "cancelledByParent") - Number(b.failureType === "cancelledByParent")
     )).map(result => result.name);
     if (!names.length) process.exit(0);
     const failedTests = names.slice(0, 4).map(name => {

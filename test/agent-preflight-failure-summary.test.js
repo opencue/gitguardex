@@ -20,7 +20,13 @@ test('quiet preflight names failing TAP tests even when the tail omits them', (t
     path.join(cwd, 'fixture.cjs'),
     `
 if (process.env.GUARDEX_FINISH_EVENT_FILE) throw new Error('finish journal leaked into tests');
+console.log('not ok 90 - not a test result before the TAP stream');
+console.log('Bail out! this text is not part of a TAP stream');
 console.log('TAP version 13');
+console.log('not ok 0 - a dependent test canceled by its parent');
+console.log('  ---');
+console.log('  failureType: "cancelledByParent"');
+console.log('  ...');
 console.log('not ok 1 - installs the Abide hook without a host package');
 console.log('  ---');
 console.log('  actual: |');
@@ -53,6 +59,10 @@ console.log('not ok 13 - a suite with a generic error');
 console.log('  ---');
 console.log('  message: teardown failed');
 console.log('  ...');
+console.log('TAP version 13');
+console.log('1..1');
+console.log('ok 1 - the only planned test');
+console.log('not ok 2 - postamble outside the declared test plan');
 for (let i = 3; i <= 85; i++) console.log('ok ' + i + ' - fixture filler ' + i);
 process.exitCode = 1;
 `
@@ -76,7 +86,7 @@ process.exitCode = 1;
   assert.ifError(result.error);
   assert.equal(result.status, 1, result.stderr);
   const detail =
-    'Failed tests: installs the Abide hook without a host package; finds no host package; downloads the pinned version; TAP test #3 (+6 more)';
+    'Failed tests: installs the Abide hook without a host package; finds no host package; downloads the pinned version; TAP test #3 (+7 more)';
   assert.ok(result.stderr.split('\n').includes('[agent-preflight] ' + detail), result.stderr);
   assert.doesNotMatch(result.stderr, /fixture filler 3\b/);
   const event = JSON.parse(fs.readFileSync(eventFile, 'utf8'));
@@ -92,5 +102,5 @@ process.exitCode = 1;
     'downloads the pinned version',
     'TAP test #3'
   ]);
-  assert.equal(event.omitted, 6);
+  assert.equal(event.omitted, 7);
 });
