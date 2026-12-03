@@ -701,7 +701,7 @@ checks = 0
 def ready(root, name, entry, *, check_clean=False):
     global checks
     result = original(root, name, entry, check_clean=check_clean)
-    if name == later and check_clean:
+    if name == later and not check_clean:
         checks += 1
         if checks == 2:
             blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'],
@@ -719,6 +719,46 @@ raise SystemExit(main())
     assert.equal(result.status, 1, result.error?.message || result.stderr);
     assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), [first]);
     assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
+  });
+
+  test('status detects a transfer completed between worktree registry reads', () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const file = writeFile(repo, 'clean.txt');
+    seedCommit(repo);
+    const next = path.join(repo, 'next-worktree');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
+    assert.equal(locksAt(next, ['claim', '--branch', 'agent/b', file], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    }).status, 0);
+    fireSessionHook(next, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+
+    const result = cp.spawnSync('python3', ['-c', `
+from pathlib import Path
+import runpy, subprocess, sys
+script, destination, source, file = sys.argv[1:]
+sys.argv = [script, 'status']
+main = runpy.run_path(script)['main']
+scope = main.__globals__
+load = scope['load_state']
+scope['list_worktree_roots'] = lambda _: [Path(destination), Path(source)]
+def load_and_transfer(root):
+    state = load(root)
+    if root == Path(destination):
+        subprocess.run([sys.executable, script, 'claim', '--branch', 'agent/a', file],
+                       cwd=destination, stdout=subprocess.DEVNULL, check=True)
+    return state
+scope['load_state'] = load_and_transfer
+raise SystemExit(main())
+`, LOCK_PY, repo, next, file], {
+      cwd: repo,
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    assert.equal(result.status, 2, result.error?.message || result.stdout || result.stderr);
+    assert.match(result.stderr, /retry status/);
+    assert.deepEqual(listedLocks(repo, '--branch', 'agent/a'), [file]);
   });
 
   test('status keeps a released claim when core.fileMode exposes a dirty mode', {
@@ -862,6 +902,8 @@ exit "$result"
     assert.deepEqual(after['pending.txt'], renewed.locks['pending.txt']);
     assert.equal(fs.readFileSync(path.join(repo, 'changed.txt'), 'utf8'), 'edited after status\n');
     assert.deepEqual(heldFiles(), ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt']);
+    const acquired = locksAt(next, ['claim', '--branch', 'agent/b', 'clean.txt']);
+    assert.equal(acquired.status, 0, acquired.stderr);
   });
 
   test('claim ignores a lock whose deleted lane pane has moved to another branch', () => {

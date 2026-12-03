@@ -890,6 +890,8 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             write_json(journal, {'registries': [
                 (worktree_directory_id(root), snapshot) for root, snapshot in original.items()
             ]})
+            # Publish while the journal is visible, before any registry changes.
+            write_json(journal.with_suffix('.generation'), {'id': uuid4().hex})
         except OSError as exc:
             raise LockError(f'cannot write the claim journal: {exc}') from exc
     try:
@@ -904,7 +906,17 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             check_releases(reusable)
             # A later clean filter can wait while an earlier path's file,
             # index entry or HEAD changes. Recheck the proofs without filters.
+            indexes = {root: Path(run_git(
+                ['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root,
+            )) for root in releases}
+            index_stamps = {root: session_file_stamp(index) for root, index in indexes.items()}
             check_releases(reusable, check_clean=False)
+            # A staging operation can still race the per-path proof checks.
+            changed = [candidate for root, index in indexes.items()
+                       if session_file_stamp(index) != index_stamps[root]
+                       for candidate in releases[root]]
+            if changed:
+                raise ClaimConflict(changed, claim_agent, False)
             journal.unlink()
     except (ClaimConflict, LockError, OSError) as exc:
         if reusable:
@@ -1511,6 +1523,17 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
     # Union across worktrees so status reflects what claim/validate now enforce —
     # a sibling worktree's claims would otherwise be invisible here.
     journal = common_git_dir(repo_root) / 'agent-file-locks.pending.json'
+    generation = journal.with_suffix('.generation')
+
+    def read_generation() -> bytes:
+        try:
+            return generation.read_bytes()
+        except FileNotFoundError:
+            return b''
+        except OSError as exc:
+            raise LockError(f'cannot read the claim transfer generation: {exc}') from exc
+
+    transfer_at_start = read_generation()
     if journal.exists():
         # Recover an interrupted transfer, but don't wait on a live claimant
         # or run the status scan while holding the repository-wide mutex.
@@ -1549,8 +1572,8 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
             claimed_at = str(entry.get('claimed_at', ''))
             allow_delete = bool(entry.get('allow_delete', False))
             rows.append((file_path, branch, agent, claimed_at, allow_delete, str(root)))
-    if journal.exists():
-        raise LockError('claim transfer in progress; retry status')
+    if journal.exists() or read_generation() != transfer_at_start:
+        raise LockError('claim transfer overlapped the scan; retry status')
     rows.sort()
 
     if not rows:
