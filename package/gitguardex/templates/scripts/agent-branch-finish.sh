@@ -239,6 +239,8 @@ preflight_tracked_fingerprint() {
   python3 -I - "$1" "${2:-live}" "${3:-}" 2>/dev/null <<'PY'
 import hashlib
 import os
+import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -250,7 +252,7 @@ os.chdir(sys.argv[1])
 fingerprint = hashlib.sha256()
 snapshot_stamp = hashlib.sha256()
 stamps = {}
-reset_entries = {}
+clean_filters = {}
 
 def git_at(directory, env, *args):
     return subprocess.check_output(["git", "-C", directory, *args], env=env)
@@ -303,6 +305,7 @@ for flag, mode, oid, stage, name, root in tracked_entries():
         fingerprint.update(directory.st_mode.to_bytes(4, "big"))
         parent = os.path.dirname(parent) or b"."
     info = os.lstat(name)
+    restored_path = None
     if source_root and (stat.S_ISREG(info.st_mode) or
                         (mode == b"160000" and stat.S_ISDIR(info.st_mode))):
         source_name = os.path.join(source_root, name)
@@ -328,11 +331,11 @@ for flag, mode, oid, stage, name, root in tracked_entries():
                              "hash-object", b"--path=" + path, "--stdin"], stdin=file, env=child_env)
                     if canonical.strip() != oid:
                         sys.exit(1)
-                    entry = mode + b" " + oid + b"\t" + path
-                    reset_entries.setdefault(root, []).append(entry + b"\0")
-        # Preserve ordinary permissions on files and gitlink directories
-        # so the private check sees the modes included in the live fingerprint.
-        os.chmod(name, source.st_mode & 0o777, follow_symlinks=False)
+                    restored_path = path
+        permissions = stat.S_IMODE(source.st_mode)
+        if stat.S_ISREG(info.st_mode):
+            permissions &= 0o777
+        os.chmod(name, permissions, follow_symlinks=False)
         info = os.lstat(name)
     content = hashlib.sha256()
     if mode == b"160000" and stat.S_ISDIR(info.st_mode):
@@ -359,9 +362,40 @@ for flag, mode, oid, stage, name, root in tracked_entries():
         fingerprint_mode &= ~(stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
     fingerprint.update(fingerprint_mode.to_bytes(4, "big"))
     fingerprint.update(content.digest())
+    if restored_path is not None:
+        clean_filters.setdefault(root, []).append((restored_path, mode, oid, content.hexdigest()))
 
-# Discard checkout stat data for replaced files while keeping their index entries.
-for root, entries in reset_entries.items():
+# Recognize the verified checkout bytes without importing source filter commands.
+# Return the pinned blob in the snapshot's checkout encoding for Git to clean.
+clean_filter = """
+import hashlib, shutil, subprocess, sys, tempfile
+expected, oid, path = sys.argv[1:]
+digest = hashlib.sha256()
+with tempfile.SpooledTemporaryFile(max_size=1048576) as data:
+    for block in iter(lambda: sys.stdin.buffer.read(65536), b""):
+        digest.update(block)
+        data.write(block)
+    if digest.hexdigest() == expected:
+        subprocess.run(["git", "cat-file", "--filters", "--path=" + path, oid], check=True)
+    else:
+        data.seek(0)
+        shutil.copyfileobj(data, sys.stdout.buffer)
+"""
+for root, filters in clean_filters.items():
+    info_dir = os.path.join(root, b".git/info")
+    os.makedirs(info_dir, exist_ok=True)
+    entries = []
+    with open(os.path.join(info_dir, b"attributes"), "wb") as attributes:
+        for index, (path, mode, oid, digest) in enumerate(filters):
+            driver = f"guardex-preflight-{index}"
+            command = shlex.join(["python3", "-I", "-c", clean_filter, digest, oid.decode()]) + " %f"
+            git_at(root, child_env, "config", "--local", f"filter.{driver}.clean", command)
+            # Anchor the literal path and quote it for Git's attributes parser.
+            pattern = b"/" + re.sub(rb"([\\*?\[\]])", rb"\\\1", path)
+            quoted_pattern = b"".join(b"\\%03o" % byte for byte in pattern)
+            attributes.write(b'"' + quoted_pattern + b'" filter=' + driver.encode() + b"\n")
+            entries.append(mode + b" " + oid + b"\t" + path + b"\0")
+    # Discard checkout stat data for replaced files while keeping their index entries.
     subprocess.run(["git", "-C", root, "update-index", "-z", "--index-info"],
                    input=b"".join(entries), check=True,
                    env=dict(child_env, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1"))
@@ -510,7 +544,7 @@ preflight_cache_context() {
   preflight_worktree_clean "$worktree" "$untracked" || return 1
   script_sha="$(git -C "$worktree" hash-object --no-filters "$script_path" 2>/dev/null)" || return 1
   context="$(
-    printf 'guardex-preflight-cache-v19\n%s\n%s\n%s\n%s\n%s\n' \
+    printf 'guardex-preflight-cache-v20\n%s\n%s\n%s\n%s\n%s\n' \
       "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
       | git -C "$worktree" hash-object --stdin 2>/dev/null
   )" || return 1
@@ -890,8 +924,7 @@ run_preflight() (
     fi
     require_unmodified_preflight_snapshot "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" || return 1
     # The snapshot's index and raw bytes are pinned, and new untracked files
-    # prevent receipts. Git status would misidentify bytes restored from clean
-    # filters we deliberately did not install in the private checkout.
+    # prevent receipts.
     if [[ -n "$snapshot" && -n "$used_input_key" && "$used_input_key" == "$final_input_key" ]] &&
       preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" receipt &&
       preflight_worktree_clean "$worktree"; then
