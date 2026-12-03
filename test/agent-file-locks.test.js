@@ -1260,7 +1260,7 @@ raise SystemExit(result)
     assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
   });
 
-  test('session end exits at its deadline while the mutex is held, then processes clean claims', { timeout: 10000 }, async (t) => {
+  test('session end exits at its deadline with the cross-worktree lock held, then releases only eligible claims', { timeout: 10000 }, async (t) => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
     const next = path.join(repo, 'next-worktree');
@@ -1288,10 +1288,11 @@ esac
 exit "$result"
 `, { mode: 0o755 });
 
+    const mutexPath = path.join(repo, '.git/agent-file-locks.lock');
     const holder = cp.spawn('python3', [
       '-c',
       "import fcntl,sys; f=open(sys.argv[1],'a+'); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); sys.stdin.read()",
-      path.join(repo, '.git/agent-file-locks.lock'),
+      mutexPath,
     ]);
     t.after(() => holder.kill());
     const holderExit = once(holder, 'exit');
@@ -1320,6 +1321,15 @@ exit "$result"
     assert.deepEqual(exit, [0, null], stderr);
     assert.equal(holder.exitCode, null, 'the hook returned before the mutex owner released it');
     assert.equal(holder.signalCode, null);
+    const mutexProbe = cp.spawnSync('python3', ['-c', `
+import fcntl, sys
+with open(sys.argv[1]) as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(73)
+`, mutexPath], { encoding: 'utf8' });
+    assert.equal(mutexProbe.status, 73, mutexProbe.stderr || 'cross-worktree lock must still be held after CLI exit');
     const readRegistry = () => JSON.parse(fs.readFileSync(registry, 'utf8'));
     assert.deepEqual(Object.keys(readRegistry().locks).sort(), files);
     assert.ok(Object.values(readRegistry().locks).every((entry) => !entry.session_release));
@@ -1339,6 +1349,7 @@ exit "$result"
     assert.deepEqual(clean, { ...originalClean, session_release: clean.session_release });
     assert.deepEqual(held, expectedHeld);
     assert.equal(fs.readFileSync(path.join(repo, 'changed.txt'), 'utf8'), 'edited after status\n');
+    // The clean claim is no longer active; dirty and pending claims are still active.
     assert.deepEqual(listedLocks(repo), ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt']);
     const acquired = locksAt(next, ['claim', '--branch', 'agent/b', 'zz-clean.txt']);
     assert.equal(acquired.status, 0, acquired.stderr);
