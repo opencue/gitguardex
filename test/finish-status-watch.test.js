@@ -262,6 +262,21 @@ test('watch honors an oversized complete finish record while the writer still ow
   assert.equal(createFinishStatusReader(root)(now), null);
 });
 
+test('watch keeps a live update after a complete record that cannot be decoded', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  const recordSize = 512 * 1024;
+  emit({ detail: 'waiting for review' });
+  fs.appendFileSync(file, ' '.repeat(recordSize) + '\n');
+  emit({ detail: 'waiting for CI' });
+
+  const toString = Buffer.prototype.toString;
+  t.mock.method(Buffer.prototype, 'toString', function (...args) {
+    if (this.length === recordSize) throw new RangeError('Cannot create a string this long');
+    return toString.apply(this, args);
+  });
+  assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for CI');
+});
+
 test('watch skips history on each refresh when the tail records a successful finish', (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'x'.repeat(256 * 1024) });

@@ -179,7 +179,11 @@ function readEventHistory(repoRoot, runId, summarize) {
           if (fragments.length) {
             start = bytes.indexOf(10) + 1;
             fragments.push(bytes.subarray(0, start - 1));
-            yield* watchEvents([Buffer.concat(fragments).toString('utf8')], runId);
+            try {
+              yield* watchEvents([Buffer.concat(fragments).toString('utf8')], runId);
+            } catch {
+              // Skip records that exceed Node's decoding limits.
+            }
             fragments.length = 0;
           }
           if (start < end) {
