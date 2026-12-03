@@ -641,7 +641,14 @@ def common_git_dir(repo_root: Path) -> Path:
     return path.resolve()
 
 
-def recover_claim(journal: Path) -> None:
+def worktree_directory_id(root: Path) -> tuple[int, int]:
+    directory = root.stat()
+    if not stat.S_ISDIR(directory.st_mode):
+        raise NotADirectoryError(root)
+    return directory.st_dev, directory.st_ino
+
+
+def recover_claim(repo_root: Path, journal: Path) -> None:
     try:
         original = json.loads(journal.read_text())['registries']
     except FileNotFoundError:
@@ -650,12 +657,22 @@ def recover_claim(journal: Path) -> None:
         raise LockError(f'cannot read the interrupted claim journal: {exc}') from exc
 
     try:
+        roots_by_path = {}
+        roots_by_id = {}
+        for root in list_worktree_roots(repo_root):
+            try:
+                identity = worktree_directory_id(root)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            roots_by_path[str(root)] = root
+            roots_by_id[identity] = root
+
         # Restore source registries before withdrawing the destination claim.
-        for root_name, state in reversed(original):
-            root = Path(root_name)
-            if not root.is_dir():
-                raise LockError(f'cannot recover the interrupted claim in missing worktree {root}')
-            if load_state(root) != state:
+        for worktree, state in reversed(original):
+            # Older journals only recorded paths. New ones follow a moved checkout.
+            root = (roots_by_path.get(worktree) if isinstance(worktree, str)
+                    else roots_by_id.get(tuple(worktree)))
+            if root is not None and load_state(root) != state:
                 write_state(root, state)
         journal.unlink()
     except (OSError, ValueError, TypeError) as exc:
@@ -686,7 +703,7 @@ def cross_worktree_lock(repo_root: Path):
         except OSError as exc:
             raise LockError('cannot acquire the shared worktree lock; operation blocked') from exc
         journal = lock_path.with_suffix('.pending.json')
-        recover_claim(journal)
+        recover_claim(repo_root, journal)
         yield journal
     finally:
         try:
@@ -865,7 +882,7 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
     if reusable:
         try:
             write_json(journal, {'registries': [
-                (str(root), snapshot) for root, snapshot in original.items()
+                (worktree_directory_id(root), snapshot) for root, snapshot in original.items()
             ]})
         except OSError as exc:
             raise LockError(f'cannot write the claim journal: {exc}') from exc
@@ -884,7 +901,7 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             journal.unlink()
     except (ClaimConflict, LockError, OSError) as exc:
         if reusable:
-            recover_claim(journal)
+            recover_claim(repo_root, journal)
         if isinstance(exc, OSError):
             raise LockError(f'cannot publish the claim: {exc}') from exc
         raise
@@ -1512,7 +1529,8 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
             if entry.get('session_release'):
                 if pending is None:
                     pending = session_pending_handoffs(repo_root)
-                if (str(root), file_path) not in pending and session_release_ready(root, file_path, entry):
+                if ((str(root), file_path) not in pending
+                        and session_release_ready(root, file_path, entry, check_clean=True)):
                     continue
             claimed_at = str(entry.get('claimed_at', ''))
             allow_delete = bool(entry.get('allow_delete', False))
@@ -1723,8 +1741,6 @@ def dispatch_command(args: argparse.Namespace, repo_root: Path) -> int:
         return cmd_handoffs(args, repo_root)
     if args.command == 'reap':
         return cmd_reap(args, repo_root)
-    if args.command == 'status':
-        return cmd_status(args, repo_root)
     if args.command == 'validate':
         if not args.staged and not args.files:
             raise LockError('validate requires --staged or one or more file paths')
@@ -1749,7 +1765,9 @@ def main() -> int:
             if not math.isfinite(cutoff):
                 raise LockError('Invalid session-end cutoff')
             return cmd_session_end(args.client, repo_root, cutoff)
-        # Recover interrupted claims before reading or mutating any registry.
+        if args.command == 'status':
+            return cmd_status(args, repo_root)
+        # Recover interrupted claims before running commands that enforce lock ownership.
         with cross_worktree_lock(repo_root) as journal:
             if args.command == 'claim':
                 with adaptive_direct_owner_lock(repo_root) as adaptive_owner:

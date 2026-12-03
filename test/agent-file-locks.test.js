@@ -232,17 +232,18 @@ const LOCK_PY = path.resolve(__dirname, '..', 'templates', 'scripts', 'agent-fil
 // Drive the python tool directly with an explicit cwd so a LINKED worktree
 // resolves to itself (git rev-parse --show-toplevel), exercising the real
 // cross-worktree path rather than whatever the CLI collapses cwd to.
-function locksAt(cwd, args, env = {}) {
+function locksAt(cwd, args, env = {}, timeout) {
   return cp.spawnSync('python3', [LOCK_PY, ...args], {
     cwd,
     encoding: 'utf8',
     env: { ...process.env, ...env },
+    timeout,
   });
 }
 
 function listedLocks(cwd, ...args) {
-  const result = locksAt(cwd, ['status', ...args], { GUARDEX_AGENT_ID: '' });
-  assert.equal(result.status, 0, result.stderr);
+  const result = locksAt(cwd, ['status', ...args], { GUARDEX_AGENT_ID: '' }, 2000);
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
   return result.stdout.split('\n').filter((line) => line.startsWith('  - '))
     .map((line) => line.slice(4).split(' | ')[0]);
 }
@@ -603,7 +604,7 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     assert.equal(oldOwner.status, 1, oldOwner.stderr || oldOwner.stdout);
   });
 
-  test('an interrupted acquisition restores the source claim edited during publication', {
+  test('an interrupted acquisition restores the source claim after the destination moves', {
     skip: process.platform === 'win32',
   }, () => {
     const branch = 'agent/a';
@@ -611,7 +612,7 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     const file = writeFile(repo, 'changing.txt');
     const clean = writeFile(repo, 'clean.txt');
     seedCommit(repo);
-    const sibling = path.join(repo, 'next-worktree');
+    let sibling = path.join(repo, 'next-worktree');
     assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', sibling], repo).status, 0);
     assert.equal(locksAt(repo, ['claim', '--branch', branch, file, clean], {
       CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
@@ -645,12 +646,55 @@ runpy.run_path(script, run_name='__main__')
       timeout: 5000,
     });
     assert.equal(worker.signal, 'SIGKILL', worker.stderr);
+    const moved = path.join(repo, 'moved-worktree');
+    const move = runHumanCmd('git', ['worktree', 'move', sibling, moved], repo);
+    assert.equal(move.status, 0, move.stderr);
+    sibling = moved;
     assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 0);
     assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
     assert.deepEqual(listedLocks(sibling, '--branch', branch), [file]);
     assert.equal(locksAt(sibling, ['claim', '--branch', 'agent/b', file]).status, 1);
     assert.equal(locksAt(sibling, ['claim', '--branch', 'agent/b', clean]).status, 0);
     assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', clean]).status, 0);
+  });
+
+  test('an interrupted acquisition with a removed worktree does not block release', () => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const file = writeFile(repo, 'clean.txt');
+    seedCommit(repo);
+    assert.equal(locksAt(repo, ['claim', '--branch', branch, file]).status, 0);
+    const journal = path.join(repo, '.git/agent-file-locks.pending.json');
+    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+    fs.writeFileSync(journal, JSON.stringify({
+      registries: [[repo, JSON.parse(fs.readFileSync(registry, 'utf8'))],
+        [path.join(repo, 'removed-worktree'), { locks: {} }]],
+    }));
+    const released = locksAt(repo, ['release', '--branch', branch, file]);
+    assert.equal(released.status, 0, released.stderr);
+    assert.equal(fs.existsSync(journal), false);
+    assert.deepEqual(listedLocks(repo), []);
+  });
+
+  test('status keeps a released claim when core.fileMode exposes a dirty mode', {
+    skip: process.platform === 'win32',
+  }, () => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const file = writeFile(repo, 'script.sh');
+    seedCommit(repo);
+    assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'false'], repo).status, 0);
+    assert.equal(locksAt(repo, ['claim', '--branch', branch, file], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    }).status, 0);
+    fs.chmodSync(path.join(repo, file), 0o755);
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+    assert.deepEqual(listedLocks(repo), []);
+    assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'true'], repo).status, 0);
+    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/b', file]).status, 1);
+    assert.deepEqual(listedLocks(repo), [file]);
   });
 
   test('session end retains a timed-out claim and rechecks HEAD at publication', () => {
@@ -699,7 +743,7 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     const branch = 'agent/a';
     const repo = initRepo({ branch });
     const next = path.join(repo, 'next-worktree');
-    const files = ['changed.txt', 'clean.txt', 'dirty.txt', 'pending.txt', 'resumed.txt'];
+    const files = ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt', 'clean.txt'];
     for (const file of files) writeFile(repo, file);
     seedCommit(repo);
     const worktree = runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/b', next], repo);
@@ -754,16 +798,23 @@ exit "$result"
     const stderr = fs.readFileSync(stderrPath, 'utf8');
     assert.deepEqual(exit, [0, null], stderr);
     assert.equal(holder.exitCode, null, 'the hook returned before the mutex owner released it');
-    assert.deepEqual(heldFiles(), files);
+    assert.equal(holder.signalCode, null);
+    assert.deepEqual(heldFiles(), [...files].sort());
     assert.match(stderr, /Session-end cleanup is still running/);
     // Simulate a claim refreshed by the current mutex holder after the close hook started.
-    const renewed = JSON.parse(fs.readFileSync(registry, 'utf8'));
+    const readRegistry = () => JSON.parse(fs.readFileSync(registry, 'utf8'));
+    const renewed = readRegistry();
     renewed.locks['resumed.txt'].claimed_at = new Date().toISOString();
     fs.writeFileSync(registry, JSON.stringify(renewed));
     holder.stdin.end();
     assert.deepEqual(await holderExit, [0, null]);
     const until = Date.now() + 2000;
-    while (heldFiles().includes('clean.txt') && Date.now() < until) await delay(25);
+    // The clean claim is processed last, so its release proves the worker reached the end.
+    while (!readRegistry().locks['clean.txt'].session_release && Date.now() < until) await delay(25);
+    const after = readRegistry().locks;
+    assert.ok(after['clean.txt'].session_release);
+    assert.deepEqual(after['dirty.txt'], renewed.locks['dirty.txt']);
+    assert.deepEqual(after['pending.txt'], renewed.locks['pending.txt']);
     assert.equal(fs.readFileSync(path.join(repo, 'changed.txt'), 'utf8'), 'edited after status\n');
     assert.deepEqual(heldFiles(), ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt']);
   });
