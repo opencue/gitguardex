@@ -93,6 +93,10 @@ class LockError(Exception):
     pass
 
 
+class ClaimWorktreeUnavailable(LockError):
+    pass
+
+
 @dataclass
 class ClaimConflict(Exception):
     conflicts: list[tuple[str, dict[str, Any]]]
@@ -683,15 +687,24 @@ def claim_recovery_root(repo_root: Path, common: Path, registration: dict[str, A
     else:
         raise ValueError('invalid worktree registration')
     if not (root / '.git').exists() or worktree_git_dir(root) != git_dir:
-        raise LockError('cannot recover the interrupted claim: a worktree is unavailable')
+        raise ClaimWorktreeUnavailable('cannot recover the interrupted claim: a worktree is unavailable')
     return root
 
 
-def recover_claim(repo_root: Path, journal: Path) -> None:
+def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False) -> set[str]:
+    paths = None
     try:
-        original = json.loads(journal.read_text())['registries']
+        pending = json.loads(journal.read_text())
+        if 'path_registries' in pending:
+            files = pending['paths']
+            if not isinstance(files, list) or not files or any(not isinstance(path, str) for path in files):
+                raise ValueError('invalid claim paths')
+            paths = set(files)
+            original = pending['path_registries']
+        else:
+            original = pending['registries']
     except FileNotFoundError:
-        return
+        return set()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LockError(f'cannot read the interrupted claim journal: {exc}') from exc
 
@@ -711,9 +724,19 @@ def recover_claim(repo_root: Path, journal: Path) -> None:
         # Find every rollback target before withdrawing the destination claim.
         # An offline worktree may return with its source claim still removed.
         restore = []
+        blocked_paths: set[str] = set()
         for worktree, state in reversed(original):
+            if paths is not None and (not isinstance(worktree, dict) or not isinstance(state['locks'], dict)):
+                raise ValueError('invalid path-scoped claim registry')
             if isinstance(worktree, dict):
-                root = claim_recovery_root(repo_root, journal.parent, worktree)
+                try:
+                    root = claim_recovery_root(repo_root, journal.parent, worktree)
+                except ClaimWorktreeUnavailable:
+                    if not allow_pending or paths is None:
+                        raise
+                    # Preserve the transfer and other known locks in the offline registry.
+                    blocked_paths.update(paths, state['locks'])
+                    continue
                 if root is not None:
                     restore.append((root, worktree_directory_id(root), state))
                 continue
@@ -738,21 +761,30 @@ def recover_claim(repo_root: Path, journal: Path) -> None:
                 raise LockError('cannot recover the interrupted claim: a worktree is unavailable')
             root, identity = target
             restore.append((root, identity, state))
+        if blocked_paths:
+            return blocked_paths
         # Restore source registries before withdrawing the destination claim.
         for root, identity, state in restore:
             if worktree_directory_id(root) != identity:
                 raise LockError('cannot recover the interrupted claim: a worktree moved')
-            if load_state(root) != state:
+            current = load_state(root)
+            if paths is not None:
+                # Disjoint operations may have updated this registry while recovery waited.
+                locks = {path: entry for path, entry in current['locks'].items() if path not in paths}
+                locks.update((path, entry) for path, entry in state['locks'].items() if path in paths)
+                state = {'locks': locks}
+            if current != state:
                 write_state(root, state)
         if any(worktree_directory_id(root) != identity for root, identity, _ in restore):
             raise LockError('cannot recover the interrupted claim: a worktree moved')
         journal.unlink()
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LockError(f'cannot recover the interrupted claim: {exc}') from exc
+    return set()
 
 
 @contextmanager
-def cross_worktree_lock(repo_root: Path, *, blocking: bool = True):
+def cross_worktree_lock(repo_root: Path, *, blocking: bool = True, allow_pending: bool = False):
     """Exclusive OS lock shared by ALL worktrees of the repo (it lives in the
     common git dir), so concurrent claim/release/validate runs — in the same or
     different worktrees — are serialized. Without it, two claims race on the
@@ -781,8 +813,8 @@ def cross_worktree_lock(repo_root: Path, *, blocking: bool = True):
         except OSError as exc:
             raise LockError('cannot acquire the shared worktree lock; operation blocked') from exc
         journal = lock_path.with_suffix('.pending.json')
-        recover_claim(repo_root, journal)
-        yield journal
+        pending = recover_claim(repo_root, journal, allow_pending=allow_pending)
+        yield journal, pending
     finally:
         try:
             if acquired:
@@ -847,7 +879,8 @@ def adaptive_direct_owner_lock(repo_root: Path):
 
 def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, journal: Path,
               all_locks: dict[str, list[dict[str, Any]]],
-              prepared: dict[tuple[Path, str], tuple[dict[str, Any], SessionReleaseInputs, bytes | None]]) -> int:
+              prepared: dict[tuple[Path, str], tuple[dict[str, Any], SessionReleaseInputs, bytes | None]],
+              pending_paths: set[str]) -> int:
     worktree_ids = {}
     if prepared:
         try:
@@ -862,6 +895,7 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
     session_owner = session_lock_owner()
     claim_pane = resolve_pane()
     files = [normalize_repo_path(repo_root, p) for p in args.files]
+    check_pending_claim_paths(pending_paths, files)
     if adaptive_owner and adaptive_owner != claim_session:
         print(
             '[agent-file-locks] Cannot claim files while adaptive direct work owns '
@@ -971,6 +1005,8 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
     updates = {repo_root: state}
 
     if reusable:
+        if pending_paths:
+            raise LockError('cannot start another claim transfer while a worktree is unavailable')
         try:
             for root in releases:
                 if root != repo_root:
@@ -994,7 +1030,8 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                     for file_path, _ in releases[root]:
                         del remaining[file_path]
                     updates[root] = {'locks': remaining}
-            write_json(journal, {'registries': registries})
+            # Older helpers must fail closed instead of restoring whole registries.
+            write_json(journal, {'path_registries': registries, 'paths': files})
             # Publish while the journal is visible, before any registry changes.
             write_json(journal.with_suffix('.generation'), {'id': uuid4().hex})
         except OSError as exc:
@@ -1269,13 +1306,14 @@ def cmd_handoff_approve(args: argparse.Namespace, repo_root: Path) -> int:
     return 0
 
 
-def cmd_allow_delete(args: argparse.Namespace, repo_root: Path) -> int:
+def cmd_allow_delete(args: argparse.Namespace, repo_root: Path, pending: set[str]) -> int:
     # Operates on THIS worktree's lock file only — run it from the worktree where
     # the claim was made. (claim/validate union across worktrees; the write side
     # stays local.)
     state = load_state(repo_root)
     locks: dict[str, dict[str, Any]] = state['locks']
     files = [normalize_repo_path(repo_root, p) for p in args.files]
+    check_pending_claim_paths(pending, files)
     agent = resolve_agent(args)
     session_owner = session_lock_owner()
 
@@ -1310,13 +1348,15 @@ def cmd_allow_delete(args: argparse.Namespace, repo_root: Path) -> int:
     return 0
 
 
-def cmd_release(args: argparse.Namespace, repo_root: Path) -> int:
+def cmd_release(args: argparse.Namespace, repo_root: Path, pending: set[str]) -> int:
     # Spans EVERY worktree of the repo, like claim/validate: a claim lives in the
     # lock file of the worktree that made it, so a release run anywhere else used
     # to report "Released 0" while the claim kept blocking. Naming the owner
     # branch (+ agent) is the explicit intent; only its entries are removed.
     agent = resolve_agent(args)
-    requested = {normalize_repo_path(repo_root, p) for p in args.files} if args.files else None
+    files = [normalize_repo_path(repo_root, p) for p in args.files]
+    check_pending_claim_paths(pending, files)
+    requested = set(files) if files else None
 
     released: list[tuple[Path, int]] = []
     for root in list_worktree_roots(repo_root):
@@ -1894,7 +1934,12 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
     return 0
 
 
-def cmd_validate(args: argparse.Namespace, repo_root: Path) -> int:
+def check_pending_claim_paths(pending: set[str], files: list[str]) -> None:
+    if not pending.isdisjoint(files):
+        raise LockError('cannot recover the interrupted claim: a worktree is unavailable')
+
+
+def cmd_validate(args: argparse.Namespace, repo_root: Path, pending: set[str]) -> int:
     agent = resolve_agent(args)
 
     if args.staged:
@@ -1909,6 +1954,7 @@ def cmd_validate(args: argparse.Namespace, repo_root: Path) -> int:
     ]
     if not file_changes:
         return 0
+    check_pending_claim_paths(pending, [file_path for _, file_path in file_changes])
 
     missing: list[str] = []
     foreign: list[tuple[str, str]] = []
@@ -2067,13 +2113,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def dispatch_command(args: argparse.Namespace, repo_root: Path) -> int:
+def dispatch_command(args: argparse.Namespace, repo_root: Path, pending: set[str]) -> int:
     if args.command == 'claim':
         raise LockError('claim must run while holding the adaptive direct-session lock')
     if args.command == 'allow-delete':
-        return cmd_allow_delete(args, repo_root)
+        return cmd_allow_delete(args, repo_root, pending)
     if args.command == 'release':
-        return cmd_release(args, repo_root)
+        return cmd_release(args, repo_root, pending)
     if args.command == 'handoff-request':
         return cmd_handoff_request(args, repo_root)
     if args.command == 'handoff-ack':
@@ -2085,7 +2131,7 @@ def dispatch_command(args: argparse.Namespace, repo_root: Path) -> int:
     if args.command == 'validate':
         if not args.staged and not args.files:
             raise LockError('validate requires --staged or one or more file paths')
-        return cmd_validate(args, repo_root)
+        return cmd_validate(args, repo_root, pending)
     raise LockError(f'Unknown command: {args.command}')
 
 
@@ -2109,24 +2155,26 @@ def main() -> int:
         if args.command == 'status':
             return cmd_status(args, repo_root)
         if args.command == 'claim':
-            with cross_worktree_lock(repo_root) as journal:
+            with cross_worktree_lock(repo_root, allow_pending=True) as (journal, pending):
                 all_locks = load_all_locks(repo_root)
                 if not any(entry.get('session_release') for raw in args.files
                            for entry in all_locks.get(normalize_repo_path(repo_root, raw), [])):
                     with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
-                        return cmd_claim(args, repo_root, adaptive_owner, journal, all_locks, {})
+                        return cmd_claim(args, repo_root, adaptive_owner, journal, all_locks, {}, pending)
             prepared = prepare_claim_releases(args, repo_root, all_locks)
-            with cross_worktree_lock(repo_root) as journal:
+            with cross_worktree_lock(repo_root, allow_pending=True) as (journal, pending):
                 with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
-                    return cmd_claim(args, repo_root, adaptive_owner, journal, load_all_locks(repo_root), prepared)
+                    return cmd_claim(args, repo_root, adaptive_owner, journal, load_all_locks(repo_root),
+                                     prepared, pending)
         # Recover interrupted claims before changing or enforcing ownership.
-        with cross_worktree_lock(repo_root):
+        scoped = args.command in ('validate', 'allow-delete') or (args.command == 'release' and bool(args.files))
+        with cross_worktree_lock(repo_root, allow_pending=scoped) as (_, pending):
             if args.command == 'handoff-approve':
                 with adaptive_direct_owner_lock(repo_root) as adaptive_owner:
                     if adaptive_owner:
                         raise LockError('Handoff blocked while an adaptive direct session owns the primary checkout')
                     return cmd_handoff_approve(args, repo_root)
-            return dispatch_command(args, repo_root)
+            return dispatch_command(args, repo_root, pending)
     except ClaimConflict as exc:
         return report_claim_conflict(repo_root, exc)
     except LockError as exc:

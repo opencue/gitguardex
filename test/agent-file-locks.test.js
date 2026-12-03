@@ -726,6 +726,11 @@ runpy.run_path(script, run_name='__main__')
       const blocked = locksAt(sibling, ['release', '--branch', 'agent/b', file]);
       assert.equal(blocked.status, 2, blocked.stderr);
       assert.match(blocked.stderr, /worktree is unavailable/i);
+      const unrelated = writeFile(sibling, 'unrelated.txt');
+      const claimed = locksAt(sibling, ['claim', '--branch', 'agent/b', unrelated]);
+      assert.equal(claimed.status, 0, claimed.stderr);
+      assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', unrelated]).status, 0);
+      assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', file, unrelated]).status, 2);
       const repair = runHumanCmd('git', ['worktree', 'repair', moved], main);
       assert.equal(repair.status, 0, repair.stderr);
       repo = moved;
@@ -746,7 +751,7 @@ runpy.run_path(script, run_name='__main__')
     if (change === 'source is copied and repaired') {
       // Copying also changes the clean file's stamp, so its original claim stays.
       assert.equal(retried.status, 1, retried.stderr);
-      assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
+      assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), ['unrelated.txt']);
       assert.deepEqual(listedLocks(sibling, '--branch', branch).sort(), [file, clean].sort());
       assert.equal(locksAt(repo, ['validate', '--branch', branch, file, clean]).status, 0);
       return;
