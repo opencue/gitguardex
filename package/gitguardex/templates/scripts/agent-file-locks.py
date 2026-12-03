@@ -1012,7 +1012,9 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                         changed.append((file_path, entry))
             if changed:
                 raise ClaimConflict(changed, claim_agent, False)
-            if any(session_file_stamp(path) != stamp for path, stamp in metadata):
+            if (any(session_file_stamp(path) != stamp for path, stamp in metadata)
+                    or any(list(session_file_stamp(root / file_path) or ()) != entry['session_release']['file']
+                           for root, candidates in releases.items() for file_path, entry in candidates)):
                 raise ClaimConflict(reusable, claim_agent, False)
             journal.unlink()
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
