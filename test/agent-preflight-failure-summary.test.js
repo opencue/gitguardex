@@ -21,7 +21,7 @@ test('quiet preflight names failing TAP tests even when the tail omits them', (t
     `
 if (process.env.GUARDEX_FINISH_EVENT_FILE) throw new Error('finish journal leaked into tests');
 console.log('not ok 90 - not a test result before the TAP stream');
-console.log('Bail out! this text is not part of a TAP stream');
+console.log('log: Bail out! this text is not part of a TAP stream');
 console.log('TAP version 13');
 console.log('not ok 0 - a dependent test canceled by its parent');
 console.log('  ---');

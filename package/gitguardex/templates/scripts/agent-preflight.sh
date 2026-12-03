@@ -86,17 +86,19 @@ summarize_failed_tests() {
     let bailedOut = false;
     let plannedResults = null;
     let topLevelResults = 0;
+    let sequentialResults = true;
     let diagnosticIndent = null;
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
       const text = stripVTControlCharacters(line).trimEnd();
       if (/^TAP version (?:13|14)$/.test(text)) {
         // An explicit header takes precedence over unmarked output before it.
-        if (!hasTapMarker) results.length = streamStart;
+        if (!hasTapMarker && !bailedOut) results.length = streamStart;
         hasTapMarker = true;
         bailedOut = false;
         plannedResults = null;
         streamStart = results.length;
         topLevelResults = 0;
+        sequentialResults = true;
         diagnosticIndent = null;
         continue;
       }
@@ -123,18 +125,24 @@ summarize_failed_tests() {
         if (plannedResults !== null) {
           streamStart = results.length;
           topLevelResults = 0;
+          sequentialResults = true;
         }
-        if (plan[1] === "0") results.length = streamStart;
+        const planSize = Number(plan[1]);
+        // Without a header, only a complete sequence confirms a trailing plan.
+        const trailingPlan = topLevelResults > 0 &&
+          (hasTapMarker || (topLevelResults === planSize && sequentialResults));
+        if (planSize === 0 || (!hasTapMarker && !trailingPlan)) results.length = streamStart;
         hasTapMarker = true;
         // A trailing or empty plan ends this stream. The next one may omit its header.
-        if (topLevelResults || plan[1] === "0") {
+        if (trailingPlan || planSize === 0) {
           streamStart = results.length;
           hasTapMarker = false;
-          topLevelResults = 0;
           plannedResults = null;
         } else {
-          plannedResults = Number(plan[1]);
+          plannedResults = planSize;
         }
+        topLevelResults = 0;
+        sequentialResults = true;
         continue;
       }
       const diagnostic = text.match(/^([ \t]+)---$/);
@@ -150,10 +158,16 @@ summarize_failed_tests() {
         hasTapMarker = false;
         plannedResults = null;
         topLevelResults = 0;
+        sequentialResults = true;
       }
       const [, indent, status, description = ""] = match;
-      if (!indent) topLevelResults += 1;
       const number = description.match(/^\d+(?:[ \t]+|$)/)?.[0] ?? "";
+      if (!indent) {
+        const testNumber = number ? Number(number) : topLevelResults + 1;
+        if (plannedResults !== null && (testNumber < 1 || testNumber > plannedResults)) continue;
+        topLevelResults += 1;
+        if (testNumber !== topLevelResults) sequentialResults = false;
+      }
       const name = description.slice(number.length).replace(/^-(?:[ \t]+|$)/, "");
       const expected = /(?:^|[ \t])#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(name);
       // The result for an enclosing TAP subtest follows its children.
