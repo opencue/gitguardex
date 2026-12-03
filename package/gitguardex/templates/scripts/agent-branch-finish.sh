@@ -332,11 +332,12 @@ make_preflight_snapshot() (
 # GUARDEX_PREFLIGHT_USED_KEY_FILE, derived from the exact inputs it consumed,
 # not by probing paths again. If it cannot attest that, leave the file empty.
 # Checks must not depend on internal progress routing or the key file's name.
-# Reuse requires a tracked executable with "# guardex-preflight-cache-stable-inputs-v1". The probe
-# and check both run in a private checkout of the exact source bytes. The base
-# commit is at refs/guardex/preflight-base; the snapshot has no ignored inputs
-# from the live checkout. External keyed inputs must remain stable between a
-# probe and cached acceptance, and the check must not depend on snapshot paths.
+# Reuse requires a tracked executable with "# guardex-preflight-cache-stable-inputs-v2".
+# The probe and check run in a private checkout of the exact source bytes with
+# no ignored inputs from the live checkout. The base commit is at
+# refs/guardex/preflight-base. External keyed inputs must remain stable between
+# a probe and cached acceptance. The check must be independent of snapshot paths
+# and any files it writes inside the snapshot must be disposable.
 preflight_input_key() {
   local worktree="$1"
   local script_path="$2"
@@ -591,7 +592,7 @@ run_preflight() (
       if grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path"; then
         cache_context="$(preflight_cache_context "$worktree" "$script_path" normal)" || cache_context=""
         if [[ -n "$cache_context" && ! -L "$script_path" ]] &&
-          grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v1' "$script_path"; then
+          grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v2' "$script_path"; then
           local tracked_script snapshot_bytes
           if tracked_script="$(git -C "$worktree" -c core.quotePath=false --literal-pathspecs ls-files --full-name --error-unmatch -- "$script_path" 2>/dev/null)" &&
             [[ -n "$tracked_script" && "$tracked_script" != *$'\n'* ]] &&
@@ -599,7 +600,7 @@ run_preflight() (
             snapshot_root="$(mktemp -d "${cache_receipt_path%/*}/snapshot.XXXXXX" 2>/dev/null)" &&
             snapshot_bytes="$(make_preflight_snapshot "$worktree" "$snapshot_root" "$snapshot_git_context" 2>/dev/null)" &&
             [[ "$snapshot_bytes" == "${cache_context##*:}" && -x "$snapshot_root/$tracked_script" && ! -L "$snapshot_root/$tracked_script" ]] &&
-            grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v1' "$snapshot_root/$tracked_script"; then
+            grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v2' "$snapshot_root/$tracked_script"; then
             snapshot="$snapshot_root"
             execution_script="$snapshot/$tracked_script"
             preflight_cwd="$snapshot"
@@ -632,7 +633,11 @@ run_preflight() (
           echo "[agent-branch-finish] Pre-flight unchanged; reusing cached successful result." >&2
           return 0
         fi
-        cache_input_key="$confirmed_key"
+        # A failed confirmation prevents a cache hit but leaves the last known
+        # key available to validate the fresh check.
+        if [[ -n "$confirmed_key" ]]; then
+          cache_input_key="$confirmed_key"
+        fi
       fi
       if [[ -n "$cache_input_key" ]]; then
         used_key_path="$(mktemp "${cache_receipt_path%/*}/guardex-preflight-key.XXXXXX" 2>/dev/null)" || used_key_path=""
@@ -696,8 +701,9 @@ run_preflight() (
       echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
       return 1
     fi
-    # A receipt requires matching consumed and final keys for the pinned bytes.
+    # A receipt requires matching keys and no untracked output in either tree.
     if [[ -n "$snapshot" && -n "$used_input_key" && "$used_input_key" == "$final_input_key" ]] &&
+      (clear_preflight_git_context "$snapshot_git_context" && preflight_worktree_clean "$snapshot") &&
       preflight_worktree_clean "$worktree"; then
       write_preflight_cache_receipt "$cache_receipt_path" "$cache_context $used_input_key"
     fi

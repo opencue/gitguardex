@@ -98,7 +98,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   fs.writeFileSync(path.join(repoDir, 'payload', 'value'), 'rejected');
   fs.writeFileSync(path.join(repoDir, '.gitattributes'), 'tracked-input text eol=lf\n');
   const preflightPath = path.join(repoDir, 'scripts/agent-preflight.sh');
-  const stableInputMarker = '# guardex-preflight-cache-stable-inputs-v1';
+  const stableInputMarker = '# guardex-preflight-cache-stable-inputs-v2';
   fs.writeFileSync(
     preflightPath,
     [
@@ -528,7 +528,7 @@ test('successful preflight is reused only while source and base commits are unch
     fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
     fs.writeFileSync(
       preflightPath,
-      '#!/usr/bin/env bash\n# guardex-preflight-cache-key-v2\n# guardex-preflight-cache-stable-inputs-v1\nif [[ "${1:-}" == "--guardex-preflight-cache-key" ]]; then echo fixture-v1; exit 0; fi\nif [[ "${1:-}" == "--guardex-capabilities" ]]; then printf "%s\\n" guardex-target-worktree-v1; exit 0; fi\ncount=0\n[[ -f "$PREFLIGHT_COUNTER" ]] && count="$(cat "$PREFLIGHT_COUNTER")"\nprintf "%s\\n" "$((count + 1))" > "$PREFLIGHT_COUNTER"\nif [[ -n "${GUARDEX_PREFLIGHT_USED_KEY_FILE:-}" ]]; then echo fixture-v1 > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"; fi\nif [[ -n "${PREFLIGHT_REPORT:-}" ]]; then touch "$PREFLIGHT_REPORT"; fi\n',
+      '#!/usr/bin/env bash\n# guardex-preflight-cache-key-v2\n# guardex-preflight-cache-stable-inputs-v2\nif [[ "${1:-}" == "--guardex-preflight-cache-key" ]]; then echo fixture-v1; exit 0; fi\nif [[ "${1:-}" == "--guardex-capabilities" ]]; then printf "%s\\n" guardex-target-worktree-v1; exit 0; fi\ncount=0\n[[ -f "$PREFLIGHT_COUNTER" ]] && count="$(cat "$PREFLIGHT_COUNTER")"\nprintf "%s\\n" "$((count + 1))" > "$PREFLIGHT_COUNTER"\nif [[ -n "${GUARDEX_PREFLIGHT_USED_KEY_FILE:-}" ]]; then echo fixture-v1 > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"; fi\nif [[ -n "${PREFLIGHT_REPORT:-}" ]]; then touch "$PREFLIGHT_REPORT"; fi\n',
       { mode: 0o755 },
     );
     fs.writeFileSync(path.join(repoDir, 'base.txt'), 'base\n');
