@@ -686,9 +686,12 @@ def claim_recovery_root(repo_root: Path, common: Path, registration: dict[str, A
         root = marker.parent.resolve()
     else:
         raise ValueError('invalid worktree registration')
-    if not (root / '.git').exists() or worktree_git_dir(root) != git_dir:
-        raise ClaimWorktreeUnavailable('cannot recover the interrupted claim: a worktree is unavailable')
-    return root
+    try:
+        if (root / '.git').exists() and worktree_git_dir(root) == git_dir:
+            return root
+    except LockError:
+        pass  # A broken Git marker can leave a registered worktree unavailable.
+    raise ClaimWorktreeUnavailable('cannot recover the interrupted claim: a worktree is unavailable')
 
 
 def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False) -> set[str]:
@@ -1051,9 +1054,6 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                     metadata.add((path, session_file_stamp(path)))
                 metadata.update(inputs.ref_stamps.items())
             check_releases()
-            for root, identity in worktree_ids.items():
-                if worktree_directory_id(root) != identity:
-                    raise LockError(f'worktree moved during claim: {root}')
             # Detect changes to Git's inputs after an earlier source was checked,
             # without starting more Git subprocesses in the sweep.
             changed = []
@@ -1074,6 +1074,9 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                     or any(list(session_file_stamp(root / file_path) or ()) != entry['session_release']['file']
                            for root, candidates in releases.items() for file_path, entry in candidates)):
                 raise ClaimConflict(reusable, claim_agent, False)
+            for root, identity in worktree_ids.items():
+                if worktree_directory_id(root) != identity:
+                    raise LockError(f'worktree moved during claim: {root}')
             journal.unlink()
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
         if reusable:
@@ -1396,13 +1399,13 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
     status_args = ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
                    'status', '--porcelain', '--no-renames', '--untracked-files=all',
                    '--ignored=matching', '--ignore-submodules=none', '--', file_path]
-    # User-defined Git filters may stall. Bound both status calls so the worker
+    # Git filters and index reads may stall. Bound these checks so the worker
     # keeps that claim and goes on to check the remaining paths.
-    status_timeout = 5
-    if run_git(status_args, cwd=root, timeout=status_timeout):
+    check_timeout = 5
+    if run_git(status_args, cwd=root, timeout=check_timeout):
         return False
     tracked = run_git(['--literal-pathspecs', '-c', 'core.sparseCheckout=false',
-                       'ls-files', '-v', '-z', '--', file_path], cwd=root)
+                       'ls-files', '-v', '-z', '--', file_path], cwd=root, timeout=check_timeout)
     if not head:
         return not tracked and session_file_stamp(root / file_path) is None
     if tracked:
@@ -1425,7 +1428,7 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
             settings = ['-c', 'core.sparseCheckout=false', '-c', 'core.splitIndex=false',
                         '-c', 'core.ignoreStat=false']
             run_git([*settings, 'update-index', '-z', '--index-info'], cwd=root, env=env, stdin=attrs + entry)
-            return not run_git([*settings, *status_args], cwd=root, env=env, timeout=status_timeout)
+            return not run_git([*settings, *status_args], cwd=root, env=env, timeout=check_timeout)
     # A superproject pathspec does not inspect files inside a submodule.
     # Keep existing unindexed paths and absent paths below a committed gitlink.
     if session_file_stamp(root / file_path) is not None:
