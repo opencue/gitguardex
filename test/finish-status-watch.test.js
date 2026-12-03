@@ -8,13 +8,13 @@ const { createInterface } = require('node:readline');
 const { once } = require('node:events');
 const { createFinishStatusReader, renderFinishStatus } = require('../src/finish/status-watch');
 
-function fixture(t) {
+function fixture(t, pid = process.pid) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-status-watch-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dir = path.join(root, '.omx', 'state', 'finish-runs');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const now = Date.now();
-  const runId = `finish-${now.toString(36)}-${process.pid}-aabb1122`;
+  const runId = `finish-${now.toString(36)}-${pid}-aabb1122`;
   const file = path.join(dir, `${runId}.jsonl`);
   const emit = (fields) =>
     fs.appendFileSync(
@@ -34,6 +34,23 @@ function fixture(t) {
     );
   return { root, file, now, emit };
 }
+
+test('watch keeps a short preflight failure after the finish process exits', (t) => {
+  const { root, now, emit } = fixture(t, 2147483647);
+  const preflight = { stage: 'preflight', state: 'failed', index: 2, label: 'Local preflight' };
+  const detail = 'Failed tests: missing host package; fetches pinned Abide';
+  emit({ ...preflight, kind: 'preflight-test-summary', detail });
+  emit({ ...preflight, detail: 'preflight exited with status 1' });
+  const read = createFinishStatusReader(root);
+  const failure = read(now + 100);
+  assert.equal(failure.state, 'failed');
+  assert.equal(failure.failureDetail, detail);
+  assert.match(
+    renderFinishStatus(failure),
+    /Failed tests: missing host package; fetches pinned Abide/
+  );
+  assert.equal(read(now + 60_001), null);
+});
 
 test('watch reports elapsed time, last heartbeat, and exact wait reason from the journal', (t) => {
   const { root, file, now, emit } = fixture(t);

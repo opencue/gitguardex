@@ -7,6 +7,7 @@ const { finishEventDirectory, readEventTail } = require('./events');
 const { formatElapsed } = require('./heartbeat');
 
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const FAILURE_MAX_AGE_MS = 60_000;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 
 function livePid(pid) {
@@ -28,15 +29,44 @@ function displayText(value, maxLength) {
     : '';
 }
 
-function summarizeRun(events, now) {
+function summarizeRun(events, now, alive) {
   let latest = null;
+  let failure = null;
   let lastHeartbeatAt = null;
   const stages = new Map();
   for (const event of events) {
     const timestamp = Date.parse(event.timestamp);
     if (!Number.isFinite(timestamp)) continue;
-    if (event.state === 'failed' || event.state === 'finished' || event.kind === 'guard-failure')
-      return null;
+    if (event.kind === 'preflight-test-summary') {
+      const age = now - timestamp;
+      const failureDetail = displayText(event.detail, 680);
+      if (
+        event.stage === 'preflight' &&
+        event.state === 'failed' &&
+        age >= -5_000 &&
+        age <= FAILURE_MAX_AGE_MS &&
+        failureDetail
+      ) {
+        failure = {
+          runId: event.runId,
+          stage: 'preflight',
+          state: 'failed',
+          index: 2,
+          total: 8,
+          label: 'Local preflight',
+          updatedAt: event.timestamp,
+          stageElapsedMs: null,
+          lastHeartbeatAt,
+          lastHeartbeatAgeMs: null,
+          waitingFor: null,
+          failureDetail
+        };
+      }
+      continue;
+    }
+    if (event.state === 'finished') return null;
+    if (event.state === 'failed' || event.kind === 'guard-failure') return failure;
+    if (event.stage === 'preflight' && event.state === 'complete') failure = null;
     if (
       !Number.isSafeInteger(event.index) ||
       !Number.isSafeInteger(event.total) ||
@@ -62,7 +92,8 @@ function summarizeRun(events, now) {
     latest = event;
     stages.set(event.stage, { ...event, startedAt });
   }
-  if (!latest || now - Date.parse(latest.timestamp) > MAX_AGE_MS) return null;
+  if (failure || !alive || !latest || now - Date.parse(latest.timestamp) > MAX_AGE_MS)
+    return failure;
   const event =
     [...stages.values()]
       .filter((item) => item.state === 'running')
@@ -103,17 +134,22 @@ function createFinishStatusReader(repoRoot) {
               Number.isSafeInteger(startedAt) &&
               now - startedAt <= MAX_AGE_MS &&
               Number.isSafeInteger(pid) &&
-              pid > 0 &&
-              livePid(pid)
+              pid > 0
           )
-          .sort((a, b) => b.startedAt - a.startedAt)
-          .slice(0, 32);
+          .sort((a, b) => b.startedAt - a.startedAt);
       } catch {
         continue;
       }
-      for (const { id } of candidates) {
+      let liveReads = 0;
+      let exitedReads = 0;
+      for (const { id, pid } of candidates) {
+        if (liveReads === 32 && exitedReads === 8) break;
+        const alive = livePid(pid);
+        if (alive ? liveReads === 32 : exitedReads === 8) continue;
+        if (alive) liveReads += 1;
+        else exitedReads += 1;
         try {
-          const run = summarizeRun(readEventTail(root, id), now);
+          const run = summarizeRun(readEventTail(root, id), now, alive);
           if (run && (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)))
             active = run;
         } catch {
@@ -128,6 +164,7 @@ function createFinishStatusReader(repoRoot) {
 function renderFinishStatus(run, detailSeparator = ' · ') {
   if (!run) return 'GITGUARDEX FINISH · no active run';
   const heading = `GITGUARDEX FINISH ${run.index}/${run.total} · ${run.label}`;
+  if (run.failureDetail) return `${heading} failed${detailSeparator}${run.failureDetail}`;
   const elapsed = run.stageElapsedMs === null ? '—' : formatElapsed(run.stageElapsedMs);
   const heartbeat =
     run.lastHeartbeatAgeMs === null
