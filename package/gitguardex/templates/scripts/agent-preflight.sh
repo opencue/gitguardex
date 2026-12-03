@@ -116,8 +116,8 @@ summarize_failed_tests() {
         diagnosticIndent = null;
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
-        // A bare bailout does not confirm result-like text from program logs.
-        if (!hasTapMarker) results.length = streamStart;
+        // A bailout can end a numbered sequence before its trailing plan.
+        if (!hasTapMarker && (!topLevelResults || !sequentialResults)) results.length = streamStart;
         bailedOut = true;
         streamStart = results.length;
         hasTapMarker = false;
@@ -167,8 +167,8 @@ summarize_failed_tests() {
       if (!match) continue;
       const [, indent, status, description = ""] = match;
       if (plannedResults !== null && topLevelResults >= plannedResults) {
-        // Only a new numbered sequence can begin a stream after a completed plan.
-        if (indent || Number(number) !== 1) continue;
+        // A new stream can report subtest children before its first top-level result.
+        if (!indent && Number(number) !== 1) continue;
         streamStart = results.length;
         hasTapMarker = false;
         plannedResults = null;
@@ -206,8 +206,9 @@ summarize_failed_tests() {
         duplicate,
       });
     }
-    // A failed runner can exit before writing the trailing plan.
-    if (!hasTapMarker && (!topLevelResults || !sequentialResults)) {
+    // Without a header or plan, require a sequence or a completed subtest.
+    const hasCompletedSubtest = topLevelResults === 1 && results[streamStart]?.depth > 0;
+    if (!hasTapMarker && (!sequentialResults || (topLevelResults < 2 && !hasCompletedSubtest))) {
       results.length = streamStart;
     }
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.

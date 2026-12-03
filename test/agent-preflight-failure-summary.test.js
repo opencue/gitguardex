@@ -70,6 +70,7 @@ for (let i = 3; i <= 85; i++) console.log('ok ' + i + ' - fixture filler ' + i);
 console.log('Bail out! after the completed plan');
 console.log('1..0');
 console.log('not ok 1 - failure before the trailing plan');
+console.log('ok 2 - passing sibling before the trailing plan');
 for (let i = 0; i < 5; i++) console.log('runner teardown output');
 process.exitCode = 1;
 `
@@ -116,11 +117,40 @@ process.exitCode = 1;
   fs.writeFileSync(eventFile, '');
   fs.writeFileSync(
     path.join(cwd, 'fixture.cjs'),
-    'console.log("    not ok 1 - indented application output"); process.exitCode = 1;'
+    `
+console.log('1..1');
+console.log('ok 1 - completes the first stream');
+console.log('# Subtest: a second stream');
+console.log('    not ok 1 - nested failure in the second stream');
+console.log('    1..1');
+console.log('not ok 1 - a second stream');
+console.log('  ---');
+console.log('  failureType: "subtestsFailed"');
+console.log('  ...');
+console.log('1..1');
+console.log('not ok 1 - failure before bailout');
+console.log('Bail out! stopped before the plan');
+process.exitCode = 1;
+`
   );
-  const noTap = run();
-  assert.ifError(noTap.error);
-  assert.equal(noTap.status, 1, noTap.stderr);
-  assert.doesNotMatch(noTap.stderr, /Failed tests:/);
-  assert.equal(fs.readFileSync(eventFile, 'utf8'), '');
+  const interrupted = run();
+  assert.ifError(interrupted.error);
+  assert.equal(interrupted.status, 1, interrupted.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(eventFile, 'utf8')).failedTests, [
+    'nested failure in the second stream',
+    'failure before bailout'
+  ]);
+
+  for (const line of ['    not ok 1 - indented application output', 'not ok 1 - application output']) {
+    fs.writeFileSync(eventFile, '');
+    fs.writeFileSync(
+      path.join(cwd, 'fixture.cjs'),
+      `console.log(${JSON.stringify(line)}); process.exitCode = 1;`
+    );
+    const noTap = run();
+    assert.ifError(noTap.error);
+    assert.equal(noTap.status, 1, noTap.stderr);
+    assert.doesNotMatch(noTap.stderr, /Failed tests:/);
+    assert.equal(fs.readFileSync(eventFile, 'utf8'), '');
+  }
 });
