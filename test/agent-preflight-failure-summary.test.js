@@ -22,14 +22,19 @@ test('quiet preflight names failing TAP tests even when the tail omits them', (t
 if (process.env.GUARDEX_FINISH_EVENT_FILE) throw new Error('finish journal leaked into tests');
 console.log('TAP version 13');
 console.log('not ok 1 - installs the Abide hook without a host package');
+console.log('  ---');
+console.log('  actual: |');
+console.log('    not ok 1 - this is assertion output');
+console.log('  ...');
 console.log('    not ok 1 - finds no host package');
 console.log('not ok 2 - downloads the pinned version');
 console.log('not ok 9 - known failure # TODO optional');
 console.log('    not ok 1 - expected child failure');
 console.log('not ok 10 - known suite failure # TODO optional');
-console.log('not ok 2 - downloads the pinned version');
 console.log('not ok ' + '🪲'.repeat(100));
 console.log('not ok 11 fails without a hyphen\\r');
+console.log('    not ok 1 - finds no host package');
+console.log('not ok 12 - a different suite');
 for (let i = 3; i <= 85; i++) console.log('ok ' + i + ' - fixture filler ' + i);
 process.exitCode = 1;
 `
@@ -52,7 +57,7 @@ process.exitCode = 1;
   });
   assert.ifError(result.error);
   assert.equal(result.status, 1, result.stderr);
-  const detail = `Failed tests: installs the Abide hook without a host package; finds no host package; downloads the pinned version; ${'🪲'.repeat(100)} (+1 more)`;
+  const detail = `Failed tests: installs the Abide hook without a host package; finds no host package; downloads the pinned version; ${'🪲'.repeat(100)} (+3 more)`;
   assert.ok(result.stderr.split('\n').includes('[agent-preflight] ' + detail), result.stderr);
   assert.doesNotMatch(result.stderr, /fixture filler 3\b/);
   const event = JSON.parse(fs.readFileSync(eventFile, 'utf8'));
@@ -68,5 +73,5 @@ process.exitCode = 1;
     'downloads the pinned version',
     '🪲'.repeat(100)
   ]);
-  assert.equal(event.omitted, 1);
+  assert.equal(event.omitted, 3);
 });

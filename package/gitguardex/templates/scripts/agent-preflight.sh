@@ -81,8 +81,23 @@ summarize_failed_tests() {
     const fs = require("node:fs");
     const { stripVTControlCharacters } = require("node:util");
     const results = [];
+    let diagnosticIndent = null;
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
-      const match = stripVTControlCharacters(line).trimEnd().match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/);
+      const text = stripVTControlCharacters(line).trimEnd();
+      if (diagnosticIndent !== null) {
+        if (text === diagnosticIndent + "...") {
+          diagnosticIndent = null;
+          continue;
+        }
+        if (!text || text.startsWith(diagnosticIndent)) continue;
+        diagnosticIndent = null;
+      }
+      const diagnostic = text.match(/^([ \t]+)---$/);
+      if (diagnostic && diagnostic[1].length > results.at(-1)?.depth) {
+        diagnosticIndent = diagnostic[1];
+        continue;
+      }
+      const match = text.match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/);
       if (!match) continue;
       const [, indent, status, description = ""] = match;
       const name = description.replace(/^\d+(?:[ \t]+|$)/, "").replace(/^-(?:[ \t]+|$)/, "");
@@ -94,13 +109,13 @@ summarize_failed_tests() {
         name: status === "not ok" && !expected ? name.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim() : "",
       });
     }
-    const names = new Set(results.map(result => result.name).filter(Boolean));
-    if (!names.size) process.exit(0);
-    const failedTests = [...names].slice(0, 4).map(name => {
+    const names = results.map(result => result.name).filter(Boolean);
+    if (!names.length) process.exit(0);
+    const failedTests = names.slice(0, 4).map(name => {
       const characters = Array.from(name);
       return characters.length > 160 ? characters.slice(0, 159).join("") + "…" : name;
     });
-    const omitted = names.size - failedTests.length;
+    const omitted = names.length - failedTests.length;
     const detail = "Failed tests: " + failedTests.join("; ") + (omitted ? " (+" + omitted + " more)" : "");
     console.error("[agent-preflight] " + detail);
 
