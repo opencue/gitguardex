@@ -274,6 +274,29 @@ test('agent-quiet finish emits live structured heartbeats without narrative outp
   });
 });
 
+test('agent-quiet finish heartbeat worker writes nothing to stderr', (t) => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-finish-quiet-stderr-'));
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, ['-e', `
+    const { readFileSync } = require('node:fs');
+    const { createFinishProgress } = require(process.argv[1]);
+    const progress = createFinishProgress({
+      repoRoot: process.argv[2], branch: 'agent/test/quiet', baseBranch: 'main',
+      quiet: true, write: () => {}, heartbeatIntervalMs: 25,
+    });
+    progress.start('review', 'waiting for heartbeat');
+    const timer = setInterval(() => {
+      if (!readFileSync(progress.eventEnv.GUARDEX_FINISH_EVENT_FILE, 'utf8').includes('"kind":"heartbeat"')) return;
+      clearInterval(timer);
+      progress.complete('review', 'clean');
+    }, 25);
+  `, require.resolve('../src/finish/progress'), repoRoot], { encoding: 'utf8', timeout: 5_000 });
+
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+});
+
 test('agent-quiet failure summaries keep only a bounded output tail', () => {
   const noisyOutput = Array.from({ length: 20 }, (_, index) => `line-${index}`).join('\n');
   const summary = summarizeFinishRun({
