@@ -248,3 +248,12 @@ preserve the lane command's result. `gx doctor` reports the local configuration 
   the committed metadata so packed and signed assets stay aligned.
 
 </details>
+
+## Star History
+
+<a href="https://github.com/opencue/gitguardex/stargazers">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=opencue/gitguardex&amp;type=Date&amp;theme=dark">
+    <img alt="GitHub Star History for opencue/gitguardex" src="https://api.star-history.com/svg?repos=opencue/gitguardex&amp;type=Date">
+  </picture>
+</a>
