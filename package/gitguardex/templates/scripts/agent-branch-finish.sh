@@ -300,12 +300,17 @@ clear_preflight_git_context() {
   done <<< "$1"
 }
 
+preflight_snapshot_revision() (
+  local start_ref=refs/guardex/preflight-base
+  clear_preflight_git_context "$2"
+  preflight_revision "$1"
+)
+
 preflight_snapshot_matches() (
   local snapshot="$1" git_context="$2" expected_bytes="$3"
+  [[ "$(preflight_snapshot_revision "$snapshot" "$git_context")" == "$pinned_revision" ]] || return 1
   clear_preflight_git_context "$git_context"
-  [[ "$(git -C "$snapshot" rev-parse --verify 'HEAD^{commit}' &&
-    git -C "$snapshot" rev-parse --verify 'refs/guardex/preflight-base^{commit}')" == "$pinned_revision" ]] &&
-    [[ "$(preflight_tracked_fingerprint "$snapshot" snapshot)" == "$expected_bytes" ]]
+  [[ "$(preflight_tracked_fingerprint "$snapshot" snapshot)" == "$expected_bytes" ]]
 )
 
 make_preflight_snapshot() (
@@ -600,8 +605,7 @@ run_preflight() (
         if [[ -n "$cache_context" && ! -L "$script_path" ]] &&
           grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v2' "$script_path"; then
           local tracked_script snapshot_bytes
-          if tracked_script="$(git -C "$worktree" -c core.quotePath=false --literal-pathspecs ls-files --full-name --error-unmatch -- "$script_path" 2>/dev/null)" &&
-            [[ -n "$tracked_script" && "$tracked_script" != *$'\n'* ]] &&
+          if IFS= read -r -d '' tracked_script < <(git -C "$worktree" --literal-pathspecs ls-files -z --full-name --error-unmatch -- "$script_path" 2>/dev/null) &&
             snapshot_git_context="$(git -C "$worktree" rev-parse --local-env-vars)" &&
             snapshot_root="$(mktemp -d "${cache_receipt_path%/*}/snapshot.XXXXXX" 2>/dev/null)" &&
             snapshot_bytes="$(make_preflight_snapshot "$worktree" "$snapshot_root" "$snapshot_git_context" 2>/dev/null)" &&
@@ -698,7 +702,7 @@ run_preflight() (
       [[ -n "$final_cache_context" && "$final_cache_context" != "$cache_context" ]] ||
       { [[ -n "$snapshot" ]] &&
         { [[ "$final_cache_context" != "$cache_context" ]] ||
-          ! preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "${cache_context##*:}"; }; } ||
+          [[ "$(preflight_snapshot_revision "$snapshot" "$snapshot_git_context")" != "$pinned_revision" ]]; }; } ||
       [[ -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]] ||
       { { [[ "$waited" -eq 1 && "$tracked_clean_before_lock" -eq 1 ]] ||
           [[ -n "$cache_context" && -z "$final_cache_context" ]]; } &&
@@ -707,8 +711,9 @@ run_preflight() (
       echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
       return 1
     fi
-    # A receipt requires matching keys and no untracked output in either tree.
+    # A receipt requires matching keys, unchanged snapshot bytes, and clean trees.
     if [[ -n "$snapshot" && -n "$used_input_key" && "$used_input_key" == "$final_input_key" ]] &&
+      preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "${cache_context##*:}" &&
       (clear_preflight_git_context "$snapshot_git_context" && preflight_worktree_clean "$snapshot") &&
       preflight_worktree_clean "$worktree"; then
       write_preflight_cache_receipt "$cache_receipt_path" "$cache_context $used_input_key"
