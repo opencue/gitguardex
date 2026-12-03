@@ -442,9 +442,10 @@ make_preflight_snapshot() (
 # Checks must not depend on internal progress routing or the key file's name.
 # "# guardex-preflight-cache-stable-inputs-v2" requires a tracked executable
 # and a private checkout even when receipt caching is disabled.
-# The probe and check run in a private checkout of the exact source bytes with
-# no ignored inputs from the live checkout. The base commit is at
-# refs/guardex/preflight-base. External keyed inputs must remain stable between
+# For tracked scripts eligible for reuse, the probe and check run in a private
+# checkout of the exact source bytes with no ignored inputs from the live checkout.
+# The base commit is at refs/guardex/preflight-base. External scripts can attest
+# their inputs without authorizing reuse. External keyed inputs must remain stable between
 # a probe and cached acceptance. The check must be independent of snapshot paths
 # and must leave tracked files and their containing directories untouched.
 preflight_input_key() {
@@ -730,9 +731,16 @@ run_preflight() (
       cache_context="$(preflight_cache_context "$worktree" "$script_path" normal)" || cache_context=""
     fi
     if [[ -n "$cache_context" && -n "$tracked_script" ]]; then
-      local snapshot_tmpdir="${TMPDIR:-/tmp}"
+      local snapshot_tmpdir="${TMPDIR:-/tmp}" worktree_real
       [[ "$snapshot_tmpdir" == /* ]] || snapshot_tmpdir="$PWD/$snapshot_tmpdir"
-      if snapshot_git_context="$(git -C "$worktree" rev-parse --local-env-vars)" &&
+      snapshot_tmpdir="$(cd -P -- "$snapshot_tmpdir" 2>/dev/null && pwd -P)" || snapshot_tmpdir=""
+      worktree_real="$(cd -P -- "$worktree" && pwd -P)" || worktree_real="$worktree"
+      # Keep the private checkout out of the source worktree's status.
+      if [[ "$snapshot_tmpdir" == "$worktree_real" || "$snapshot_tmpdir" == "${worktree_real%/}/"* ]]; then
+        snapshot_tmpdir="$(git -C "$worktree" rev-parse --absolute-git-dir)" || snapshot_tmpdir=""
+      fi
+      if [[ -n "$snapshot_tmpdir" ]] &&
+        snapshot_git_context="$(git -C "$worktree" rev-parse --local-env-vars)" &&
         snapshot_root="$(mktemp -d "$snapshot_tmpdir/guardex-preflight-snapshot.XXXXXX" 2>/dev/null)" &&
         snapshot_fingerprint="$(make_preflight_snapshot "$worktree" "$snapshot_root" "$snapshot_git_context" 2>/dev/null)" &&
         [[ "${snapshot_fingerprint%% *}" == "${cache_context##*:}" && -x "$snapshot_root/$tracked_script" && ! -L "$snapshot_root/$tracked_script" ]] &&
@@ -750,9 +758,9 @@ run_preflight() (
       return 1
     fi
     if [[ -n "$cache_receipt_path" ]]; then
-      if [[ "$cache_opt_in" -eq 1 && -n "$snapshot" ]]; then
-        cache_input_key="$(preflight_input_key "$snapshot" "$execution_script" "$snapshot_git_context")"
-        if [[ -n "$cache_input_key" && -f "$cache_receipt_path" ]]; then
+      if [[ "$cache_opt_in" -eq 1 && ( -n "$snapshot" || -z "$tracked_script" ) ]]; then
+        cache_input_key="$(preflight_input_key "$preflight_cwd" "$execution_script" "$snapshot_git_context")"
+        if [[ -n "$snapshot" && -n "$cache_input_key" && -f "$cache_receipt_path" ]]; then
           cached_fingerprint="$(head -n 1 "$cache_receipt_path" 2>/dev/null || true)"
         fi
       fi
@@ -814,7 +822,7 @@ run_preflight() (
     local used_input_key=""
     local final_cache_context=""
     if [[ -n "$cache_input_key" ]]; then
-      final_input_key="$(preflight_input_key "$snapshot" "$execution_script" "$snapshot_git_context")"
+      final_input_key="$(preflight_input_key "$preflight_cwd" "$execution_script" "$snapshot_git_context")"
     fi
     if [[ -n "$used_key_path" && -f "$used_key_path" && ! -L "$used_key_path" && -s "$used_key_path" ]]; then
       used_input_key="$(git -C "$worktree" hash-object --stdin < "$used_key_path" 2>/dev/null || true)"

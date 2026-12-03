@@ -309,6 +309,20 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     fs.readFileSync(preflightPath, 'utf8').replace(`${stableInputMarker}\n`, ''),
     { mode: 0o755 }
   );
+  await t.test('a temporary directory inside the worktree still allows receipt reuse', () => {
+    const tmpDir = path.join(repoDir, 'preflight-tmp');
+    fs.mkdirSync(tmpDir);
+    try {
+      const extra = { TMPDIR: tmpDir };
+      const first = run(extra);
+      assert.equal(first.status, 0, first.stderr);
+      const second = run(extra);
+      assert.equal(second.status, 0, second.stderr);
+      assert.match(second.stderr, /reusing cached successful result/i);
+    } finally {
+      fs.rmdirSync(tmpDir);
+    }
+  });
   for (const [exit, waiterExit, fallback, worktreeChange, changedInput, retry] of [
     ['0', '0', false, false],
     ['1', '1', false, false],
@@ -347,7 +361,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
                 } : {}),
                 PREFLIGHT_RELEASE: release,
                 PREFLIGHT_EXIT: retry || changedInput ? '0' : preflightExit,
-                ...(changedInput ? mutablePreflight : {}),
+                ...(changedInput ? { PREFLIGHT_INPUT: ignoredInput } : {}),
                 ...(retry ? { PREFLIGHT_RETRY: '1' } : {}),
                 ...(fallback ? { PATH: `${fallbackBin}${path.delimiter}${env.PATH}` } : {})
               }),
@@ -365,7 +379,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
           assert.ok(predicate(), 'timed out waiting for concurrent preflight');
         };
         try {
-          start(exit);
+          const first = start(exit);
           await waitFor(() => count() === 1);
           const second = start(waiterExit);
           await waitFor(
@@ -385,6 +399,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
             await Promise.all(processes),
             worktreeChange || changedInput ? [1, 1] : [Number(exit), Number(waiterExit)]
           );
+          if (changedInput) assert.match(first.stderr, /pre-flight inputs changed/i);
           assert.equal(count(), !worktreeChange && (exit !== '0' || waiterExit !== '0') ? 2 : 1);
           if (exit === waiterExit && exit === '1') {
             const retry = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision });
@@ -538,6 +553,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     fs.writeFileSync(arm, '');
     const swapped = run(extra);
     assert.equal(swapped.status, 1, swapped.stderr);
+    assert.match(swapped.stderr, /pre-flight inputs changed/i);
     assert.equal(fs.readFileSync(ignoredInput, 'utf8'), '1\n');
     const original = run(extra);
     assert.equal(original.status, 1, original.stderr);
