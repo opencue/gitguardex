@@ -977,6 +977,34 @@ raise SystemExit(main())
   test('a stalled final reclaim read rolls back the transfer and releases the mutex', () => {
     checkReclaimRace('stalled read');
   });
+  for (const command of ['ls-files', 'ls-tree']) {
+    test(`an absent claim stays protected when ${command} times out`, () => {
+      const repo = initRepo({ branch: 'agent/a' });
+      seedCommit(repo);
+      const result = cp.spawnSync('python3', ['-c', `
+import runpy, subprocess, sys
+script, command = sys.argv[1:]
+sys.argv = [script, 'claim', '--branch', 'agent/a', 'absent.txt']
+main = runpy.run_path(script)['main']
+original = main.__globals__['run_git']
+def git(args, cwd, **kw):
+    if command in args and args[-1] == 'absent.txt':
+        assert kw.get('timeout', 0) > 0
+        raise subprocess.TimeoutExpired(['git', *args], kw['timeout'])
+    return original(args, cwd, **kw)
+main.__globals__['run_git'] = git
+raise SystemExit(main())
+`, LOCK_PY, command], {
+        cwd: repo,
+        encoding: 'utf8',
+        timeout: 5000,
+        env: { ...process.env, CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '' },
+      });
+      assert.equal(result.status, 0, result.error?.message || result.stderr);
+      fireSessionHook(repo, 'codex', { hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' });
+      assert.deepEqual(listedLocks(repo), ['absent.txt']);
+    });
+  }
   test('a batch rechecks the first worktree if its HEAD changes while reading another', () => {
     checkReclaimRace('soft reset', true);
   });

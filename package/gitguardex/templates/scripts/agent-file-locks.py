@@ -928,7 +928,7 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                 stamp = session_file_stamp(repo_root / file_path)
                 if stamp is None:
                     tracked = run_git(['--literal-pathspecs', 'ls-files', '--stage', '-z',
-                                       '--', file_path], cwd=repo_root)
+                                       '--', file_path], cwd=repo_root, timeout=5)
                     if any(entry.startswith('160000 ') or entry.partition('\t')[2] != file_path
                            for entry in tracked.split('\0') if entry):
                         continue  # An absent directory or gitlink can still be tracked.
