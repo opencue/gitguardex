@@ -349,7 +349,8 @@ for flag, mode, oid, stage, name, root in tracked_entries():
                     restored_path = path
         permissions = stat.S_IMODE(source.st_mode)
         if stat.S_ISREG(info.st_mode):
-            permissions &= 0o777
+            # The snapshot owner may have read the source through group access.
+            permissions = (permissions & 0o777) | stat.S_IRUSR
         os.chmod(name, permissions, follow_symlinks=False)
         info = os.lstat(name)
     content = hashlib.sha256()
@@ -378,8 +379,9 @@ for flag, mode, oid, stage, name, root in tracked_entries():
     stamps[name] = stamp(info)
     fingerprint_mode = info.st_mode
     if stat.S_ISREG(fingerprint_mode):
-        # Match the snapshot's ordinary permissions for regular files.
+        # Match the snapshot's readable, ordinary permissions for regular files.
         fingerprint_mode &= ~(stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
+        fingerprint_mode |= stat.S_IRUSR
     fingerprint.update(fingerprint_mode.to_bytes(4, "big"))
     fingerprint.update(content.digest())
     if restored_path is not None:
