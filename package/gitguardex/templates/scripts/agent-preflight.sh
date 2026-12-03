@@ -89,7 +89,7 @@ summarize_failed_tests() {
       const text = stripVTControlCharacters(line).trimEnd();
       if (/^TAP version (?:13|14)$/.test(text)) {
         // An explicit header takes precedence over unmarked output before it.
-        if (!hasTapMarker) results.length = 0;
+        if (!hasTapMarker && streamStart !== null) results.length = streamStart;
         hasTapMarker = true;
         streamStart = results.length;
         seenTopLevelResult = false;
@@ -110,15 +110,19 @@ summarize_failed_tests() {
         diagnosticIndent = null;
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
-        hasTapMarker = true;
+        if (!hasTapMarker) results.length = streamStart;
         streamStart = null;
         continue;
       }
       const plan = text.match(/^1\.\.(\d+)(?:[ \t]+#.*)?$/);
       if (plan) {
         hasTapMarker = true;
-        // A nonempty leading plan keeps the stream open for its test points.
-        if (seenTopLevelResult || plan[1] === "0") streamStart = null;
+        // A trailing or empty plan ends this stream. The next one may omit its header.
+        if (seenTopLevelResult || plan[1] === "0") {
+          streamStart = results.length;
+          hasTapMarker = false;
+          seenTopLevelResult = false;
+        }
         continue;
       }
       const diagnostic = text.match(/^([ \t]+)---$/);
@@ -156,6 +160,7 @@ summarize_failed_tests() {
         duplicate,
       });
     }
+    if (!hasTapMarker && streamStart !== null) results.length = streamStart;
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
     const names = results.filter(({ name, duplicate, failureType }) => (
       name && !(duplicate && failureType === "subtestsFailed")
