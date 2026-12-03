@@ -991,7 +991,8 @@ exit "$result"
       hook_event_name: 'SessionEnd', session_id: 'owner-session', reason: 'other',
     });
     const surviving = JSON.parse(fs.readFileSync(path.join(owner, '.omx/state/agent-file-locks.json'), 'utf8'));
-    assert.deepEqual(Object.keys(surviving.locks), [file]);
+    assert.deepEqual(listedLocks(owner), [file]);
+    assert.equal(surviving.locks[file].session_release, undefined, 'pending handoff must not become reclaimable');
     assert.equal(fs.readFileSync(receipt, 'utf8'), pendingReceipt);
     const mine = (cwd, env) => JSON.parse(locksAt(cwd, ['handoffs', '--mine', '--json'], env).stdout);
     const expected = { id, file, requester: 'agent/b as bob', acknowledged: false };
