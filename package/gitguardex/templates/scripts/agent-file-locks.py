@@ -21,6 +21,7 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -841,7 +842,7 @@ def adaptive_direct_owner_lock(repo_root: Path):
 
 def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, journal: Path,
               all_locks: dict[str, list[dict[str, Any]]],
-              prepared: dict[tuple[Path, str], tuple[dict[str, Any], SessionReleaseInputs]]) -> int:
+              prepared: dict[tuple[Path, str], tuple[dict[str, Any], SessionReleaseInputs, bytes | None]]) -> int:
     state = load_state(repo_root)
     locks: dict[str, dict[str, Any]] = state['locks']
 
@@ -1001,13 +1002,18 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                     raise LockError(f'worktree moved during claim: {root}')
             # Detect changes to Git's inputs after an earlier source was checked,
             # without starting more Git subprocesses in the sweep.
-            if any(session_file_stamp(path) != stamp for path, stamp in metadata):
-                raise ClaimConflict(reusable, claim_agent, False)
-            changed = [(file_path, entry) for root, candidates in releases.items()
-                       for file_path, entry in candidates
-                       if list(session_file_stamp(root / file_path) or ()) != entry['session_release']['file']]
+            changed = []
+            for root, candidates in releases.items():
+                for file_path, entry in candidates:
+                    path = root / file_path
+                    _, _, content = prepared[(root, file_path)]
+                    if (session_file_content(path) != content
+                            or list(session_file_stamp(path) or ()) != entry['session_release']['file']):
+                        changed.append((file_path, entry))
             if changed:
                 raise ClaimConflict(changed, claim_agent, False)
+            if any(session_file_stamp(path) != stamp for path, stamp in metadata):
+                raise ClaimConflict(reusable, claim_agent, False)
             journal.unlink()
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
         if reusable:
@@ -1377,6 +1383,25 @@ def session_file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     return info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
 
 
+def session_file_content(path: Path) -> bytes | None:
+    stamp = session_file_stamp(path)
+    if stamp is None:
+        return None
+    if stat.S_ISLNK(stamp[0]):
+        return os.fsencode(os.readlink(path))
+    if not stat.S_ISREG(stamp[0]):
+        raise LockError(f'not a regular file: {path}')
+    # A replacement FIFO must not block publication while the mutex is held.
+    flags = getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    with open(path, 'rb', opener=lambda name, mode: os.open(name, mode | flags)) as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise LockError(f'not a regular file: {path}')
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: handle.read(64 * 1024), b''):
+            digest.update(chunk)
+    return digest.digest()
+
+
 def claim_metadata_paths(root: Path, common: Path, candidates: list[tuple[str, dict[str, Any]]],
                          config: str) -> set[Path]:
     git_dir = worktree_git_dir(root)
@@ -1416,7 +1441,8 @@ def claim_metadata_paths(root: Path, common: Path, candidates: list[tuple[str, d
         branch = entry['session_release']['branch']
         if branch.startswith('refs/heads/'):
             paths.add(common / branch)
-    return paths | {path.resolve() for path in paths}
+    # Inactive includes may point at symlink loops that Git never opens.
+    return paths | {Path(os.path.realpath(path)) for path in paths}
 
 
 def session_index_entry(root: Path, file_path: str) -> str:
@@ -1501,19 +1527,28 @@ def session_release_inputs(root: Path, file_path: str) -> SessionReleaseInputs |
         return None
 
 
-def session_clean_inputs(root: Path, file_path: str, entry: dict[str, Any]) -> SessionReleaseInputs | None:
+def session_clean_inputs(root: Path, file_path: str,
+                         entry: dict[str, Any]) -> tuple[SessionReleaseInputs, bytes | None] | None:
     if not session_release_ready(root, file_path, entry):
         return None
     before = session_release_inputs(root, file_path)
-    if (before is not None and session_release_ready(root, file_path, entry, check_clean=True)
-            and before == session_release_inputs(root, file_path)):
-        return before
+    if before is not None:
+        # Coarse timestamps can miss an in-place edit after Git reads the file.
+        path = root / file_path
+        try:
+            content = session_file_content(path)
+            if (session_release_ready(root, file_path, entry, check_clean=True)
+                    and before == session_release_inputs(root, file_path)
+                    and content == session_file_content(path)):
+                return before, content
+        except (LockError, OSError):
+            pass
     return None
 
 
 def prepare_claim_releases(
     args: argparse.Namespace, repo_root: Path, all_locks: dict[str, list[dict[str, Any]]],
-) -> dict[tuple[Path, str], tuple[dict[str, Any], SessionReleaseInputs]]:
+) -> dict[tuple[Path, str], tuple[dict[str, Any], SessionReleaseInputs, bytes | None]]:
     # Git status can run external filters; this check must be outside the mutex.
     agent = resolve_agent(args)
     session_owner = session_lock_owner()
@@ -1528,7 +1563,7 @@ def prepare_claim_releases(
                 continue
             inputs = session_clean_inputs(root, file_path, entry)
             if inputs is not None:
-                prepared[(root, file_path)] = (entry, inputs)
+                prepared[(root, file_path)] = (entry, *inputs)
     return prepared
 
 
