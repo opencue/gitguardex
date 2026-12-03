@@ -86,7 +86,7 @@ class LockEntry:
 class SessionReleaseInputs:
     config: str
     attrs: str
-    ref_stamps: dict[Path, tuple[int, int, int, int, int] | None]
+    metadata_stamps: dict[Path, tuple[int, int, int, int, int] | None]
 
 
 class LockError(Exception):
@@ -682,7 +682,10 @@ def claim_recovery_root(repo_root: Path, common: Path, registration: dict[str, A
             return None  # The old Git registration was replaced.
         # Git updates this backlink on worktree move or repair, including
         # when the checkout's device and inode change.
-        marker = git_dir / os.fsdecode((git_dir / 'gitdir').read_bytes().removesuffix(b'\n'))
+        try:
+            marker = git_dir / os.fsdecode((git_dir / 'gitdir').read_bytes().removesuffix(b'\n'))
+        except OSError as exc:
+            raise ClaimWorktreeUnavailable('cannot recover the interrupted claim: a worktree is unavailable') from exc
         root = marker.parent.resolve()
     else:
         raise ValueError('invalid worktree registration')
@@ -1053,7 +1056,8 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                     inputs = prepared[(root, candidates[0][0])][1]
                     for path in claim_metadata_paths(root, journal.parent, candidates, inputs.config):
                         metadata.add((path, session_file_stamp(path)))
-                    metadata.update(inputs.ref_stamps.items())
+                    for file_path, _ in candidates:
+                        metadata.update(prepared[(root, file_path)][1].metadata_stamps.items())
                 return metadata
 
             metadata = read_claim_input(read_metadata, 'source metadata')
@@ -1436,7 +1440,8 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
             env = {**os.environ, 'GIT_INDEX_FILE': str(Path(temp_dir) / 'index')}
             settings = ['-c', 'core.sparseCheckout=false', '-c', 'core.splitIndex=false',
                         '-c', 'core.ignoreStat=false']
-            run_git([*settings, 'update-index', '-z', '--index-info'], cwd=root, env=env, stdin=attrs + entry)
+            run_git([*settings, 'update-index', '-z', '--index-info'], cwd=root, env=env,
+                    stdin=attrs + entry, timeout=check_timeout)
             return not run_git([*settings, *status_args], cwd=root, env=env, timeout=check_timeout)
     # A superproject pathspec does not inspect files inside a submodule.
     # Keep existing unindexed paths and absent paths below a committed gitlink.
@@ -1619,15 +1624,20 @@ def session_release_inputs(root: Path, file_path: str) -> SessionReleaseInputs |
         common = Path(run_git(['rev-parse', '--path-format=absolute', '--git-common-dir'], cwd=root, timeout=5)).resolve()
         packed = common / 'packed-refs'
         tables = common / 'reftable' / 'tables.list'
-        ref_stamps = {packed: session_file_stamp(packed), tables: session_file_stamp(tables)}
+        metadata_stamps = {packed: session_file_stamp(packed), tables: session_file_stamp(tables)}
         pending = [common / 'refs' / 'replace']
         while pending:
             path = pending.pop()
             stamp = session_file_stamp(path)
-            ref_stamps[path] = stamp
+            metadata_stamps[path] = stamp
             if stamp is not None and stat.S_ISDIR(stamp[0]):
                 pending.extend(path.iterdir())
-        return SessionReleaseInputs(config, attrs, ref_stamps)
+        # A symlinked ancestor can preserve the file stamp while hiding the path from Git.
+        for parent in Path(file_path).parents:
+            if parent != Path('.'):
+                path = root / parent
+                metadata_stamps[path] = session_file_stamp(path)
+        return SessionReleaseInputs(config, attrs, metadata_stamps)
     except (LockError, OSError, subprocess.TimeoutExpired):
         return None
 
