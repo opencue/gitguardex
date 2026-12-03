@@ -490,7 +490,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.doesNotMatch(original.stderr, /reusing cached successful result/i);
   });
 
-  await t.test('a submodule with hidden edits prevents reuse', () => {
+  await t.test('a submodule prevents stable-input preflight from running in the live checkout', () => {
     const submodule = path.join(root, 'submodule');
     fs.mkdirSync(submodule);
     const subGit = (...args) => cp.execFileSync('git', args, { cwd: submodule, env, stdio: 'pipe' });
@@ -501,12 +501,19 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     git('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', submodule, 'nested');
     git('commit', '-qm', 'add submodule');
     const extra = { GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD') };
+    assert.equal(git('status', '--porcelain', '--ignore-submodules=none'), '');
+    fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
     const seed = run(extra);
-    assert.equal(seed.status, 0, seed.stderr);
+    assert.equal(seed.status, 1, seed.stderr);
+    assert.match(seed.stderr, /private checkout.*does not support submodules/i);
+    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), '');
     git('-C', 'nested', 'update-index', '--assume-unchanged', 'input');
     fs.writeFileSync(path.join(repoDir, 'nested', 'input'), 'hidden edit\n');
     assert.equal(git('status', '--porcelain', '--ignore-submodules=none'), '');
-    const second = run(extra);
+    const second = run({
+      ...extra,
+      GUARDEX_FINISH_PREFLIGHT_SCRIPT: mutablePreflight.GUARDEX_FINISH_PREFLIGHT_SCRIPT
+    });
     assert.equal(second.status, 0, second.stderr);
     assert.match(second.stderr, /running pre-flight/i);
     assert.doesNotMatch(second.stderr, /reusing cached successful result/i);

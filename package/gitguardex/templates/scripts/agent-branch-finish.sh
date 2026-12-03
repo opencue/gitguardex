@@ -553,6 +553,15 @@ run_preflight() (
   local execution_script="$script_path"
   if [[ "${PREFLIGHT_CACHE_ENABLED:-1}" -eq 1 && "$PREFLIGHT_REQUIRED" -ne 1 ]] &&
     grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path"; then
+    if grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v2' "$script_path"; then
+      local index_entries
+      index_entries="$(git -C "$worktree" ls-files --stage)" || return 1
+      if grep -q '^160000 ' <<< "$index_entries"; then
+        finish_progress failed preflight "private checkout does not support submodules"
+        echo "[agent-branch-finish] Stable-input pre-flight requires a private checkout, which does not support submodules; refusing push." >&2
+        return 1
+      fi
+    fi
     trap '
       [[ -z "$used_key_path" ]] || rm -f -- "$used_key_path"
       if [[ -n "$snapshot_root" ]]; then
