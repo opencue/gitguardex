@@ -305,7 +305,17 @@ function locks(rawArgs) {
     !state.enabled ||
     !['claim', 'allow-delete', 'release', 'validate', 'status'].includes(command)
   ) {
-    writeCommandResult(runPackageAsset('lockTool', passthrough, { cwd: repoRoot }));
+    const local = runPackageAsset('lockTool', passthrough, { cwd: repoRoot });
+    writeCommandResult(local);
+    if (!state.enabled && command === 'status' && rawArgs.length === 1 && local.status === 0) {
+      const pending = runPackageAsset('lockTool', ['handoffs', '--mine'], { cwd: repoRoot });
+      if (pending.status === 0 && pending.stdout) {
+        process.stderr.write(
+          `[${TOOL_NAME}] Pending lock handoffs (approve with \`gx locks handoff-approve <id>\`):\n` +
+            pending.stdout
+        );
+      }
+    }
     return;
   }
   const parsed = parseLockOperation(passthrough);

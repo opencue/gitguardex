@@ -8,7 +8,7 @@ const {
   runLockTool
 } = require('./helpers/install-test-helpers');
 
-test('local lock status keeps pending handoff details out of its output', () => {
+test('bare local lock status alerts the owner to pending handoffs on stderr', () => {
   const owner = initRepo();
   seedCommit(owner);
   const branch = runHumanCmd('git', ['branch', '--show-current'], owner).stdout.trim();
@@ -32,13 +32,18 @@ test('local lock status keeps pending handoff details out of its output', () => 
   assert.equal(ownerStatus.status, 0, ownerStatus.stderr);
   assert.match(ownerStatus.stdout, /handover\.txt/);
   assert.doesNotMatch(ownerStatus.stdout, new RegExp(id));
+  assert.match(ownerStatus.stderr, /Pending lock handoffs/);
+  assert.match(ownerStatus.stderr, new RegExp(id));
+  assert.doesNotMatch(runLockTool(['status', '--branch', branch], owner, env).stderr, new RegExp(id));
+  assert.doesNotMatch(runLockTool(['status', '--target', owner], requester, env).stderr, new RegExp(id));
 
   const pending = runLockTool(['handoffs', '--mine'], owner, env);
   assert.equal(pending.status, 0, pending.stderr);
   assert.match(pending.stdout, new RegExp(`${id} pending: handover\\.txt`));
-  assert.doesNotMatch(runLockTool(['status'], requester, env).stdout, new RegExp(id));
+  assert.doesNotMatch(runLockTool(['status'], requester, env).stderr, new RegExp(id));
 
   const approval = runLockTool(['handoff-approve', id], owner, env);
   assert.equal(approval.status, 0, approval.stderr);
   assert.doesNotMatch(runLockTool(['handoffs', '--mine'], owner, env).stdout, new RegExp(id));
+  assert.doesNotMatch(runLockTool(['status'], owner, env).stderr, /Pending lock handoffs/);
 });
