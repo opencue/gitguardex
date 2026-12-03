@@ -575,7 +575,7 @@ run_preflight() (
       if [[ -n "$cache_input_key" ]]; then
         used_key_path="$(mktemp "${cache_receipt_path%/*}/guardex-preflight-key.XXXXXX" 2>/dev/null)" || used_key_path=""
         if [[ -n "$used_key_path" ]]; then
-          trap 'rm -f -- "$used_key_path"' EXIT
+          trap 'rm -f -- "$used_key_path" 2>/dev/null || true' EXIT
         fi
       fi
     fi
@@ -618,13 +618,14 @@ run_preflight() (
       final_cache_context="$(preflight_cache_context "$worktree" "$script_path" no)" || final_cache_context=""
     fi
     local expected_input_key="$cache_input_key"
-    # A fresh mutable check may refresh its inputs before validating them.
-    if [[ "$cache_inputs_stable" -ne 1 && -n "$final_input_key" ]]; then
+    # A fresh check can attest to refreshed inputs even with the cache reuse marker.
+    if [[ -n "$final_input_key" ]] &&
+      [[ "$cache_inputs_stable" -ne 1 || "$used_input_key" == "$final_input_key" ]]; then
       expected_input_key="$final_input_key"
     fi
     if [[ -n "$final_input_key" && "$final_input_key" != "$expected_input_key" ]] ||
       [[ -n "$used_input_key" && "$used_input_key" != "$expected_input_key" ]] ||
-      [[ -n "$final_cache_context" && "${final_cache_context% *}" != "${cache_context% *}" ]] ||
+      [[ -n "$final_cache_context" && "$final_cache_context" != "$cache_context" ]] ||
       [[ -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]] ||
       { { [[ "$waited" -eq 1 && "$tracked_clean_before_lock" -eq 1 ]] ||
           [[ -n "$cache_context" && -z "$final_cache_context" ]]; } &&
@@ -633,12 +634,10 @@ run_preflight() (
       echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
       return 1
     fi
-    # A receipt requires matching prospective, consumed and final keys, and
-    # unchanged tracked metadata throughout the check.
-    if [[ -n "$used_key_path" ]]; then
-      rm -f -- "$used_key_path" || return 1
+    if [[ -n "$used_key_path" ]] && rm -f -- "$used_key_path"; then
       trap - EXIT
     fi
+    # A receipt requires matching consumed and final keys and unchanged tracked metadata.
     if [[ "$cache_inputs_stable" -eq 1 && -n "$used_input_key" && "$used_input_key" == "$final_input_key" ]] &&
       [[ "$final_cache_context" == "$cache_context" ]] &&
       preflight_worktree_clean "$worktree"; then
