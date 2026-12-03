@@ -59,6 +59,7 @@ const MAX_DIFF_CHARS = 220_000;
 // documents provider timeouts as a BLOCK, so exceeding this must fail closed,
 // never pass as clean.
 const DEFAULT_REVIEW_TIMEOUT_MS = 900_000;
+const DEFAULT_BUG_HUNTER_TIMEOUT_MS = 120_000;
 // Longer findings get their tail folded into a <details> block so the inline
 // comment leads with the defect instead of the derivation.
 const LEDE_CHARS = 420;
@@ -976,6 +977,10 @@ function runProviderReview(provider, diff, repoRoot, timeoutMs, runner = run, se
 
 class ReviewProviderUnavailable extends Error {}
 
+function bugHunterUnavailable(reason) {
+  return { status: 'unavailable', findings: [], reason };
+}
+
 function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, settings) {
   const prompt = settings.graphRepair
     ? [
@@ -996,10 +1001,9 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
   });
   const providerCommand = resolveProviderCommand(command.cmd, repoRoot);
   const bounded = settings.graphRepair || settings.bugHunter;
-  const limitMs = Math.min(
-    resolveReviewTimeoutMs(timeoutMs),
-    settings.graphRepair ? 60_000 : settings.bugHunter ? 120_000 : Infinity
-  );
+  const limitMs = settings.bugHunter
+    ? settings.bugHunterTimeoutMs ?? DEFAULT_BUG_HUNTER_TIMEOUT_MS
+    : Math.min(resolveReviewTimeoutMs(timeoutMs), settings.graphRepair ? 60_000 : Infinity);
   const attempts = bounded ? 1 : 2;
   const stage = settings.graphRepair ? 'graph repair' : settings.bugHunter ? 'BugHunter' : 'review';
   const quiet = settings.agentQuiet || settings.bugHunter;
@@ -1034,6 +1038,7 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
       // name it: "review failed" with empty stderr sends the operator hunting for a
       // provider bug that is really just a run that never came back.
       if (result.error && result.error.code === 'ETIMEDOUT') {
+        if (settings.bugHunter) return bugHunterUnavailable(`provider timed out after ${limitMs} ms`);
         throw new Error(
           `${provider} review timed out after ${Math.round(limitMs / 1000)}s (no verdict). ` +
             'Refusing to merge — rerun, raise GUARDEX_REVIEW_TIMEOUT_MS, or use --skip-review-gate.'
@@ -1043,11 +1048,15 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
       // any exit code after launching, so a nonzero status must fail closed.
       const launchError = result.error?.code;
       if (attempt === 0 && ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(launchError)) {
+        if (settings.bugHunter) return bugHunterUnavailable('could not launch the provider');
         throw new ReviewProviderUnavailable(
           `${provider} review unavailable: cannot launch ${providerCommand} (${launchError})`
         );
       }
+      if (settings.bugHunter && launchError === 'ENOBUFS')
+        return bugHunterUnavailable('provider exceeded its output limit');
       if (result.status !== 0) {
+        if (settings.bugHunter) return bugHunterUnavailable('provider exited unsuccessfully');
         const detail = String(result.stderr || '').trim();
         throw new Error(`${provider} review failed${detail ? `\n${detail}` : ''}`);
       }
@@ -1055,6 +1064,7 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
       // when nothing is wrong). Empty stdout means the review did NOT run — fail
       // closed so a silent no-op is never mistaken for "clean" by the merge gate.
       if (!(result.stdout || '').trim()) {
+        if (settings.bugHunter) return bugHunterUnavailable('provider returned no output');
         throw new Error(`${provider} review returned no output (review did not run)`);
       }
       try {
@@ -1077,6 +1087,7 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
           followUp: settings.truncated ? null : payload.followUp
         };
       } catch (error) {
+        if (settings.bugHunter) return bugHunterUnavailable('provider returned invalid findings JSON');
         parseError = error;
         if (
           attempt + 1 < attempts &&
@@ -1285,17 +1296,27 @@ function runPrReview(options, deps = {}) {
   let bugHunter;
   // An injected runner must opt in explicitly, independent of the caller's shell.
   if (bugHunterEnabled(deps.run ? deps.env || {} : env)) {
+    const configuredTimeout = Number(env.GUARDEX_REVIEW_BUG_HUNTER_TIMEOUT_MS);
+    // The limit applies only to the secondary pass, not the primary reviewer.
+    const bugHunterTimeoutMs = Number.isSafeInteger(configuredTimeout) &&
+      configuredTimeout > 0 && configuredTimeout <= DEFAULT_REVIEW_TIMEOUT_MS
+      ? configuredTimeout : undefined;
     try {
       bugHunter = runProviderReviewPayload(provider, diff, repoRoot, options.timeoutMs, runner, {
         model,
         truncated,
-        bugHunter: true
+        bugHunter: true,
+        bugHunterTimeoutMs
       });
     } catch {
       // Never publish raw secondary-provider errors, which could echo prompt data.
-      bugHunter = { status: 'unavailable', findings: [] };
+      bugHunter = bugHunterUnavailable('unexpected review error');
     }
-    console.log(`${TOOL_PREFIX} BugHunter: ${bugHunter.status} (${bugHunter.findings.length} finding(s))`);
+    const summary = bugHunterStatusLine(bugHunter);
+    console.log(
+      `${TOOL_PREFIX} BugHunter: ${bugHunter.status} (${bugHunter.findings.length} finding(s))` +
+        (bugHunter.status === 'unavailable' ? ` · ${summary}` : '')
+    );
   }
   const hunterResult = bugHunter ? { bugHunter } : {};
   const abideResult = collectAbideFindings(repoRoot, rawDiff, options, deps);

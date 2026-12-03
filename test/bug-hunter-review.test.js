@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { reviewReceipt } = require('../package/gitguardex/src/finish/review-receipt');
+const { runReviewGate } = require('../package/gitguardex/src/finish/review-gate');
 const {
   evaluateReviewGate,
   runPrReview
@@ -81,13 +82,16 @@ test('BugHunter keeps partial results visible and opens only the first finding',
   assert.match(report, /<strong>Location:<\/strong> <code>src\/boards\/queue\.js:1/);
 });
 
-function mockedReview({ provider, enabled = true, failCodexLaunch = false, hunterResponse } = {}) {
+function mockedReview({ provider, enabled = true, failCodexLaunch = false, hunterResponse, timeoutMs, hunterTimeout } = {}) {
   const calls = [];
   let posted;
   const result = runPrReview(
-    { pr: 42, provider, post: true, prLens: false, abide: false, agentQuiet: true },
+    { pr: 42, provider, post: true, prLens: false, abide: false, agentQuiet: true, timeoutMs },
     {
-      env: { GUARDEX_REVIEW_BUG_HUNTER: enabled ? '1' : '0' },
+      env: {
+        GUARDEX_REVIEW_BUG_HUNTER: enabled ? '1' : '0',
+        GUARDEX_REVIEW_BUG_HUNTER_TIMEOUT_MS: hunterTimeout
+      },
       run(_cmd, args, options) {
         const isCodex = args[0] === 'exec';
         if (isCodex || args.includes('-p')) {
@@ -155,19 +159,61 @@ test('BugHunter follows a primary Codex launch fallback to Claude', () => {
 });
 
 test('BugHunter failures are visible and never retried or treated as clean', () => {
-  for (const hunterResponse of [
-    { status: 0, stdout: '{"wrong":[]}' },
-    { status: null, error: { code: 'ETIMEDOUT' } },
-    { status: 1, stderr: 'provider-private-error' }
+  for (const [hunterResponse, reason] of [
+    [{ status: 0, stdout: '{"wrong":["provider-private-error"]}' }, /invalid findings JSON/],
+    [{ status: 0, stdout: '' }, /returned no output/],
+    [{ status: null, error: { code: 'ENOENT', message: 'provider-private-error' } }, /could not launch/],
+    [{ status: null, error: { code: 'ENOBUFS' } }, /output limit/],
+    [{ status: 1, stderr: 'provider-private-error' }, /exited unsuccessfully/]
   ]) {
     const { result, calls, posted } = mockedReview({ hunterResponse });
     assert.equal(calls.length, 2);
     assert.equal(result.posted, true);
     assert.equal(result.bugHunter.status, 'unavailable');
+    assert.equal(evaluateReviewGate(result.findings, { bugHunter: result.bugHunter }).clean, false);
     assert.match(posted.body, /Merge gate: blocked.*BugHunter did not complete/);
-    assert.match(posted.body, /did not complete; no BugHunter verdict/);
+    assert.match(posted.body, /no BugHunter verdict/);
+    assert.match(posted.body, reason);
     assert.doesNotMatch(posted.body, /provider-private-error/);
   }
+});
+
+test('BugHunter uses its own timeout and reports its budget without leaking provider output', () => {
+  const { result, calls, posted } = mockedReview({
+    timeoutMs: 90_000,
+    hunterTimeout: '240000',
+    hunterResponse: { status: null, error: { code: 'ETIMEDOUT' }, stderr: 'provider-private-error' }
+  });
+  assert.deepEqual(calls.map(({ timeout }) => timeout), [90_000, 240_000]);
+  assert.equal(evaluateReviewGate(result.findings, { bugHunter: result.bugHunter }).clean, false);
+  assert.match(posted.body, /timed out after 240000 ms/);
+  assert.doesNotMatch(posted.body, /provider-private-error/);
+  const invalid = mockedReview({ timeoutMs: 90_000, hunterTimeout: '240000ms' });
+  assert.deepEqual(invalid.calls.map(({ timeout }) => timeout), [90_000, 120_000]);
+});
+
+test('gated finish reports the BugHunter timeout to progress and never proceeds to CI', () => {
+  const { result } = mockedReview({
+    hunterResponse: { status: null, error: { code: 'ETIMEDOUT' } }
+  });
+  const failures = [];
+  assert.throws(() => runReviewGate({
+    repoRoot: '/r',
+    branch: 'agent/codex/fix',
+    baseBranch: 'main',
+    options: { gateAutofix: true },
+    progress: { fail: (stage, detail) => failures.push({ stage, detail }) }
+  }, {
+    openPullRequest: () => ({ pr: { number: 42 } }),
+    readHeadSha: () => 'current-sha',
+    readBaseSha: () => 'base-sha',
+    waitForPullRequestHead: () => ({ status: 'current' }),
+    runPrReview: () => result,
+    runReviewFix: () => assert.fail('must not autofix a missing verdict'),
+    waitForGreenCi: () => assert.fail('must not proceed to CI without a verdict')
+  }), /timed out after 120000 ms.*Refusing to merge/);
+  assert.equal(failures[0].stage, 'review');
+  assert.match(failures[0].detail, /timed out after 120000 ms/);
 });
 
 test('BugHunter disabled does not add a provider call or PR section', () => {
