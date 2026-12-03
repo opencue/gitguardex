@@ -108,13 +108,16 @@ summarize_failed_tests() {
           continue;
         }
         if (!text || text.startsWith(diagnosticIndent)) {
-          const failureType = text.slice(diagnosticIndent.length).match(/^failureType:[ \t]+["\x27]?([\w-]+)/)?.[1];
+          const failureType = text.slice(diagnosticIndent.length)
+            .match(/^failureType:[ \t]+(["\x27]?)(subtestsFailed|cancelledByParent)\1(?:[ \t]+#.*)?$/)?.[2];
           if (failureType) results.at(-1).failureType = failureType;
           continue;
         }
         diagnosticIndent = null;
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
+        // A bare bailout does not confirm result-like text from program logs.
+        if (!hasTapMarker) results.length = streamStart;
         bailedOut = true;
         streamStart = results.length;
         hasTapMarker = false;
@@ -162,15 +165,16 @@ summarize_failed_tests() {
         continue;
       }
       if (!match) continue;
+      const [, indent, status, description = ""] = match;
       if (plannedResults !== null && topLevelResults >= plannedResults) {
-        // A new headerless stream can start here. Keep its results pending a plan or bailout.
+        // Only a new numbered sequence can begin a stream after a completed plan.
+        if (indent || Number(number) !== 1) continue;
         streamStart = results.length;
         hasTapMarker = false;
         plannedResults = null;
         topLevelResults = 0;
         sequentialResults = true;
       }
-      const [, indent, status, description = ""] = match;
       if (!indent) {
         const testNumber = number ? Number(number) : topLevelResults + 1;
         if (plannedResults !== null && (testNumber < 1 || testNumber > plannedResults)) continue;
@@ -203,7 +207,7 @@ summarize_failed_tests() {
       });
     }
     // A failed runner can exit before writing the trailing plan.
-    if (!hasTapMarker && !bailedOut && !sequentialResults) {
+    if (!hasTapMarker && (!topLevelResults || !sequentialResults)) {
       results.length = streamStart;
     }
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.

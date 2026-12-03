@@ -22,6 +22,7 @@ test('quiet preflight names failing TAP tests even when the tail omits them', (t
 if (process.env.GUARDEX_FINISH_EVENT_FILE) throw new Error('finish journal leaked into tests');
 console.log('not ok 90 - not a test result before the TAP stream');
 console.log('log: Bail out! this text is not part of a TAP stream');
+console.log('Bail out! startup output');
 console.log('TAP version 13');
 console.log('not ok 0 - a dependent test canceled by its parent');
 console.log('  ---');
@@ -59,13 +60,14 @@ console.log('  ...');
 console.log('    not ok 1 - child of the generic suite error');
 console.log('not ok 13 - a suite with a generic error');
 console.log('  ---');
-console.log('  message: teardown failed');
+console.log('  failureType: "subtestsFailed during teardown"');
 console.log('  ...');
 console.log('TAP version 13');
 console.log('1..1');
 console.log('ok 1 - the only planned test');
 console.log('not ok 2 - postamble outside the declared test plan');
 for (let i = 3; i <= 85; i++) console.log('ok ' + i + ' - fixture filler ' + i);
+console.log('Bail out! after the completed plan');
 console.log('1..0');
 console.log('not ok 1 - failure before the trailing plan');
 for (let i = 0; i < 5; i++) console.log('runner teardown output');
@@ -76,18 +78,20 @@ process.exitCode = 1;
     __dirname,
     '../package/gitguardex/templates/scripts/agent-preflight.sh'
   );
-  const result = spawnSync('bash', [script], {
-    cwd,
-    encoding: 'utf8',
-    timeout: 60000,
-    env: {
-      ...process.env,
-      GUARDEX_PREFLIGHT_VERBOSE: '0',
-      GUARDEX_PREFLIGHT_FAIL_TAIL: '4',
-      GUARDEX_FINISH_EVENT_FILE: eventFile,
-      GUARDEX_FINISH_RUN_ID: 'fixture-run'
-    }
-  });
+  const run = () =>
+    spawnSync('bash', [script], {
+      cwd,
+      encoding: 'utf8',
+      timeout: 60000,
+      env: {
+        ...process.env,
+        GUARDEX_PREFLIGHT_VERBOSE: '0',
+        GUARDEX_PREFLIGHT_FAIL_TAIL: '4',
+        GUARDEX_FINISH_EVENT_FILE: eventFile,
+        GUARDEX_FINISH_RUN_ID: 'fixture-run'
+      }
+    });
+  const result = run();
   assert.ifError(result.error);
   assert.equal(result.status, 1, result.stderr);
   const detail =
@@ -108,4 +112,15 @@ process.exitCode = 1;
     'TAP test #3'
   ]);
   assert.equal(event.omitted, 9);
+
+  fs.writeFileSync(eventFile, '');
+  fs.writeFileSync(
+    path.join(cwd, 'fixture.cjs'),
+    'console.log("    not ok 1 - indented application output"); process.exitCode = 1;'
+  );
+  const noTap = run();
+  assert.ifError(noTap.error);
+  assert.equal(noTap.status, 1, noTap.stderr);
+  assert.doesNotMatch(noTap.stderr, /Failed tests:/);
+  assert.equal(fs.readFileSync(eventFile, 'utf8'), '');
 });
