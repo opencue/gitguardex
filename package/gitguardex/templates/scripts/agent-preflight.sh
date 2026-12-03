@@ -83,6 +83,7 @@ summarize_failed_tests() {
     const results = [];
     let streamStart = 0;
     let hasTapMarker = false;
+    let bailedOut = false;
     let plannedResults = null;
     let topLevelResults = 0;
     let diagnosticIndent = null;
@@ -90,15 +91,16 @@ summarize_failed_tests() {
       const text = stripVTControlCharacters(line).trimEnd();
       if (/^TAP version (?:13|14)$/.test(text)) {
         // An explicit header takes precedence over unmarked output before it.
-        if (!hasTapMarker && streamStart !== null) results.length = streamStart;
+        if (!hasTapMarker) results.length = streamStart;
         hasTapMarker = true;
+        bailedOut = false;
         plannedResults = null;
         streamStart = results.length;
         topLevelResults = 0;
         diagnosticIndent = null;
         continue;
       }
-      if (streamStart === null) continue;
+      if (bailedOut) continue;
       if (diagnosticIndent !== null) {
         if (text === diagnosticIndent + "...") {
           diagnosticIndent = null;
@@ -112,8 +114,7 @@ summarize_failed_tests() {
         diagnosticIndent = null;
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
-        if (!hasTapMarker) results.length = streamStart;
-        streamStart = null;
+        bailedOut = true;
         continue;
       }
       const plan = text.match(/^1\.\.(\d+)(?:[ \t]+#.*)?$/);
@@ -142,7 +143,14 @@ summarize_failed_tests() {
         continue;
       }
       const match = text.match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/);
-      if (!match || (plannedResults !== null && topLevelResults >= plannedResults)) continue;
+      if (!match) continue;
+      if (plannedResults !== null && topLevelResults >= plannedResults) {
+        // A new headerless stream can start here. Keep its results pending a plan or bailout.
+        streamStart = results.length;
+        hasTapMarker = false;
+        plannedResults = null;
+        topLevelResults = 0;
+      }
       const [, indent, status, description = ""] = match;
       if (!indent) topLevelResults += 1;
       const number = description.match(/^\d+(?:[ \t]+|$)/)?.[0] ?? "";
@@ -171,7 +179,7 @@ summarize_failed_tests() {
         duplicate,
       });
     }
-    if (!hasTapMarker && streamStart !== null) results.length = streamStart;
+    if (!hasTapMarker && !bailedOut) results.length = streamStart;
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
     const names = results.filter(({ name, duplicate, failureType }) => (
       name && !(duplicate && failureType === "subtestsFailed")
