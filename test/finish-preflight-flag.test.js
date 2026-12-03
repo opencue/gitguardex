@@ -74,6 +74,42 @@ test('--no-preflight is honored: PREFLIGHT_ENABLED normalized after the parse lo
   );
 });
 
+test('preflight snapshot preserves directory modes and filtered checkout bytes', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-snapshot-inputs-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const live = path.join(root, 'live');
+  const snapshot = path.join(root, 'snapshot');
+  const git = (cwd, ...args) => cp.execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  for (const dir of [live, snapshot]) {
+    fs.mkdirSync(dir);
+    git(dir, 'init', '-q');
+    fs.mkdirSync(path.join(dir, 'payload'));
+    fs.writeFileSync(path.join(dir, '.gitattributes'), 'payload/input filter=fixture\n');
+    fs.writeFileSync(path.join(dir, 'payload/input'), 'pointer\n');
+    git(dir, 'add', '.');
+  }
+  git(live, 'config', 'filter.fixture.clean', 'sed s/smudged/pointer/');
+  git(live, 'config', 'filter.fixture.smudge', 'sed s/pointer/smudged/');
+  fs.unlinkSync(path.join(live, 'payload/input'));
+  git(live, 'checkout-index', 'payload/input');
+  git(live, 'update-index', '--refresh');
+  assert.equal(git(live, 'diff-files', '--name-only'), '');
+  fs.chmodSync(path.join(live, 'payload'), 0o750);
+  fs.chmodSync(live, 0o751);
+
+  const result = cp.spawnSync('bash', ['-ec', [
+    extractPreflightFunctions(),
+    'live_fingerprint="$(preflight_tracked_fingerprint "$1")"',
+    'snapshot_fingerprint="$(preflight_tracked_fingerprint "$2" snapshot "$1")"',
+    '[[ "${snapshot_fingerprint%% *}" == "$live_fingerprint" ]]',
+    '[[ "$(preflight_tracked_fingerprint "$2" snapshot)" == "$snapshot_fingerprint" ]]'
+  ].join('\n'), 'snapshot-test', live, snapshot], { encoding: 'utf8' });
+  assert.equal(fs.statSync(snapshot).mode & 0o777, 0o751);
+  assert.equal(fs.statSync(path.join(snapshot, 'payload')).mode & 0o777, 0o750);
+  assert.equal(fs.readFileSync(path.join(snapshot, 'payload/input'), 'utf8'), 'smudged\n');
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('overlapping preflight verifies only the pinned revision and never publishes', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-overlap-preflight-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

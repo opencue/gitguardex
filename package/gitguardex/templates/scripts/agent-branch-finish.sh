@@ -239,10 +239,12 @@ preflight_tracked_fingerprint() {
   python3 -I - "$1" "${2:-live}" "${3:-}" 2>/dev/null <<'PY'
 import hashlib
 import os
+import shutil
 import stat
 import subprocess
 import sys
 
+source_root = os.path.abspath(os.fsencode(sys.argv[3])) if sys.argv[3] else None
 os.chdir(sys.argv[1])
 fingerprint = hashlib.sha256()
 snapshot_stamp = hashlib.sha256()
@@ -282,32 +284,48 @@ def stamp(info):
 for flag, mode, oid, stage, name, root in tracked_entries():
     if flag != b"H" or stage != b"0":
         sys.exit(1)
-    if sys.argv[2] == "snapshot":
-        # A renamed directory can leave all of its descendants' stamps intact.
-        parent = os.path.dirname(name) or b"."
-        while parent not in stamps:
-            directory = os.lstat(parent)
-            if not stat.S_ISDIR(directory.st_mode):
+    parent = os.path.dirname(name) or b"."
+    while parent not in stamps:
+        directory = os.lstat(parent)
+        if not stat.S_ISDIR(directory.st_mode):
+            sys.exit(1)
+        if source_root:
+            source_mode = os.lstat(os.path.join(source_root, parent)).st_mode
+            if not stat.S_ISDIR(source_mode):
                 sys.exit(1)
-            stamps[parent] = stamp(directory)
-            parent = os.path.dirname(parent) or b"."
+            os.chmod(parent, stat.S_IMODE(source_mode), follow_symlinks=False)
+            directory = os.lstat(parent)
+        # A renamed directory can leave all of its descendants' stamps intact.
+        stamps[parent] = stamp(directory)
+        fingerprint.update(directory.st_mode.to_bytes(4, "big"))
+        parent = os.path.dirname(parent) or b"."
     info = os.lstat(name)
-    if sys.argv[3] and (stat.S_ISREG(info.st_mode) or
+    if source_root and (stat.S_ISREG(info.st_mode) or
                         (mode == b"160000" and stat.S_ISDIR(info.st_mode))):
-        source = os.lstat(os.path.join(os.fsencode(sys.argv[3]), name))
+        source_name = os.path.join(source_root, name)
+        source = os.lstat(source_name)
         if stat.S_IFMT(source.st_mode) != stat.S_IFMT(info.st_mode):
             sys.exit(1)
-        if stat.S_ISREG(info.st_mode) and source.st_size < info.st_size:
-            # A checkout setting change can leave committed LF bytes in the
-            # live tree. Recover those bytes only from the pinned blob.
-            blob = git_at(root, child_env, "cat-file", "blob", oid)
-            if len(blob) == source.st_size:
+        if stat.S_ISREG(info.st_mode):
+            with os.fdopen(os.open(source_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as live:
+                if stamp(source) != stamp(os.fstat(live.fileno())):
+                    sys.exit(1)
                 with open(name, "rb") as file:
-                    crlf_checkout = file.read() == blob.replace(b"\n", b"\r\n")
-                if crlf_checkout:
+                    same_bytes = source.st_size == info.st_size and all(
+                        block == file.read(len(block)) for block in iter(lambda: live.read(65536), b""))
+                if not same_bytes:
+                    # Preserve the live checkout representation if it cleans to the pinned blob.
+                    path = os.path.relpath(name, root)
+                    live.seek(0)
                     with open(name, "wb") as file:
-                        file.write(blob)
-                    entry = mode + b" " + oid + b"\t" + os.path.relpath(name, root)
+                        shutil.copyfileobj(live, file)
+                    with open(name, "rb") as file:
+                        canonical = subprocess.check_output(
+                            ["git", "-C", os.path.join(source_root, root),
+                             "hash-object", b"--path=" + path, "--stdin"], stdin=file, env=child_env)
+                    if canonical.strip() != oid:
+                        sys.exit(1)
+                    entry = mode + b" " + oid + b"\t" + path
                     reset_entries.setdefault(root, []).append(entry + b"\0")
         # Preserve ordinary permissions on files and gitlink directories
         # so the private check sees the modes included in the live fingerprint.
@@ -335,7 +353,7 @@ for flag, mode, oid, stage, name, root in tracked_entries():
     fingerprint.update(info.st_mode.to_bytes(4, "big"))
     fingerprint.update(content.digest())
 
-# Discard the stat data recorded for the CRLF checkout while keeping its index entries.
+# Discard checkout stat data for replaced files while keeping their index entries.
 for root, entries in reset_entries.items():
     subprocess.run(["git", "-C", root, "update-index", "-z", "--index-info"],
                    input=b"".join(entries), check=True,
@@ -747,13 +765,15 @@ run_preflight() (
       if [[ "$snapshot_tmpdir" == "$worktree_real" || "$snapshot_tmpdir" == "${worktree_real%/}/"* ]]; then
         snapshot_tmpdir="$(git -C "$worktree" rev-parse --absolute-git-dir)" || snapshot_tmpdir=""
       fi
+      # Keep the checkout private even when its root inherits permissive modes.
       if [[ -n "$snapshot_tmpdir" ]] &&
         snapshot_git_context="$(git -C "$worktree" rev-parse --local-env-vars)" &&
         snapshot_root="$(mktemp -d "$snapshot_tmpdir/guardex-preflight-snapshot.XXXXXX" 2>/dev/null)" &&
-        snapshot_fingerprint="$(make_preflight_snapshot "$worktree" "$snapshot_root" "$snapshot_git_context" 2>/dev/null)" &&
-        [[ "${snapshot_fingerprint%% *}" == "${cache_context##*:}" && -x "$snapshot_root/$tracked_script" && ! -L "$snapshot_root/$tracked_script" ]] &&
-        grep -Fxq -- "$snapshot_marker" "$snapshot_root/$tracked_script"; then
-        snapshot="$snapshot_root"
+        mkdir -- "$snapshot_root/tree" &&
+        snapshot_fingerprint="$(make_preflight_snapshot "$worktree" "$snapshot_root/tree" "$snapshot_git_context" 2>/dev/null)" &&
+        [[ "${snapshot_fingerprint%% *}" == "${cache_context##*:}" && -x "$snapshot_root/tree/$tracked_script" && ! -L "$snapshot_root/tree/$tracked_script" ]] &&
+        grep -Fxq -- "$snapshot_marker" "$snapshot_root/tree/$tracked_script"; then
+        snapshot="$snapshot_root/tree"
         execution_script="$snapshot/$tracked_script"
         preflight_cwd="$snapshot"
       else
