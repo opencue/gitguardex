@@ -31,6 +31,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -236,7 +237,8 @@ def load_state(repo_root: Path) -> dict[str, Any]:
     return {'locks': normalized_locks}
 
 
-def write_state(repo_root: Path, state: dict[str, Any]) -> None:
+def write_state(repo_root: Path, state: dict[str, Any],
+                before_replace: Callable[[], None] | None = None) -> None:
     # Preserve an interrupted transfer's receipt before the recipient can
     # release, reap, or replace its only durable completion marker.
     for file_path, existing in load_state(repo_root)['locks'].items():
@@ -254,17 +256,21 @@ def write_state(repo_root: Path, state: dict[str, Any]) -> None:
         source_entry = load_state(source)['locks'].get(file_path)
         if not source_entry or (source == repo_root and source_entry.get('handoff_id') == request_id):
             record_handoff(receipt, request, existing)
-    write_json(lock_file_path(repo_root), state)
+    write_json(lock_file_path(repo_root), state, before_replace)
 
 
-def write_json(path: Path, state: dict[str, Any]) -> None:
+def write_json(path: Path, state: dict[str, Any],
+               before_replace: Callable[[], None] | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + '.tmp')
     tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n')
     try:
+        if before_replace is not None:
+            before_replace()
         tmp.replace(path)
-    finally:
+    except BaseException:
         tmp.unlink(missing_ok=True)
+        raise
 
 
 def now_iso() -> str:
@@ -809,25 +815,57 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str) ->
             if stamp is None or stat.S_ISREG(stamp[0]) or stat.S_ISLNK(stamp[0]):
                 locks[file_path]['session_owner'] = session_owner
 
-    def changed(candidates: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
-        return [(file_path, entry) for file_path, entry in candidates
-                if not session_release_ready(Path(entry['_worktree']), file_path, entry)]
+    releases: dict[Path, list[tuple[str, dict[str, Any]]]] = {}
+    for file_path, entry in reusable:
+        releases.setdefault(Path(entry['_worktree']), []).append((file_path, entry))
 
-    if conflicts := changed(reusable):
-        raise ClaimConflict(conflicts, claim_agent, False)
-    write_state(repo_root, state)
-    # Across registries publish the new claim first. An interruption can
-    # leave both records, but never a gap without an owner. Revalidate the
-    # unchanged source after that publication before dropping its record.
-    transfers = [(file_path, entry) for file_path, entry in reusable if Path(entry['_worktree']) != repo_root]
-    if conflicts := changed(transfers):
-        write_state(repo_root, {'locks': before_claims})
-        raise ClaimConflict(conflicts, claim_agent, False)
-    for file_path, entry in transfers:
-        root = Path(entry['_worktree'])
-        source = load_state(root)
-        del source['locks'][file_path]
-        write_state(root, source)
+    def check_releases(candidates: list[tuple[str, dict[str, Any]]]) -> None:
+        changed = [(file_path, entry) for file_path, entry in candidates
+                   if not session_release_ready(Path(entry['_worktree']), file_path, entry,
+                                                check_clean=True)]
+        if changed:
+            raise ClaimConflict(changed, claim_agent, False)
+
+    # Publish the destination first so interruption cannot leave a file unowned.
+    # Retain every original registry until all writes and checks have succeeded.
+    original = {repo_root: {'locks': before_claims}}
+    updates = {repo_root: state}
+    for root, candidates in releases.items():
+        if root == repo_root:
+            continue
+        original[root] = load_state(root)
+        remaining = dict(original[root]['locks'])
+        for file_path, _ in candidates:
+            del remaining[file_path]
+        updates[root] = {'locks': remaining}
+
+    published: list[Path] = []
+    try:
+        for root, update in updates.items():
+            candidates = releases.get(root)
+            if candidates:
+                # Check after reading the registry and staging its replacement.
+                write_state(root, update, lambda: check_releases(candidates))
+            else:
+                write_state(root, update)
+            published.append(root)
+        # Worktree writes do not take the registry mutex. Catch edits that
+        # raced publication before another lock command can use the new claim.
+        check_releases(reusable)
+    except (ClaimConflict, LockError, OSError) as exc:
+        rollback_error = None
+        for published_root in reversed(published):
+            if published_root == repo_root and rollback_error is not None:
+                break  # Keep the new claim where a source could not be restored.
+            try:
+                write_state(published_root, original[published_root])
+            except (LockError, OSError) as error:
+                rollback_error = f'cannot restore the lock registry in {published_root}: {error}'
+        if rollback_error is not None:
+            raise LockError(f'{rollback_error} after failed claim') from exc
+        if isinstance(exc, OSError):
+            raise LockError(f'cannot write the lock registry in {root}: {exc}') from exc
+        raise
     delete_note = ' (delete-approved)' if args.allow_delete else ''
     agent_note = f' as {claim_agent}' if claim_agent else ''
     print(f"[agent-file-locks] Claimed {len(files)} file(s) for {args.branch}{agent_note}{delete_note}.")
@@ -1186,7 +1224,8 @@ def session_index_entry(root: Path, file_path: str) -> str:
                     'ls-files', '-v', '--stage', '-z', '--', file_path], cwd=root, timeout=5)
 
 
-def session_release_ready(root: Path, file_path: str, entry: dict[str, Any]) -> bool:
+def session_release_ready(root: Path, file_path: str, entry: dict[str, Any],
+                          *, check_clean: bool = False) -> bool:
     proof = entry.get('session_release')
     if not isinstance(proof, dict):
         return False
@@ -1196,6 +1235,10 @@ def session_release_ready(root: Path, file_path: str, entry: dict[str, Any]) -> 
         overrides = run_git(['rev-parse', '--local-env-vars'], cwd=root, timeout=5).splitlines()
         if any(name in os.environ for name in overrides):
             return False
+        if check_clean:
+            head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5)
+            if head != proof.get('head') or not session_file_is_clean(root, file_path, head):
+                return False
         branch = run_git(['symbolic-ref', '--quiet', 'HEAD'], cwd=root, timeout=5)
         head = run_git(['rev-parse', '--verify', 'HEAD'], cwd=root, timeout=5)
         return (branch == proof.get('branch') and head == proof.get('head')
