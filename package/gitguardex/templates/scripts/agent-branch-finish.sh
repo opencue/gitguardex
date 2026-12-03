@@ -228,7 +228,7 @@ preflight_index_verifiable() {
 }
 
 # Git's stat cache and clean filters can both hide changes to the bytes a
-# check executes. Read raw bytes and metadata, not normalized blob IDs alone.
+# check executes. Fingerprint raw contents separately from file identity and timestamps.
 preflight_tracked_fingerprint() {
   python3 -I - "$1" 2>/dev/null <<'PY'
 import hashlib
@@ -240,6 +240,8 @@ import sys
 os.chdir(sys.argv[1])
 index = subprocess.check_output(["git", "ls-files", "-v", "--stage", "-z"])
 fingerprint = hashlib.sha256(index)
+metadata = hashlib.sha256()
+stamps = {}
 
 def stamp(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
@@ -262,11 +264,16 @@ for entry in index.split(b"\0")[:-1]:
                 content.update(block)
     else:
         sys.exit(1)
-    if stamp(info) != stamp(os.lstat(name)):
-        sys.exit(1)
-    fingerprint.update(repr(stamp(info)).encode())
+    stamps[name] = stamp(info)
+    fingerprint.update(info.st_mode.to_bytes(4, "big"))
     fingerprint.update(content.digest())
-print(fingerprint.hexdigest())
+
+# Recheck early entries after reading later files.
+for name, original in stamps.items():
+    if original != stamp(os.lstat(name)):
+        sys.exit(1)
+    metadata.update(repr(original).encode())
+print(fingerprint.hexdigest(), metadata.hexdigest())
 PY
 }
 
@@ -301,13 +308,16 @@ preflight_input_key() {
 
 preflight_cache_context() {
   local worktree="$1" script_path="$2" untracked="$3"
-  local tracked script_sha
+  local tracked script_sha context
   preflight_worktree_clean "$worktree" "$untracked" || return 1
-  tracked="$(preflight_tracked_fingerprint "$worktree")" || return 1
   script_sha="$(git -C "$worktree" hash-object --no-filters "$script_path" 2>/dev/null)" || return 1
-  printf 'guardex-preflight-cache-v14\n%s\n%s\n%s\n%s\n%s\n%s\n' \
-    "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" "$tracked" \
-    | git -C "$worktree" hash-object --stdin 2>/dev/null
+  tracked="$(preflight_tracked_fingerprint "$worktree")" || return 1
+  context="$(
+    printf 'guardex-preflight-cache-v15\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+      "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" "${tracked% *}" \
+      | git -C "$worktree" hash-object --stdin 2>/dev/null
+  )" || return 1
+  printf '%s %s' "$context" "${tracked##* }"
 }
 
 preflight_revision() {
@@ -585,15 +595,19 @@ run_preflight() (
   if [[ "$preflight_status" -eq 0 ]]; then
     local final_input_key=""
     local used_input_key=""
+    local final_cache_context=""
     if [[ -n "$cache_input_key" ]]; then
       final_input_key="$(preflight_input_key "$worktree" "$script_path")"
     fi
     if [[ -n "$used_key_path" && -f "$used_key_path" && ! -L "$used_key_path" && -s "$used_key_path" ]]; then
       used_input_key="$(git -C "$worktree" hash-object --stdin < "$used_key_path" 2>/dev/null || true)"
     fi
+    if [[ -n "$cache_context" ]]; then
+      final_cache_context="$(preflight_cache_context "$worktree" "$script_path" no)" || final_cache_context=""
+    fi
     if [[ -n "$final_input_key" && "$final_input_key" != "$cache_input_key" ]] ||
       [[ -n "$used_input_key" && "$used_input_key" != "$cache_input_key" ]] ||
-      [[ -n "$cache_context" && "$(preflight_cache_context "$worktree" "$script_path" no)" != "$cache_context" ]] ||
+      [[ "${final_cache_context% *}" != "${cache_context% *}" ]] ||
       [[ -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]] ||
       { [[ "$waited" -eq 1 && "$tracked_clean_before_lock" -eq 1 ]] &&
         ! { preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" no; }; }; then
@@ -601,13 +615,14 @@ run_preflight() (
       echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
       return 1
     fi
-    # A failed key probe doesn't invalidate a fresh check, but no receipt can
-    # be written unless the prospective, consumed and final keys all agree.
+    # A receipt requires matching prospective, consumed and final keys, and
+    # unchanged tracked metadata throughout the check.
     if [[ -n "$used_key_path" ]]; then
       rm -f -- "$used_key_path" || return 1
       trap - EXIT
     fi
     if [[ "$cache_inputs_stable" -eq 1 && -n "$used_input_key" && "$used_input_key" == "$final_input_key" ]] &&
+      [[ "$final_cache_context" == "$cache_context" ]] &&
       preflight_worktree_clean "$worktree"; then
       write_preflight_cache_receipt "$cache_receipt_path" "$cache_context $used_input_key"
     fi
