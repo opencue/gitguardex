@@ -655,21 +655,39 @@ def recover_claim(repo_root: Path, journal: Path) -> None:
     try:
         roots_by_path = {}
         roots_by_id = {}
-        for root in list_worktree_roots(repo_root, git_dir=journal.parent):
+        registered = list_worktree_roots(repo_root, git_dir=journal.parent)
+        for root in registered:
             try:
                 identity = worktree_directory_id(root)
             except (FileNotFoundError, NotADirectoryError):
                 continue
-            roots_by_path[str(root)] = root
-            roots_by_id[identity] = root
+            roots_by_path[str(root)] = (root, identity)
+            roots_by_id[identity] = (root, identity)
 
-        # Restore source registries before withdrawing the destination claim.
+        # Find every rollback target before withdrawing the destination claim.
+        # An offline worktree may return with its source claim still removed.
+        restore = []
         for worktree, state in reversed(original):
             # Older journals only recorded paths. New ones follow a moved checkout.
-            root = (roots_by_path.get(worktree) if isinstance(worktree, str)
-                    else roots_by_id.get(tuple(worktree)))
-            if root is not None and load_state(root) != state:
+            target = (roots_by_path.get(worktree) if isinstance(worktree, str)
+                      else roots_by_id.get(tuple(worktree)))
+            if target is None:
+                # The only ignorable case is a legacy, unregistered path with
+                # no saved claims to restore.
+                if (isinstance(worktree, str) and Path(worktree) not in registered
+                        and state == {'locks': {}}):
+                    continue
+                raise LockError('cannot recover the interrupted claim: a worktree is unavailable')
+            root, identity = target
+            restore.append((root, identity, state))
+        # Restore source registries before withdrawing the destination claim.
+        for root, identity, state in restore:
+            if worktree_directory_id(root) != identity:
+                raise LockError('cannot recover the interrupted claim: a worktree moved')
+            if load_state(root) != state:
                 write_state(root, state)
+        if any(worktree_directory_id(root) != identity for root, identity, _ in restore):
+            raise LockError('cannot recover the interrupted claim: a worktree moved')
         journal.unlink()
     except (OSError, ValueError, TypeError) as exc:
         raise LockError(f'cannot recover the interrupted claim: {exc}') from exc

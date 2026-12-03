@@ -694,6 +694,51 @@ runpy.run_path(script, run_name='__main__')
     assert.deepEqual(listedLocks(repo), []);
   });
 
+  test('recovery keeps the pending claim until an unavailable source returns', () => {
+    const repo = initRepo({ branch: 'agent/a' });
+    const file = writeFile(repo, 'clean.txt');
+    seedCommit(repo);
+    const source = path.join(repo, 'source-worktree');
+    const offline = path.join(repo, 'offline-source');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', source], repo).status, 0);
+    assert.equal(locksAt(source, ['claim', '--branch', 'agent/b', file]).status, 0);
+    const registry = '.omx/state/agent-file-locks.json';
+    const sourceRegistry = path.join(source, registry);
+    const original = JSON.parse(fs.readFileSync(sourceRegistry, 'utf8'));
+    const empty = { locks: {} };
+    const destinationRegistry = path.join(repo, registry);
+    const published = { locks: { [file]: { ...original.locks[file], branch: 'agent/a' } } };
+    fs.mkdirSync(path.dirname(destinationRegistry), { recursive: true });
+    fs.writeFileSync(destinationRegistry, JSON.stringify(published));
+    fs.writeFileSync(sourceRegistry, JSON.stringify(empty));
+    const identity = (root) => {
+      const { dev, ino } = fs.statSync(root);
+      return [dev, ino];
+    };
+    const journal = path.join(repo, '.git/agent-file-locks.pending.json');
+    fs.writeFileSync(journal, JSON.stringify({ registries: [
+      [identity(repo), empty],
+      [identity(source), original],
+    ] }));
+
+    fs.renameSync(source, offline);
+    try {
+      const blocked = locksAt(repo, ['release', '--branch', 'agent/a', file]);
+      assert.equal(blocked.status, 2, blocked.stderr || blocked.stdout);
+      assert.match(blocked.stderr, /worktree is unavailable/i);
+      assert.equal(fs.existsSync(journal), true);
+      assert.deepEqual(JSON.parse(fs.readFileSync(destinationRegistry, 'utf8')), published);
+    } finally {
+      fs.renameSync(offline, source);
+    }
+
+    const recovered = locksAt(source, ['validate', '--branch', 'agent/b', file]);
+    assert.equal(recovered.status, 0, recovered.stderr);
+    assert.equal(fs.existsSync(journal), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(destinationRegistry, 'utf8')), empty);
+    assert.deepEqual(JSON.parse(fs.readFileSync(sourceRegistry, 'utf8')), original);
+  });
+
   function checkReclaimRace(change, acrossWorktrees = false) {
     const repo = initRepo({ branch: 'agent/a' });
     const first = writeFile(repo, 'a-first.txt');
