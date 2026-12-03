@@ -115,13 +115,16 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
     '# guardex-preflight-cache-key-v2',
     '# guardex-preflight-cache-stable-inputs-v2',
     '[[ "$(cat payload/input)" == smudged ]] || exit 1',
+    '[[ -z "$(git status --porcelain --untracked-files=no)" ]] || exit 1',
     'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then echo filtered; exit; fi',
+    '[[ "$(git describe --tags --exact-match 2>/dev/null)" == fixture-v1 ]] || exit 1',
     'echo filtered > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"'
   ].join('\n'), { mode: 0o755 });
   git(live, 'config', 'user.name', 'Guardex Test');
   git(live, 'config', 'user.email', 'guardex@example.test');
   commitAll(live, 'filtered preflight');
-  const checkTwice = cp.spawnSync('bash', ['-ec', [
+  git(live, 'tag', 'fixture-v1');
+  const checkTwice = () => cp.spawnSync('bash', ['-ec', [
     extractPreflightFunctions(),
     'finish_progress() { :; }',
     'PREFLIGHT_ENABLED=1 PREFLIGHT_REQUIRED=0 PREFLIGHT_CACHE_ENABLED=1 PREFLIGHT_SCRIPT_RAW=check.sh',
@@ -129,8 +132,13 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
     'run_preflight "$1"',
     'run_preflight "$1"'
   ].join('\n'), 'preflight-test', live], { encoding: 'utf8' });
-  assert.equal(checkTwice.status, 0, checkTwice.stderr);
-  assert.match(checkTwice.stderr, /reusing cached successful result/i);
+  const withTag = checkTwice();
+  assert.equal(withTag.status, 0, withTag.stderr);
+  assert.match(withTag.stderr, /reusing cached successful result/i);
+  git(live, 'tag', '-d', 'fixture-v1');
+  const withoutTag = checkTwice();
+  assert.equal(withoutTag.status, 1, withoutTag.stderr);
+  assert.doesNotMatch(withoutTag.stderr, /reusing cached successful result/i);
 });
 
 test('overlapping preflight verifies only the pinned revision and never publishes', async (t) => {
