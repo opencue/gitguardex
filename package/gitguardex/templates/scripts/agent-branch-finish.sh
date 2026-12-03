@@ -315,13 +315,14 @@ preflight_cache_context() {
   local tracked script_sha context
   preflight_worktree_clean "$worktree" "$untracked" || return 1
   script_sha="$(git -C "$worktree" hash-object --no-filters "$script_path" 2>/dev/null)" || return 1
-  tracked="$(preflight_tracked_fingerprint "$worktree")" || return 1
   context="$(
-    printf 'guardex-preflight-cache-v15\n%s\n%s\n%s\n%s\n%s\n%s\n' \
-      "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" "${tracked% *}" \
+    printf 'guardex-preflight-cache-v16\n%s\n%s\n%s\n%s\n%s\n' \
+      "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
       | git -C "$worktree" hash-object --stdin 2>/dev/null
   )" || return 1
-  printf '%s %s' "$context" "${tracked##* }"
+  # Keep the tracked-byte and metadata read last when confirming a hit.
+  tracked="$(preflight_tracked_fingerprint "$worktree")" || return 1
+  printf '%s:%s' "$context" "$tracked"
 }
 
 preflight_revision() {
@@ -559,8 +560,8 @@ run_preflight() (
         local confirmed_key
         confirmed_key="$(preflight_input_key "$worktree" "$script_path")"
         if [[ "$confirmed_key" == "$cache_input_key" &&
-          "$(preflight_cache_context "$worktree" "$script_path" normal)" == "$cache_context" &&
-          "$(preflight_revision "$worktree" 2>/dev/null)" == "$pinned_revision" ]]; then
+          "$(preflight_revision "$worktree" 2>/dev/null)" == "$pinned_revision" &&
+          "$(preflight_cache_context "$worktree" "$script_path" normal)" == "$cache_context" ]]; then
           finish_progress complete preflight "cached pass"
           echo "[agent-branch-finish] Pre-flight unchanged; reusing cached successful result." >&2
           return 0
@@ -568,9 +569,7 @@ run_preflight() (
         cache_input_key="$confirmed_key"
       fi
       if [[ -n "$cache_input_key" ]]; then
-        used_key_path="$(
-          cd "${TMPDIR:-/tmp}" && mktemp "$(pwd -P)/guardex-preflight-key.XXXXXX"
-        )" 2>/dev/null || used_key_path=""
+        used_key_path="$(mktemp "${cache_receipt_path%/*}/guardex-preflight-key.XXXXXX" 2>/dev/null)" || used_key_path=""
         if [[ -n "$used_key_path" ]]; then
           trap 'rm -f -- "$used_key_path"' EXIT
         fi
