@@ -95,18 +95,25 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   const trackedInput = path.join(repoDir, 'tracked-input');
   fs.writeFileSync(trackedInput, 'committed input');
   fs.writeFileSync(path.join(repoDir, '.gitattributes'), 'tracked-input text eol=lf\n');
+  const preflightPath = path.join(repoDir, 'scripts/agent-preflight.sh');
+  const stableInputMarker = '# guardex-preflight-cache-stable-inputs-v1';
   fs.writeFileSync(
-    path.join(repoDir, 'scripts/agent-preflight.sh'),
+    preflightPath,
     [
       '#!/usr/bin/env bash',
       '# guardex-preflight-cache-key-v2',
+      stableInputMarker,
       'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then',
       '  if [[ -n "${PREFLIGHT_PROBE_FAIL:-}" && -f "$PREFLIGHT_PROBE_FAIL" ]]; then exit 75; fi',
       '  if [[ -n "${PREFLIGHT_INPUT:-}" ]]; then',
       '    git hash-object --no-filters "$PREFLIGHT_INPUT" || exit 1',
       '    if [[ -n "${PREFLIGHT_PROBE_RACE:-}" && -f "$PREFLIGHT_PROBE_RACE" ]]; then',
-      '      rm -- "$PREFLIGHT_PROBE_RACE"',
-      '      printf "1\\n" > "$PREFLIGHT_INPUT"',
+      '      if [[ -s "$PREFLIGHT_PROBE_RACE" ]]; then',
+      '        : > "$PREFLIGHT_PROBE_RACE"',
+      '      else',
+      '        rm -- "$PREFLIGHT_PROBE_RACE"',
+      '        printf "1\\n" > "$PREFLIGHT_INPUT"',
+      '      fi',
       '    fi',
       '  else echo fixture-v1; fi',
       '  exit $?',
@@ -115,6 +122,10 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '[[ "${GUARDEX_FINISH_RUN_ID:-}" == "${PREFLIGHT_EXPECTED_RUN_ID:-}" && "${GUARDEX_FINISH_EVENT_FILE:-}" == "${PREFLIGHT_EXPECTED_EVENT_FILE:-}" ]] || exit 78',
       'status="${PREFLIGHT_EXIT:-0}"',
       'if [[ -n "${PREFLIGHT_INPUT:-}" ]]; then',
+      '  if [[ -n "${PREFLIGHT_PROBE_RACE:-}" && -f "$PREFLIGHT_PROBE_RACE" ]]; then',
+      '    rm -- "$PREFLIGHT_PROBE_RACE"',
+      '    printf "1\\n" > "$PREFLIGHT_INPUT"',
+      '  fi',
       '  if [[ -n "${PREFLIGHT_ABA:-}" && -f "$PREFLIGHT_ABA" ]]; then',
       '    rm -- "$PREFLIGHT_ABA"',
       '    original="$(cat "$PREFLIGHT_INPUT")"',
@@ -208,6 +219,15 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   const pythonFlock = cp.spawnSync('python3', ['-I', '-c', 'import fcntl; assert callable(fcntl.flock)'], { env }).status === 0;
   const ignoredInput = path.join(repoDir, 'ignored-input');
   fs.appendFileSync(path.join(repoDir, '.git/info/exclude'), '\nignored-input\n');
+  const mutablePreflight = {
+    GUARDEX_FINISH_PREFLIGHT_SCRIPT: path.join(root, 'mutable-preflight.sh'),
+    PREFLIGHT_INPUT: ignoredInput
+  };
+  fs.writeFileSync(
+    mutablePreflight.GUARDEX_FINISH_PREFLIGHT_SCRIPT,
+    fs.readFileSync(preflightPath, 'utf8').replace(`${stableInputMarker}\n`, ''),
+    { mode: 0o755 }
+  );
   for (const [exit, waiterExit, fallback, worktreeChange, changedInput, retry] of [
     ['0', '0', false, false],
     ['1', '1', false, false],
@@ -246,7 +266,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
                 } : {}),
                 PREFLIGHT_RELEASE: release,
                 PREFLIGHT_EXIT: retry || changedInput ? '0' : preflightExit,
-                ...(changedInput ? { PREFLIGHT_INPUT: ignoredInput } : {}),
+                ...(changedInput ? mutablePreflight : {}),
                 ...(retry ? { PREFLIGHT_RETRY: '1' } : {}),
                 ...(fallback ? { PATH: `${fallbackBin}${path.delimiter}${env.PATH}` } : {})
               }),
@@ -335,19 +355,20 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\nchecked\n');
   });
 
-  await t.test('a matching key cannot hide an ignored edit that arrives while probing', () => {
+  await t.test('a matching key cannot hide an ignored edit after the confirmation read', () => {
     const arm = path.join(root, 'probe-race');
     const extra = {
       GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
-      PREFLIGHT_INPUT: ignoredInput,
+      ...mutablePreflight,
       PREFLIGHT_PROBE_RACE: arm
     };
     fs.writeFileSync(ignoredInput, '0\n');
     const seed = run(extra);
     assert.equal(seed.status, 0, seed.stderr);
-    fs.writeFileSync(arm, '');
+    fs.writeFileSync(arm, 'skip first probe');
     const stale = run(extra);
     assert.equal(stale.status, 1, stale.stderr);
+    assert.match(stale.stderr, /pre-flight failed/i);
     assert.doesNotMatch(stale.stderr, /reusing cached successful result/i);
   });
 
@@ -402,7 +423,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     const arm = path.join(root, 'aba');
     const extra = {
       GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
-      PREFLIGHT_INPUT: ignoredInput,
+      ...mutablePreflight,
       PREFLIGHT_ABA: arm
     };
     fs.writeFileSync(ignoredInput, '1\n');
@@ -453,7 +474,7 @@ test('successful preflight is reused only while source and base commits are unch
     fs.mkdirSync(path.dirname(preflightPath), { recursive: true });
     fs.writeFileSync(
       preflightPath,
-      '#!/usr/bin/env bash\n# guardex-preflight-cache-key-v2\nif [[ "${1:-}" == "--guardex-preflight-cache-key" ]]; then echo fixture-v1; exit 0; fi\nif [[ "${1:-}" == "--guardex-capabilities" ]]; then printf "%s\\n" guardex-target-worktree-v1; exit 0; fi\ncount=0\n[[ -f "$PREFLIGHT_COUNTER" ]] && count="$(cat "$PREFLIGHT_COUNTER")"\nprintf "%s\\n" "$((count + 1))" > "$PREFLIGHT_COUNTER"\nif [[ -n "${GUARDEX_PREFLIGHT_USED_KEY_FILE:-}" ]]; then echo fixture-v1 > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"; fi\nif [[ -n "${PREFLIGHT_REPORT:-}" ]]; then touch "$PREFLIGHT_REPORT"; fi\n',
+      '#!/usr/bin/env bash\n# guardex-preflight-cache-key-v2\n# guardex-preflight-cache-stable-inputs-v1\nif [[ "${1:-}" == "--guardex-preflight-cache-key" ]]; then echo fixture-v1; exit 0; fi\nif [[ "${1:-}" == "--guardex-capabilities" ]]; then printf "%s\\n" guardex-target-worktree-v1; exit 0; fi\ncount=0\n[[ -f "$PREFLIGHT_COUNTER" ]] && count="$(cat "$PREFLIGHT_COUNTER")"\nprintf "%s\\n" "$((count + 1))" > "$PREFLIGHT_COUNTER"\nif [[ -n "${GUARDEX_PREFLIGHT_USED_KEY_FILE:-}" ]]; then echo fixture-v1 > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"; fi\nif [[ -n "${PREFLIGHT_REPORT:-}" ]]; then touch "$PREFLIGHT_REPORT"; fi\n',
       { mode: 0o755 },
     );
     fs.writeFileSync(path.join(repoDir, 'base.txt'), 'base\n');
