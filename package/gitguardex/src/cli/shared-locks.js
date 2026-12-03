@@ -88,7 +88,7 @@ function rollbackShared(repoRoot, records, restore) {
   if (failures.length) {
     process.stderr.write(
       `[${TOOL_NAME}] Warning: shared Git rollback was incomplete: ${failures.join('; ')}\n` +
-      `  Run \`gx locks status\` to inspect the current lock state.\n`
+        `  Run \`gx locks status\` to inspect the current lock state.\n`
     );
   }
 }
@@ -305,7 +305,20 @@ function locks(rawArgs) {
     !state.enabled ||
     !['claim', 'allow-delete', 'release', 'validate', 'status'].includes(command)
   ) {
-    writeCommandResult(runPackageAsset('lockTool', passthrough, { cwd: repoRoot }));
+    const result = runPackageAsset('lockTool', passthrough, { cwd: repoRoot });
+    writeCommandResult(result);
+    if (command === 'status' && !rest.length && target === process.cwd() && result.status === 0) {
+      const handoffs = runPackageAsset('lockTool', ['handoffs', '--mine'], {
+        cwd: repoRoot,
+        timeout: 5000
+      });
+      if (handoffs.status === 0 && handoffs.stdout.trim()) {
+        process.stdout.write(
+          `[${TOOL_NAME}] Pending file handoffs for this worktree:\n${handoffs.stdout}` +
+            '  To transfer a lock, run gx locks handoff-approve <id>.\n'
+        );
+      }
+    }
     return;
   }
   const parsed = parseLockOperation(passthrough);
