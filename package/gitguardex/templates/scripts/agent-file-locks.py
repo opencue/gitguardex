@@ -655,7 +655,10 @@ def worktree_directory_id(root: Path) -> tuple[int, int]:
 
 
 def worktree_git_dir(root: Path) -> Path:
-    return Path(run_git(['rev-parse', '--absolute-git-dir'], cwd=root)).resolve()
+    try:
+        return Path(run_git(['rev-parse', '--absolute-git-dir'], cwd=root, timeout=5)).resolve()
+    except subprocess.TimeoutExpired as exc:
+        raise LockError(f'timed out discovering the Git directory for {root}') from exc
 
 
 def claim_recovery_root(repo_root: Path, common: Path, registration: dict[str, Any]) -> Path | None:
