@@ -320,7 +320,7 @@ preflight_cache_context() {
       "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
       | git -C "$worktree" hash-object --stdin 2>/dev/null
   )" || return 1
-  # Keep the tracked-byte and metadata read last when confirming a hit.
+  # Read tracked bytes and metadata after the other worktree inputs.
   tracked="$(preflight_tracked_fingerprint "$worktree")" || return 1
   printf '%s:%s' "$context" "$tracked"
 }
@@ -560,8 +560,8 @@ run_preflight() (
         local confirmed_key
         confirmed_key="$(preflight_input_key "$worktree" "$script_path")"
         if [[ "$confirmed_key" == "$cache_input_key" &&
-          "$(preflight_revision "$worktree" 2>/dev/null)" == "$pinned_revision" &&
-          "$(preflight_cache_context "$worktree" "$script_path" normal)" == "$cache_context" ]]; then
+          "$(preflight_cache_context "$worktree" "$script_path" normal)" == "$cache_context" &&
+          "$(preflight_revision "$worktree" 2>/dev/null)" == "$pinned_revision" ]]; then
           finish_progress complete preflight "cached pass"
           echo "[agent-branch-finish] Pre-flight unchanged; reusing cached successful result." >&2
           return 0
@@ -615,9 +615,10 @@ run_preflight() (
     fi
     if [[ -n "$final_input_key" && "$final_input_key" != "$cache_input_key" ]] ||
       [[ -n "$used_input_key" && "$used_input_key" != "$cache_input_key" ]] ||
-      [[ "${final_cache_context% *}" != "${cache_context% *}" ]] ||
+      [[ -n "$final_cache_context" && "${final_cache_context% *}" != "${cache_context% *}" ]] ||
       [[ -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]] ||
-      { [[ "$waited" -eq 1 && "$tracked_clean_before_lock" -eq 1 ]] &&
+      { { [[ "$waited" -eq 1 && "$tracked_clean_before_lock" -eq 1 ]] ||
+          [[ -n "$cache_context" && -z "$final_cache_context" ]]; } &&
         ! { preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" no; }; }; then
       finish_progress failed preflight "preflight inputs changed"
       echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
