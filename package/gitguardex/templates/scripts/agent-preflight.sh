@@ -118,8 +118,8 @@ summarize_failed_tests() {
         diagnosticIndent = null;
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
-        // A bailout can end a numbered sequence before its trailing plan.
-        if (!hasTapMarker && (!topLevelResults || !sequentialResults)) results.length = streamStart;
+        // A bailout can precede both the enclosing subtest result and the plan.
+        if (!hasTapMarker && !sequentialResults) results.length = streamStart;
         bailedOut = true;
         streamStart = results.length;
         hasTapMarker = false;

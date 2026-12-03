@@ -130,6 +130,9 @@ console.log('  ...');
 console.log('1..1');
 console.log('not ok 1 - failure before bailout');
 console.log('Bail out! stopped before the plan');
+console.log('# Subtest: an interrupted headerless stream');
+console.log('    not ok 1 - child failure before bailout');
+console.log('    Bail out! stopped before the parent result');
 console.log('1..1');
 console.log('ok 1 - completes another leading plan');
 console.log('not ok - unnumbered failure in a headerless stream');
@@ -140,9 +143,14 @@ process.exitCode = 1;
   const interrupted = run();
   assert.ifError(interrupted.error);
   assert.equal(interrupted.status, 1, interrupted.stderr);
+  assert.match(
+    interrupted.stderr,
+    /^\[agent-preflight\] Failed tests: .*; child failure before bailout;/m
+  );
   assert.deepEqual(JSON.parse(fs.readFileSync(eventFile, 'utf8')).failedTests, [
     'nested failure in the second stream',
     'failure before bailout',
+    'child failure before bailout',
     'unnumbered failure in a headerless stream'
   ]);
 
