@@ -102,7 +102,6 @@ summarize_failed_tests() {
         diagnosticIndent = null;
         continue;
       }
-      if (bailedOut) continue;
       if (diagnosticIndent !== null) {
         if (text === diagnosticIndent + "...") {
           diagnosticIndent = null;
@@ -117,9 +116,21 @@ summarize_failed_tests() {
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
         bailedOut = true;
+        streamStart = results.length;
+        hasTapMarker = false;
+        plannedResults = null;
+        topLevelResults = 0;
+        sequentialResults = true;
         continue;
       }
       const plan = text.match(/^1\.\.(\d+)(?:[ \t]+#.*)?$/);
+      const match = text.match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/);
+      const number = match?.[3]?.match(/^\d+(?:[ \t]+|$)/)?.[0] ?? "";
+      if (bailedOut) {
+        // A plan or a result starting a new sequence can begin a headerless stream.
+        if (!plan && (!match || (number && Number(number) !== 1))) continue;
+        bailedOut = false;
+      }
       if (plan) {
         // A stream with a leading plan already has its plan.
         if (plannedResults !== null) {
@@ -150,7 +161,6 @@ summarize_failed_tests() {
         diagnosticIndent = diagnostic[1];
         continue;
       }
-      const match = text.match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/);
       if (!match) continue;
       if (plannedResults !== null && topLevelResults >= plannedResults) {
         // A new headerless stream can start here. Keep its results pending a plan or bailout.
@@ -161,7 +171,6 @@ summarize_failed_tests() {
         sequentialResults = true;
       }
       const [, indent, status, description = ""] = match;
-      const number = description.match(/^\d+(?:[ \t]+|$)/)?.[0] ?? "";
       if (!indent) {
         const testNumber = number ? Number(number) : topLevelResults + 1;
         if (plannedResults !== null && (testNumber < 1 || testNumber > plannedResults)) continue;
@@ -174,7 +183,7 @@ summarize_failed_tests() {
       if (expected) {
         while (results.length > streamStart && results.at(-1).depth > indent.length) results.pop();
       }
-      const printableName = name.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
+      const printableName = name.replace(/\\([\\#])/g, "$1").replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
       const failedName = status === "not ok" && !expected
         ? printableName || (number ? "TAP test #" + number.trim() : "Unnamed TAP test")
         : "";
@@ -193,7 +202,10 @@ summarize_failed_tests() {
         duplicate,
       });
     }
-    if (!hasTapMarker && !bailedOut) results.length = streamStart;
+    // A failed runner can exit before writing the trailing plan.
+    if (!hasTapMarker && !bailedOut && !sequentialResults) {
+      results.length = streamStart;
+    }
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
     const names = results.filter(({ name, duplicate, failureType }) => (
       name && !(duplicate && failureType === "subtestsFailed")

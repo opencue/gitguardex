@@ -27,7 +27,7 @@ console.log('not ok 0 - a dependent test canceled by its parent');
 console.log('  ---');
 console.log('  failureType: "cancelledByParent"');
 console.log('  ...');
-console.log('not ok 1 - installs the Abide hook without a host package');
+console.log('not ok 1 - installs the Abide hook \\\\# TODO in the test name');
 console.log('  ---');
 console.log('  actual: |');
 console.log('    Bail out! this is assertion output');
@@ -46,6 +46,8 @@ console.log('    not ok 1 - expected child failure');
 console.log('not ok 10 - known suite failure # TODO optional');
 console.log('    Bail out! runner stopped');
 console.log('not ok 14 - output after the bailout');
+console.log('not ok 1 - failure in a new headerless stream');
+console.log('1..1');
 console.log('TAP version 14');
 console.log('not ok ' + '🪲'.repeat(100));
 console.log('not ok 11 fails without a hyphen\\r');
@@ -64,6 +66,9 @@ console.log('1..1');
 console.log('ok 1 - the only planned test');
 console.log('not ok 2 - postamble outside the declared test plan');
 for (let i = 3; i <= 85; i++) console.log('ok ' + i + ' - fixture filler ' + i);
+console.log('1..0');
+console.log('not ok 1 - failure before the trailing plan');
+for (let i = 0; i < 5; i++) console.log('runner teardown output');
 process.exitCode = 1;
 `
   );
@@ -86,7 +91,7 @@ process.exitCode = 1;
   assert.ifError(result.error);
   assert.equal(result.status, 1, result.stderr);
   const detail =
-    'Failed tests: installs the Abide hook without a host package; finds no host package; downloads the pinned version; TAP test #3 (+7 more)';
+    'Failed tests: installs the Abide hook # TODO in the test name; finds no host package; downloads the pinned version; TAP test #3 (+9 more)';
   assert.ok(result.stderr.split('\n').includes('[agent-preflight] ' + detail), result.stderr);
   assert.doesNotMatch(result.stderr, /fixture filler 3\b/);
   const event = JSON.parse(fs.readFileSync(eventFile, 'utf8'));
@@ -97,10 +102,10 @@ process.exitCode = 1;
   assert.equal(event.kind, 'preflight-test-summary');
   assert.equal(event.detail, detail);
   assert.deepEqual(event.failedTests, [
-    'installs the Abide hook without a host package',
+    'installs the Abide hook # TODO in the test name',
     'finds no host package',
     'downloads the pinned version',
     'TAP test #3'
   ]);
-  assert.equal(event.omitted, 7);
+  assert.equal(event.omitted, 9);
 });
