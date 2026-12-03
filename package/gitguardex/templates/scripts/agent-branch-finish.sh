@@ -350,7 +350,11 @@ for flag, mode, oid, stage, name, root in tracked_entries():
     else:
         sys.exit(1)
     stamps[name] = stamp(info)
-    fingerprint.update(info.st_mode.to_bytes(4, "big"))
+    fingerprint_mode = info.st_mode
+    if stat.S_ISREG(fingerprint_mode):
+        # Match the snapshot's ordinary permissions for regular files.
+        fingerprint_mode &= ~(stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
+    fingerprint.update(fingerprint_mode.to_bytes(4, "big"))
     fingerprint.update(content.digest())
 
 # Discard checkout stat data for replaced files while keeping their index entries.
@@ -483,13 +487,14 @@ preflight_input_key() {
 
   # Hash stdout directly so shell command substitution never trims the key.
   input_key="$(
-    set -o pipefail
     (close_preflight_lock && grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path" &&
       cd "$worktree" && unset_internal_preflight_progress &&
       clear_preflight_git_context "$git_context" &&
       unset GUARDEX_PREFLIGHT_USED_KEY_FILE &&
       GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "$script_path" --guardex-preflight-cache-key 2>/dev/null) |
       (clear_preflight_git_context "$git_context" && git -C "$worktree" hash-object --stdin 2>/dev/null)
+    # Check both statuses without changing shell options inherited by the probe.
+    (( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 ))
   )" || return 0
   empty_input_key="$(clear_preflight_git_context "$git_context" && git -C "$worktree" hash-object --stdin </dev/null 2>/dev/null)" || return 0
   [[ -n "$input_key" && "$input_key" != "$empty_input_key" ]] || return 0
