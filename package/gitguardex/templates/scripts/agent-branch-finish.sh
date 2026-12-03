@@ -340,11 +340,12 @@ require_unmodified_preflight_snapshot() {
 
 make_preflight_snapshot() (
   local worktree="$1" snapshot="$2" git_context="$3"
-  local object_dir object_format head_commit base_commit setting value
+  local object_dir object_format shallow_file head_commit base_commit setting value
   local checkout_config=()
   close_preflight_lock || return 1
   object_dir="$(git -C "$worktree" rev-parse --path-format=absolute --git-path objects)" || return 1
   object_format="$(git -C "$worktree" rev-parse --show-object-format)" || return 1
+  shallow_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path shallow)" || return 1
   IFS=$'\n' read -r head_commit <<< "$pinned_revision"
   base_commit="${pinned_revision##*$'\n'}"
   # Apply Git's built-in line-ending rules, not filters or arbitrary source config.
@@ -356,6 +357,9 @@ make_preflight_snapshot() (
   clear_preflight_git_context "$git_context"
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   git -C "$snapshot" init -q --template= --object-format="$object_format" || return 1
+  if [[ -f "$shallow_file" ]]; then
+    cp -- "$shallow_file" "$snapshot/.git/shallow" || return 1
+  fi
   while (( ${#checkout_config[@]} )); do
     git -C "$snapshot" config --local "${checkout_config[0]}" "${checkout_config[1]}" || return 1
     checkout_config=("${checkout_config[@]:2}")
@@ -601,20 +605,6 @@ run_preflight() (
     fi
   fi
   if [[ "$cache_opt_in" -eq 1 || "$stable_inputs" -eq 1 ]]; then
-    if [[ "$stable_inputs" -eq 1 ]]; then
-      if [[ ! -L "$script_path" ]]; then
-        IFS= read -r -d '' tracked_script < <(git -C "$worktree" --literal-pathspecs ls-files -z --full-name --error-unmatch -- "$script_path" 2>/dev/null) || tracked_script=""
-      fi
-      if [[ -n "$tracked_script" ]]; then
-        local index_entries
-        index_entries="$(git -C "$worktree" ls-files --stage)" || return 1
-        if grep -q '^160000 ' <<< "$index_entries"; then
-          finish_progress failed preflight "private checkout does not support submodules"
-          echo "[agent-branch-finish] Stable-input pre-flight requires a private checkout, which does not support submodules; refusing push." >&2
-          return 1
-        fi
-      fi
-    fi
     trap '
       [[ -z "$used_key_path" ]] || rm -f -- "$used_key_path"
       if [[ -n "$snapshot_root" ]]; then
@@ -663,6 +653,25 @@ run_preflight() (
     if [[ -n "$cache_receipt_path" ]] && ! grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path"; then
       cache_opt_in=0
     fi
+    if grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v2' "$script_path"; then
+      stable_inputs=1
+    fi
+    if [[ ( "$stable_inputs" -eq 1 || "$cache_opt_in" -eq 1 ) && ! -L "$script_path" ]]; then
+      IFS= read -r -d '' tracked_script < <(git -C "$worktree" --literal-pathspecs ls-files -z --full-name --error-unmatch -- "$script_path" 2>/dev/null) || tracked_script=""
+    fi
+    local snapshot_marker='# guardex-preflight-cache-key-v2'
+    if [[ "$stable_inputs" -eq 1 ]]; then
+      snapshot_marker='# guardex-preflight-cache-stable-inputs-v2'
+      if [[ -n "$tracked_script" ]]; then
+        local index_entries
+        index_entries="$(git -C "$worktree" ls-files --stage)" || return 1
+        if grep -q '^160000 ' <<< "$index_entries"; then
+          finish_progress failed preflight "private checkout does not support submodules"
+          echo "[agent-branch-finish] Stable-input pre-flight requires a private checkout, which does not support submodules; refusing push." >&2
+          return 1
+        fi
+      fi
+    fi
     if [[ ( -n "$cache_receipt_path" && "$cache_opt_in" -eq 1 ) ||
       ( -n "$pinned_revision" && -n "$tracked_script" ) ]]; then
       cache_context="$(preflight_cache_context "$worktree" "$script_path" normal)" || cache_context=""
@@ -674,7 +683,7 @@ run_preflight() (
         snapshot_root="$(mktemp -d "$snapshot_parent/snapshot.XXXXXX" 2>/dev/null)" &&
         snapshot_fingerprint="$(make_preflight_snapshot "$worktree" "$snapshot_root" "$snapshot_git_context" 2>/dev/null)" &&
         [[ "${snapshot_fingerprint%% *}" == "${cache_context##*:}" && -x "$snapshot_root/$tracked_script" && ! -L "$snapshot_root/$tracked_script" ]] &&
-        grep -Fxq -- '# guardex-preflight-cache-stable-inputs-v2' "$snapshot_root/$tracked_script"; then
+        grep -Fxq -- "$snapshot_marker" "$snapshot_root/$tracked_script"; then
         snapshot="$snapshot_root"
         execution_script="$snapshot/$tracked_script"
         preflight_cwd="$snapshot"
