@@ -34,6 +34,7 @@ console.log('      ---');
 console.log('      failureType: "subtestsFailed"');
 console.log('      ...');
 console.log('not ok 2 - downloads the pinned version');
+console.log('not ok 3');
 console.log('not ok 9 - known failure # TODO optional');
 console.log('    not ok 1 - expected child failure');
 console.log('not ok 10 - known suite failure # TODO optional');
@@ -74,7 +75,8 @@ process.exitCode = 1;
   });
   assert.ifError(result.error);
   assert.equal(result.status, 1, result.stderr);
-  const detail = `Failed tests: installs the Abide hook without a host package; finds no host package; ${'🪲'.repeat(100)}; fails without a hyphen (+4 more)`;
+  const detail =
+    'Failed tests: installs the Abide hook without a host package; finds no host package; downloads the pinned version; TAP test #3 (+6 more)';
   assert.ok(result.stderr.split('\n').includes('[agent-preflight] ' + detail), result.stderr);
   assert.doesNotMatch(result.stderr, /fixture filler 3\b/);
   const event = JSON.parse(fs.readFileSync(eventFile, 'utf8'));
@@ -87,8 +89,8 @@ process.exitCode = 1;
   assert.deepEqual(event.failedTests, [
     'installs the Abide hook without a host package',
     'finds no host package',
-    '🪲'.repeat(100),
-    'fails without a hyphen'
+    'downloads the pinned version',
+    'TAP test #3'
   ]);
-  assert.equal(event.omitted, 4);
+  assert.equal(event.omitted, 6);
 });

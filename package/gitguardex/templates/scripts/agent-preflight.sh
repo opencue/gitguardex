@@ -110,20 +110,22 @@ summarize_failed_tests() {
       const diagnostic = text.match(/^([ \t]+)---$/);
       if (diagnostic && results.length > streamStart && diagnostic[1].length > results.at(-1).depth) {
         diagnosticIndent = diagnostic[1];
-        // A diagnostic may describe an independent error even without a failure type.
-        results.at(-1).failureType = null;
         continue;
       }
       const match = text.match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/);
       if (!match) continue;
       const [, indent, status, description = ""] = match;
-      const name = description.replace(/^\d+(?:[ \t]+|$)/, "").replace(/^-(?:[ \t]+|$)/, "");
+      const number = description.match(/^\d+(?:[ \t]+|$)/)?.[0] ?? "";
+      const name = description.slice(number.length).replace(/^-(?:[ \t]+|$)/, "");
       const expected = /(?:^|[ \t])#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(name);
       // The result for an enclosing TAP subtest follows its children.
       if (expected) {
         while (results.length > streamStart && results.at(-1).depth > indent.length) results.pop();
       }
-      const failedName = status === "not ok" && !expected ? name.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim() : "";
+      const printableName = name.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
+      const failedName = status === "not ok" && !expected
+        ? printableName || (number ? "TAP test #" + number.trim() : "")
+        : "";
       let duplicate = false;
       if (failedName) {
         for (let i = results.length - 1; i >= streamStart && results[i].depth > indent.length; i--) {
@@ -139,9 +141,10 @@ summarize_failed_tests() {
         duplicate,
       });
     }
-    const names = results.filter(({ name, duplicate, failureType }) => {
-      return name && !(duplicate && (failureType === undefined || failureType === "subtestsFailed"));
-    }).map(result => result.name);
+    // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
+    const names = results.filter(({ name, duplicate, failureType }) => (
+      name && !(duplicate && failureType === "subtestsFailed")
+    )).map(result => result.name);
     if (!names.length) process.exit(0);
     const failedTests = names.slice(0, 4).map(name => {
       const characters = Array.from(name);
