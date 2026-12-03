@@ -6,7 +6,7 @@
 
 **Run Codex, Claude, and humans in parallel on one repo without overwriting each other's work.** Claim files before editing in isolated worktrees, then see what was checked before merging. One task → one worktree → one PR.
 
-[![npm](https://img.shields.io/npm/v/%40imdeadpool%2Fguardex)](https://www.npmjs.com/package/@imdeadpool/guardex)
+[![npm](https://img.shields.io/npm/v/gitguardex)](https://www.npmjs.com/package/gitguardex)
 [![CI](https://github.com/opencue/gitguardex/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/opencue/gitguardex/actions/workflows/ci.yml)
 [License](./LICENSE)
 
@@ -17,9 +17,12 @@
 You need Node.js 18+, Git, and the GitHub CLI logged in (`gh auth login`). Linux and macOS work; on Windows, use WSL.
 
 ```sh
-npm install -g @imdeadpool/guardex
+npm install -g gitguardex
 cd your-repo && gx setup
 ```
+
+Already using the scoped package? Run `npm uninstall -g @imdeadpool/guardex`
+before installing `gitguardex` to avoid a conflict with the existing `gx` command.
 
 `gx setup` runs once per repo. It adds the hooks and the agent rules (`AGENTS.md` / `CLAUDE.md`) that Codex and Claude Code follow.
 

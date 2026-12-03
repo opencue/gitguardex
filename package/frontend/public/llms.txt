@@ -5,7 +5,7 @@
 > PR-only merges so concurrent AI agents never overwrite each other's work.
 
 GitGuardex (CLI commands: `gx`, `guardex`, `gitguardex`) is an MIT-licensed
-Node.js tool published to npm as `@imdeadpool/guardex`. It auto-wires Oh My
+Node.js tool published to npm as `gitguardex`. It auto-wires Oh My
 Codex, Oh My Claude, OpenSpec, and Caveman into a repository.
 
 ## What it does
@@ -22,7 +22,7 @@ Codex, Oh My Claude, OpenSpec, and Caveman into a repository.
 ## Install
 
 ```bash
-npm i -g @imdeadpool/guardex
+npm install -g gitguardex
 cd /path/to/your-repo
 gx setup
 ```
@@ -39,5 +39,5 @@ gx setup
 ## Links
 
 - Source: https://github.com/recodeee/gitguardex
-- npm: https://www.npmjs.com/package/@imdeadpool/guardex
+- npm: https://www.npmjs.com/package/gitguardex
 - License: MIT

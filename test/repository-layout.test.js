@@ -11,7 +11,11 @@ const read = (file) => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8')
 test('the CLI workspace, not the private repository root, owns the npm release', () => {
   assert.equal(read('package.json').private, true);
   const manifest = read('package/gitguardex/package.json');
-  assert.equal(manifest.name, '@imdeadpool/guardex');
+  assert.equal(manifest.name, 'gitguardex');
+  assert.equal(
+    read('package-lock.json').packages['node_modules/gitguardex'].resolved,
+    'package/gitguardex'
+  );
   assert.deepEqual(Object.keys(manifest.bin).sort(), [
     'gitguardex',
     'guardex',

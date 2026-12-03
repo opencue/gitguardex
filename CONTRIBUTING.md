@@ -19,7 +19,7 @@ npm run package:check
   checkout lifecycle, `pull-request/` owns GitHub PR operations and reporting,
   and `review/` owns review providers and diff handling.
   To install from a checkout, pack the CLI with
-  `npm pack --workspace @imdeadpool/guardex` and install the resulting tarball,
+  `npm pack --workspace gitguardex` and install the resulting tarball,
   not the root directory.
 - `package/frontend/` is the standalone frontend with its own lockfile. Run
   `npm ci --prefix package/frontend` to install it.
@@ -52,6 +52,11 @@ npm run package:check
   add the version to the `README.md` release notes in the same PR.
 - The npm Trusted Publisher is `opencue/gitguardex`, workflow `release.yml`,
   environment `npm`, with `npm publish` allowed. No npm token is needed.
+- Before merging the package rename, bootstrap `gitguardex` with an authenticated
+  maintainer publish of the verified CLI tarball. Use an unused version newer
+  than the last scoped release and set `gitHead` to the reviewed source commit
+  before packing. Confirm npm reports that metadata and configure Trusted
+  Publishing on `gitguardex` itself before merging. Leave the old package intact.
 - The workflow publishes with provenance and attaches the published tarball,
   SHA-256 checksum, and Sigstore bundle to the GitHub release. Rerun a failed
   release on the same commit before the next merge to recover without publishing

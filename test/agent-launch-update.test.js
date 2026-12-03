@@ -95,8 +95,8 @@ test('y installs GitGuardex before Codex, preserving arguments and exit status',
   assert.match(output, /Update now\?/);
   assert.match(output, /Updated to latest published version/);
   assert.deepEqual(calls, [
-    'npm view @imdeadpool/guardex version --json',
-    'npm i -g @imdeadpool/guardex@99.0.0',
+    'npm view gitguardex version --json',
+    'npm i -g gitguardex@99.0.0',
     'npm root -g',
     'codex',
     'resume',
@@ -115,7 +115,7 @@ test('decline, EOF, offline lookup, and install failure still launch Claude', (t
   ]) {
     const { calls } = launch('claude "continue work"', options);
     assert.deepEqual(calls, [
-      'npm view @imdeadpool/guardex version --json',
+      'npm view gitguardex version --json',
       'claude',
       'continue work'
     ]);
@@ -126,8 +126,8 @@ test('decline, EOF, offline lookup, and install failure still launch Claude', (t
   });
   assert.match(output, /Update failed/);
   assert.deepEqual(calls, [
-    'npm view @imdeadpool/guardex version --json',
-    'npm i -g @imdeadpool/guardex@99.0.0',
+    'npm view gitguardex version --json',
+    'npm i -g gitguardex@99.0.0',
     'claude'
   ]);
 });
