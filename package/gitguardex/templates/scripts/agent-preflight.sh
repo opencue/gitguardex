@@ -211,8 +211,9 @@ summarize_failed_tests() {
       const nestedPlan = text.match(/^([ \t]+)1\.\.(\d+)(?:[ \t]+#.*)?$/);
       if (nestedPlan) {
         const depth = nestedPlan[1].length;
-        clearChildren(depth);
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
+        if (scope.size !== undefined) continue;
+        clearChildren(depth);
         scope.size = Number(nestedPlan[2]);
         scope.hasSubtestPlan = Array.from(pendingSubtests).some((markerDepth) => markerDepth < depth);
         // A trailing plan can invalidate already buffered results and their children.
@@ -438,11 +439,11 @@ summarize_failed_tests() {
       const fd = fs.openSync(file, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK);
       try {
         if (fs.fstatSync(fd).isFile()) {
-          fs.writeSync(fd, JSON.stringify({
+          fs.writeFileSync(fd, Buffer.from(JSON.stringify({
             schemaVersion: 1, runId, timestamp: new Date().toISOString(), branch, baseBranch,
             stage: "preflight", state: "failed", index: 2, total: 8, label: "Local preflight",
             kind: "preflight-test-summary", detail, failedTests, omitted,
-          }) + "\n");
+          }) + "\n"));
         }
       } finally {
         fs.closeSync(fd);
