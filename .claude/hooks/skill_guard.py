@@ -8,7 +8,6 @@ import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -1221,16 +1220,16 @@ BUN_TEST_VALUE_OPTIONS = {
 HELP_VERSION_OPTIONS = {"--help", "--version"}
 
 
-@dataclass
 class HeavyFunction:
-    body: str
-    heredocs: list[str] = field(default_factory=list)
+    def __init__(self, body: str, heredocs: list[str] | None = None):
+        self.body = body
+        self.heredocs = [] if heredocs is None else heredocs
 
 
-@dataclass
 class HeavyJob:
-    parent: "HeavyJob | None" = None
-    background: bool = False
+    def __init__(self, parent: "HeavyJob | None" = None):
+        self.parent = parent
+        self.background = False
 
     def foreground(self) -> bool:
         job = self
