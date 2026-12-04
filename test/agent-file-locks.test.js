@@ -228,7 +228,7 @@ defineSpawnSuite('agent-file-locks adaptive direct coordination', () => {
   });
 });
 
-const LOCK_PY = path.resolve(__dirname, '..', 'templates', 'scripts', 'agent-file-locks.py');
+const LOCK_PY = path.resolve(__dirname, '../package/gitguardex/templates/scripts/agent-file-locks.py');
 // Drive the python tool directly with an explicit cwd so a LINKED worktree
 // resolves to itself (git rev-parse --show-toplevel), exercising the real
 // cross-worktree path rather than whatever the CLI collapses cwd to.
@@ -1722,7 +1722,7 @@ with open(sys.argv[1]) as lock:
     const expected = { id, file, requester: 'agent/b as bob', acknowledged: false };
     const inbox = (sessionId) => {
       const result = cp.spawnSync(process.execPath, ['-e', `
-        const { runInboxCommand } = require(${JSON.stringify(require.resolve('../src/agents/message'))});
+        const { runInboxCommand } = require(${JSON.stringify(require.resolve('../package/gitguardex/src/agents/message'))});
         const id = process.argv[1];
         const worktree = process.cwd();
         process.stdout.write(runInboxCommand(worktree, { sessionId: id, json: true }, {
