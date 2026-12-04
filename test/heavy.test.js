@@ -119,9 +119,11 @@ else:
             os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
         impl["CGROUP"] = root
         args = args[1:]
-    elif args[0] == "strict-scope-member":
-        os.environ["GUARDEX_HEAVY_REQUIRE_SCOPE"] = "1"
-        os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
+    elif args[0] in ("strict-scope-member", "scoped-worker"):
+        scoped_worker = args[0] == "scoped-worker"
+        if not scoped_worker:
+            os.environ["GUARDEX_HEAVY_REQUIRE_SCOPE"] = "1"
+            os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
         impl["CGROUP"] = root
         slice_name, limit, swap, member = args[1:5]
         scope = ns["user_manager_group"]() / "app.slice" / slice_name / "worker.scope"
@@ -136,6 +138,8 @@ else:
             f"0::/{group.relative_to(root)}\\n" if path == "/proc/self/cgroup" else ns["read"](path)
         )
         args = args[5:]
+        if scoped_worker:
+            sys.exit(ns["main"](args))
     sys.exit(ns["main"](args if args[0] == "--run-timeout" else ["--", *args]))
 `;
 
@@ -403,6 +407,34 @@ test('strict nested jobs inherit the heavy scope RAM and swap limits', { skip: !
     const result = execute('strict-scope-member', slice, limit, swap, member, 'sh', '-c', 'exit 42');
     assert.equal(result.status, status, result.stderr);
   }
+});
+
+test('fresh strict scopes attest the applied limits before launching', { skip: !linux }, (t) => {
+  const { cwd, env, execute } = sandbox(t);
+  writeFileSync(path.join(cwd, 'fixture.py'), fixture);
+  writeFileSync(path.join(cwd, 'systemd-run'), `#!/bin/sh
+while [ "$1" != -- ]; do
+  case "$1" in
+    MemoryMax=*) memory=\${1#*=} ;;
+    MemorySwapMax=*) swap=\${1#*=} ;;
+  esac
+  shift
+done
+shift
+python=$1 runner=$2
+shift 2
+exec "$python" fixture.py "$runner" "$PWD" scoped-worker app-gxheavy.slice "$memory" "\${FIXTURE_SWAP_LIMIT:-$swap}" "" "$@"
+`, { mode: 0o700 });
+  const command = ['sh', '-c', 'echo launched; exit 42'];
+  const accepted = execute('strict-scope', ...command);
+  assert.equal(accepted.status, 42, accepted.stderr);
+  assert.equal(accepted.stdout, 'launched\n');
+
+  env.FIXTURE_SWAP_LIMIT = 'max';
+  const refused = execute('strict-scope', ...command);
+  assert.equal(refused.status, 75, refused.stderr);
+  assert.equal(refused.stdout, '');
+  assert.match(refused.stderr, /not started.*memory scope/i);
 });
 
 test('scoped jobs keep a Node heap ceiling equal to MemoryHigh', { skip: !linux }, () => {
