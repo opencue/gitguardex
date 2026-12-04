@@ -125,6 +125,50 @@ test('heavy shell work must enter the queue when strict mode is configured', { s
   }
 });
 
+test('heavy shell guard respects command and argument boundaries', { skip: process.platform !== 'linux' }, () => {
+  const cases = [
+    ['true # comment\npnpm build', 2],
+    ['true # pnpm build\ntrue', 0],
+    ['printf "%s" ";" pnpm build', 0],
+    ['printf "%s" \\; pnpm build', 0],
+    ['printf "%s" ok; pnpm build', 2],
+    ['bash script.sh -c "pnpm build"', 0],
+    ['bash -c "true" -c "pnpm build"', 0],
+    ['bash -- script.sh -c "pnpm build"', 0],
+    ['bash -o errexit -lc "pnpm build"', 2],
+    ['npm run build -- --help', 2],
+    ['npm run build --help', 0],
+    ['pnpm run test --version', 2],
+    ['pnpm run test -- --version', 2],
+    ['npm --help run build', 0],
+    ['node script.js --test scripts/build-site.mjs', 0],
+    ['node --require scripts/build-site.mjs script.js', 0],
+    ['node --require setup.js --test test.js', 2],
+    ['node -- scripts/build-site.mjs --help', 2],
+    ['npm --cache /tmp/cache run build', 2],
+    ['npm --cache /tmp/cache run lint', 0],
+    ['npm exec --package vitest -- vitest', 2],
+    ['npx -p vitest vitest', 2],
+    ['pnpm run --filter api build', 2],
+    ['env -u NODE_OPTIONS pnpm build', 2],
+    ['env -iu NODE_OPTIONS pnpm build', 2],
+    ['env --unset=NODE_OPTIONS -- pnpm list', 0],
+    ['/usr/bin/time -o /tmp/time.log pnpm build', 2],
+    ['/usr/bin/time -o /tmp/time.log pnpm list', 0],
+  ];
+  const failures = [];
+  for (const [command, expected] of cases) {
+    const response = cp.spawnSync('python3', [hookPath, '--heavy-only'], {
+      input: JSON.stringify(bashPayload(command, repoRoot)),
+      encoding: 'utf8',
+    });
+    if (response.status !== expected) {
+      failures.push({ command, expected, actual: response.status, error: response.stderr });
+    }
+  }
+  assert.deepEqual(failures, []);
+});
+
 function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {
   return {
     session_id: sessionId,

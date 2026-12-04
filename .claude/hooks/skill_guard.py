@@ -1168,64 +1168,155 @@ def extract_shell_command(tool_input: dict) -> str:
 HEAVY_JS_TOOLS = {"jest", "vitest", "tsc", "tsgo", "vue-tsc", "nx", "turbo"}
 HEAVY_JS_SCRIPTS = re.compile(r"^(?:build|test|typecheck|type-check|dev)(?:[:.-]|$)")
 HEAVY_NODE_ENTRY = re.compile(r"(?:^|/)(?:build-[^/]+|jest|vitest|tsc)\.(?:[cm]?js)$")
+# Keep shell syntax distinct from words until shlex removes quotes and escapes.
+HEAVY_SHELL_TOKEN = re.compile(
+    r"(?P<comment>#[^\n]*)|(?P<separator>[|&;()\n]+)|"
+    r"""(?P<word>(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\r\n|&;()'"\\])+)|"""
+    r"[ \t\r]+|(?P<invalid>.)"
+)
+PACKAGE_VALUE_OPTIONS = {
+    "--cache", "--config", "--cwd", "--dir", "--filter", "--globalconfig",
+    "--include", "--location", "--loglevel", "--omit", "--package", "--prefix",
+    "--registry", "--reporter", "--script-shell", "--store-dir", "--tag",
+    "--userconfig", "--workspace", "-C", "-F", "-w",
+}
+NODE_VALUE_OPTIONS = {
+    "-C", "-e", "-p", "-r", "--conditions", "--env-file", "--env-file-if-exists",
+    "--eval", "--experimental-loader", "--import", "--input-type", "--loader",
+    "--max-old-space-size", "--print", "--require", "--run", "--test-concurrency",
+    "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
+    "--test-shard", "--test-skip-pattern", "--test-timeout", "--title",
+}
+HELP_VERSION_OPTIONS = {"--help", "--version"}
 
 
 def unqueued_heavy_command(command: str, depth: int = 0) -> bool:
     """Recognize common literal foreground build/test/dev commands, not arbitrary shell code."""
     if not command or depth > 3:
         return False
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;()\n")
-        lexer.whitespace = " \t\r"
-        lexer.whitespace_split = True
-        words = list(lexer)
-    except ValueError:
-        return False
+    segments: list[list[str]] = []
     segment: list[str] = []
-    for word in [*words, ";"]:
-        if word and not word.strip("|&;()\n"):
-            if heavy_shell_segment(segment, depth):
-                return True
+    for token in HEAVY_SHELL_TOKEN.finditer(command):
+        if token.lastgroup == "invalid":
+            return False
+        if token.lastgroup == "separator":
+            segments.append(segment)
             segment = []
-        else:
-            segment.append(word)
-    return False
+        elif token.lastgroup == "word":
+            segment.append(token[0])
+    segments.append(segment)
+    return any(heavy_shell_segment(shlex.split(" ".join(words)), depth) for words in segments)
+
+
+def leading_heavy_options(
+    args: list[str], value_options: set[str], short_value_options: str = "",
+) -> tuple[set[str], list[str]]:
+    options: set[str] = set()
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            return options, args[index + 1:]
+        if not arg.startswith("-") or arg == "-":
+            break
+        option, equals, _ = arg.partition("=")
+        options.add(option)
+        if short_value_options and re.fullmatch(r"-[a-zA-Z]+", option):
+            # A short option that takes a value consumes the rest of the bundle.
+            for position, letter in enumerate(option[1:], start=1):
+                options.add(f"-{letter}")
+                if letter in short_value_options:
+                    if position == len(option) - 1:
+                        index += 1
+                    break
+        elif option in value_options and not equals:
+            index += 1
+        index += 1
+    return options, args[index:]
+
+
+def heavy_shell_source(args: list[str]) -> str:
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in {"--", "-", "--help", "--version"} or not arg.startswith(("-", "+")):
+            break
+        if arg in {"--rcfile", "--init-file", "-o", "+o", "-O", "+O"}:
+            index += 2
+            continue
+        if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
+            index += 1
+            if args[index:index + 1] == ["--"]:
+                index += 1
+            return args[index] if index < len(args) else ""
+        index += 1
+    return ""
 
 
 def heavy_shell_segment(words: list[str], depth: int) -> bool:
-    while words and (os.path.basename(words[0]) in {"env", "command", "exec", "time"}
-                     or words[0] in {"--", "-i"} or re.match(r"^\w+=", words[0])):
-        words = words[1:]
-    if not words:
+    while words:
+        head, *args = words
+        name = os.path.basename(head)
+        if re.match(r"^[A-Za-z_]\w*=", head):
+            words = args
+            continue
+        if name == "env":
+            if args[:1] == ["-"]:
+                args = args[1:]
+            options, words = leading_heavy_options(args, {"--unset", "--chdir"}, "uC")
+        elif name == "time":
+            options, words = leading_heavy_options(args, {"--format", "--output"}, "fo")
+            if options & {"-h", "-V"}:
+                return False
+        elif name in {"command", "exec"}:
+            options, words = leading_heavy_options(args, set(), "a" if name == "exec" else "")
+            if name == "command" and options & {"-v", "-V"}:
+                return False
+        else:
+            break
+        if options & HELP_VERSION_OPTIONS:
+            return False
+    else:
         return False
-    name, *args = words
-    name = os.path.basename(name)
+
     if name == "gx" and args[:2] == ["run-heavy", "--"]:
         return False
     if name in {"bash", "sh", "zsh", "dash"}:
-        return any(unqueued_heavy_command(args[i + 1], depth + 1)
-                   for i, flag in enumerate(args[:-1]) if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", flag))
-    if any(flag in {"--help", "--version"} for flag in args):
+        return unqueued_heavy_command(heavy_shell_source(args), depth + 1)
+    if name == "node":
+        options, operands = leading_heavy_options(args, NODE_VALUE_OPTIONS)
+        if options & HELP_VERSION_OPTIONS:
+            return False
+        if "--test" in options:
+            return True
+        return bool(operands and not options & {"-e", "-p", "--eval", "--print", "--run"}
+                    and HEAVY_NODE_ENTRY.search(operands[0]))
+    before_separator = args[:args.index("--")] if "--" in args else args
+    has_help_or_version = bool(HELP_VERSION_OPTIONS.intersection(before_separator))
+    if name in {"npm", "npx", "pnpm", "yarn", "bun", "bunx"}:
+        # npm accepts its own help/version flags after a script name until "--".
+        if name == "npm" and has_help_or_version:
+            return False
+        value_options = PACKAGE_VALUE_OPTIONS | {"-p"} if name == "npx" else PACKAGE_VALUE_OPTIONS
+        options, args = leading_heavy_options(args, value_options)
+        if options & HELP_VERSION_OPTIONS or not args:
+            return False
+        action = args[0]
+        if action in {"run", "run-script", "exec", "dlx"}:
+            options, args = leading_heavy_options(args[1:], value_options)
+            if options & HELP_VERSION_OPTIONS or not args:
+                return False
+            if action in {"run", "run-script"}:
+                return bool(HEAVY_JS_SCRIPTS.match(args[0]) or heavy_shell_segment(args[:1], depth))
+            return heavy_shell_segment(args, depth)
+        return bool(HEAVY_JS_SCRIPTS.match(args[0]) or heavy_shell_segment(args, depth))
+    if has_help_or_version:
         return False
     if name in HEAVY_JS_TOOLS:
         return True
     if name in {"vite", "next", "astro"}:
         return not args or args[0] not in {"preview", "start", "telemetry", "info"}
-    if name == "node":
-        return (any(word == "--test" or word.startswith("--test=") for word in args)
-                or any(HEAVY_NODE_ENTRY.search(word) for word in args))
-    if name not in {"npm", "npx", "pnpm", "yarn", "bun", "bunx"}:
-        return False
-    # Package manager selectors may appear before the script/tool name.
-    while args and args[0].startswith("-"):
-        size = 2 if args[0] in {"--filter", "-F", "--dir", "-C", "--prefix", "--workspace", "-w"} else 1
-        args = args[size:]
-    if args and args[0] in {"run", "run-script", "exec", "dlx"}:
-        action, *args = args
-        return bool(args and (action in {"run", "run-script"} and HEAVY_JS_SCRIPTS.match(args[0])
-                              or heavy_shell_segment(args, depth)))
-    return bool(args and (HEAVY_JS_SCRIPTS.match(args[0])
-                          or heavy_shell_segment(args, depth)))
+    return False
 
 
 def normalize_shell_segment(segment: str) -> str:
