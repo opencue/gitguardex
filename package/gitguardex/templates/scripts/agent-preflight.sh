@@ -161,12 +161,12 @@ summarize_failed_tests() {
             streamStart = results.length;
             hasTapMarker = false;
             plannedResults = null;
+            completedPlan = "leading";
             topLevelResults = 0;
             numberedResults = 0;
             sequentialResults = true;
           }
           hasSubtestMarker = true;
-          completedPlan = null;
         }
         clearChildren(subtest[1].length);
         continue;
@@ -220,7 +220,7 @@ summarize_failed_tests() {
         const trailingPlan = planSize > 0 && ((hasSubtestMarker && results.length > streamStart &&
           (hasTapMarker || topLevelResults <= planSize)) ||
           (topLevelResults > 0 && (hasTapMarker || matchesHeaderlessPlan)));
-        if (trailingPlan && topLevelResults > 0) {
+        if (trailingPlan) {
           const seen = new Set();
           let start = streamStart;
           let kept = streamStart;
@@ -333,8 +333,9 @@ summarize_failed_tests() {
       results.push(lastResult);
     }
     // Without a header or plan, require explicit sequence numbers or a completed subtest.
-    if (completedPlan !== null ||
-        (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !hasCompletedSubtest())))) {
+    const completedSubtest = hasCompletedSubtest();
+    if ((completedPlan !== null && !completedSubtest) ||
+        (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !completedSubtest)))) {
       results.length = streamStart;
     }
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.

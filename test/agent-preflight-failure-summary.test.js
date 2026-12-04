@@ -171,6 +171,11 @@ process.exitCode = 1;
       '1..1\nok 1 - first stream\nnot ok 1 - second stream\nok 2 - sibling\n1..2',
       ['second stream']
     ],
+    [
+      'ok 1 - first stream\n1..1\n# Subtest: second stream\n    not ok 1 - child failure\n' +
+        'not ok 1 - second stream',
+      ['child failure', 'second stream']
+    ],
     ['not ok 1 - incomplete stream\n1..2', ['incomplete stream']],
     ['not ok - incomplete unnumbered stream\n1..2', ['incomplete unnumbered stream']],
     [
@@ -248,12 +253,15 @@ process.exitCode = 1;
     'ok 1 - first test\nnot ok 2 - stray output\n1..1',
     'TAP version 13\nok 1 - first test\nnot ok 2 - stray output\n1..1',
     'TAP version 13\nok 1 - first test\n    not ok 1 - teardown output\n1..1',
+    'TAP version 13\n# Subtest: missing parent\n    not ok 1 - orphaned failure\n1..1',
     '1..0 # SKIP no tests\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     '    not ok 1 - indented application output',
     '    not ok 1 - indented application output\nok application started',
     '1..1\n# Subtest: only planned test\nok 1 - only planned test\n    not ok 1 - log output\nok application started',
     '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     'ok 1 - only planned test\n1..1\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
+    'ok 1 - only planned test\n1..1\nnot ok 1 - teardown reported an error\n' +
+      'ok 2 - teardown finished\n# Subtest: empty marker',
     '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\n1..2',
     'not ok 1 - startup log\n1..0 # SKIP no tests',
     'TAP version 13\nnot ok 1 - stray output\n1..0 # SKIP no tests',
