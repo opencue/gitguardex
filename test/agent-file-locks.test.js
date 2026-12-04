@@ -948,6 +948,12 @@ raise SystemExit(main())
     const clean = writeFile(repo, 'clean.txt');
     seedCommit(repo);
     assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', sibling], main).status, 0);
+    if (change === 'independent source checkout') {
+      fs.unlinkSync(path.join(repo, '.git'));
+      const init = runHumanCmd('git', ['init', '-b', branch], repo);
+      assert.equal(init.status, 0, init.stderr);
+      seedCommit(repo);
+    }
     assert.equal(
       locksAt(repo, ['claim', '--branch', branch, file, clean], {
         CODEX_THREAD_ID: 'closing',
@@ -966,6 +972,12 @@ raise SystemExit(main())
     });
     assert.equal(closed.status, 0, closed.stderr);
     assert.deepEqual(listedLocks(repo), []);
+    if (change === 'independent source checkout') {
+      const claim = locksAt(sibling, ['claim', '--branch', 'agent/b', file]);
+      assert.equal(claim.status, 2, claim.stderr);
+      assert.match(claim.stderr, /not a linked worktree/);
+      return;
+    }
 
     const releaseAfterCommit = change === 'legacy release after publication';
     const afterCommit = change === 'after destination publication' || releaseAfterCommit;
@@ -1008,10 +1020,12 @@ def publish(src, dest):
         return replace(src, dest)
     if dest != registry:
         return replace(src, dest)
-    if phase == 'during source cleanup':
+    if phase in ('during source cleanup', 'remove after source cleanup'):
         if files[0] in json.loads(src.read_text())['locks']:
             return replace(src, dest)
         assert not (Path(source).parent / '.git/agent-file-locks.pending.json').exists()
+        if phase == 'remove after source cleanup':
+            replace(src, dest)
         os.kill(os.getpid(), signal.SIGKILL)
     if after_commit:
         if json.loads(src.read_text())['locks'].get(files[0], {}).get('branch') != 'agent/b':
@@ -1049,6 +1063,12 @@ runpy.run_path(script, run_name='__main__')
       return;
     }
     assert.equal(worker.signal, 'SIGKILL', worker.stderr);
+    if (change === 'remove after source cleanup') {
+      const remove = runHumanCmd('git', ['worktree', 'remove', '--force', sibling], main);
+      assert.equal(remove.status, 0, remove.stderr);
+      assert.equal(locksAt(repo, ['validate', '--branch', branch, file, clean]).status, 0);
+      return;
+    }
     if (change === 'during source cleanup') {
       const offline = path.join(main, 'offline-destination');
       const offlineSource = path.join(main, 'offline-source');
@@ -1183,6 +1203,14 @@ runpy.run_path(script, run_name='__main__')
     ['edit at intent publication', 'an edit at intent publication preserves the source claim'],
     ['edit at journal rename', 'an edit at journal rename preserves the source claim'],
     ['remove before publication', 'destination removal during committed recovery preserves the source claim'],
+    [
+      'remove after source cleanup',
+      'destination removal after linked source cleanup restores its claim'
+    ],
+    [
+      'independent source checkout',
+      'transfer rejects an independent checkout at a registered worktree path'
+    ],
     [
       'during source cleanup',
       'an interrupted cleanup fences a legacy claim while the destination is offline'

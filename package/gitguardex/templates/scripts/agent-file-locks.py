@@ -756,9 +756,14 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         return blocked
 
     publish = committed and not pending.get('validation_pending', False)
+    restore_cleared: set[str] = set()
     if publish and 'destination' in pending:
-        # A removed recipient cannot take ownership. Restore the source fences.
+        # A removed recipient cannot take ownership. The primary fence still
+        # protects source claims cleared by an unfinished cleanup.
         publish = any(registration == pending['destination'] for _, _, registration, *_ in targets)
+        if not publish:
+            anchor_locks = load_state(anchor)['locks']
+            restore_cleared = {path for path in paths if anchor_locks.get(path) == barrier}
 
     def check_target(root, identity, registration):
         resolved = (shared_claim_root(repo_root, journal.parent) if registration is None else
@@ -772,12 +777,13 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         check_target(root, identity, registration)
         locks = load_state(root)['locks']
         affected = {path for path in scope if locks.get(path) == barrier}
+        affected.update(path for path in scope if path in restore_cleared
+                        and path in before and path not in after and path not in locks)
         if affected:
-            # Only replace our own fences. A legacy release or approval on a
-            # destination already published must not be rolled back.
+            # Preserve legacy releases and approvals on a published destination.
             replacement = after if publish else before
             for path in affected:
-                locks.pop(path)
+                locks.pop(path, None)
                 if path in replacement:
                     locks[path] = replacement[path]
             if registration is None:
@@ -1186,6 +1192,8 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                 registration = None
                 if root != anchor:
                     git_dir = worktree_git_dir(root)
+                    if git_dir.parent != journal.parent / 'worktrees':
+                        raise LockError(f'{root} is not a linked worktree of this repository')
                     registration = {'git_dir': str(git_dir.relative_to(journal.parent)),
                                     'id': list(worktree_directory_id(git_dir))}
                 fences[root] = (registration, before, scope, after)
