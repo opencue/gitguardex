@@ -175,7 +175,7 @@ summarize_failed_tests() {
       if (nestedPlan) {
         const depth = nestedPlan[1].length;
         clearChildren(depth);
-        const scope = nestedResults.get(depth) ?? { count: 0 };
+        const scope = nestedResults.get(depth) ?? { numbers: new Set() };
         scope.size = Number(nestedPlan[2]);
         // A trailing plan can invalidate already buffered results and their children.
         for (let i = results.length - 1; i >= streamStart && results[i].depth >= depth; i--) {
@@ -186,7 +186,7 @@ summarize_failed_tests() {
           let start = i;
           while (start > streamStart && results[start - 1].depth > depth) start--;
           results.splice(start, i - start + 1);
-          scope.count -= 1;
+          scope.numbers.delete(result.testNumber);
           i = start;
         }
         nestedResults.set(depth, scope);
@@ -218,6 +218,16 @@ summarize_failed_tests() {
         const trailingPlan = planSize > 0 && ((hasSubtestMarker && results.length > streamStart &&
           (hasTapMarker || topLevelResults <= planSize)) ||
           (topLevelResults > 0 && (hasTapMarker || matchesHeaderlessPlan)));
+        if (trailingPlan) {
+          for (let i = results.length - 1; i >= streamStart; i--) {
+            const { depth, testNumber } = results[i];
+            if (depth > 0 || (testNumber >= 1 && testNumber <= planSize)) continue;
+            let start = i;
+            while (start > streamStart && results[start - 1].depth > 0) start--;
+            results.splice(start, i - start + 1);
+            i = start;
+          }
+        }
         if (!trailingPlan && (planSize === 0 || !hasTapMarker)) results.length = streamStart;
         hasTapMarker = true;
         completedPlan = trailingPlan || planSize === 0 ? "trailing" : null;
@@ -261,13 +271,13 @@ summarize_failed_tests() {
       if (indent) {
         const depth = indent.length;
         if (Array.from(nestedResults).some(([parentDepth, scope]) =>
-          parentDepth < depth && scope.size !== undefined && scope.count >= scope.size
+          parentDepth < depth && scope.size !== undefined && scope.numbers.size >= scope.size
         )) continue;
-        const scope = nestedResults.get(depth) ?? { count: 0 };
-        const testNumber = number ? Number(number) : scope.count + 1;
-        if (scope.size !== undefined &&
-            (scope.count >= scope.size || testNumber < 1 || testNumber > scope.size)) continue;
-        scope.count += 1;
+        const scope = nestedResults.get(depth) ?? { numbers: new Set() };
+        const testNumber = number ? Number(number) : scope.numbers.size + 1;
+        if (scope.numbers.has(testNumber) ||
+            (scope.size !== undefined && (testNumber < 1 || testNumber > scope.size))) continue;
+        scope.numbers.add(testNumber);
         nestedResults.set(depth, scope);
         lastResult.scope = scope;
         lastResult.testNumber = testNumber;
@@ -277,6 +287,7 @@ summarize_failed_tests() {
           if (testNumber < 1 || testNumber > plannedResults || plannedNumbers.has(testNumber)) continue;
           plannedNumbers.add(testNumber);
         }
+        lastResult.testNumber = testNumber;
         topLevelResults += 1;
         if (topLevelResults === plannedResults) hasSubtestMarker = false;
         if (number) numberedResults += 1;

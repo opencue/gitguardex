@@ -196,6 +196,12 @@ process.exitCode = 1;
       ['second test']
     ],
     [
+      'TAP version 13\n# Subtest: parent\n    1..2\n    ok 1 - first child\n' +
+        '    not ok 1 - duplicate\n    not ok 2 - second child\n' +
+        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
+      ['second child']
+    ],
+    [
       'TAP version 13\n# Subtest: parent\n    ok 1 - planned child\n' +
         '        not ok 1 - stray descendant\n    not ok 2 - stray child\n    1..1\n' +
         'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
@@ -216,6 +222,7 @@ process.exitCode = 1;
 
   for (const output of [
     'ok 1 - first test\nnot ok 2 - stray output\n1..1',
+    'TAP version 13\nok 1 - first test\nnot ok 2 - stray output\n1..1',
     '1..0 # SKIP no tests\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     '    not ok 1 - indented application output',
     '    not ok 1 - indented application output\nok application started',
