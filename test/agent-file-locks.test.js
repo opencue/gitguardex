@@ -504,6 +504,28 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
       'guardex-session-end.log'), 'utf8'), /corrupt\.txt.*index/);
   });
 
+  test('session end cannot release a nested worktree claim through the enclosing repository', () => {
+    const repo = makeRepo();
+    const linked = path.join(repo, 'nested-worktree');
+    const branch = 'agent/nested';
+    const file = 'absent.txt';
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-q', '-b', branch, linked], repo).status, 0);
+    const claim = locksAt(linked, ['claim', '--branch', branch, file], {
+      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+    });
+    assert.equal(claim.status, 0, claim.stderr);
+    const registry = path.join(linked, '.omx/state/agent-file-locks.json');
+    const before = fs.readFileSync(registry, 'utf8');
+    fs.renameSync(path.join(linked, '.git'), path.join(linked, '.git.unavailable'));
+
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+    });
+
+    assert.equal(fs.readFileSync(registry, 'utf8'), before);
+    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/other', file]).status, 1);
+  });
+
   test('session end keeps a claim when a deletion is staged after the status check', () => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });

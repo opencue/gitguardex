@@ -660,7 +660,10 @@ def worktree_directory_id(root: Path) -> tuple[int, int]:
 
 def worktree_git_dir(root: Path) -> Path:
     try:
-        return Path(run_git(['rev-parse', '--absolute-git-dir'], cwd=root, timeout=5)).resolve()
+        paths = run_git(['rev-parse', '--show-toplevel', '--absolute-git-dir'], cwd=root, timeout=5).splitlines()
+        if len(paths) != 2 or Path(paths[0]).resolve() != root.resolve():
+            raise LockError(f'Git resolved a different checkout for {root}')
+        return Path(paths[1]).resolve()
     except subprocess.TimeoutExpired as exc:
         raise LockError(f'timed out discovering the Git directory for {root}') from exc
 
@@ -1587,6 +1590,7 @@ def session_release_ready(root: Path, file_path: str, entry: dict[str, Any],
         overrides = run_git(['rev-parse', '--local-env-vars'], cwd=root, timeout=5).splitlines()
         if any(name in os.environ for name in overrides):
             return False
+        worktree_git_dir(root)
         if check_clean:
             _, head = session_head(root)
             if head != proof.get('head') or not session_file_is_clean(root, file_path, head):
@@ -1607,6 +1611,10 @@ def session_release_inputs(root: Path, file_path: str) -> SessionReleaseInputs |
     # Config, attributes and replacement refs can change Git cleanliness
     # without changing the reported HEAD, index entry or file stamp.
     try:
+        marker = root / '.git'
+        marker_stamp = session_file_stamp(marker)
+        if marker_stamp is None:
+            return None
         config = run_git(['config', '--null', '--includes', '--show-origin', '--list'], cwd=root, timeout=5)
         attrs = run_git(['check-attr', '--all', '-z', '--', file_path], cwd=root, timeout=5)
         fields = attrs.split('\0')
@@ -1625,6 +1633,10 @@ def session_release_inputs(root: Path, file_path: str) -> SessionReleaseInputs |
         packed = common / 'packed-refs'
         tables = common / 'reftable' / 'tables.list'
         metadata_stamps = {packed: session_file_stamp(packed), tables: session_file_stamp(tables)}
+        # A linked marker can be replaced without moving the checkout. The
+        # primary .git directory itself changes when we publish the journal.
+        if not stat.S_ISDIR(marker_stamp[0]):
+            metadata_stamps[marker] = marker_stamp
         pending = [common / 'refs' / 'replace']
         while pending:
             path = pending.pop()
@@ -1714,7 +1726,7 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
             return
         # Check the live staged diff in case a soft reset raced the HEAD read.
         if run_git(['--literal-pathspecs', 'diff', '--cached', '--name-only',
-                    '--no-renames', '-z', *(['HEAD'] if head else []), '--', file_path], cwd=root):
+                    '--no-renames', '-z', *(['HEAD'] if head else []), '--', file_path], cwd=root, timeout=5):
             return
 
         with cross_worktree_lock(repo_root):
