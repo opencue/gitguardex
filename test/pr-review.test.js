@@ -103,6 +103,13 @@ test('compactReviewPrompt confines the provider to the supplied diff', () => {
   assert.match(prompt, /Judge the likely impact of the revised behavior as a whole/);
 });
 
+test('compactReviewPrompt looks for related edge cases before returning findings', () => {
+  const [instructions] = prReview.compactReviewPrompt('diff --git a/a.js b/a.js').split('\nPR diff:\n');
+  assert.match(instructions, /Review every changed behavior.*do not stop at the first defect/);
+  assert.match(instructions, /success, error, cleanup and retry paths/);
+  assert.match(instructions, /Group symptoms.*same root cause.*each affected case/);
+});
+
 test('runPrReview rejects a changed or missing expected head before loading the diff or running the provider', () => {
   for (const liveHead of ['different-sha', '']) {
     const calls = [];

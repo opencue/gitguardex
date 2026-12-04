@@ -94,6 +94,13 @@ test('fixPrompt carries the location, the severity, and the proposed replacement
   assert.match(prompt, /finish flow runs the repository preflight and CI/);
 });
 
+test('fixPrompt asks for a shared root cause and a focused regression check', () => {
+  const [instructions] = fixPrompt([FINDING]).split('\nFindings:\n');
+  assert.match(instructions, /fix their shared root cause/);
+  assert.match(instructions, /Check neighboring cases before editing/);
+  assert.match(instructions, /focused regression test.*reported failure.*neighboring case/);
+});
+
 test('runReviewFix refuses to write on a protected branch', () => {
   const repoDir = initRepo();
   seedCommit(repoDir);
