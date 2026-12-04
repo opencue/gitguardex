@@ -528,6 +528,8 @@ if snapshot:
     for attributes_path in attributes_paths.values():
         if os.path.lexists(attributes_path):
             stamps[attributes_path] = stamp(os.lstat(attributes_path))
+        else:
+            missing_metadata.append(attributes_path)
     # The containing directory records a create-and-remove even when the file
     # is absent again. Capture this after the private checkout's setup writes.
     for metadata_path in missing_metadata:
@@ -721,10 +723,11 @@ preflight_input_key() {
   local git_context="${3:-}"
   local input_key=""
   local empty_input_key=""
+  local cache_marker='# guardex-preflight-cache-key-v2'
 
   # Hash stdout directly so shell command substitution never trims the key.
   input_key="$(
-    (close_preflight_lock && grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path" &&
+    (close_preflight_lock && grep -Fxq -e "$cache_marker" -e "$cache_marker"$'\r' -- "$script_path" &&
       cd "$worktree" && unset_internal_preflight_progress &&
       clear_preflight_git_context "$git_context" &&
       { [[ -z "$git_context" ]] || export GIT_OPTIONAL_LOCKS=0; } &&
