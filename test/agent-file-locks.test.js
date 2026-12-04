@@ -1100,6 +1100,74 @@ raise SystemExit(helper['cmd_allow_delete'](args, Path.cwd(), set()))
     () => checkInterruptedAcquisition('after destination publication')
   );
 
+  for (const phase of ['generation', 'roll-forward']) {
+    test(`claim transfer recovers from a transient ${phase} write failure`, () => {
+      const repo = initRepo({ branch: 'agent/a' });
+      const file = writeFile(repo, 'clean.txt');
+      seedCommit(repo);
+      const next = path.join(repo, 'destination');
+      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
+      assert.equal(
+        locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+          CODEX_THREAD_ID: 'closing',
+          CLAUDE_CODE_SESSION_ID: ''
+        }).status,
+        0
+      );
+      fireSessionHook(repo, 'codex', {
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      });
+
+      const result = cp.spawnSync(
+        'python3',
+        [
+          '-c',
+          `
+from pathlib import Path
+import runpy, sys
+script, phase, file = sys.argv[1:]
+sys.argv = [script, 'claim', '--branch', 'agent/b', file]
+main = runpy.run_path(script)['main']
+write_json = main.__globals__['write_json']
+failed = False
+def publish(path, state):
+    global failed
+    fail = path.suffix == '.generation' if phase == 'generation' else (
+        path == Path.cwd() / '.omx/state/agent-file-locks.json'
+        and state['locks'].get(file, {}).get('branch') == 'agent/b'
+    )
+    if fail and not failed:
+        failed = True
+        raise OSError('injected write failure')
+    write_json(path, state)
+main.__globals__['write_json'] = publish
+result = main()
+assert failed
+raise SystemExit(result)
+`,
+          LOCK_PY,
+          phase,
+          file
+        ],
+        { cwd: next, encoding: 'utf8', timeout: 5000 }
+      );
+      assert.equal(result.status, phase === 'generation' ? 2 : 0, result.stderr);
+      if (phase === 'generation') {
+        fs.renameSync(next, path.join(repo, 'offline-destination'));
+        const status = locksAt(repo, ['status']);
+        assert.equal(status.status, 0, status.stderr);
+        const released = locksAt(repo, ['release', '--branch', 'agent/a']);
+        assert.equal(released.status, 0, released.stderr);
+      } else {
+        assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), [file]);
+        assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), []);
+      }
+      assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.json')), false);
+    });
+  }
+
   test('an interrupted acquisition with a removed worktree does not block release', () => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });

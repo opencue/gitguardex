@@ -1069,9 +1069,14 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             write_json(journal, {**transaction, 'barrier_registries': [
                 (registration, original[root]) for root, registration in registries.items()]})
             # Publish while the journal is visible, before any registry changes.
-            write_json(journal.with_suffix('.generation'), {'id': transfer_id})
+            try:
+                write_json(journal.with_suffix('.generation'), {'id': transfer_id})
+            except OSError:
+                journal.unlink()
+                raise
         except OSError as exc:
             raise LockError(f'cannot write the claim journal: {exc}') from exc
+    roll_forward = False
     try:
         if reusable:
             for root, snapshot in original.items():
@@ -1122,15 +1127,17 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                     raise LockError(f'worktree moved during claim: {root}')
             write_json(journal, {**transaction, 'barrier_registries': [
                 (registration, updates[root]) for root, registration in registries.items()]})
+            roll_forward = True
             recover_claim(repo_root, journal)
         else:
             write_state(repo_root, state)
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
         if reusable:
             recover_claim(repo_root, journal)
-        if isinstance(exc, (OSError, subprocess.TimeoutExpired)):
-            raise LockError(f'cannot publish the claim: {exc}') from exc
-        raise
+        if not roll_forward:
+            if isinstance(exc, (OSError, subprocess.TimeoutExpired)):
+                raise LockError(f'cannot publish the claim: {exc}') from exc
+            raise
     delete_note = ' (delete-approved)' if args.allow_delete else ''
     agent_note = f' as {claim_agent}' if claim_agent else ''
     print(f"[agent-file-locks] Claimed {len(files)} file(s) for {args.branch}{agent_note}{delete_note}.")
