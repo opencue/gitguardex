@@ -4,7 +4,7 @@ const { execFile } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { resolveRepoRoot } = require('../git');
 const { FINISH_RUN_ID_RE, primaryCheckout } = require('./event-location');
-const { finishEventDirectory, readEventTail, readEventHistory } = require('./events');
+const { finishEventDirectory, readEventTail, readEventHistory, matchesWatchRecord } = require('./events');
 const { formatElapsed } = require('./heartbeat');
 
 const FAILURE_MAX_AGE_MS = 60_000;
@@ -181,11 +181,11 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     }
     if (!VISIBLE_STATES.has(event.state)) continue;
     const previous = stages.get(event.stage);
+    if (previous && timestamp < Date.parse(previous.updatedAt)) continue;
     if (event.kind === 'heartbeat') {
       if (event.stage === 'preflight' && preflightFailed) continue;
       if (truncated && !previous) continue;
       if (previous && previous.state !== 'running') continue;
-      if (previous && timestamp < Date.parse(previous.updatedAt)) continue;
       if (!lastHeartbeatAt || timestamp >= Date.parse(lastHeartbeatAt)) {
         lastHeartbeatAt = event.timestamp;
         heartbeatContextOffset = previous?.startedOffset ?? 0;
@@ -207,11 +207,15 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       displayText(event.detail) ||
       (event.kind === 'heartbeat' ? previous?.waitingFor : null) ||
       null;
-    const updatedAt =
-      previous && timestamp < Date.parse(previous.updatedAt) ? previous.updatedAt : event.timestamp;
     stages.delete(event.stage);
     const startedOffset = previous?.state === 'running' ? previous.startedOffset : offset;
-    stages.set(event.stage, { ...event, startedAt, startedOffset, updatedAt, waitingFor });
+    stages.set(event.stage, {
+      ...event,
+      startedAt,
+      startedOffset,
+      updatedAt: event.timestamp,
+      waitingFor
+    });
   }
   if (failedOffset !== undefined) return { state: TERMINAL_FAILURE, offset: failedOffset };
   if (failure) {
@@ -348,7 +352,7 @@ function createFinishStatusReader(repoRoot, signal) {
       recentCursor %= otherRecent.length;
       recent.push(otherRecent[recentCursor++]);
     }
-    scanLimited ||= selected.size < candidates.length;
+    scanLimited ||= selected.size + recent.length < candidates.length;
     // Retry in FIFO order, independent of how often the journals are written.
     const listedFiles = new Set(candidates.map(({ file }) => file));
     for (const file of terminals.keys()) {
@@ -428,12 +432,12 @@ function createFinishStatusReader(repoRoot, signal) {
         let { run } = view;
         failures.delete(file);
         if (run?.state === FINISHED || run?.state === TERMINAL_FAILURE) {
-          terminals.set(file, { stat: view.stat, offset: run.offset });
+          terminals.set(file, { stat: view.stat, offset: run.offset, record: view.terminalRecord });
           replays.delete(file);
           continue;
         }
         const terminal = terminals.get(file);
-        // Retain a marker only when the window omits its preceding record boundary.
+        // A record outside the window may have been rewritten in place.
         if (
           view.truncated &&
           terminal &&
@@ -442,13 +446,18 @@ function createFinishStatusReader(repoRoot, signal) {
           view.stat.size >= terminal.stat.size &&
           view.offset >= terminal.offset
         ) {
-          continue;
+          const matches = matchesWatchRecord(root, id, terminal.record, view.stat, budget);
+          if (matches === null) {
+            deferredReads.add(file);
+            scanLimited = true;
+          }
+          if (matches !== false) continue;
         }
         terminals.delete(file);
         if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
           failures.set(file, { stat: view.stat, run, ...run[FAILURE_OFFSET] });
-        } else if ((run || historyLimited || view.recordPending) && checkActive) {
+        } else if (checkActive) {
           probes.push({
             id,
             file,
@@ -456,7 +465,7 @@ function createFinishStatusReader(repoRoot, signal) {
             historyLimited,
             owned: ownsJournal({ pid: candidate.pid, file, stat: view.stat }, signal)
           });
-        }
+        } else scanLimited = true;
       } catch {
         failures.delete(file);
         replays.delete(file);

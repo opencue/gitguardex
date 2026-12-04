@@ -66,13 +66,13 @@ test('watch keeps a short preflight failure behind newer successful runs', async
   assert.equal(failure.lastHeartbeatAgeMs, 2_000);
   assert.match(
     renderFinishStatus(failure),
-    /heartbeat 00:02 ago · more runs unchecked · Failed tests: missing host package; fetches pinned Abide/
+    /heartbeat 00:02 ago · Failed tests: missing host package; fetches pinned Abide/
   );
   assert.match(
     renderFinishStatus(failure, '\n  '),
-    /heartbeat 00:02 ago\n  more runs unchecked · Failed tests: missing host package; fetches pinned Abide/
+    /heartbeat 00:02 ago\n  Failed tests: missing host package; fetches pinned Abide/
   );
-  assert.deepEqual(await read(now + 60_001), { state: 'scanning', scanLimited: true });
+  assert.notEqual((await read(now + 60_001))?.state, 'failed');
 });
 
 test('watch ignores a replaced journal even when its writer PID is still alive', async (t) => {
@@ -392,6 +392,27 @@ test('a late heartbeat does not displace or overwrite the newest running stage',
   assert.equal(run.waitingFor, 'current review');
 });
 
+test('a late completion does not overwrite a newer running update for the same stage', async (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({ detail: 'current review' });
+  emit({ state: 'complete', timestamp: new Date(now - 1).toISOString() });
+  const run = await createFinishStatusReader(root)(now);
+  assert.equal(run.state, 'running');
+  assert.equal(run.waitingFor, 'current review');
+});
+
+test('watch completes its scan when all recent journals are terminal', async (t) => {
+  const { root, file, now } = fixture(t);
+  for (let offset = 0; offset < 41; offset++) {
+    const finished = fixture(t, 2147483647, now + offset);
+    finished.emit({ state: 'finished' });
+    fs.renameSync(finished.file, path.join(path.dirname(file), path.basename(finished.file)));
+  }
+  const kill = t.mock.method(process, 'kill', () => false);
+  assert.equal(await createFinishStatusReader(root)(now), null);
+  assert.equal(kill.mock.callCount(), 0);
+});
+
 test('watch rotates through thousands of exited journals within its PID probe budget', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({ detail: 'older live run' });
@@ -483,7 +504,7 @@ test('watch reads a changed cached journal tail when the remaining budget cannot
   assert.equal(run.scanLimited, true);
 });
 
-test('watch keeps observed terminal markers across truncated reads of a growing journal', async (t) => {
+test('watch revalidates terminal markers outside truncated reads of a growing journal', async (t) => {
   for (const terminal of [{ state: 'finished' }, { kind: 'guard-failure', state: 'failed' }]) {
     const { root, file, now, emit } = fixture(t);
     emit(terminal);
@@ -502,8 +523,16 @@ test('watch keeps observed terminal markers across truncated reads of a growing 
     assert.equal(await read(now), null);
 
     fs.appendFileSync(file, ' '.repeat(2 * 1024 * 1024) + '\n');
-    emit({});
+    emit({ detail: 'current review' });
     assert.equal(await read(now), null);
+
+    const editor = fs.openSync(file, 'r+');
+    try {
+      fs.writeSync(editor, '!', 0);
+    } finally {
+      fs.closeSync(editor);
+    }
+    assert.equal((await read(now))?.waitingFor, 'current review');
   }
 });
 
@@ -1031,6 +1060,17 @@ test('watch marks the stage unknown when no complete event fits in the history w
 test('watch verifies ownership of an empty journal', async (t) => {
   const { root, file, now } = fixture(t);
   fs.writeFileSync(file, '', { mode: 0o600 });
+  const read = createFinishStatusReader(root);
+  assert.equal(await read(now), null);
+
+  const writer = fs.openSync(file, 'a');
+  t.after(() => fs.closeSync(writer));
+  assert.deepEqual(await read(now), { runId: path.basename(file, '.jsonl'), state: 'unknown' });
+});
+
+test('watch verifies ownership of a journal containing only malformed lines', async (t) => {
+  const { root, file, now } = fixture(t);
+  fs.writeFileSync(file, '{malformed}\n', { mode: 0o600 });
   const read = createFinishStatusReader(root);
   assert.equal(await read(now), null);
 

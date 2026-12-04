@@ -179,8 +179,30 @@ function readWatchWindow(repoRoot, runId, summarize, budget, limit, previous) {
       }
     }
     const run = summarize(events(), { truncated });
-    const recordPending = !truncated && window.at(-1) !== 10;
-    return { run, limited, truncated, recordPending, stat, offset };
+    let terminalRecord;
+    if (run?.offset !== undefined) {
+      const start = run.offset - offset;
+      const recordStart = Math.max(0, start - 1);
+      const record = window.subarray(recordStart, window.indexOf(10, start) + 1);
+      terminalRecord = {
+        offset: offset + recordStart,
+        length: record.length,
+        hash: createHash('sha256').update(record).digest('hex')
+      };
+    }
+    return { run, limited, truncated, terminalRecord, stat, offset };
+  });
+}
+
+function matchesWatchRecord(repoRoot, runId, { offset, length, hash }, expected, budget) {
+  if (watchReadSize(length, length, budget) === null) return null;
+  return withEventFile(repoRoot, runId, (fd, stat) => {
+    if (stat.dev !== expected.dev || stat.ino !== expected.ino) return false;
+    const bytes = Buffer.alloc(length);
+    return (
+      fs.readSync(fd, bytes, 0, length, offset) === length &&
+      createHash('sha256').update(bytes).digest('hex') === hash
+    );
   });
 }
 
@@ -354,6 +376,7 @@ module.exports = {
   finishEventDirectory,
   readEventTail,
   readEventHistory,
+  matchesWatchRecord,
   readEventPage,
   readStatePage,
   waitForEvents,
