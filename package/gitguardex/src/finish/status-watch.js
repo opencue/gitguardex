@@ -95,6 +95,7 @@ function summarizeRun(events, now, snapshot) {
           snapshot.validUntil = Math.min(snapshot.validUntil, nextChange);
         }
         if (age < -5_000) continue;
+        failure = null;
         preflightFailed = true;
         stages.delete('preflight');
         if (latest?.stage === 'preflight') latest = null;
@@ -166,11 +167,11 @@ function summarizeRun(events, now, snapshot) {
   }
   if (failure) return { ...failure, lastHeartbeatAt: lastHeartbeatAt ?? null };
   if (failed) return null;
+  const recentStages = [...stages.values()].reverse();
   const event =
-    [...stages.values()]
-      .reverse()
+    recentStages
       .filter((item) => item.state === 'running')
-      .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))[0] || latest;
+      .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))[0] || recentStages[0];
   if (!event) return null;
   return {
     runId: event.runId,

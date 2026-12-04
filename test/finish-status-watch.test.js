@@ -137,6 +137,18 @@ test('watch shows another live stage when a preflight failure has no visible sum
   assert.equal(read(now + 60_001)?.stage, 'review');
 });
 
+test('watch shows the previous completed stage when preflight fails without a summary', (t) => {
+  const { root, now, emit } = fixture(t);
+  const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
+  emit({ stage: 'prepare', index: 1, label: 'Prepare', state: 'complete' });
+  emit(preflight);
+  emit({ ...preflight, state: 'failed' });
+
+  const run = createFinishStatusReader(root)(now);
+  assert.equal(run?.stage, 'prepare');
+  assert.equal(run.state, 'complete');
+});
+
 test('watch keeps preflight stopped after a summary-only failure expires', (t) => {
   const { root, file, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
@@ -159,10 +171,13 @@ test('watch stops preflight after a failed summary with blank detail', (t) => {
   for (const detail of ['', ' \t ']) {
     emit(preflight);
     assert.equal(read(now)?.stage, 'preflight');
-    emit({ ...preflight, kind: 'preflight-test-summary', state: 'failed', detail });
-    assert.equal(read(now), null);
+    const summary = { ...preflight, kind: 'preflight-test-summary', state: 'failed' };
+    emit({ ...summary, detail: 'Failed tests' });
+    assert.equal(read(now)?.failureDetail, 'Failed tests');
+    emit({ ...summary, detail, timestamp: new Date(now + 1).toISOString() });
+    assert.equal(read(now + 1), null);
     emit({ ...preflight, kind: 'heartbeat' });
-    assert.equal(read(now), null);
+    assert.equal(read(now + 1), null);
   }
 });
 
