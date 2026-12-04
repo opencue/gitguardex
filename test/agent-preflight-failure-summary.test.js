@@ -172,6 +172,11 @@ process.exitCode = 1;
       ['child failure', 'incomplete suite']
     ],
     [
+      '# Subtest: first suite\n    not ok 1 - first child failure\n    1..1\nnot ok - first suite\n' +
+        '# Subtest: second suite\n    not ok 1 - second child failure\n    1..1\nnot ok - second suite',
+      ['first child failure', 'first suite', 'second child failure', 'second suite']
+    ],
+    [
       'TAP version 13\n    1..1\n    ok 1 - planned child\n        not ok 1 - postamble\nnot ok 1 - parent',
       ['parent']
     ]
@@ -193,6 +198,7 @@ process.exitCode = 1;
     '    not ok 1 - indented application output\nok application started',
     '1..1\n# Subtest: only planned test\nok 1 - only planned test\n    not ok 1 - log output\nok application started',
     '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
+    'ok 1 - only planned test\n1..1\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     'not ok 1 - application output',
     'ok application started\nnot ok application stopped'
   ]) {

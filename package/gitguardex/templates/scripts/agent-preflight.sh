@@ -85,7 +85,7 @@ summarize_failed_tests() {
     let hasTapMarker = false;
     let bailedOut = false;
     let plannedResults = null;
-    let needsTrailingPlan = false;
+    let completedPlan = null;
     let topLevelResults = 0;
     let numberedResults = 0;
     let sequentialResults = true;
@@ -106,7 +106,7 @@ summarize_failed_tests() {
         hasTapMarker = true;
         bailedOut = false;
         plannedResults = null;
-        needsTrailingPlan = false;
+        completedPlan = null;
         streamStart = results.length;
         topLevelResults = 0;
         numberedResults = 0;
@@ -132,7 +132,7 @@ summarize_failed_tests() {
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
         // A bailout can precede both the enclosing subtest result and the plan.
-        if (needsTrailingPlan ||
+        if (completedPlan === "leading" ||
             (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || topLevelResults === 0))) {
           results.length = streamStart;
         }
@@ -140,7 +140,7 @@ summarize_failed_tests() {
         streamStart = results.length;
         hasTapMarker = false;
         plannedResults = null;
-        needsTrailingPlan = false;
+        completedPlan = null;
         topLevelResults = 0;
         numberedResults = 0;
         sequentialResults = true;
@@ -161,7 +161,7 @@ summarize_failed_tests() {
             sequentialResults = true;
           }
           hasSubtestMarker = true;
-          needsTrailingPlan = false;
+          completedPlan = null;
         }
         clearChildren(subtest[1].length);
         continue;
@@ -200,7 +200,7 @@ summarize_failed_tests() {
             (sequentialResults && (topLevelResults === planSize || numberedResults > 0))));
         if (!trailingPlan && (planSize === 0 || !hasTapMarker)) results.length = streamStart;
         hasTapMarker = true;
-        needsTrailingPlan = false;
+        completedPlan = trailingPlan ? "trailing" : null;
         // A trailing or empty plan ends this stream. The next one may omit its header.
         if (trailingPlan || planSize === 0) {
           streamStart = results.length;
@@ -232,7 +232,7 @@ summarize_failed_tests() {
         streamStart = results.length;
         hasTapMarker = false;
         plannedResults = null;
-        needsTrailingPlan = true;
+        completedPlan = "leading";
         topLevelResults = 0;
         numberedResults = 0;
         sequentialResults = true;
@@ -280,8 +280,8 @@ summarize_failed_tests() {
       results.push(lastResult);
     }
     // Without a header or plan, require explicit sequence numbers or a completed subtest.
-    const hasCompletedSubtest = hasSubtestMarker && topLevelResults === 1 && results[streamStart]?.depth > 0;
-    if (needsTrailingPlan ||
+    const hasCompletedSubtest = hasSubtestMarker && topLevelResults > 0 && results[streamStart]?.depth > 0;
+    if (completedPlan !== null ||
         (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !hasCompletedSubtest)))) {
       results.length = streamStart;
     }
