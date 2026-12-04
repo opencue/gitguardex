@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const kitty = require('../src/kitty/runtime');
+const kitty = require('../package/gitguardex/src/kitty/runtime');
 
 function callsRunner(calls, result = { status: 0, stdout: '', stderr: '' }) {
   return (cmd, args, options) => {

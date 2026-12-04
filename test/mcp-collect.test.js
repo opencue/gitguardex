@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const collect = require('../src/mcp/collect');
+const collect = require('../package/gitguardex/src/mcp/collect');
 const sharedGitState = require('../package/gitguardex/src/git/shared-state');
 
 test('bounded context preserves mandatory conflicts/errors and prioritizes relevant peers', () => {
@@ -246,7 +246,7 @@ test('myContext reports abide wiring, rubric state and recent violations for the
   const { root, wtA } = makeRepoWithLanes();
   try {
     fs.mkdirSync(path.join(wtA, '.claude'), { recursive: true });
-    fs.writeFileSync(path.join(wtA, '.claude', 'settings.json'), JSON.stringify(require('../src/abide').abideSettingsTemplate()));
+    fs.writeFileSync(path.join(wtA, '.claude', 'settings.json'), JSON.stringify(require('../package/gitguardex/src/abide').abideSettingsTemplate()));
     fs.mkdirSync(path.join(wtA, '.abide'), { recursive: true });
     fs.writeFileSync(path.join(wtA, '.abide', 'rubric.json'), JSON.stringify({ sources: [], rules: [{ id: 'r1', check: { type: 'model' } }] }));
     fs.writeFileSync(path.join(wtA, '.abide', 'events.jsonl'), `${JSON.stringify({

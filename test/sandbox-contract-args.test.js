@@ -6,8 +6,8 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
-const { buildSandboxDoctorArgs } = require('../src/doctor/index.js');
-const { buildSandboxSetupArgs } = require('../src/cli/shared/sandbox.js');
+const { buildSandboxDoctorArgs } = require('../package/gitguardex/src/doctor/index.js');
+const { buildSandboxSetupArgs } = require('../package/gitguardex/src/cli/shared/sandbox.js');
 
 test('sandbox re-spawn argv builders forward --contract so protected-base upgrades survive', () => {
   const target = '/tmp/sandbox-target';

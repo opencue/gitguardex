@@ -80,7 +80,7 @@ function installAgentSkills(rawArgs) {
   }
 
   const operations = USER_LEVEL_SKILL_ASSETS.map((asset) => installUserLevelAsset(asset, { dryRun, force }));
-  printStandaloneOperations('User-level Guardex skills', GUARDEX_HOME_DIR, operations, dryRun);
+  printStandaloneOperations('User-level GitGuardex skills', GUARDEX_HOME_DIR, operations, dryRun);
   process.exitCode = 0;
 }
 
@@ -218,21 +218,21 @@ function parseBranchList(rawValue) {
 function protect(rawArgs) {
   const parsed = parseTargetFlag(rawArgs, process.cwd());
   const [subcommand, ...rest] = parsed.args;
-  const repoRoot = resolveRepoRoot(parsed.target);
 
   if (!subcommand || subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {
     console.log(
-      `${TOOL_NAME} protect commands:\n` +
-      `  ${TOOL_NAME} protect list [--target <path>]\n` +
-      `  ${TOOL_NAME} protect add <branch...> [--target <path>]\n` +
-      `  ${TOOL_NAME} protect remove <branch...> [--target <path>]\n` +
-      `  ${TOOL_NAME} protect set <branch...> [--target <path>]\n` +
-      `  ${TOOL_NAME} protect reset [--target <path>]`,
+      `${SHORT_TOOL_NAME} protect commands:\n` +
+      `  ${SHORT_TOOL_NAME} protect list [--target <path>]\n` +
+      `  ${SHORT_TOOL_NAME} protect add <branch...> [--target <path>]\n` +
+      `  ${SHORT_TOOL_NAME} protect remove <branch...> [--target <path>]\n` +
+      `  ${SHORT_TOOL_NAME} protect set <branch...> [--target <path>]\n` +
+      `  ${SHORT_TOOL_NAME} protect reset [--target <path>]`,
     );
     process.exitCode = 0;
     return;
   }
 
+  const repoRoot = resolveRepoRoot(parsed.target);
   const requestedBranches = uniquePreserveOrder(parseBranchList(rest.join(' ')));
 
   if (subcommand === 'list') {

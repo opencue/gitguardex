@@ -3,11 +3,11 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const cockpit = require('../src/cockpit');
+const cockpit = require('../package/gitguardex/src/cockpit');
 const {
   startAgentLane,
   normalizeStartResult,
-} = require('../src/cockpit/actions');
+} = require('../package/gitguardex/src/cockpit/actions');
 
 test('startAgentLane delegates to the gx agents start implementation', () => {
   const calls = [];

@@ -418,7 +418,7 @@ function agentBotCatalogLines(indent = '  ') {
 
 function repoToggleLines(indent = '  ') {
   return [
-    `${indent}Set repo-root .env: ${GUARDEX_REPO_TOGGLE_ENV}=0 disables Guardex, ${GUARDEX_REPO_TOGGLE_ENV}=1 enables it again`,
+    `${indent}Set repo-root .env: ${GUARDEX_REPO_TOGGLE_ENV}=0 disables GitGuardex, ${GUARDEX_REPO_TOGGLE_ENV}=1 enables it again`,
   ];
 }
 

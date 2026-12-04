@@ -36,7 +36,7 @@ run_guardex_cli() {
     gitguardex "$@"
     return $?
   fi
-  echo "[agent-branch-merge] Guardex CLI entrypoint unavailable; rerun via gx." >&2
+  echo "[agent-branch-merge] GitGuardex CLI entrypoint unavailable; rerun via gx." >&2
   return 127
 }
 

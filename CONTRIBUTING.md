@@ -7,7 +7,6 @@ Thanks for contributing to `GitGuardex`.
 ```bash
 npm ci
 npm test
-node --check bin/multiagent-safety.js
 npm run package:check
 ```
 
@@ -23,10 +22,11 @@ npm run package:check
   not the root directory.
 - `package/frontend/` is the standalone frontend with its own lockfile. Run
   `npm ci --prefix package/frontend` to install it.
-- `scripts/`, `test/` and `.github/` are repository-level tooling, integration
-  tests and CI. Existing repository paths `bin/`, `src/`, `skills/` and
-  `templates/` are compatibility links to the CLI workspace; edit the canonical
-  files there.
+- `scripts/`, `test/` and `.github/` are repository-level tooling, tests and CI.
+  Edit CLI code, skills, and templates directly in `package/gitguardex/`.
+  Some commands under `scripts/` link directly to the corresponding package
+  template so repository tooling and installed copies share one source.
+- For an uninstalled CLI, run `node package/gitguardex/bin/multiagent-safety.js --help`.
 
 ## Additional documentation
 

@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const script = fs.readFileSync(
-  path.join(__dirname, '../templates/scripts/agent-branch-finish.sh'),
+  path.join(__dirname, '../package/gitguardex/templates/scripts/agent-branch-finish.sh'),
   'utf8'
 );
 
@@ -198,7 +198,7 @@ test('gated merge rejects enabled, unknown, and unavailable merge queues', () =>
 });
 
 test('unattended doctor finish preserves the billing-waiver preflight requirement', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/doctor/index.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../package/gitguardex/src/doctor/index.js'), 'utf8');
   assert.match(
     source,
     /GUARDEX_FINISH_REQUIRE_PREFLIGHT: gateOutcome\.gateResult\?\.requiresLocalPreflight \? '1' : '0'/

@@ -1,1 +1,1 @@
-../../templates/scripts/openspec/init-change-workspace.sh
+../../package/gitguardex/templates/scripts/openspec/init-change-workspace.sh

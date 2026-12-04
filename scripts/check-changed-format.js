@@ -32,8 +32,6 @@ function newFormatFiles(repoRoot, baseRef) {
     '-z',
     baseRef,
     '--',
-    'bin',
-    'src',
     ...FORMAT_PATHS
   ]);
   const untracked = gitNames(repoRoot, [

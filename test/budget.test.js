@@ -14,7 +14,7 @@ const {
   currentMonthKey,
   DEFAULT_WARN_NET_USD,
   DEFAULT_CRITICAL_NET_USD,
-} = require('../src/budget');
+} = require('../package/gitguardex/src/budget');
 
 const sampleUsage = {
   usageItems: [
@@ -195,8 +195,8 @@ function loadBudgetWithFakeGh(ghScriptBody) {
   fs.writeFileSync(fakePath, `#!/usr/bin/env bash\nset -e\n${ghScriptBody}\n`, 'utf8');
   fs.chmodSync(fakePath, 0o755);
 
-  const contextPath = require.resolve(path.join(repoRoot, 'src/context'));
-  const budgetPath = require.resolve(path.join(repoRoot, 'src/budget'));
+  const contextPath = require.resolve(path.join(repoRoot, 'package/gitguardex/src/context'));
+  const budgetPath = require.resolve(path.join(repoRoot, 'package/gitguardex/src/budget'));
 
   delete require.cache[contextPath];
   delete require.cache[budgetPath];

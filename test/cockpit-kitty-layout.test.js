@@ -3,11 +3,11 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const cockpit = require('../src/cockpit');
+const cockpit = require('../package/gitguardex/src/cockpit');
 const {
   buildKittyCockpitPlan,
   openKittyCockpit,
-} = require('../src/cockpit/kitty-layout');
+} = require('../package/gitguardex/src/cockpit/kitty-layout');
 
 function session(id, extra = {}) {
   return {
