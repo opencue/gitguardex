@@ -278,7 +278,7 @@ summarize_failed_tests() {
           (completedPlan === null && topLevelResults < planSize));
         // A skip-all plan cannot validate earlier result-shaped logs.
         const trailingPlan = planSize > 0 && ((hasSubtestMarker && results.length > streamStart &&
-          (hasTapMarker || topLevelResults <= planSize)) ||
+          (hasTapMarker || topLevelResults <= planSize || hasSubtestEvidence())) ||
           (topLevelResults > 0 && (hasTapMarker || matchesHeaderlessPlan)));
         if (trailingPlan) {
           const seen = new Set();

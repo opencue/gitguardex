@@ -261,6 +261,11 @@ process.exitCode = 1;
       ['child failure', 'incomplete suite']
     ],
     [
+      '# Subtest: planned suite\n    not ok 1 - child failure\n    1..1\n' +
+        'not ok 1 - planned suite\nnot ok 2 - outside the plan\n1..1',
+      ['child failure', 'planned suite']
+    ],
+    [
       '# Subtest: first suite\n    not ok 1 - first child failure\n    1..1\nnot ok - first suite\n' +
         '# Subtest: second suite\n    not ok 1 - second child failure\n    1..1\nnot ok - second suite',
       ['first child failure', 'first suite', 'second child failure', 'second suite']
