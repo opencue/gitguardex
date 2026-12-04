@@ -1039,8 +1039,9 @@ test('watch verifies ownership of an empty journal', async (t) => {
   assert.deepEqual(await read(now), { runId: path.basename(file, '.jsonl'), state: 'unknown' });
 });
 
-test('watch verifies ownership before the first event is complete', async (t) => {
+test('watch verifies ownership before the first valid event is complete', async (t) => {
   const { root, file, now, emit } = fixture(t);
+  fs.writeFileSync(file, '{malformed}\n', { mode: 0o600 });
   emit({}, false);
   fs.truncateSync(file, fs.statSync(file).size - 1);
   const read = createFinishStatusReader(root);
@@ -1511,9 +1512,11 @@ test(
     assert.equal(position.finish.stage, 'review');
     assert.equal(position.finish.lastHeartbeatAt, null);
     assert.equal(position.finish.waitingFor, null);
-    emit({ detail: 'waiting for Codex', kind: 'heartbeat', elapsedMs: 200 });
+    const detail = 'waiting for Codex and '.repeat(10) + 'GitHub checks';
+    emit({ detail, kind: 'heartbeat', elapsedMs: 200 });
     const refreshed = await snapshot();
-    assert.equal(refreshed.finish.waitingFor, 'waiting for Codex');
+    assert.equal(refreshed.finish.waitingFor, detail);
+    assert.ok(renderFinishStatus(refreshed.finish).endsWith(detail.slice(0, 180)));
     assert.ok(refreshed.finish.lastHeartbeatAt);
     child.kill('SIGINT');
     assert.deepEqual(await closed, [130, null]);

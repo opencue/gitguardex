@@ -85,7 +85,7 @@ async function ownsJournal({ pid, file, stat }, signal) {
   );
 }
 
-function displayText(value, maxLength) {
+function displayText(value, maxLength = Infinity) {
   return typeof value === 'string'
     ? value
         .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ')
@@ -204,7 +204,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       previous?.state === 'running' ? previous.startedAt : timestamp
     );
     const waitingFor =
-      displayText(event.detail, 180) ||
+      displayText(event.detail) ||
       (event.kind === 'heartbeat' ? previous?.waitingFor : null) ||
       null;
     const updatedAt =
@@ -448,7 +448,7 @@ function createFinishStatusReader(repoRoot, signal) {
         if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
           failures.set(file, { stat: view.stat, run, ...run[FAILURE_OFFSET] });
-        } else if ((run || historyLimited || view.firstRecordPending) && checkActive) {
+        } else if ((run || historyLimited || view.recordPending) && checkActive) {
           probes.push({
             id,
             file,
@@ -540,7 +540,10 @@ function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
     return summary(` failed${lastHeartbeat}`) + details(run.failureDetail);
   }
   const elapsed = run.stageElapsedMs === null ? '—' : formatElapsed(run.stageElapsedMs);
-  const detail = run.state === 'running' ? run.waitingFor || 'wait reason not reported' : run.state;
+  const detail =
+    run.state === 'running'
+      ? run.waitingFor?.slice(0, 180) || 'wait reason not reported'
+      : run.state;
   return summary(` · elapsed ${elapsed} · heartbeat ${heartbeat}`) + details(detail);
 }
 
