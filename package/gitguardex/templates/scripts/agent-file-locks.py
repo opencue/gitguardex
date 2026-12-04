@@ -729,7 +729,7 @@ def claim_worktree_registration(root: Path, anchor: Path, common: Path) -> dict[
 
 
 def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any],
-                         committed: bool, allow_pending: bool) -> set[str]:
+                         committed: bool, allow_pending: bool, require_destination: bool) -> set[str]:
     transfer_id = pending['barrier_id']
     if not re.fullmatch(r'[a-f0-9]{32}', transfer_id):
         raise ValueError('invalid claim barrier ID')
@@ -765,12 +765,19 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         return blocked
 
     publish = committed and not pending.get('validation_pending', False)
+    destination = None
     restore_cleared = False
+    occupied = set()
     if publish and 'destination' in pending:
-        # A removed recipient cannot take ownership. The journal still records
-        # cleared source claims even if cleanup already retired the primary fence.
-        publish = any(registration == pending['destination'] for _, _, registration, *_ in targets)
+        destination = next((target for target in targets if target[2] == pending['destination']), None)
+        publish = destination is not None
         restore_cleared = not publish
+        if restore_cleared:
+            # A legacy helper may have claimed a cleared path in any worktree
+            # after an interruption following primary fence retirement.
+            for root in list_worktree_roots(repo_root, git_dir=journal.parent):
+                occupied.update(path for path, entry in load_state(root)['locks'].items()
+                                if path in paths and entry != barrier)
 
     def check_target(root, identity, registration):
         resolved = (shared_claim_root(repo_root, journal.parent) if registration is None else
@@ -786,7 +793,8 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         affected = {path for path in scope if locks.get(path) == barrier}
         if restore_cleared:
             affected.update(path for path in scope
-                            if path in before and path not in after and path not in locks)
+                            if path in before and path not in after and path not in locks
+                            and path not in occupied)
         if affected:
             # Preserve legacy releases and approvals on a published destination.
             replacement = after if publish else before
@@ -799,11 +807,21 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
                     check_target(other, other_id, other_registration)
             write_state(root, {'locks': locks})
             check_target(root, identity, registration)
+    if destination is not None:
+        root, identity, registration, _, _, claimed = destination
+        actual = load_state(root)['locks'] if require_destination else None
+        # Keep the journal until the recipient survives primary fence retirement.
+        check_target(root, identity, registration)
+        if actual is not None and any(actual.get(path) != entry for path, entry in claimed.items()):
+            raise LockError('the destination moved or was removed during claim transfer')
     (journal.with_suffix('.cleanup') if committed else journal).unlink()
+    if require_destination and destination is None:
+        raise LockError('the destination moved or was removed during claim transfer')
     return set()
 
 
-def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False) -> set[str]:
+def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False,
+                  require_destination: bool = False) -> set[str]:
     cleanup = journal.with_suffix('.cleanup')
     committed = False
     paths = None
@@ -840,7 +858,8 @@ def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False
         if original is None:
             if 'fences' not in pending:
                 raise ValueError('invalid claim journal')
-            return recover_fenced_claim(repo_root, journal, pending, committed, allow_pending)
+            return recover_fenced_claim(repo_root, journal, pending, committed, allow_pending,
+                                        require_destination)
         if 'destination_branch' in pending:
             destination, *sources = original
             if not committed:
@@ -1247,7 +1266,7 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
 
             metadata = read_claim_input(read_metadata, 'source metadata')
             check_releases()
-            registration, _, _, claimed = fences[repo_root]
+            registration = fences[repo_root][0]
             intent = {**rollback, 'fences': list(fences.values()), 'destination': registration}
             write_json(journal, {**intent, 'validation_pending': True})
             # Detect changes to Git's inputs after an earlier source was checked,
@@ -1289,16 +1308,11 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                 recover_claim(repo_root, journal)
                 raise
             try:
-                recover_claim(repo_root, journal)
+                recover_claim(repo_root, journal, require_destination=True)
             except LockError as exc:
                 if not isinstance(exc.__cause__, OSError):
                     raise
-                recover_claim(repo_root, journal)
-            destination = (shared_claim_root(repo_root, journal.parent) if registration is None else
-                           claim_recovery_root(repo_root, journal.parent, registration))
-            actual = load_state(destination)['locks'] if destination is not None else {}
-            if any(actual.get(path) != entry for path, entry in claimed.items()):
-                raise LockError('the destination moved or was removed during claim transfer')
+                recover_claim(repo_root, journal, require_destination=True)
         else:
             write_state(repo_root, state)
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:

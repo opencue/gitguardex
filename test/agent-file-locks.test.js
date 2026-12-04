@@ -1033,7 +1033,7 @@ read_text = Path.read_text
 unlink = Path.unlink
 journal_writes = 0
 def retire(src, *args, **kwargs):
-    if phase == 'remove after primary cleanup' and src.name == 'agent-file-locks.pending.cleanup':
+    if phase in ('remove after primary cleanup', 'legacy claim after primary cleanup') and src.name == 'agent-file-locks.pending.cleanup':
         os.kill(os.getpid(), signal.SIGKILL)
     return unlink(src, *args, **kwargs)
 def read(src, *args, **kwargs):
@@ -1055,8 +1055,15 @@ def publish(src, dest):
             elif phase == 'before destination publication':
                 replace(src, dest)
                 os.kill(os.getpid(), signal.SIGKILL)
+    if phase == 'remove during primary cleanup':
+        result = replace(src, dest)
+        if dest == Path(source).parent / '.omx/state/agent-file-locks.json' and not json.loads(dest.read_text())['locks']:
+            subprocess.run(['git', 'worktree', 'remove', '--force', str(destination)],
+                           cwd=Path(source).parent, check=True)
+        return result
     if phase in ('edit at intent publication', 'before destination publication',
-                 'edit at journal rename', 'remove before publication', 'remove after primary cleanup'):
+                 'edit at journal rename', 'remove before publication', 'remove after primary cleanup',
+                 'legacy claim after primary cleanup'):
         return replace(src, dest)
     if dest != registry:
         return replace(src, dest)
@@ -1097,13 +1104,24 @@ runpy.run_path(script, run_name='__main__')
       assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
       return;
     }
-    if (change === 'remove before publication') {
+    if (change === 'remove before publication' || change === 'remove during primary cleanup') {
       assert.equal(worker.status, 2, worker.error?.message || worker.stderr);
       assert.equal(fs.existsSync(sibling), false);
       assert.equal(locksAt(repo, ['validate', '--branch', branch, file, clean]).status, 0);
       return;
     }
     assert.equal(worker.signal, 'SIGKILL', worker.stderr);
+    if (change === 'legacy claim after primary cleanup') {
+      const other = path.join(main, 'other-worktree');
+      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/c', other], main).status, 0);
+      assert.equal(runHumanCmd('git', ['worktree', 'remove', '--force', sibling], main).status, 0);
+      const legacy = journalUnawareLocksAt(other, ['claim', '--branch', 'agent/c', file]);
+      assert.equal(legacy.status, 0, legacy.stderr);
+      assert.equal(locksAt(repo, ['validate', '--branch', branch, clean]).status, 0);
+      assert.equal(locksAt(other, ['validate', '--branch', 'agent/c', file]).status, 0);
+      assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 1);
+      return;
+    }
     if (change === 'remove after source cleanup' || change === 'remove after primary cleanup') {
       const remove = runHumanCmd('git', ['worktree', 'remove', '--force', sibling], main);
       assert.equal(remove.status, 0, remove.stderr);
@@ -1251,6 +1269,14 @@ runpy.run_path(script, run_name='__main__')
     [
       'remove after primary cleanup',
       'destination removal after primary fence cleanup restores the source claim'
+    ],
+    [
+      'remove during primary cleanup',
+      'destination removal during primary fence retirement restores source claims'
+    ],
+    [
+      'legacy claim after primary cleanup',
+      'recovery preserves a legacy claim made after primary fence retirement'
     ],
     [
       'independent source checkout',
