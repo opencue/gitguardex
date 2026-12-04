@@ -175,13 +175,14 @@ GitGuardex is independent and is not affiliated with OpenAI or Anthropic.
 GitGuardex can look up relevant context when starting a lane and save a Markdown
 summary when finishing one. Set up the endpoint and credentials in your local
 Git config or environment. Local Git config is shared by all linked worktrees.
+Replace the example account, resource root, and key file path with your own.
 
 ```bash
 git config --local guardex.openviking.url http://127.0.0.1:1933
-git config --local guardex.openviking.account haszno-dev
+git config --local guardex.openviking.account example-dev
 git config --local guardex.openviking.user agent
-git config --local guardex.openviking.root viking://resources/haszno-dev
-git config --local guardex.openviking.keyFile '~/.config/haszno/openviking.env'
+git config --local guardex.openviking.root viking://resources/example-dev
+git config --local guardex.openviking.keyFile '~/.config/example-project/openviking.env'
 git config --local guardex.openviking.keyVar OV_ROOT_API_KEY
 ```
 
