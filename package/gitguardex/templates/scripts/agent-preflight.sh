@@ -415,7 +415,7 @@ summarize_failed_tests() {
     }
     const subtestEvidence = hasSubtestEvidence();
     // A lone numbered failure after an ambiguous 1..1 can be the planned test.
-    if (completedPlan === "trailing" && ambiguousPlanResult &&
+    if (completedPlan === "trailing" && ambiguousPlanResult && !subtestEvidence &&
         results[streamStart - 1] === ambiguousPlanResult &&
         topLevelResults === 1 && numberedResults === 1 && sequentialResults &&
         results.slice(streamStart).some(({ depth, name }) => depth === 0 && name)) {

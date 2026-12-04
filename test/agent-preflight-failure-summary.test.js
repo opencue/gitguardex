@@ -176,9 +176,9 @@ process.exitCode = 1;
       ['second stream']
     ],
     [
-      'ok 1 - first stream\n1..1\n# Subtest: second stream\n    not ok 1 - child failure\n' +
+      'not ok 1 - first stream\n1..1\n# Subtest: second stream\n    not ok 1 - child failure\n' +
         'not ok 1 - second stream',
-      ['child failure', 'second stream']
+      ['first stream', 'child failure', 'second stream']
     ],
     ['not ok 1 - incomplete stream\n1..2', ['incomplete stream']],
     [
