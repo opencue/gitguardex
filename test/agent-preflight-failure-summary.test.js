@@ -355,6 +355,9 @@ process.exitCode = 1;
     'ok 1 - first test\nnot ok 2 - stray output\n1..1',
     'TAP version 13\nok 1 - first test\nnot ok 2 - stray output\n1..1',
     'TAP version 13\n    not ok 1 - indented application output\nok 1 - passing test\n1..1',
+    'TAP version 13\n    not ok 1 - indented application output\nok 1 - passing test',
+    'TAP version 13\n# Subtest: parent\n    1..1\n' +
+      '        not ok 1 - indented application output\n    ok 1 - child\nok 1 - parent\n1..1',
     'TAP version 13\nok 1 - first test\n    not ok 1 - teardown output\n1..1',
     'TAP version 13\nok 1 - first test\n    not ok 1 - teardown output',
     'TAP version 13\n# Subtest: missing parent\n    not ok 1 - orphaned failure\n1..1',

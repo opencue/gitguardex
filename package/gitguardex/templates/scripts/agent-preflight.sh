@@ -349,7 +349,8 @@ summarize_failed_tests() {
       }
       if (indent) {
         if (Array.from(nestedResults).some(([parentDepth, scope]) =>
-          parentDepth < depth && scope.size !== undefined && scope.numbers.size >= scope.size
+          parentDepth < depth && scope.size !== undefined &&
+          (scope.numbers.size >= scope.size || lastResult.markerDepth < parentDepth)
         )) continue;
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
         let testNumber = number ? Number(number) : scope.numbers.size + 1;
@@ -376,12 +377,8 @@ summarize_failed_tests() {
             continue;
           }
           plannedNumbers.add(testNumber);
-          // A valid top-level slot does not validate indented output.
-          for (let i = results.length - 1; i >= streamStart && results[i].depth > depth; i--) {
-            const result = results[i];
-            if (result.markerDepth < depth) results.splice(i, 1);
-          }
         }
+        discardUnownedTail();
         lastResult.testNumber = number ? testNumber : null;
         topLevelResults += 1;
         if (topLevelResults === plannedResults) hasSubtestMarker = false;
