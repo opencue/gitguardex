@@ -319,6 +319,34 @@ function listedLocks(cwd, ...args) {
 }
 
 defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
+  test('session end processes clean claims despite an unreadable sibling registry', () => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const file = writeFile(repo, 'clean.txt');
+    seedCommit(repo);
+    const sibling = path.join(repo, 'sibling');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', sibling], repo).status, 0);
+    assert.equal(
+      locksAt(repo, ['claim', '--branch', branch, file], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      }).status,
+      0
+    );
+    const registry = '.omx/state/agent-file-locks.json';
+    writeFile(sibling, registry, '{');
+
+    fireSessionHook(repo, 'codex', {
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
+    });
+
+    const claim = JSON.parse(fs.readFileSync(path.join(repo, registry), 'utf8')).locks[file];
+    assert.equal(claim.session_release.branch, `refs/heads/${branch}`);
+    assert.equal(fs.readFileSync(path.join(sibling, registry), 'utf8'), '{');
+  });
+
   test('status keeps a clean claim visible with a separate primary Git directory', () => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
@@ -1377,7 +1405,7 @@ import runpy, sys
 script, phase, file = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', file]
 main = runpy.run_path(script)['main']
-write_json = main.__globals__['write_json']
+replace_json = main.__globals__['replace_json']
 failed = False
 def publish(path, state):
     global failed
@@ -1388,8 +1416,8 @@ def publish(path, state):
     if fail and not failed:
         failed = True
         raise OSError('injected write failure')
-    write_json(path, state)
-main.__globals__['write_json'] = publish
+    replace_json(path, state)
+main.__globals__['replace_json'] = publish
 result = main()
 assert failed
 raise SystemExit(result)
@@ -1913,7 +1941,7 @@ raise SystemExit(main())
     assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), [file]);
   });
 
-  test('reclaim preserves the source claim after a destination move during publication', () => {
+  function checkDestinationMove(phase) {
     const repo = initRepo({ branch: 'agent/a' });
     const file = writeFile(repo, 'clean.txt');
     seedCommit(repo);
@@ -1939,35 +1967,64 @@ raise SystemExit(main())
       [
         '-c',
         `
+from pathlib import Path
 import runpy, subprocess, sys
-script, source, destination, moved, file = sys.argv[1:]
+script, source, destination, moved, file, phase = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', file]
 main = runpy.run_path(script)['main']
-write_json = main.__globals__['write_json']
+scope = main.__globals__
+write_json = scope['write_json']
+write_state = scope['write_state']
+resolve = scope['claim_recovery_root']
+checks = 0
+def move():
+    subprocess.check_call(['git', 'worktree', 'move', destination, moved], cwd=source)
 def publish(path, state):
     write_json(path, state)
-    if path.suffix == '.generation':
-        subprocess.check_call(['git', 'worktree', 'move', destination, moved], cwd=source)
-main.__globals__['write_json'] = publish
+    if phase == 'generation' and path.suffix == '.generation':
+        move()
+def fence(root, state):
+    if phase == 'fence write' and root == Path(destination):
+        move()
+    write_state(root, state)
+def lookup(repo, common, registration):
+    global checks
+    if phase == 'committed recovery':
+        checks += 1
+        if checks == 2:
+            move()
+    return resolve(repo, common, registration)
+scope.update(write_json=publish, write_state=fence, claim_recovery_root=lookup)
 raise SystemExit(main())
 `,
         LOCK_PY,
         repo,
         next,
         moved,
-        file
+        file,
+        phase
       ],
       { cwd: next, encoding: 'utf8', timeout: 5000 }
     );
-    assert.equal(result.status, 2, result.error?.message || result.stderr || result.stdout);
+    const committed = phase === 'committed recovery';
+    assert.equal(
+      result.status,
+      committed ? 0 : 2,
+      result.error?.message || result.stderr || result.stdout
+    );
+    assert.equal(fs.existsSync(next), false);
+    assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.cleanup')), false);
     const registry = '.omx/state/agent-file-locks.json';
     assert.equal(
-      JSON.parse(fs.readFileSync(path.join(repo, registry), 'utf8')).locks[file].branch,
-      'agent/a'
+      JSON.parse(fs.readFileSync(path.join(repo, registry), 'utf8')).locks[file]?.branch,
+      committed ? undefined : 'agent/a'
     );
     assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.json')), false);
-    assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), []);
-  });
+    assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), committed ? [file] : []);
+  }
+  for (const phase of ['generation', 'fence write', 'committed recovery']) {
+    test(`reclaim handles a destination move during ${phase}`, () => checkDestinationMove(phase));
+  }
 
   test('status detects a transfer completed between worktree registry reads', () => {
     const repo = initRepo({ branch: 'agent/a' });

@@ -97,7 +97,7 @@ class ClaimWorktreeUnavailable(LockError):
     pass
 
 
-class ClaimSourceMoved(LockError):
+class ClaimWorktreeMoved(LockError):
     pass
 
 
@@ -273,11 +273,19 @@ def write_state(repo_root: Path, state: dict[str, Any]) -> None:
         source_entry = load_state(source)['locks'].get(file_path)
         if not source_entry or (source == repo_root and source_entry.get('handoff_id') == request_id):
             record_handoff(receipt, request, existing)
-    write_json(lock_file_path(repo_root), state)
+    path = lock_file_path(repo_root)
+    # Create registry directories without recreating a moved checkout.
+    path.parent.parent.mkdir(exist_ok=True)
+    path.parent.mkdir(exist_ok=True)
+    replace_json(path, state)
 
 
 def write_json(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    replace_json(path, state)
+
+
+def replace_json(path: Path, state: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + '.tmp')
     tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n')
     try:
@@ -789,8 +797,8 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         if resolved is None and publish and registration == pending.get('destination'):
             raise FileNotFoundError(root)  # Retry recovery with the recipient absent.
         if resolved != root or worktree_directory_id(root) != identity:
-            if publish and registration is not None and registration != pending.get('destination'):
-                raise ClaimSourceMoved()
+            if publish and registration is not None:
+                raise ClaimWorktreeMoved()
             raise LockError('cannot recover the interrupted claim: a worktree moved')
 
     for root, identity, registration, scope, before, after in targets:
@@ -870,8 +878,8 @@ def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False
                 try:
                     return recover_fenced_claim(repo_root, journal, pending, committed, allow_pending,
                                                 require_destination)
-                except ClaimSourceMoved:
-                    # Resume committed cleanup using the source's current Git backlink.
+                except ClaimWorktreeMoved:
+                    # Resume committed cleanup using the current Git backlinks.
                     continue
         if 'destination_branch' in pending:
             destination, *sources = original
@@ -2011,7 +2019,12 @@ def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
     with cross_worktree_lock(repo_root):
         pending = session_pending_handoffs(repo_root)
         for root in list_worktree_roots(repo_root):
-            for file_path, entry in load_state(root)['locks'].items():
+            try:
+                locks = load_state(root)['locks']
+            except (LockError, OSError, UnicodeDecodeError) as exc:
+                print(f'[agent-file-locks] Skipping lock registry in {root}: {exc}', file=sys.stderr)
+                continue
+            for file_path, entry in locks.items():
                 if (entry.get('session_owner') == owner and not entry.get('handoff_id')
                         and {**entry, '_worktree': str(root)} not in pending.get(file_path, [])):
                     claimed_at = parse_iso_epoch(str(entry.get('claimed_at', '')))
