@@ -205,6 +205,7 @@ function createFinishStatusReader(repoRoot, signal) {
   let recentCursor = 0;
   let activeFiles = new Set();
   let histories = new Map();
+  let deferredReads = new Set();
   return async (now = Date.now()) => {
     const previousHistories = histories;
     histories = new Map();
@@ -267,13 +268,19 @@ function createFinishStatusReader(repoRoot, signal) {
       recent.push(otherRecent[recentCursor++]);
     }
     scanLimited = selected.size < candidates.length;
-    for (const candidate of [...selected, ...recent]) {
+    // Give journals that ran out of budget a turn ahead of fresh reads.
+    const scanOrder = [...selected, ...recent].sort(
+      (a, b) => Number(deferredReads.has(b.file)) - Number(deferredReads.has(a.file))
+    );
+    deferredReads = new Set();
+    for (const candidate of scanOrder) {
       const { root, id, file, stat } = candidate;
       const checkActive = selected.has(candidate);
       try {
         const cached = previousHistories.get(file);
         const tail = cached ? null : readEventTail(root, id, budget);
         if (!cached && !tail) {
+          deferredReads.add(file);
           scanLimited = true;
           continue;
         }
@@ -294,6 +301,7 @@ function createFinishStatusReader(repoRoot, signal) {
             if (result) {
               Object.assign(snapshot, result);
             } else {
+              deferredReads.add(file);
               scanLimited = true;
               snapshot = null;
               if (!tail) {
@@ -319,7 +327,7 @@ function createFinishStatusReader(repoRoot, signal) {
         // Finish journals can rotate or disappear independently of each other.
       }
     }
-    // Start the whole batch before waiting, then keep selection in journal order.
+    // Start the whole batch before waiting, then keep selection in scan order.
     const ownership = await Promise.allSettled(probes.map(({ owned }) => owned));
     if (signal?.aborted) return null;
     for (const [index, { id, file, run }] of probes.entries()) {
@@ -392,7 +400,7 @@ async function watchFinishStatus({ target, json }) {
   const interrupt = () => {
     process.exitCode = 130;
     // A queued pipe write can keep the process alive even after aborting the loop.
-    if (stdout.writableLength > 0) process.exit(130);
+    if (!stdout.isTTY && stdout.writableLength > 0) process.exit(130);
     controller.abort();
   };
   const onOutputError = (error) => {

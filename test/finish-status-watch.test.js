@@ -263,6 +263,28 @@ test('watch reads a changed cached journal tail when the remaining budget cannot
   assert.equal(run.scanLimited, true);
 });
 
+test('watch retries a budget-limited history ahead of a continuously changing journal', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  const longRecord = ' '.repeat(2 * 1024 * 1024 - 1024) + '\n';
+  emit({ detail: 'live stage outside the tail' });
+  fs.appendFileSync(file, longRecord);
+  const exited = fixture(t, 2147483647, now + 1);
+  exited.emit({});
+  fs.appendFileSync(exited.file, longRecord);
+  const newest = path.join(path.dirname(file), path.basename(exited.file));
+  fs.renameSync(exited.file, newest);
+  const refresh = (at) => {
+    fs.appendFileSync(newest, '\n');
+    fs.utimesSync(newest, at / 1000, at / 1000);
+    return read(at);
+  };
+  const read = createFinishStatusReader(root);
+
+  assert.equal((await refresh(now + 1000)).scanLimited, true);
+  assert.equal((await refresh(now + 2000)).waitingFor, 'live stage outside the tail');
+  assert.equal((await refresh(now + 3000)).waitingFor, 'live stage outside the tail');
+});
+
 test('one refresh bounds the aggregate journal bytes even if many journals are recent', async (t) => {
   const { root, file, now, emit } = fixture(t);
   const longRecord = ' '.repeat(2 * 1024 * 1024) + '\n';
@@ -743,6 +765,43 @@ test('watch keeps exit status 130 when a pending stdout write fails after Ctrl-C
   );
   assert.ifError(result.error);
   assert.equal(result.status, 130);
+});
+
+test('interactive watch drains a pending repaint and writes a newline on Ctrl-C', (t) => {
+  const { root } = fixture(t);
+  const outputPath = path.join(root, 'stdout');
+  const outputFd = fs.openSync(outputPath, 'w');
+  t.after(() => fs.closeSync(outputFd));
+  const result = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `
+    const { Writable } = require('node:stream');
+    const output = process.stdout;
+    require(${JSON.stringify(require.resolve('../package/gitguardex/src/git'))}).resolveRepoRoot = () => ${JSON.stringify(root)};
+    const { watchFinishStatus } = require(${JSON.stringify(require.resolve('../package/gitguardex/src/finish/status-watch'))});
+    const stdout = new Writable({
+      write(chunk, _encoding, callback) {
+        setImmediate(() => {
+          if (chunk.toString() !== '\\n') process.emit('SIGINT');
+          output.write(chunk, callback);
+        });
+      }
+    });
+    stdout.isTTY = true;
+    Object.defineProperty(process, 'stdout', { value: stdout });
+    watchFinishStatus({ json: false });
+  `
+    ],
+    { stdio: ['ignore', outputFd, 'inherit'], timeout: 5000 }
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 130);
+  assert.equal(
+    fs.readFileSync(outputPath, 'utf8'),
+    '\r\x1b[2KGITGUARDEX FINISH · no active run\n\r\x1b[2K\n'
+  );
 });
 
 test('watch reports elapsed time, last heartbeat, and exact wait reason from the journal', async (t) => {
