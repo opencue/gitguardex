@@ -39,9 +39,11 @@ function makeRepo() {
   return repoDir;
 }
 
-function fireSessionHook(cwd, client, event, env = {}) {
-  // These assertions need completion, not the CLI launcher's detach deadline.
-  const result = cp.spawnSync('python3', [LOCK_PY, 'session-end', client], {
+function fireSessionHook(cwd, client, event, env = {}, { throughCli = false } = {}) {
+  // Use the launcher only when checking its own policy; workers must finish
+  // before assertions about cleanup inspect the file registry.
+  const [runner, ...prefix] = throughCli ? [process.execPath, cliPath, 'locks'] : ['python3', LOCK_PY];
+  const result = cp.spawnSync(runner, [...prefix, 'session-end', client], {
     cwd,
     env: { ...process.env, GUARDEX_ON: '1', GUARDEX_SHARED_STATE: '', ...env },
     encoding: 'utf8',
@@ -105,20 +107,21 @@ defineSpawnSuite('agent-file-locks agent identity', () => {
 
       const lockFile = path.join(repoDir, '.omx/state/agent-file-locks.json');
       const locks = () => fs.readFileSync(lockFile, 'utf8');
-      const event = (name, env, reason = client === 'codex' ? 'other' : 'prompt_input_exit') =>
-        fireSessionHook(
-          repoDir,
-          client,
-          { hook_event_name: name, session_id: ' closing ', reason },
-          env
-        );
+      const event = (name, reason = client === 'codex' ? 'other' : 'prompt_input_exit') => ({
+        hook_event_name: name,
+        session_id: ' closing ',
+        reason
+      });
+      const end = event('SessionEnd');
       const before = locks();
-      event('Stop');
-      event('SessionEnd', { GUARDEX_ON: '0' });
-      event('SessionEnd', { GUARDEX_SHARED_STATE: 'git' });
-      event('SessionEnd', {}, 'resume');
+      for (const env of [{ GUARDEX_ON: '0' }, { GUARDEX_SHARED_STATE: 'git' }]) {
+        fireSessionHook(repoDir, client, end, env, { throughCli: true });
+        assert.equal(fs.existsSync(path.join(repoDir, '.git/guardex-session-end.log')), false);
+      }
+      fireSessionHook(repoDir, client, event('Stop'));
+      fireSessionHook(repoDir, client, event('SessionEnd', 'resume'));
       assert.equal(locks(), before);
-      event('SessionEnd');
+      fireSessionHook(repoDir, client, end);
       const after = locks();
       assert.deepEqual(listedLocks(repoDir), [
         'dirty.txt',
@@ -129,7 +132,7 @@ defineSpawnSuite('agent-file-locks agent identity', () => {
         'staged.txt',
         'untracked.txt'
       ]);
-      event('SessionEnd');
+      fireSessionHook(repoDir, client, end);
       assert.equal(locks(), after);
     });
   }
