@@ -1499,18 +1499,24 @@ script, phase, file = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', file]
 main = runpy.run_path(script)['main']
 replace_json = main.__globals__['replace_json']
+replace_path = Path.replace
 failed = False
-def publish(path, state):
+def fail_once():
     global failed
-    fail = path.suffix == '.generation' if phase == 'generation' else (
-        path == Path.cwd() / '.omx/state/agent-file-locks.json'
-        and state['locks'].get(file, {}).get('branch') == 'agent/b'
-    )
-    if fail and not failed:
+    if not failed:
         failed = True
         raise OSError('injected write failure')
+def publish(path, state):
+    if phase == 'generation' and path.suffix == '.generation':
+        fail_once()
     replace_json(path, state)
+def publish_registry(source, target):
+    if (phase == 'destination' and source.suffix == '.publication'
+            and Path(target) == Path.cwd() / '.omx/state/agent-file-locks.json'):
+        fail_once()
+    return replace_path(source, target)
 main.__globals__['replace_json'] = publish
+Path.replace = publish_registry
 result = main()
 assert failed
 raise SystemExit(result)

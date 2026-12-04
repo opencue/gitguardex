@@ -700,6 +700,12 @@ def primary_claim_checkout(git_dir: Path) -> Path | None:
     return None
 
 
+def linked_claim_root(git_dir: Path) -> Path:
+    # Git updates this backlink on worktree move or repair.
+    marker = git_dir / os.fsdecode((git_dir / 'gitdir').read_bytes().removesuffix(b'\n'))
+    return marker.parent.resolve()
+
+
 def claim_recovery_root(repo_root: Path, common: Path, registration: dict[str, Any]) -> Path | None:
     relative = Path(registration['git_dir'])
     if relative == Path('.'):
@@ -717,13 +723,10 @@ def claim_recovery_root(repo_root: Path, common: Path, registration: dict[str, A
             return None
         if list(identity) != registration['id']:
             return None  # The old Git registration was replaced.
-        # Git updates this backlink on worktree move or repair, including
-        # when the checkout's device and inode change.
         try:
-            marker = git_dir / os.fsdecode((git_dir / 'gitdir').read_bytes().removesuffix(b'\n'))
+            root = linked_claim_root(git_dir)
         except OSError as exc:
             raise ClaimWorktreeUnavailable('cannot recover the interrupted claim: a worktree is unavailable') from exc
-        root = marker.parent.resolve()
     else:
         raise ValueError('invalid worktree registration')
     try:
@@ -759,7 +762,10 @@ def claim_worktree_registration(root: Path, anchor: Path, common: Path) -> dict[
         return {'git_dir': '.'}
     if git_dir.parent != common / 'worktrees':
         raise LockError(f'{root} is not a linked worktree of this repository')
-    return {'git_dir': str(git_dir.relative_to(common)), 'id': list(worktree_directory_id(git_dir))}
+    registration = {'git_dir': str(git_dir.relative_to(common)), 'id': list(worktree_directory_id(git_dir))}
+    if linked_claim_root(git_dir) != root:
+        raise LockError(f'{root} does not match its linked worktree registration')
+    return registration
 
 
 def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any],
@@ -1368,8 +1374,8 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                             changed.append((file_path, entry))
 
             def metadata_changed() -> bool:
-                return (any(worktree_directory_id(root) != identity
-                            for root, identity in worktree_ids.items())
+                # Recovery validates the destination independently and follows its current backlink.
+                return (any(worktree_directory_id(root) != worktree_ids[root] for root in releases)
                         or any(metadata_stamp(path) != stamp for path, stamp in metadata)
                         or any(list(session_file_stamp(root / file_path) or ()) != entry['session_release']['file']
                                for root, candidates in releases.items() for file_path, entry in candidates))
