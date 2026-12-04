@@ -251,8 +251,10 @@ snapshot = sys.argv[2] != "live"
 os.chdir(sys.argv[1])
 fingerprint = hashlib.sha256()
 snapshot_stamp = hashlib.sha256()
+attributes_fingerprint = hashlib.sha256()
 stamps = {}
 index_paths = {}
+attributes_paths = {}
 clean_filters = {}
 
 def git_at(directory, env, *args):
@@ -317,15 +319,21 @@ def tracked_entries(root=b".", env=None):
     fingerprint.update(len(refs).to_bytes(8, "big") + refs)
     for setting in ("core.filemode", "core.useReplaceRefs"):
         fingerprint.update(git_at(root, env, "config", "--type=bool", "--default=true", "--get", setting))
-    # Shallow boundaries and grafts can change history without moving a ref.
-    for metadata in ("shallow", "info/grafts"):
+    # Git-local files can change what checks see without changing tracked files or refs.
+    for metadata in ("shallow", "info/grafts", "info/attributes"):
         metadata_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", metadata)[:-1]
         try:
             with open(metadata_path, "rb") as file:
+                if snapshot and metadata != "info/attributes":
+                    stamps[metadata_path] = stamp(os.fstat(file.fileno()))
                 contents = b"\1" + file.read()
         except FileNotFoundError:
             contents = b""
-        fingerprint.update(len(contents).to_bytes(8, "big") + contents)
+        if metadata == "info/attributes":
+            attributes_paths[root] = metadata_path
+            attributes_fingerprint.update(len(contents).to_bytes(8, "big") + contents)
+        else:
+            fingerprint.update(len(contents).to_bytes(8, "big") + contents)
     if re.search(rb"(?:^|\0)[A-Z] 160000 ", index):
         if source_root:
             live_env = source_env if root == b"." else child_env
@@ -487,10 +495,14 @@ with tempfile.SpooledTemporaryFile(max_size=1048576) as data:
         shutil.copyfileobj(data, sys.stdout.buffer)
 """
 for root, filters in clean_filters.items():
-    info_dir = os.path.join(root, b".git/info")
-    os.makedirs(info_dir, exist_ok=True)
+    attributes_path = attributes_paths[root]
+    os.makedirs(os.path.dirname(attributes_path), exist_ok=True)
+    if os.path.exists(attributes_path):
+        os.chmod(attributes_path, os.stat(attributes_path).st_mode | stat.S_IWUSR)
     entries = []
-    with open(os.path.join(info_dir, b"attributes"), "wb") as attributes:
+    with open(attributes_path, "ab") as attributes:
+        # The source attributes file may end without a newline.
+        attributes.write(b"\n")
         for index, (path, mode, oid, digest) in enumerate(filters):
             driver = f"guardex-preflight-{index}"
             command = shlex.join(["python3", "-I", "-c", clean_filter, digest, oid.decode()]) + " %f"
@@ -509,6 +521,11 @@ for root, filters in clean_filters.items():
                    env=dict(child_env, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1"))
     stamps[index_path] = stamp(os.lstat(index_path))
 
+if snapshot:
+    for attributes_path in attributes_paths.values():
+        if os.path.lexists(attributes_path):
+            stamps[attributes_path] = stamp(os.lstat(attributes_path))
+
 # Recheck early entries after reading later files.
 for name, original in stamps.items():
     if original != stamp(os.lstat(name)):
@@ -519,6 +536,11 @@ for name, original in stamps.items():
         if name == b".":
             original = original[:3]
         snapshot_stamp.update(repr(original).encode("ascii") + b"\0")
+# The snapshot guard uses the installed attributes file's metadata.
+# The source comparison uses its contents before adding private filter rules.
+if snapshot:
+    snapshot_stamp.update(fingerprint.digest())
+fingerprint.update(attributes_fingerprint.digest())
 if snapshot:
     # Bind this private instance, not the live tree or reusable receipt, to
     # file metadata too. A write followed by restoration still changes ctime.
@@ -547,10 +569,11 @@ preflight_snapshot_revision() (
 )
 
 preflight_snapshot_matches() (
-  local snapshot="$1" git_context="$2" expected_fingerprint="$3"
+  local snapshot="$1" git_context="$2" expected_fingerprint="$3" actual_fingerprint
   [[ "$(preflight_snapshot_revision "$snapshot" "$git_context")" == "$pinned_revision" ]] || return 1
   clear_preflight_git_context "$git_context"
-  [[ "$(preflight_tracked_fingerprint "$snapshot" "${4:-snapshot}")" == "$expected_fingerprint" ]]
+  actual_fingerprint="$(preflight_tracked_fingerprint "$snapshot" "${4:-snapshot}")" || return 1
+  [[ "${actual_fingerprint#* }" == "${expected_fingerprint#* }" ]]
 )
 
 require_unmodified_preflight_snapshot() {
@@ -563,15 +586,21 @@ require_unmodified_preflight_snapshot() {
 
 checkout_preflight_tree() (
   local worktree="$1" snapshot="$2" git_context="$3" head_commit="$4" base_commit="${5:-}"
-  local object_dir object_format shallow_file graft_file refs setting value entry fields name oid missing
+  local object_dir object_format metadata metadata_file refs setting value entry fields name oid missing
   local alternate_objects=""
   local checkout_config=()
+  local metadata_files=()
   # Keep path newlines through command substitution, then remove Git's delimiter.
   object_dir="$(git -C "$worktree" rev-parse --path-format=absolute --git-path objects && printf '.')" || return 1
   object_dir="${object_dir%$'\n.'}"
   object_format="$(git -C "$worktree" rev-parse --show-object-format)" || return 1
-  shallow_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path shallow)" || return 1
-  graft_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path info/grafts)" || return 1
+  for metadata in shallow info/grafts info/attributes; do
+    metadata_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path "$metadata" && printf '.')" || return 1
+    metadata_file="${metadata_file%$'\n.'}"
+    if [[ -f "$metadata_file" ]]; then
+      metadata_files+=("$metadata_file" "$metadata")
+    fi
+  done
   if [[ -n "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" ]]; then
     alternate_objects="$(set -o pipefail; git -C "$worktree" count-objects -v | sed -n 's/^alternate: //p')" || return 1
   fi
@@ -591,13 +620,12 @@ checkout_preflight_tree() (
     clear_preflight_git_context "$git_context"
     export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
     GIT_DEFAULT_REF_FORMAT=files git -C "$snapshot" init -q --template= --object-format="$object_format" || return 1
-    if [[ -f "$shallow_file" ]]; then
-      cp -- "$shallow_file" "$snapshot/.git/shallow" || return 1
-    fi
-    if [[ -f "$graft_file" ]]; then
-      mkdir -p -- "$snapshot/.git/info" &&
-        cp -- "$graft_file" "$snapshot/.git/info/grafts" || return 1
-    fi
+    while (( ${#metadata_files[@]} )); do
+      metadata_file="$snapshot/.git/${metadata_files[1]}"
+      mkdir -p -- "${metadata_file%/*}" &&
+        cp -- "${metadata_files[0]}" "$metadata_file" || return 1
+      metadata_files=("${metadata_files[@]:2}")
+    done
     while (( ${#checkout_config[@]} )); do
       git -C "$snapshot" config --local "${checkout_config[0]}" "${checkout_config[1]}" || return 1
       checkout_config=("${checkout_config[@]:2}")
