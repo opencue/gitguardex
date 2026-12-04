@@ -104,6 +104,8 @@ summarize_failed_tests() {
         if (nestedDepth > depth) nestedResults.delete(nestedDepth);
       }
     };
+    const isChild = (result, depth) =>
+      result.depth > depth && (result.closedAt ?? Infinity) > depth;
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
       const text = stripVTControlCharacters(line).trimEnd();
       if (/^TAP version (?:13|14)$/.test(text)) {
@@ -158,6 +160,7 @@ summarize_failed_tests() {
       }
       const subtest = text.match(/^([ \t]*)# Subtest: /);
       if (subtest) {
+        const depth = subtest[1].length;
         if (!subtest[1]) {
           if (plannedResults !== null && topLevelResults >= plannedResults) {
             streamStart = results.length;
@@ -170,7 +173,12 @@ summarize_failed_tests() {
           }
           hasSubtestMarker = true;
         }
-        clearChildren(subtest[1].length);
+        const previous = results.at(-1);
+        // A new sibling cannot own results confirmed by the previous nested plan.
+        if (results.length > streamStart && previous.depth > depth && previous.scope?.hasSubtestPlan) {
+          previous.closedAt = Math.min(previous.closedAt ?? Infinity, depth);
+        }
+        clearChildren(depth);
         continue;
       }
       const nestedPlan = text.match(/^([ \t]+)1\.\.(\d+)(?:[ \t]+#.*)?$/);
@@ -269,7 +277,8 @@ summarize_failed_tests() {
       const [, indent, status, description = ""] = match;
       // Rejected results still own their diagnostic blocks.
       lastResult = { depth: indent.length };
-      clearChildren(indent.length);
+      const depth = indent.length;
+      clearChildren(depth);
       if (plannedResults !== null && topLevelResults >= plannedResults) {
         if (indent || (number && Number(number) !== 1)) continue;
         // A new top-level sequence needs a matching trailing plan or bailout.
@@ -282,7 +291,6 @@ summarize_failed_tests() {
         sequentialResults = true;
       }
       if (indent) {
-        const depth = indent.length;
         if (Array.from(nestedResults).some(([parentDepth, scope]) =>
           parentDepth < depth && scope.size !== undefined && scope.numbers.size >= scope.size
         )) continue;
@@ -290,7 +298,7 @@ summarize_failed_tests() {
         const testNumber = number ? Number(number) : scope.numbers.size + 1;
         if (scope.numbers.has(testNumber) ||
             (scope.size !== undefined && (testNumber < 1 || testNumber > scope.size))) {
-          while (results.length > streamStart && results.at(-1).depth > depth) results.pop();
+          while (results.length > streamStart && isChild(results.at(-1), depth)) results.pop();
           continue;
         }
         scope.numbers.add(testNumber);
@@ -301,7 +309,7 @@ summarize_failed_tests() {
         const testNumber = number ? Number(number) : topLevelResults + 1;
         if (plannedResults !== null) {
           if (testNumber < 1 || testNumber > plannedResults || plannedNumbers.has(testNumber)) {
-            while (results.length > streamStart && results.at(-1).depth > 0) results.pop();
+            while (results.length > streamStart && isChild(results.at(-1), depth)) results.pop();
             continue;
           }
           plannedNumbers.add(testNumber);
@@ -316,7 +324,7 @@ summarize_failed_tests() {
       const expected = /(?:^|[ \t])#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(name);
       // The result for an enclosing TAP subtest follows its children.
       if (expected) {
-        while (results.length > streamStart && results.at(-1).depth > indent.length) results.pop();
+        while (results.length > streamStart && isChild(results.at(-1), depth)) results.pop();
       }
       const printableName = name.replace(/\\([\\#])/g, "$1").replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
       const failedName = status === "not ok" && !expected
@@ -324,7 +332,7 @@ summarize_failed_tests() {
         : "";
       let duplicate = false;
       if (failedName) {
-        for (let i = results.length - 1; i >= streamStart && results[i].depth > indent.length; i--) {
+        for (let i = results.length - 1; i >= streamStart && isChild(results[i], depth); i--) {
           if (results[i].name) {
             duplicate = true;
             break;
