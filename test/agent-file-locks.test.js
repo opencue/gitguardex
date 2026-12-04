@@ -1178,7 +1178,8 @@ runpy.run_path(script, run_name='__main__')
       assert.equal(validation.status, 0, validation.stderr);
       assert.deepEqual(listedLocks(other, '--branch', 'agent/c'), [file, unrelated].sort());
       assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 1);
-      assert.equal(locksAt(repo, ['validate', '--branch', branch, clean]).status, 0);
+      // The completed transfer must not resurrect source locks after its destination is removed.
+      assert.equal(locksAt(other, ['claim', '--branch', 'agent/c', clean]).status, 0);
       return;
     }
     if (change === 'remove after source cleanup' || change === 'remove after primary cleanup') {
