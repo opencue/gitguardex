@@ -313,7 +313,7 @@ def tracked_entries(root=b".", env=None):
                                "refs/guardex/preflight-base")[:-1]
             if os.path.lexists(base_path):
                 stamps[base_path] = stamp(os.lstat(base_path))
-    if sys.argv[2] == "receipt" and git_at(root, env, "ls-files", "-z", "--others", "--exclude-standard"):
+    if sys.argv[2] == "receipt" and git_at(root, env, "ls-files", "-z", "--others"):
         sys.exit(1)
     index = git_at(root, env, "ls-files", "-v", "--stage", "-z")
     fingerprint.update(len(root).to_bytes(4, "big") + root + len(index).to_bytes(8, "big") + index)
@@ -777,7 +777,7 @@ preflight_cache_context() {
   preflight_worktree_clean "$worktree" "$untracked" || return 1
   script_sha="$(git -C "$worktree" hash-object --no-filters "$script_path" 2>/dev/null)" || return 1
   context="$(
-    printf 'guardex-preflight-cache-v24\n%s\n%s\n%s\n%s\n%s\n' \
+    printf 'guardex-preflight-cache-v25\n%s\n%s\n%s\n%s\n%s\n' \
       "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
       | git -C "$worktree" hash-object --stdin 2>/dev/null
   )" || return 1
@@ -1103,8 +1103,13 @@ run_preflight() (
           echo "[agent-branch-finish] Pre-flight unchanged; reusing cached successful result." >&2
           return 0
         fi
-        # A failed confirmation prevents a cache hit but leaves the last known
-        # key available to validate the fresh check.
+        # Retire the rejected pass before the fresh check can fail.
+        if ! rm -f -- "$cache_receipt_path"; then
+          finish_progress failed preflight "could not invalidate the preflight receipt"
+          echo "[agent-branch-finish] Could not invalidate the preflight receipt; refusing push." >&2
+          return 1
+        fi
+        # Keep the last known key available to validate the fresh check.
         if [[ -n "$confirmed_key" ]]; then
           cache_input_key="$confirmed_key"
         fi
