@@ -143,8 +143,12 @@ function readWatchWindow(repoRoot, runId, summarize, budget, limit, previous) {
     // Replay from the observed failure when it fits. Every intervening record
     // can affect the outcome because the journal may have been rewritten in place.
     const replay = sameJournal ? size - previous.offset : 0;
+    // If replay fits in a fresh budget, defer instead of committing a shorter
+    // window that cannot confirm or invalidate the observed failure.
     const readLimit =
-      replay > limit && Math.min(replay + 1, size) <= budget.remaining ? replay : limit;
+      replay > limit && Math.min(replay + 1, size) <= (budget?.capacity ?? Infinity)
+        ? replay
+        : limit;
     const length = watchReadSize(size, readLimit, budget);
     if (length === null) return null;
     const bytes = Buffer.alloc(length);

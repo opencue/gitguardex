@@ -334,6 +334,17 @@ test('watch favors the last appended running stage when timestamps tie', async (
   assert.equal((await createFinishStatusReader(root)(now)).waitingFor, 'latest checks');
 });
 
+test('a late heartbeat does not displace or overwrite the newest running stage', async (t) => {
+  const { root, now, emit } = fixture(t);
+  const at = (offset) => new Date(now + offset).toISOString();
+  emit({ stage: 'ci', detail: 'checks', timestamp: at(20) });
+  emit({ kind: 'heartbeat', detail: 'current review', timestamp: at(30) });
+  emit({ kind: 'heartbeat', detail: 'stale review', timestamp: at(10) });
+  const run = await createFinishStatusReader(root)(now + 50);
+  assert.equal(run.stage, 'review');
+  assert.equal(run.waitingFor, 'current review');
+});
+
 test('watch rotates through thousands of exited journals within its PID probe budget', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({ detail: 'older live run' });
@@ -479,6 +490,30 @@ test('watch extends bounded history to replay an observed failure when it fits',
   assert.equal(await read(now + 60_001), null);
 });
 
+test('watch retries a failure replay that fits only in a fresh read budget', async (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  emit({
+    stage: 'preflight',
+    kind: 'preflight-test-summary',
+    state: 'failed',
+    detail: 'Failed tests'
+  });
+  fs.appendFileSync(file, ' '.repeat(1900 * 1024) + '\n');
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.failureDetail, 'Failed tests');
+  fs.appendFileSync(file, ' '.repeat(512 * 1024) + '\n');
+  emit({ stage: 'preflight', kind: 'heartbeat' });
+
+  const competing = fixture(t, 2147483647, now + 1);
+  competing.emit({});
+  fs.appendFileSync(competing.file, ' '.repeat(1450 * 1024) + '\n');
+  const newest = path.join(path.dirname(file), path.basename(competing.file));
+  fs.renameSync(competing.file, newest);
+  fs.utimesSync(newest, (now + 1000) / 1000, (now + 1000) / 1000);
+  assert.equal((await read(now + 1000))?.scanLimited, true);
+  assert.equal((await read(now + 2000))?.failureDetail, 'Failed tests');
+});
+
 test('watch replays a rewritten preflight retry beyond the normal history window', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({
@@ -566,6 +601,31 @@ test('watch retries a budget-limited history ahead of a continuously changing jo
   assert.equal((await refresh(now + 1000)).scanLimited, true);
   assert.equal((await refresh(now + 2000)).waitingFor, 'live stage outside the tail');
   assert.equal((await refresh(now + 3000)).waitingFor, 'live stage outside the tail');
+});
+
+test('watch gives the oldest deferred read a turn despite newer writes', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  const longRecord = ' '.repeat(2 * 1024 * 1024 - 1024) + '\n';
+  emit({ detail: 'oldest live stage' });
+  fs.appendFileSync(file, longRecord);
+  const competing = [1, 2].map((offset) => {
+    const exited = fixture(t, 2147483647, now + offset);
+    exited.emit({});
+    fs.appendFileSync(exited.file, longRecord);
+    const moved = path.join(path.dirname(file), path.basename(exited.file));
+    fs.renameSync(exited.file, moved);
+    return moved;
+  });
+  const read = createFinishStatusReader(root);
+  for (let tick = 1; tick <= 3; tick++) {
+    competing.forEach((journal, index) => {
+      fs.appendFileSync(journal, '\n');
+      const mtime = (now + tick * 1000 + index * 100) / 1000;
+      fs.utimesSync(journal, mtime, mtime);
+    });
+    const run = await read(now + tick * 1000 + 100);
+    assert.equal(run?.waitingFor, tick === 3 ? 'oldest live stage' : undefined);
+  }
 });
 
 test('one refresh bounds the aggregate journal bytes even if many journals are recent', async (t) => {

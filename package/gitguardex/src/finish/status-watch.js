@@ -167,6 +167,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     if (event.kind === 'heartbeat') {
       if (event.stage === 'preflight' && preflightFailed) continue;
       if (previous && previous.state !== 'running') continue;
+      if (previous && timestamp < Date.parse(previous.updatedAt)) continue;
       if (!lastHeartbeatAt || timestamp >= Date.parse(lastHeartbeatAt)) {
         lastHeartbeatAt = event.timestamp;
       }
@@ -204,7 +205,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
   const event =
     recentStages
       .filter((item) => item.state === 'running')
-      .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))[0] || recentStages[0];
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0] || recentStages[0];
   if (!event) return null;
   return {
     runId: event.runId,
@@ -235,6 +236,7 @@ function createFinishStatusReader(repoRoot, signal) {
   let activeFiles = new Set();
   let histories = new Map();
   let failures = new Map();
+  let replays = new Map();
   let deferredReads = new Set();
   return async (now = Date.now()) => {
     const previousHistories = histories;
@@ -242,12 +244,14 @@ function createFinishStatusReader(repoRoot, signal) {
     // Keep observed failures across scan batches while their journals still exist.
     const previousFailures = failures;
     failures = new Map();
+    const previousReplays = replays;
+    replays = new Map();
     const candidates = [];
     let active = null;
     let activeFile;
     let unknown = null;
     let scanLimited = false;
-    const budget = { remaining: WATCH_READ_BUDGET };
+    const budget = { capacity: WATCH_READ_BUDGET, remaining: WATCH_READ_BUDGET };
     const probes = [];
     for (const root of roots) {
       try {
@@ -278,6 +282,11 @@ function createFinishStatusReader(repoRoot, signal) {
     for (const candidate of candidates) {
       if (activeFiles.has(candidate.file)) selected.add(candidate);
       const previous = previousFailures.get(candidate.file);
+      const replay = previousReplays.get(candidate.file);
+      const replayAge = now - Date.parse(replay?.run.updatedAt);
+      if (replayAge >= -5_000 && replayAge <= FAILURE_MAX_AGE_MS) {
+        replays.set(candidate.file, replay);
+      }
       if (!previous) continue;
       const { stat, run } = previous;
       const age = now - Date.parse(run.updatedAt);
@@ -311,17 +320,17 @@ function createFinishStatusReader(repoRoot, signal) {
       recent.push(otherRecent[recentCursor++]);
     }
     scanLimited ||= selected.size < candidates.length;
-    // Give journals that ran out of budget a turn ahead of fresh reads.
-    const scanOrder = [...selected, ...recent].sort(
-      (a, b) => Number(deferredReads.has(b.file)) - Number(deferredReads.has(a.file))
-    );
+    // Retry in FIFO order, independent of how often the journals are written.
+    const pending = new Map([...deferredReads].map((file, index) => [file, index]));
+    const rank = ({ file }) => pending.get(file) ?? pending.size;
+    const scanOrder = [...selected, ...recent].sort((a, b) => rank(a) - rank(b));
     deferredReads = new Set();
     for (const candidate of scanOrder) {
       const { root, id, file, stat } = candidate;
       const checkActive = selected.has(candidate);
       try {
         const cached = previousHistories.get(file);
-        const previous = previousFailures.get(file);
+        const previous = previousFailures.get(file) ?? replays.get(file);
         const age = now - Date.parse(previous?.run.updatedAt);
         const carry = age >= -5_000 && age <= FAILURE_MAX_AGE_MS ? previous : undefined;
         const readTail = () =>
@@ -333,6 +342,7 @@ function createFinishStatusReader(repoRoot, signal) {
           );
         const tail = cached ? null : readTail();
         if (!cached && !tail) {
+          if (carry) replays.set(file, carry);
           deferredReads.add(file);
           scanLimited = true;
           continue;
@@ -353,8 +363,10 @@ function createFinishStatusReader(repoRoot, signal) {
               carry
             );
             if (result) {
+              replays.delete(file);
               Object.assign(snapshot, result);
             } else {
+              if (carry) replays.set(file, carry);
               deferredReads.add(file);
               scanLimited = true;
               snapshot = null;
@@ -376,7 +388,10 @@ function createFinishStatusReader(repoRoot, signal) {
         }
         let { run } = view;
         failures.delete(file);
-        if (run === FINISHED) continue;
+        if (run === FINISHED) {
+          replays.delete(file);
+          continue;
+        }
         if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
           failures.set(file, { stat: view.stat, run, offset: run[FAILURE_OFFSET] });
@@ -385,6 +400,7 @@ function createFinishStatusReader(repoRoot, signal) {
         }
       } catch {
         failures.delete(file);
+        replays.delete(file);
         scanLimited = true;
       }
     }
