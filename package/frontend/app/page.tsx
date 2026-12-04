@@ -1687,7 +1687,9 @@ const INSTALL_STEPS: TutorialStep[] = [
         kind: 'assistant',
         content: (
           <>
-            One command. Copy the install line from the top of this page and run it in a new shell.
+            Upgrading from the scoped package? Run <code>npm uninstall -g @imdeadpool/guardex</code>{' '}
+            first to avoid a conflict with the existing <code>gx</code> command. Then copy and run
+            the install command at the top of this page.
           </>
         ),
       },

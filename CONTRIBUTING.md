@@ -57,6 +57,9 @@ npm run package:check
   than the last scoped release and set `gitHead` to the reviewed source commit
   before packing. Confirm npm reports that metadata and configure Trusted
   Publishing on `gitguardex` itself before merging. Leave the old package intact.
+- Automatic releases advance from the bootstrap version on npm, even if the
+  checked-in version is lower. For a new manually tagged release, set the
+  workspace manifest and lockfile above npm `latest` before creating the tag.
 - The workflow publishes with provenance and attaches the published tarball,
   SHA-256 checksum, and Sigstore bundle to the GitHub release. Rerun a failed
   release on the same commit before the next merge to recover without publishing
