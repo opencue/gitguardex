@@ -255,6 +255,7 @@ attributes_fingerprint = hashlib.sha256()
 stamps = {}
 missing_metadata = []
 index_paths = {}
+config_paths = []
 attributes_paths = {}
 clean_filters = {}
 
@@ -298,6 +299,7 @@ def tracked_entries(root=b".", env=None):
         stamps[index_path] = stamp(os.lstat(index_path))
         # Tags and replacement refs can influence the check and then be restored.
         git_dir = os.path.dirname(head_path)
+        config_paths.append(os.path.join(git_dir, b"config"))
         refs_dir = os.path.join(git_dir, b"refs")
         stamps[refs_dir] = stamp(os.lstat(refs_dir))
         replace_dir = os.path.normpath(os.path.join(git_dir, os.fsencode(os.path.dirname(replace_base))))
@@ -320,6 +322,7 @@ def tracked_entries(root=b".", env=None):
     fingerprint.update(len(refs).to_bytes(8, "big") + refs)
     for setting in ("core.filemode", "core.useReplaceRefs"):
         fingerprint.update(git_at(root, env, "config", "--type=bool", "--default=true", "--get", setting))
+    fingerprint.update(git_at(root, env, "config", "--null", "--default=auto", "--get", "core.abbrev"))
     # Git-local files can change what checks see without changing tracked files or refs.
     for metadata in ("shallow", "info/grafts", "info/attributes"):
         metadata_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", metadata)[:-1]
@@ -525,6 +528,9 @@ for root, filters in clean_filters.items():
     stamps[index_path] = stamp(os.lstat(index_path))
 
 if snapshot:
+    # Snapshot setup can write filter settings. Pin the config after those writes.
+    for config_path in config_paths:
+        stamps[config_path] = stamp(os.lstat(config_path))
     for attributes_path in attributes_paths.values():
         if os.path.lexists(attributes_path):
             stamps[attributes_path] = stamp(os.lstat(attributes_path))
@@ -620,8 +626,8 @@ checkout_preflight_tree() (
   fi
   # Git-based checks need the same tags and replacement objects as the source.
   refs="$(git -C "$worktree" for-each-ref --format='create %(refname) %(objectname)' refs/tags "${GIT_REPLACE_REF_BASE-refs/replace/}*")" || return 1
-  # Apply Git's built-in checkout and replacement settings.
-  for setting in core.autocrlf core.eol; do
+  # Apply Git's built-in checkout, object abbreviation, and replacement settings.
+  for setting in core.autocrlf core.eol core.abbrev; do
     if value="$(git -C "$worktree" config --get "$setting")"; then
       checkout_config+=("$setting" "$value")
     fi
@@ -1052,7 +1058,7 @@ run_preflight() (
       return 1
     fi
     if [[ -n "$cache_receipt_path" ]]; then
-      if [[ "$cache_opt_in" -eq 1 && ( -n "$snapshot" || -z "$tracked_script" ) ]]; then
+      if [[ "$cache_opt_in" -eq 1 ]]; then
         cache_input_key="$(preflight_input_key "$preflight_cwd" "$execution_script" "$snapshot_git_context")"
         if [[ -n "$snapshot" && -n "$cache_input_key" && -f "$cache_receipt_path" ]]; then
           cached_fingerprint="$(head -n 1 "$cache_receipt_path" 2>/dev/null || true)"
