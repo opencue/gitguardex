@@ -84,6 +84,26 @@ test('watch ignores a replaced journal even when its writer PID is still alive',
   assert.equal(await createFinishStatusReader(root)(now), null);
 });
 
+test(
+  'Linux watch ignores a replacement opened for append after reading',
+  { skip: process.platform !== 'linux' },
+  async (t) => {
+    const { root, file, now, emit } = fixture(t);
+    emit({});
+    const readdirSync = fs.readdirSync;
+    t.mock.method(fs, 'readdirSync', (directory, ...args) => {
+      if (directory === `/proc/${process.pid}/fd`) {
+        fs.renameSync(file, file + '.old');
+        fs.copyFileSync(file + '.old', file);
+        const replacement = fs.openSync(file, 'a');
+        t.after(() => fs.closeSync(replacement));
+      }
+      return readdirSync(directory, ...args);
+    });
+    assert.equal(await createFinishStatusReader(root)(now), null);
+  }
+);
+
 test('watch stops showing a cached failure when its journal changes outside the current scan', async (t) => {
   const { root, file, now, emit } = fixture(t, 2147483647);
   emit({
@@ -104,6 +124,33 @@ test('watch stops showing a cached failure when its journal changes outside the 
     fs.renameSync(finished.file, path.join(path.dirname(file), path.basename(finished.file)));
   }
   assert.deepEqual(await read(now + 1000), { state: 'scanning', scanLimited: true });
+});
+
+test('watch replays a changed failure after rotation skips its journal', async (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  emit({
+    stage: 'preflight',
+    state: 'failed',
+    kind: 'preflight-test-summary',
+    detail: 'Failed tests'
+  });
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.failureDetail, 'Failed tests');
+
+  fs.appendFileSync(file, ' '.repeat(2100 * 1024) + '\n');
+  const old = new Date(now - 30_000);
+  fs.utimesSync(file, old, old);
+  const competitors = [];
+  for (let offset = 1; offset <= 90; offset++) {
+    const finished = fixture(t, 2147483647, now + offset);
+    finished.emit({ state: 'finished' });
+    const destination = path.join(path.dirname(file), path.basename(finished.file));
+    fs.renameSync(finished.file, destination);
+    competitors.push(destination);
+  }
+  assert.deepEqual(await read(now + 1000), { state: 'scanning', scanLimited: true });
+  for (const competitor of competitors) fs.unlinkSync(competitor);
+  assert.equal((await read(now + 2000))?.failureDetail, 'Failed tests');
 });
 
 test('watch resumes when a failed preflight is retried or skipped', async (t) => {
@@ -1097,6 +1144,28 @@ test('interactive watch keeps heartbeat age in narrow summaries', () => {
     const [summary] = renderFinishStatus(status, '\n  ', width).split('\n');
     assert.equal(clipWatchLine(summary, width), summary);
     assert.match(summary, /00:02/);
+  }
+});
+
+test('interactive watch prioritizes the wait reason and failure detail on narrow terminals', () => {
+  const run = {
+    index: 4,
+    total: 8,
+    label: 'AI review',
+    state: 'running',
+    stageElapsedMs: 17_000,
+    lastHeartbeatAgeMs: 2_000,
+    historyLimited: true,
+    scanLimited: true
+  };
+  for (const status of [
+    { ...run, waitingFor: 'Waiting for CI' },
+    { ...run, failureDetail: 'Failed tests' }
+  ]) {
+    const expected = `  ${status.waitingFor ?? status.failureDetail}`;
+    const width = expected.length;
+    const [, detail] = renderFinishStatus(status, '\n  ', width).split('\n');
+    assert.equal(clipWatchLine(detail, width), expected);
   }
 });
 

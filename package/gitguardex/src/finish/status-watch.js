@@ -16,7 +16,7 @@ const FINISHED = Symbol('finished');
 const TERMINAL_FAILURE = Symbol('terminalFailure');
 const FAILURE_OFFSET = Symbol('failureOffset');
 
-async function ownsJournal({ pid, file }, signal) {
+async function ownsJournal({ pid, file, stat }, signal) {
   try {
     process.kill(pid, 0);
   } catch (error) {
@@ -30,14 +30,16 @@ async function ownsJournal({ pid, file }, signal) {
     let probeError;
     for (const fd of entries) {
       try {
-        if (fs.readlinkSync(path.join(descriptors, fd)) !== file) continue;
+        const descriptor = path.join(descriptors, fd);
+        if (fs.readlinkSync(descriptor) !== file) continue;
         const info = fs.readFileSync(`/proc/${pid}/fdinfo/${fd}`, 'utf8');
         const flags = Number.parseInt(info.match(/^flags:\s+([0-7]+)/m)?.[1], 8);
         if (
           (flags & fs.constants.O_APPEND) !== 0 &&
           (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) !== 0
         ) {
-          return true;
+          const owner = fs.statSync(descriptor);
+          if (owner.dev === stat.dev && owner.ino === stat.ino) return true;
         }
       } catch (error) {
         if (error.code !== 'ENOENT') probeError ??= error;
@@ -297,12 +299,12 @@ function createFinishStatusReader(repoRoot, signal) {
       if (!previous) continue;
       const { stat, run } = previous;
       const age = now - Date.parse(run.updatedAt);
-      if (
-        age >= -5_000 &&
-        age <= FAILURE_MAX_AGE_MS &&
-        journalVersion(candidate.stat) === journalVersion(stat)
-      ) {
+      if (age < -5_000 || age > FAILURE_MAX_AGE_MS) continue;
+      if (journalVersion(candidate.stat) === journalVersion(stat)) {
         failures.set(candidate.file, previous);
+      } else {
+        // A changed journal requires replay before its failure can be shown again.
+        replays.set(candidate.file, previous);
       }
     }
     for (
@@ -409,7 +411,12 @@ function createFinishStatusReader(repoRoot, signal) {
         if (run?.state === 'failed') {
           failures.set(file, { stat: view.stat, run, offset: run[FAILURE_OFFSET] });
         } else if ((run || historyLimited) && checkActive) {
-          probes.push({ id, file, run, owned: ownsJournal(candidate, signal) });
+          probes.push({
+            id,
+            file,
+            run,
+            owned: ownsJournal({ pid: candidate.pid, file, stat: view.stat }, signal)
+          });
         }
       } catch {
         failures.delete(file);
@@ -464,6 +471,12 @@ function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
   const historyNote =
     (run.historyLimited ? 'older history unchecked · ' : '') +
     (run.scanLimited ? 'more runs unchecked · ' : '');
+  const details = (detail) => {
+    const withNotes = `${detailSeparator}${historyNote}${detail}`;
+    if (!historyNote || width === Infinity) return withNotes;
+    const line = withNotes.slice(withNotes.lastIndexOf('\n') + 1);
+    return clipWatchLine(line, width) === line ? withNotes : detailSeparator + detail;
+  };
   if (run.state === 'unknown') {
     const scanNote = run.scanLimited ? ' · more runs unchecked' : '';
     return `GITGUARDEX FINISH · unknown stage${detailSeparator}older history unchecked${scanNote}`;
@@ -484,11 +497,11 @@ function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
   };
   if (run.failureDetail) {
     const lastHeartbeat = run.lastHeartbeatAgeMs === null ? '' : ` · heartbeat ${heartbeat}`;
-    return `${summary(` failed${lastHeartbeat}`)}${detailSeparator}${historyNote}${run.failureDetail}`;
+    return summary(` failed${lastHeartbeat}`) + details(run.failureDetail);
   }
   const elapsed = run.stageElapsedMs === null ? '—' : formatElapsed(run.stageElapsedMs);
   const detail = run.state === 'running' ? run.waitingFor || 'wait reason not reported' : run.state;
-  return `${summary(` · elapsed ${elapsed} · heartbeat ${heartbeat}`)}${detailSeparator}${historyNote}${detail}`;
+  return summary(` · elapsed ${elapsed} · heartbeat ${heartbeat}`) + details(detail);
 }
 
 async function watchFinishStatus({ target, json }) {
