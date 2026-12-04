@@ -368,6 +368,11 @@ summarize_failed_tests() {
             continue;
           }
           plannedNumbers.add(testNumber);
+          // A valid top-level slot does not validate indented output.
+          for (let i = results.length - 1; i >= streamStart && results[i].depth > depth; i--) {
+            const result = results[i];
+            if (result.markerDepth < depth && result.scope?.size === undefined) results.splice(i, 1);
+          }
         }
         lastResult.testNumber = number ? testNumber : null;
         topLevelResults += 1;
