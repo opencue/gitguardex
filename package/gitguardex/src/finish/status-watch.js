@@ -76,9 +76,12 @@ function clipWatchLine(line, width) {
 }
 
 function summarizeRun(events, now, snapshot) {
-  if (snapshot?.run === FINISHED) return FINISHED;
-  let { latest, failure, failed, preflightFailed, lastHeartbeatAt } = snapshot ?? {};
-  const stages = snapshot?.stages ?? new Map();
+  let latest;
+  let failure;
+  let failed;
+  let preflightFailed;
+  let lastHeartbeatAt;
+  const stages = new Map();
   for (const event of events) {
     if (typeof event.timestamp !== 'string') continue;
     const timestamp = Date.parse(event.timestamp);
@@ -160,9 +163,6 @@ function summarizeRun(events, now, snapshot) {
     stages.delete(event.stage);
     stages.set(event.stage, { ...event, startedAt, waitingFor });
   }
-  if (snapshot) {
-    Object.assign(snapshot, { latest, failure, failed, preflightFailed, lastHeartbeatAt, stages });
-  }
   if (failure) return { ...failure, lastHeartbeatAt: lastHeartbeatAt ?? null };
   if (failed) return null;
   const event =
@@ -197,6 +197,7 @@ function createFinishStatusReader(repoRoot) {
     let active = null;
     let activeFile;
     let recentFailure = null;
+    let unknown = null;
     for (const root of roots) {
       try {
         const directory = finishEventDirectory(root);
@@ -239,33 +240,33 @@ function createFinishStatusReader(repoRoot) {
         const cached = previousHistories.get(file);
         const tail = cached ? null : readEventTail(root, id);
         let run = tail ? summarizeRun(tail.events, now) : cached.run;
+        let historyLimited = false;
         if (cached || (tail.truncated && run !== FINISHED)) {
           const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
           const current = cached && now >= cached.readAt && now < cached.validUntil;
           let snapshot = cached;
           if (!current || cached.version !== version) {
-            snapshot = readEventHistory(
-              root,
-              id,
-              (history, checkpoint, resumed) => {
-                const next = resumed ? cached : { validUntil: Infinity };
-                next.run = summarizeRun(history, now, next);
-                return Object.assign(next, { version, readAt: now, checkpoint });
-              },
-              current ? cached.checkpoint : undefined
-            );
+            snapshot = readEventHistory(root, id, (history, limited) => {
+              const next = { validUntil: Infinity, version, readAt: now, limited };
+              next.run = summarizeRun(history, now, next);
+              return next;
+            });
           }
           histories.set(file, snapshot);
           run = snapshot.run;
+          historyLimited = snapshot.limited;
         }
         if (run === FINISHED) continue;
+        if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
           if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
             recentFailure = run;
-        } else if (run && checkActive && ownsJournal(candidate)) {
+        } else if ((run || historyLimited) && checkActive && ownsJournal(candidate)) {
           // Reserve one retained slot for the displayed writer and half the probes for discovery.
           if (activeFiles.size < PID_PROBE_BUDGET / 2 - 2) activeFiles.add(file);
-          if (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) {
+          if (!run) {
+            unknown ??= { runId: id, state: 'unknown', historyLimited: true };
+          } else if (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) {
             active = run;
             activeFile = file;
           }
@@ -275,6 +276,7 @@ function createFinishStatusReader(repoRoot) {
       }
     }
     if (activeFile) activeFiles.add(activeFile);
+    if (!active && unknown) return unknown;
     const run = active ?? recentFailure;
     if (!run) return null;
     const { stageStartedAt, ...status } = run;
@@ -290,6 +292,10 @@ function createFinishStatusReader(repoRoot) {
 
 function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
   if (!run) return 'GITGUARDEX FINISH · no active run';
+  const historyNote = run.historyLimited ? 'older history unchecked · ' : '';
+  if (run.state === 'unknown') {
+    return `GITGUARDEX FINISH · unknown stage${detailSeparator}older history unchecked`;
+  }
   const heading = `GITGUARDEX FINISH ${run.index}/${run.total} · ${run.label}`;
   const heartbeat =
     run.lastHeartbeatAgeMs === null
@@ -300,11 +306,11 @@ function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
     clipWatchLine(heading, Math.max(1, width - Buffer.byteLength(suffix) - 1)) + suffix;
   if (run.failureDetail) {
     const lastHeartbeat = run.lastHeartbeatAgeMs === null ? '' : ` · heartbeat ${heartbeat}`;
-    return `${summary(` failed${lastHeartbeat}`)}${detailSeparator}${run.failureDetail}`;
+    return `${summary(` failed${lastHeartbeat}`)}${detailSeparator}${historyNote}${run.failureDetail}`;
   }
   const elapsed = run.stageElapsedMs === null ? '—' : formatElapsed(run.stageElapsedMs);
   const detail = run.state === 'running' ? run.waitingFor || 'wait reason not reported' : run.state;
-  return `${summary(` · elapsed ${elapsed} · heartbeat ${heartbeat}`)}${detailSeparator}${detail}`;
+  return `${summary(` · elapsed ${elapsed} · heartbeat ${heartbeat}`)}${detailSeparator}${historyNote}${detail}`;
 }
 
 async function watchFinishStatus({ target, json }) {

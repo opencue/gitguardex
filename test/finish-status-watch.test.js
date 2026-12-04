@@ -317,6 +317,31 @@ test('watch replays a growing journal after an earlier record is rewritten', (t)
   assert.equal(read(now)?.stage, 'cleanup');
 });
 
+test('watch reads a fixed window on each append and marks older history unchecked', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({ stage: 'prepare', detail: 'outside the watch window' });
+  fs.appendFileSync(file, ' '.repeat(5 * 1024 * 1024) + '\n');
+  emit({ detail: 'waiting for Codex' });
+
+  const readSync = fs.readSync;
+  let bytes = 0;
+  t.mock.method(fs, 'readSync', (...args) => {
+    const count = readSync(...args);
+    if (args[1]?.length > 1) bytes += count;
+    return count;
+  });
+  const read = createFinishStatusReader(root);
+  for (const stage of ['review', 'ci', 'merge']) {
+    emit({ stage, detail: 'progress' });
+    bytes = 0;
+    const run = read(now);
+    assert.ok(bytes <= 3 * 1024 * 1024, `read ${bytes} bytes in one refresh`);
+    assert.equal(run?.stage, stage);
+    assert.equal(run.historyLimited, true);
+    assert.match(renderFinishStatus(run), /older history unchecked/);
+  }
+});
+
 test('watch recovers a live update behind an oversized incomplete append', (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({ detail: 'waiting for Codex' });
@@ -329,6 +354,16 @@ test('watch recovers a live update behind an oversized incomplete append', (t) =
   });
   assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for Codex');
   assert.ok(copiedBytes <= 256 * 1024, `copied ${copiedBytes} bytes of unfinished data`);
+});
+
+test('watch marks the stage unknown when no complete event fits in the history window', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({});
+  fs.appendFileSync(file, ' '.repeat(3 * 1024 * 1024));
+  const run = createFinishStatusReader(root)(now);
+  assert.equal(run?.state, 'unknown');
+  assert.equal(run.historyLimited, true);
+  assert.match(renderFinishStatus(run), /unknown stage.*older history unchecked/);
 });
 
 test('watch keeps a valid running label after a malformed update', (t) => {

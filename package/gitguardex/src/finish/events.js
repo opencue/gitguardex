@@ -6,6 +6,7 @@ const { EVENT_DIRECTORY, FINISH_RUN_ID_RE, primaryCheckout } = require('./event-
 
 const MAX_READ_BYTES = 256 * 1024;
 const MAX_HISTORY_RECORD_BYTES = 4 * MAX_READ_BYTES;
+const MAX_WATCH_HISTORY_BYTES = 8 * MAX_READ_BYTES;
 
 function finishEventDirectory(repoRoot) {
   let directory = fs.realpathSync(repoRoot);
@@ -148,84 +149,33 @@ function* watchEvents(lines, runId) {
   }
 }
 
-function readEventHistory(repoRoot, runId, summarize, previous) {
-  return withEventFile(repoRoot, runId, (fd, { dev, ino, size }) => {
-    const buffer = Buffer.alloc(Math.min(MAX_READ_BYTES, size));
-    const hashRange = (hash, start, end) => {
-      for (let offset = start; offset < end; ) {
-        const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, end - offset), offset);
-        if (!count) throw new Error('Finish event file was truncated');
-        hash.update(buffer.subarray(0, count));
-        offset += count;
-      }
-    };
-    let hash = createHash('sha256');
-    let resumed = false;
-    // Growth alone cannot distinguish an append from an in-place rewrite.
-    if (previous?.dev === dev && previous.ino === ino && size > previous.size) {
-      hashRange(hash, 0, previous.offset);
-      resumed = hash.copy().digest('hex') === previous.prefixHash;
-      if (!resumed) hash = createHash('sha256');
-    }
-    const startOffset = resumed ? previous.offset : 0;
-    // Keep the cursor at the last newline so a partial append is read again once complete.
-    let completeSize = size;
-    while (completeSize > startOffset) {
-      const start = Math.max(startOffset, completeSize - buffer.length);
-      const count = fs.readSync(fd, buffer, 0, completeSize - start, start);
-      const end = buffer.subarray(0, count).lastIndexOf(10) + 1;
-      completeSize = start + end;
-      if (end) break;
-    }
+function readEventHistory(repoRoot, runId, summarize) {
+  return withEventFile(repoRoot, runId, (fd, { size }) => {
+    const bytes = Buffer.alloc(Math.min(MAX_WATCH_HISTORY_BYTES + 1, size));
+    const offset = size - bytes.length;
+    const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
+    const window = bytes.subarray(0, count);
+    const limited = offset > 0;
     function* events() {
-      let offset = startOffset;
-      let unfinishedBytes = 0;
-      const fragments = [];
-      while (offset < completeSize) {
-        const count = fs.readSync(
-          fd,
-          buffer,
-          0,
-          Math.min(buffer.length, completeSize - offset),
-          offset
-        );
-        if (!count) throw new Error('Finish event file was truncated');
-        offset += count;
-        const bytes = buffer.subarray(0, count);
-        let start = 0;
-        const end = bytes.lastIndexOf(10) + 1;
-        if (end) {
-          if (unfinishedBytes) {
-            start = bytes.indexOf(10) + 1;
-            if (unfinishedBytes + start - 1 <= MAX_HISTORY_RECORD_BYTES) {
-              fragments.push(bytes.subarray(0, start - 1));
-              try {
-                yield* watchEvents([Buffer.concat(fragments).toString('utf8')], runId);
-              } catch {
-                // Continue at the next record if this one cannot be decoded.
-              }
-            }
-            unfinishedBytes = 0;
-            fragments.length = 0;
-          }
-          if (start < end) {
-            yield* watchEvents(bytes.toString('utf8', start, end - 1).split('\n'), runId);
+      // Include the byte before the window to recognize a complete first record.
+      let start = 0;
+      if (limited) {
+        const boundary = window.indexOf(10);
+        if (boundary < 0) return;
+        start = boundary + 1;
+      }
+      for (let end = window.indexOf(10, start); end >= 0; end = window.indexOf(10, start)) {
+        if (end - start <= MAX_HISTORY_RECORD_BYTES) {
+          try {
+            yield* watchEvents([window.subarray(start, end).toString('utf8')], runId);
+          } catch {
+            // Keep reading if a record cannot be decoded.
           }
         }
-        // Decode across chunk boundaries only once the record has a newline.
-        if (end < count) {
-          unfinishedBytes += count - end;
-          if (unfinishedBytes <= MAX_HISTORY_RECORD_BYTES) {
-            fragments.push(Buffer.from(bytes.subarray(end)));
-          } else {
-            fragments.length = 0;
-          }
-        }
+        start = end + 1;
       }
     }
-    hashRange(hash, startOffset, completeSize);
-    const checkpoint = { dev, ino, size, offset: completeSize, prefixHash: hash.digest('hex') };
-    return summarize(events(), checkpoint, resumed);
+    return summarize(events(), limited);
   });
 }
 
