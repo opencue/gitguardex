@@ -206,6 +206,15 @@ process.exitCode = 1;
     ],
     ['not ok 1 - failure before a trailing plan\n1..1', ['failure before a trailing plan']],
     ['not ok - incomplete unnumbered stream\n1..2', ['incomplete unnumbered stream']],
+    ...['', '\nTAP version 13\n1..1\nok 1 - next stream'].map((suffix) => [
+      '# Subtest: headerless failure\nnot ok 1 - headerless failure' + suffix,
+      ['headerless failure']
+    ]),
+    ...['', '\nBail out! stopped', '\nTAP version 13\n1..1\nok 1 - next stream'].map((suffix) => [
+      'TAP version 13\n    not ok 1 - unowned log\n# Subtest: real failure\n' +
+        'not ok 1 - real failure' + suffix,
+      ['real failure']
+    ]),
     ['# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1', ['child failure']],
     [
       'TAP version 13\n# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1\n1..1',
@@ -260,6 +269,12 @@ process.exitCode = 1;
         `not ok 3 - rejected suite\n1..${size}`,
       size === 1 ? ['real failure'] : ['real failure', 'interrupted failure']
     ]),
+    ...[2, 3].map((size) => [
+      'TAP version 13\nnot ok 1 - real failure\n# Subtest: abandoned suite\n' +
+        '    not ok 1 - interrupted failure\n    1..1\n# Subtest: passing suite\n' +
+        `ok 2 - passing suite\n1..${size}`,
+      size === 2 ? ['real failure'] : ['real failure', 'interrupted failure']
+    ]),
     [
       'TAP version 13\n# Subtest: parent\n    not ok 2 - stray child\n' +
         '    not ok - implicit failure\n    1..1\n1..1',
@@ -273,7 +288,7 @@ process.exitCode = 1;
     [
       'TAP version 13\n# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1\n' +
         '# Subtest: todo sibling\n    not ok 1 - expected failure\n    1..1\n' +
-        'not ok 1 - todo sibling # TODO\n1..1',
+        'not ok 1 - todo sibling # TODO\n1..2',
       ['child failure']
     ],
     [
@@ -284,7 +299,7 @@ process.exitCode = 1;
     [
       'TAP version 13\n# Subtest: interrupted suite\n    not ok 1 - child failure\n' +
         '# Subtest: todo sibling\n    not ok 1 - expected failure\n    1..1\n' +
-        'not ok 1 - todo sibling # TODO\n1..1',
+        'not ok 1 - todo sibling # TODO\n1..2',
       ['child failure']
     ],
     [
@@ -438,6 +453,7 @@ process.exitCode = 1;
     '    not ok 1 - indented application output',
     '    not ok 1 - indented application output\nok application started',
     '    not ok 1 - indented application output\nnot ok 1 - result log\n# Subtest: empty marker',
+    '# Subtest: unrelated name\nnot ok 1 - application output',
     '1..1\n# Subtest: only planned test\nok 1 - only planned test\n    not ok 1 - log output\nok application started',
     '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     'ok 1 - only planned test\n1..1\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',

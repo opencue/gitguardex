@@ -96,17 +96,17 @@ summarize_failed_tests() {
     let hasSubtestMarker = false;
     // Node TAP indents direct subtest output four spaces past its marker.
     const subtestIndent = 4;
-    const pendingSubtests = new Set();
+    const pendingSubtests = new Map();
     const closeSubtests = (depth) => {
-      for (const markerDepth of pendingSubtests) {
+      for (const markerDepth of pendingSubtests.keys()) {
         if (markerDepth >= depth) pendingSubtests.delete(markerDepth);
       }
     };
     const nestedResults = new Map();
     // A nested plan can validate a child even when the reporter never emits its parent result.
     const hasSubtestEvidence = () => hasSubtestMarker && results.slice(streamStart).some(
-      ({ markerDepth, scope }, index, stream) => markerDepth >= 0 && (stream[index + 1]?.depth === 0 ||
-        scope?.hasSubtestPlan)
+      ({ matchesSubtest, markerDepth, scope }, index, stream) => matchesSubtest ||
+        (markerDepth >= 0 && (stream[index + 1]?.depth === 0 || scope?.hasSubtestPlan))
     );
     const clearChildren = (depth) => {
       for (const nestedDepth of nestedResults.keys()) {
@@ -207,12 +207,13 @@ summarize_failed_tests() {
         nestedResults.clear();
         continue;
       }
-      const subtest = text.match(/^([ \t]*)# Subtest: /);
+      const subtest = text.match(/^([ \t]*)# Subtest: (.+)$/s);
       if (subtest) {
         const depth = subtest[1].length;
         closeSubtests(depth);
-        pendingSubtests.add(depth);
+        pendingSubtests.set(depth, subtest[2].trim());
         if (!subtest[1]) {
+          discardUnownedTail();
           if (plannedResults !== null && topLevelResults >= plannedResults) {
             streamStart = results.length;
             hasTapMarker = false;
@@ -237,7 +238,7 @@ summarize_failed_tests() {
       const nestedPlan = text.match(/^([ \t]+)1\.\.(\d+)(?:[ \t]+#.*)?$/);
       if (nestedPlan) {
         const depth = nestedPlan[1].length;
-        const markerDepth = Math.max(-1, ...Array.from(pendingSubtests).filter((marker) => marker < depth));
+        const markerDepth = Math.max(-1, ...Array.from(pendingSubtests.keys()).filter((marker) => marker < depth));
         if (markerDepth >= 0 && depth !== markerDepth + subtestIndent) continue;
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
         if (scope.size !== undefined) continue;
@@ -299,8 +300,8 @@ summarize_failed_tests() {
             for (let child = start; child < i; child++) {
               const result = results[child];
               if (!isChild(result, depth)) {
-                // A rejected result leaves the interrupted suite without a slot of its own.
-                if (!validSlot) orphans.add(result);
+                // A closed child has no parent slot in this plan.
+                orphans.add(result);
                 results[kept++] = result;
               } else if (validSlot && result.markerDepth >= depth) {
                 results[kept++] = result;
@@ -361,7 +362,8 @@ summarize_failed_tests() {
       const [, indent, status, description = ""] = match;
       // Rejected results still own their diagnostic blocks.
       const depth = indent.length;
-      const markerDepth = Math.max(-1, ...Array.from(pendingSubtests).filter((marker) => marker < depth));
+      const markerDepth = Math.max(-1, ...Array.from(pendingSubtests.keys()).filter((marker) => marker < depth));
+      const subtestName = depth === 0 ? pendingSubtests.get(0) : undefined;
       lastResult = { depth, markerDepth };
       if (markerDepth >= 0 && depth !== markerDepth + subtestIndent) continue;
       clearChildren(depth);
@@ -417,6 +419,7 @@ summarize_failed_tests() {
         if (testNumber !== topLevelResults) sequentialResults = false;
       }
       const name = description.slice(number.length).replace(/^-(?:[ \t]+|$)/, "");
+      lastResult.matchesSubtest = name.trim() === subtestName;
       const expected = /(?:^|[ \t])#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(name);
       // The result for an enclosing TAP subtest follows its children.
       if (expected) {
