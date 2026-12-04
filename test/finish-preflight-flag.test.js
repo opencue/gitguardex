@@ -279,6 +279,12 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '    printf corrected > tracked-input',
       '    [[ "$(cat tracked-input)" == corrected ]] || status=1',
       '    if [[ "$PREFLIGHT_PATCH_SNAPSHOT" == restore ]]; then printf "%s" "$original" > tracked-input; fi ;;',
+      '  base)',
+      '    ref=refs/guardex/preflight-base',
+      '    original="$(git rev-parse "$ref")" || exit 1',
+      '    git update-ref "$ref" HEAD "$original" || exit 1',
+      '    [[ "$(git rev-parse "$ref")" != "$original" ]] || exit 1',
+      '    git update-ref "$ref" "$original" HEAD || exit 1 ;;',
       'esac',
       'if [[ -n "${PREFLIGHT_CRLF_CHECK:-}" ]]; then [[ "$(cat checkout-input)" == $\'expected\\r\' ]] || status=1; fi',
       'if [[ -n "${PREFLIGHT_LIVE_ROOT:-}" && "$PWD" == "$PREFLIGHT_LIVE_ROOT" ]]; then status=1; fi',
@@ -380,8 +386,8 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.equal(fs.existsSync(invocation), false);
   });
 
-  await t.test('a probe or fresh check cannot approve changes to pinned tracked inputs', () => {
-    for (const mode of ['probe', 'fresh', 'restore']) {
+  await t.test('a probe or fresh check cannot approve changes to pinned snapshot inputs', () => {
+    for (const mode of ['probe', 'fresh', 'restore', 'base']) {
       const result = run({ PREFLIGHT_PATCH_SNAPSHOT: mode });
       assert.equal(result.status, 1, `${mode}: ${result.stderr}`);
       assert.match(result.stderr, /snapshot.*changed/i);
@@ -564,7 +570,12 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     );
   }
   await t.test('optional preflight runs and caches a pass without a lock backend', () => {
-    fs.writeFileSync(path.join(fallbackBin, 'python3'), '#!/bin/sh\n[ "$2" = -c ] && exit 127\nPATH="${PATH#*:}" exec python3 "$@"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(fallbackBin, 'python3'), [
+      '#!/bin/sh',
+      'case "${2-}:${3-}" in -c:*fcntl.flock*) exit 127 ;; esac',
+      'PATH="${PATH#*:}" exec python3 "$@"',
+      ''
+    ].join('\n'), { mode: 0o755 });
     fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
     const extra = {
       PATH: `${fallbackBin}${path.delimiter}${env.PATH}`,

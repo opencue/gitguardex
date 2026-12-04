@@ -288,6 +288,11 @@ def tracked_entries(root=b".", env=None):
         # A check may temporarily switch revisions without touching tracked bytes.
         head_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "HEAD")[:-1]
         stamps[head_path] = stamp(os.lstat(head_path))
+        if root == b".":
+            base_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path",
+                               "refs/guardex/preflight-base")[:-1]
+            if os.path.lexists(base_path):
+                stamps[base_path] = stamp(os.lstat(base_path))
     if sys.argv[2] == "receipt" and git_at(root, env, "ls-files", "-z", "--others", "--exclude-standard"):
         sys.exit(1)
     index = git_at(root, env, "ls-files", "-v", "--stage", "-z")
@@ -546,7 +551,7 @@ checkout_preflight_tree() (
   (
     clear_preflight_git_context "$git_context"
     export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-    git -C "$snapshot" init -q --template= --object-format="$object_format" || return 1
+    GIT_DEFAULT_REF_FORMAT=files git -C "$snapshot" init -q --template= --object-format="$object_format" || return 1
     if [[ -f "$shallow_file" ]]; then
       cp -- "$shallow_file" "$snapshot/.git/shallow" || return 1
     fi
@@ -648,7 +653,7 @@ preflight_cache_context() {
   preflight_worktree_clean "$worktree" "$untracked" || return 1
   script_sha="$(git -C "$worktree" hash-object --no-filters "$script_path" 2>/dev/null)" || return 1
   context="$(
-    printf 'guardex-preflight-cache-v22\n%s\n%s\n%s\n%s\n%s\n' \
+    printf 'guardex-preflight-cache-v23\n%s\n%s\n%s\n%s\n%s\n' \
       "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
       | git -C "$worktree" hash-object --stdin 2>/dev/null
   )" || return 1
