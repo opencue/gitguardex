@@ -92,6 +92,7 @@ summarize_failed_tests() {
     let sequentialResults = true;
     let lastResult = null;
     let diagnosticIndent = null;
+    let diagnosticFieldIndent = null;
     let hasSubtestMarker = false;
     const nestedResults = new Map();
     // A nested plan can validate a child even when the reporter never emits its parent result.
@@ -133,9 +134,15 @@ summarize_failed_tests() {
           continue;
         }
         if (!text || text.startsWith(diagnosticIndent)) {
-          const failureType = text.slice(diagnosticIndent.length)
-            .match(/^failureType:[ \t]+(["\x27]?)(subtestsFailed|cancelledByParent)\1(?:[ \t]+#.*)?$/)?.[2];
-          if (failureType) lastResult.failureType = failureType;
+          const field = text.slice(diagnosticIndent.length).match(/^([ \t]*)([^# \t].*)$/);
+          if (field) {
+            diagnosticFieldIndent ??= field[1];
+            if (field[1] === diagnosticFieldIndent) {
+              const failureType = field[2]
+                .match(/^(["\x27]?)failureType\1[ \t]*:[ \t]+(["\x27]?)(subtestsFailed|cancelledByParent)\2(?:[ \t]+#.*)?$/)?.[3];
+              if (failureType) lastResult.failureType = failureType;
+            }
+          }
           continue;
         }
         diagnosticIndent = null;
@@ -190,8 +197,10 @@ summarize_failed_tests() {
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
         scope.size = Number(nestedPlan[2]);
         scope.hasSubtestPlan = hasSubtestMarker;
-        // Deeper results at the end have no enclosing result before the plan.
-        while (results.length > streamStart && isChild(results.at(-1), depth)) results.pop();
+        // Deeper results without an enclosing result need their own validated plan.
+        for (let i = results.length - 1; i >= streamStart && isChild(results[i], depth); i--) {
+          if (!results[i].scope?.hasSubtestPlan) results.splice(i, 1);
+        }
         // A trailing plan can invalidate already buffered results and their children.
         for (let i = results.length - 1; i >= streamStart && results[i].depth >= depth; i--) {
           const result = results[i];
@@ -281,6 +290,7 @@ summarize_failed_tests() {
       const diagnostic = text.match(/^([ \t]+)---$/);
       if (diagnostic && lastResult && diagnostic[1].length > lastResult.depth) {
         diagnosticIndent = diagnostic[1];
+        diagnosticFieldIndent = null;
         continue;
       }
       if (!match) continue;

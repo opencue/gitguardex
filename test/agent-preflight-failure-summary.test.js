@@ -42,7 +42,7 @@ console.log('          failureType: "cancelledByParent"');
 console.log('          ...');
 console.log('    not ok 1 - setup suite');
 console.log('      ---');
-console.log('      failureType: "subtestsFailed"');
+console.log('        "failureType": "subtestsFailed"');
 console.log('      ...');
 console.log('    not ok 2 - nested postamble outside the declared test plan');
 console.log('not ok 2 - downloads the pinned version');
@@ -197,6 +197,12 @@ process.exitCode = 1;
         '        not ok 1 - first failure\n        not ok 2 - second failure\n        1..2\n' +
         '    # Subtest: next suite\n    1..1',
       ['first failure', 'second failure']
+    ],
+    [
+      'TAP version 13\n# Subtest: outer\n    # Subtest: interrupted suite\n' +
+        '        not ok 1 - child failure\n        1..1\n    1..1\n' +
+        'not ok 1 - outer\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
+      ['child failure']
     ],
     ...[1, 3].map((number) => [
       'TAP version 13\nok 1 - first suite\n# Subtest: interrupted suite\n' +
