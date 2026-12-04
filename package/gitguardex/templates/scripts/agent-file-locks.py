@@ -105,7 +105,7 @@ class ClaimConflict(Exception):
 
 
 def run_git(args: list[str], cwd: Path, *, env: dict[str, str] | None = None,
-            stdin: str | None = None, timeout: float | None = None) -> str:
+            stdin: str | None = None, timeout: float | None = None, path_output: bool = False) -> str:
     result = subprocess.run(
         ['git', *args],
         cwd=str(cwd),
@@ -119,11 +119,12 @@ def run_git(args: list[str], cwd: Path, *, env: dict[str, str] | None = None,
     if result.returncode != 0:
         raise LockError(os.fsdecode(result.stderr).strip() or f"git {' '.join(args)} failed")
     # Binary subprocess I/O preserves literal carriage returns in NUL-delimited paths.
-    return os.fsdecode(result.stdout).strip()
+    output = os.fsdecode(result.stdout)
+    return output.removesuffix('\n') if path_output else output.strip()
 
 
 def resolve_repo_root() -> Path:
-    output = run_git(['rev-parse', '--show-toplevel'], cwd=Path.cwd())
+    output = run_git(['rev-parse', '--show-toplevel'], cwd=Path.cwd(), path_output=True)
     return Path(output).resolve()
 
 
@@ -531,15 +532,15 @@ def list_worktree_roots(repo_root: Path, *, git_dir: Path | None = None) -> list
     enforcement fails closed when Git cannot enumerate every sibling."""
     try:
         git_args = [f'--git-dir={git_dir}'] if git_dir is not None else []
-        out = run_git([*git_args, 'worktree', 'list', '--porcelain'], cwd=git_dir or repo_root)
+        out = run_git([*git_args, 'worktree', 'list', '--porcelain', '-z'], cwd=git_dir or repo_root)
     except LockError as exc:
         raise LockError(
             'cannot safely enumerate sibling worktrees; lock operation blocked'
         ) from exc
     roots: list[Path] = []
-    for line in out.splitlines():
-        if line.startswith('worktree '):
-            roots.append(Path(line[len('worktree '):].strip()).resolve())
+    for field in out.split('\0'):
+        if field.startswith('worktree '):
+            roots.append(Path(field.removeprefix('worktree ')).resolve())
     if repo_root not in roots:
         roots.append(repo_root)
     return roots
@@ -644,7 +645,7 @@ def load_all_locks(repo_root: Path) -> dict[str, list[dict[str, Any]]]:
 
 def common_git_dir(repo_root: Path) -> Path:
     """Absolute git common dir — shared by every worktree of the repo."""
-    common = run_git(['rev-parse', '--git-common-dir'], cwd=repo_root)
+    common = run_git(['rev-parse', '--git-common-dir'], cwd=repo_root, path_output=True)
     path = Path(common)
     if not path.is_absolute():
         path = repo_root / path
@@ -660,10 +661,11 @@ def worktree_directory_id(root: Path) -> tuple[int, int]:
 
 def worktree_git_dir(root: Path) -> Path:
     try:
-        paths = run_git(['rev-parse', '--show-toplevel', '--absolute-git-dir'], cwd=root, timeout=5).splitlines()
-        if len(paths) != 2 or Path(paths[0]).resolve() != root.resolve():
+        top = run_git(['rev-parse', '--show-toplevel'], cwd=root, timeout=5, path_output=True)
+        if Path(top).resolve() != root.resolve():
             raise LockError(f'Git resolved a different checkout for {root}')
-        return Path(paths[1]).resolve()
+        git_dir = run_git(['rev-parse', '--absolute-git-dir'], cwd=root, timeout=5, path_output=True)
+        return Path(git_dir).resolve()
     except subprocess.TimeoutExpired as exc:
         raise LockError(f'timed out discovering the Git directory for {root}') from exc
 
@@ -1629,7 +1631,8 @@ def session_release_inputs(root: Path, file_path: str) -> SessionReleaseInputs |
                     return None
         # Snapshot both ref backends before checking cleanliness. Directory
         # stamps also let the final sweep detect newly created loose refs.
-        common = Path(run_git(['rev-parse', '--path-format=absolute', '--git-common-dir'], cwd=root, timeout=5)).resolve()
+        common = Path(run_git(['rev-parse', '--path-format=absolute', '--git-common-dir'],
+                              cwd=root, timeout=5, path_output=True)).resolve()
         packed = common / 'packed-refs'
         tables = common / 'reftable' / 'tables.list'
         metadata_stamps = {packed: session_file_stamp(packed), tables: session_file_stamp(tables)}
@@ -1717,7 +1720,8 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
         if before is not None and not (stat.S_ISREG(before[0]) or stat.S_ISLNK(before[0])):
             return
         branch, head = session_head(root)
-        index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], cwd=root))
+        index = Path(run_git(['rev-parse', '--path-format=absolute', '--git-path', 'index'],
+                             cwd=root, path_output=True))
         index_before = session_file_stamp(index)
         tracked = session_index_entry(root, file_path)
 
