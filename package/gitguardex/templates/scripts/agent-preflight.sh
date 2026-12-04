@@ -350,7 +350,8 @@ summarize_failed_tests() {
       if (indent) {
         if (Array.from(nestedResults).some(([parentDepth, scope]) =>
           parentDepth < depth && scope.size !== undefined &&
-          (scope.numbers.size >= scope.size || lastResult.markerDepth < parentDepth)
+          (scope.numbers.size >= scope.size ||
+            (scope.hasSubtestPlan && lastResult.markerDepth < parentDepth))
         )) continue;
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
         let testNumber = number ? Number(number) : scope.numbers.size + 1;
@@ -378,7 +379,7 @@ summarize_failed_tests() {
           }
           plannedNumbers.add(testNumber);
         }
-        discardUnownedTail();
+        if (status === "ok" || plannedResults !== null) discardUnownedTail();
         lastResult.testNumber = number ? testNumber : null;
         topLevelResults += 1;
         if (topLevelResults === plannedResults) hasSubtestMarker = false;
