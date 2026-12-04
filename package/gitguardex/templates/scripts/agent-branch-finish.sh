@@ -264,20 +264,19 @@ def git_at(directory, env, *args):
 
 def submodule_activation_config(root, env):
     result = subprocess.run(
-        ["git", "-C", root, "config", "--null", "--show-scope", "--get-regexp",
+        ["git", "-C", root, "config", "--null", "--get-regexp",
          r"^submodule\.(active|.+\.(active|url))$"], env=env, stdout=subprocess.PIPE)
     if result.returncode == 1:
         return
     result.check_returncode()
-    fields = iter(result.stdout.split(b"\0")[:-1])
-    for scope in fields:
-        key, separator, value = next(fields).partition(b"\n")
+    for entry in result.stdout.split(b"\0")[:-1]:
+        key, separator, value = entry.partition(b"\n")
         if not separator:
             if not key.endswith(b".active") or key == b"submodule.active":
                 sys.exit(1)
             value = b"true"
         # Git uses URL presence to activate a registered submodule. Avoid copying credentials.
-        yield scope, key, b"" if key.endswith(b".url") else value
+        yield key, b"" if key.endswith(b".url") else value
 
 source_env = os.environ.copy()
 child_env = source_env.copy()
@@ -343,11 +342,19 @@ def tracked_entries(root=b".", env=None):
     if re.search(rb"(?:^|\0)[A-Z] 160000 ", index):
         if source_root:
             live_env = source_env if root == b"." else child_env
-            for scope, key, value in submodule_activation_config(os.path.join(source_root, root), live_env):
-                if scope in (b"local", b"worktree", b"command"):
-                    git_at(root, env, "config", "--local", "--add", "--", key, value)
-        config = b"".join(
-            key + b"\n" + value + b"\0" for _, key, value in submodule_activation_config(root, env))
+            live_config = list(submodule_activation_config(os.path.join(source_root, root), live_env))
+            inherited = list(submodule_activation_config(root, env))
+            # A gitdir include can insert entries before settings the snapshot still inherits.
+            if live_config[:len(inherited)] == inherited:
+                live_config = live_config[len(inherited):]
+            for key, value in live_config:
+                git_at(root, env, "config", "--local", "--add", "--", key, value)
+        # Replaying the live order can repeat inherited entries. Only the last
+        # identical pair matters. Preserve value order within each key, since
+        # writing local config can group different keys by section.
+        config = dict.fromkeys(reversed(list(submodule_activation_config(root, env))))
+        config = b"".join(key + b"\n" + value + b"\0"
+                          for key, value in sorted(reversed(config), key=lambda entry: entry[0]))
         fingerprint.update(len(config).to_bytes(8, "big") + config)
     for entry in index.split(b"\0")[:-1]:
         fields, path = entry.split(b"\t", 1)
