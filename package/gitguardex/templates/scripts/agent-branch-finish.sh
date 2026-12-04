@@ -330,6 +330,14 @@ def stamp(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns)
 
+def regular_file_permissions(path, mode):
+    # Preserve the caller's access when the private copy changes file ownership.
+    permissions = (mode & 0o777) | stat.S_IRUSR
+    if (permissions & (stat.S_IXGRP | stat.S_IXOTH) and
+        not permissions & stat.S_IXUSR and os.access(path, os.X_OK)):
+        permissions |= stat.S_IXUSR
+    return permissions
+
 # The snapshot owner may have listed and searched source directories via group access.
 directory_owner_access = stat.S_IRUSR | stat.S_IXUSR
 
@@ -384,8 +392,7 @@ for flag, mode, oid, stage, name, root in tracked_entries():
                     restored_path = path
         permissions = stat.S_IMODE(source.st_mode)
         if stat.S_ISREG(info.st_mode):
-            # The snapshot owner may have read the source through group access.
-            permissions = (permissions & 0o777) | stat.S_IRUSR
+            permissions = regular_file_permissions(source_name, source.st_mode)
         else:
             permissions |= directory_owner_access
         os.chmod(name, permissions, follow_symlinks=False)
@@ -416,9 +423,7 @@ for flag, mode, oid, stage, name, root in tracked_entries():
     stamps[name] = stamp(info)
     fingerprint_mode = info.st_mode
     if stat.S_ISREG(fingerprint_mode):
-        # Match the snapshot's readable, ordinary permissions for regular files.
-        fingerprint_mode &= ~(stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
-        fingerprint_mode |= stat.S_IRUSR
+        fingerprint_mode = stat.S_IFREG | regular_file_permissions(name, fingerprint_mode)
     elif stat.S_ISDIR(fingerprint_mode):
         fingerprint_mode |= directory_owner_access
     fingerprint.update(fingerprint_mode.to_bytes(4, "big"))
