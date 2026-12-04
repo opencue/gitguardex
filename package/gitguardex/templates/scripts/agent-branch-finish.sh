@@ -507,7 +507,9 @@ checkout_preflight_tree() (
   local object_dir object_format shallow_file graft_file refs setting value entry fields name oid
   local alternate_objects=""
   local checkout_config=()
-  object_dir="$(git -C "$worktree" rev-parse --path-format=absolute --git-path objects)" || return 1
+  # Keep path newlines through command substitution, then remove Git's delimiter.
+  object_dir="$(git -C "$worktree" rev-parse --path-format=absolute --git-path objects && printf '.')" || return 1
+  object_dir="${object_dir%$'\n.'}"
   object_format="$(git -C "$worktree" rev-parse --show-object-format)" || return 1
   shallow_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path shallow)" || return 1
   graft_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path info/grafts)" || return 1
