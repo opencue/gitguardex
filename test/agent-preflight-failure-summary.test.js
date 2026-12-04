@@ -164,6 +164,10 @@ process.exitCode = 1;
 
   for (const [output, failedTests] of [
     [
+      'TAP version 13\nnot ok 1 - real failure\n    not ok 1 - unowned log\nBail out! stopped',
+      ['real failure']
+    ],
+    [
       '1..1\nok 1 - first stream\nnot ok - second stream\nBail out! before its plan',
       ['second stream']
     ],

@@ -113,6 +113,12 @@ summarize_failed_tests() {
     };
     const isChild = (result, depth) =>
       result.depth > depth && (result.closedAt ?? Infinity) > depth;
+    const discardUnownedTail = () => {
+      // An indented result left without a parent needs its own subtest marker.
+      for (let i = results.length - 1; i >= streamStart && results[i].depth > 0; i--) {
+        if (results[i].markerDepth < 0) results.splice(i, 1);
+      }
+    };
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
       const text = stripVTControlCharacters(line).trimEnd();
       if (/^TAP version (?:13|14)$/.test(text)) {
@@ -120,6 +126,7 @@ summarize_failed_tests() {
         if (!hasTapMarker && !bailedOut && !(sequentialResults && hasSubtestEvidence())) {
           results.length = streamStart;
         }
+        discardUnownedTail();
         hasTapMarker = true;
         bailedOut = false;
         plannedResults = null;
@@ -159,6 +166,7 @@ summarize_failed_tests() {
         if (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || topLevelResults === 0)) {
           results.length = streamStart;
         }
+        discardUnownedTail();
         bailedOut = true;
         streamStart = results.length;
         hasTapMarker = false;
@@ -404,10 +412,7 @@ summarize_failed_tests() {
         (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !subtestEvidence)))) {
       results.length = streamStart;
     }
-    // At EOF, an indented result without a parent needs its own subtest marker.
-    for (let i = results.length - 1; i >= streamStart && results[i].depth > 0; i--) {
-      if (results[i].markerDepth < 0) results.splice(i, 1);
-    }
+    discardUnownedTail();
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
     const retained = new Set(results);
     const names = results.filter(({ name, failedChildren, failureType }) => (
