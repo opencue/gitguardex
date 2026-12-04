@@ -13,6 +13,7 @@ const RECENT_READ_BUDGET = 40;
 const WATCH_READ_BUDGET = 4 * 1024 * 1024;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 const FINISHED = Symbol('finished');
+const TERMINAL_FAILURE = Symbol('terminalFailure');
 const FAILURE_OFFSET = Symbol('failureOffset');
 
 async function ownsJournal({ pid, file }, signal) {
@@ -108,6 +109,12 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
   let lastHeartbeatAt;
   const stages = new Map();
   for (const { event, offset } of events) {
+    if (event === null) {
+      // A skipped record could have ended the current preflight attempt.
+      preflightFailed = true;
+      stages.delete('preflight');
+      continue;
+    }
     if (typeof event.timestamp !== 'string') continue;
     const timestamp = Date.parse(event.timestamp);
     if (!Number.isFinite(timestamp)) continue;
@@ -200,7 +207,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     }
     return { ...failure, lastHeartbeatAt: lastHeartbeatAt ?? null };
   }
-  if (failed) return null;
+  if (failed) return TERMINAL_FAILURE;
   const recentStages = [...stages.values()].reverse();
   const event =
     recentStages
@@ -340,8 +347,10 @@ function createFinishStatusReader(repoRoot, signal) {
             (events, options) => summarizeRun(events, now, undefined, options),
             budget
           );
-        const tail = cached ? null : readTail();
-        if (!cached && !tail) {
+        // A deferred replay needs the fresh budget before any tail read.
+        const readHistoryFirst = cached || (carry && pending.has(file));
+        const tail = readHistoryFirst ? null : readTail();
+        if (!readHistoryFirst && !tail) {
           if (carry) replays.set(file, carry);
           deferredReads.add(file);
           scanLimited = true;
@@ -349,7 +358,7 @@ function createFinishStatusReader(repoRoot, signal) {
         }
         let view = tail;
         let historyLimited = tail?.limited ?? false;
-        if (cached || (tail.truncated && tail.run !== FINISHED)) {
+        if (readHistoryFirst || (tail.truncated && tail.run !== FINISHED)) {
           const version = journalVersion(stat);
           const current = cached && now >= cached.readAt && now < cached.validUntil;
           let snapshot = cached;
@@ -388,7 +397,7 @@ function createFinishStatusReader(repoRoot, signal) {
         }
         let { run } = view;
         failures.delete(file);
-        if (run === FINISHED) {
+        if (run === FINISHED || run === TERMINAL_FAILURE) {
           replays.delete(file);
           continue;
         }

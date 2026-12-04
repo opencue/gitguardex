@@ -501,7 +501,7 @@ test('watch retries a failure replay that fits only in a fresh read budget', asy
   fs.appendFileSync(file, ' '.repeat(1900 * 1024) + '\n');
   const read = createFinishStatusReader(root);
   assert.equal((await read(now))?.failureDetail, 'Failed tests');
-  fs.appendFileSync(file, ' '.repeat(512 * 1024) + '\n');
+  fs.appendFileSync(file, ' '.repeat(2100 * 1024) + '\n');
   emit({ stage: 'preflight', kind: 'heartbeat' });
 
   const competing = fixture(t, 2147483647, now + 1);
@@ -523,7 +523,7 @@ test('watch replays a rewritten preflight retry beyond the normal history window
     detail: 'Failed tests'
   });
   emit({ stage: 'notflight' });
-  fs.appendFileSync(file, ' '.repeat(1920 * 1024) + '\n');
+  fs.appendFileSync(file, (' '.repeat(960 * 1024) + '\n').repeat(2));
   const read = createFinishStatusReader(root);
   assert.equal((await read(now))?.state, 'failed');
 
@@ -820,6 +820,28 @@ test('watch marks history limited when it skips an oversized complete record', a
   assert.equal(run?.stage, 'review');
   assert.equal(run.historyLimited, true);
   assert.match(renderFinishStatus(run), /older history unchecked/);
+});
+
+test('watch requires a new preflight start after an oversized failure record', async (t) => {
+  const { root, now, emit } = fixture(t);
+  const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
+  emit(preflight);
+  emit({ ...preflight, state: 'failed', detail: 'x'.repeat(1024 * 1024) });
+  emit({ ...preflight, kind: 'heartbeat' });
+
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.state, 'unknown');
+  emit(preflight);
+  emit({ ...preflight, kind: 'heartbeat' });
+  assert.equal((await read(now))?.stage, 'preflight');
+});
+
+test('watch suppresses a guard failure even with limited history and an open writer', async (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({ detail: 'x'.repeat(1024 * 1024) });
+  emit({ kind: 'guard-failure', state: 'failed' });
+
+  assert.equal(await createFinishStatusReader(root)(now), null);
 });
 
 test('watch marks the stage unknown when no complete event fits in the history window', async (t) => {

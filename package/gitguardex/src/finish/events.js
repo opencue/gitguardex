@@ -174,6 +174,7 @@ function readWatchWindow(repoRoot, runId, summarize, budget, limit, previous) {
           }
         } else {
           limited = true;
+          yield { event: null };
         }
         start = end + 1;
       }
