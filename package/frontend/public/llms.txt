@@ -21,6 +21,9 @@ Codex, Oh My Claude, OpenSpec, and Caveman into a repository.
 
 ## Install
 
+If upgrading from the scoped package, first run `npm uninstall -g @imdeadpool/guardex`
+to avoid a conflict with the global `gx` command.
+
 ```bash
 npm install -g gitguardex
 cd /path/to/your-repo
