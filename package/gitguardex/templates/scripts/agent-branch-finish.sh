@@ -786,7 +786,7 @@ preflight_revision() {
     git -C "$1" rev-parse --verify "${start_ref}^{commit}"
 }
 
-preflight_cache_receipt_path() {
+preflight_cache_prefix() {
   local worktree="$1"
   local common_git_dir=""
   local branch_name=""
@@ -808,7 +808,7 @@ preflight_cache_receipt_path() {
     return 0
   fi
 
-  printf '%s/guardex/preflight-cache/%s.receipt' "$common_git_dir" "$branch_key"
+  printf '%s/guardex/preflight-cache/%s' "$common_git_dir" "$branch_key"
 }
 
 write_preflight_cache_receipt() {
@@ -941,13 +941,13 @@ run_preflight() (
   fi
   local cache_context=""
   local cache_input_key=""
+  local cache_prefix="" locked_input_key=""
   local used_key_path=""
   local cache_receipt_path=""
   local cached_fingerprint=""
   local lock_fd=""
   local lock_status=0
   local waited=0
-  local tracked_clean_before_lock=0
   local pinned_revision=""
   local preflight_env_fingerprint=""
   local cache_opt_in=0
@@ -990,38 +990,9 @@ run_preflight() (
       { export -p; export -pf; } | git -C "$worktree" hash-object --stdin
     )" || preflight_env_fingerprint=""
     if [[ "$cache_opt_in" -eq 1 && -n "$pinned_revision" && -n "$preflight_env_fingerprint" ]]; then
-      cache_receipt_path="$(preflight_cache_receipt_path "$worktree")"
+      cache_prefix="$(preflight_cache_prefix "$worktree")"
     fi
-    if [[ -n "$cache_receipt_path" && ! -L "$script_path" ]] &&
-      git -C "$worktree" --literal-pathspecs ls-files --error-unmatch -- "$script_path" >/dev/null 2>&1; then
-      # Only reject a cleanliness loss while waiting, not an already-dirty
-      # optional check. The outer publish gate still requires a clean worktree.
-      if preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" no; then
-        tracked_clean_before_lock=1
-      fi
-      if mkdir -p "${cache_receipt_path%/*}" 2>/dev/null &&
-        open_preflight_lock "${cache_receipt_path%.receipt}.lock"; then
-        preflight_lock 0 "$lock_fd" || lock_status=$?
-      else
-        lock_status=1
-      fi
-      if [[ "$lock_status" -eq 200 ]]; then
-        waited=1
-        finish_progress running preflight "waiting for concurrent preflight"
-        echo "[agent-branch-finish] Waiting for concurrent preflight on ${SOURCE_BRANCH}." >&2
-        lock_status=0
-        preflight_lock 1800 "$lock_fd" || lock_status=$?
-      fi
-      if [[ "$lock_status" -ne 0 && "$waited" -eq 1 ]]; then
-        finish_progress failed preflight "could not acquire the preflight lock"
-        echo "[agent-branch-finish] Could not acquire the preflight lock; refusing push." >&2
-        return 1
-      fi
-    fi
-    # Without a usable mutex, atomically published passes are still readable;
-    # only in-flight sharing is disabled. Preflight itself is never skipped on error.
-    # The script at the configured path may have changed while waiting.
-    if [[ -n "$cache_receipt_path" ]] &&
+    if [[ -n "$cache_prefix" ]] &&
       ! grep -Fxq -e "$cache_marker" -e "$cache_marker"$'\r' -- "$script_path"; then
       cache_opt_in=0
     fi
@@ -1035,7 +1006,7 @@ run_preflight() (
     if [[ "$stable_inputs" -eq 1 ]]; then
       snapshot_marker="$stable_marker"
     fi
-    if [[ ( -n "$cache_receipt_path" && "$cache_opt_in" -eq 1 ) ||
+    if [[ ( -n "$cache_prefix" && "$cache_opt_in" -eq 1 ) ||
       ( -n "$pinned_revision" && -n "$tracked_script" ) ]]; then
       cache_context="$(preflight_cache_context "$worktree" "$script_path" normal)" || cache_context=""
     fi
@@ -1075,14 +1046,46 @@ run_preflight() (
       echo "[agent-branch-finish] Could not prepare a stable-input private checkout for pre-flight; refusing push." >&2
       return 1
     fi
-    if [[ -n "$cache_receipt_path" ]]; then
+    if [[ -n "$cache_prefix" ]]; then
       if [[ "$cache_opt_in" -eq 1 ]]; then
         cache_input_key="$(preflight_input_key "$preflight_cwd" "$execution_script" "$snapshot_git_context")"
-        if [[ -n "$snapshot" && -n "$cache_input_key" && -f "$cache_receipt_path" ]]; then
+      fi
+      # Only a verified private checkout and a usable key can share an
+      # in-flight check or receipt. Different inputs don't wait on one another.
+      if [[ -n "$snapshot" && -n "$cache_input_key" ]]; then
+        local entry
+        entry="$(printf '%s %s' "$cache_context" "$cache_input_key" |
+          git -C "$worktree" hash-object --stdin 2>/dev/null)" || entry=""
+        if [[ -n "$entry" ]]; then
+          entry="${cache_prefix}.${entry}"
+          cache_receipt_path="${entry}.receipt"
+          locked_input_key="$cache_input_key"
+          if mkdir -p "${entry%/*}" 2>/dev/null && open_preflight_lock "${entry}.lock"; then
+            preflight_lock 0 "$lock_fd" || lock_status=$?
+            if [[ "$lock_status" -eq 200 ]]; then
+              waited=1
+              finish_progress running preflight "waiting for concurrent preflight"
+              echo "[agent-branch-finish] Waiting for concurrent preflight on ${SOURCE_BRANCH}." >&2
+              lock_status=0
+              preflight_lock 1800 "$lock_fd" || lock_status=$?
+              if [[ "$lock_status" -ne 0 ]]; then
+                finish_progress failed preflight "could not acquire the preflight lock"
+                echo "[agent-branch-finish] Could not acquire the preflight lock; refusing push." >&2
+                return 1
+              fi
+            fi
+          fi
+        fi
+        # Without a usable mutex, atomically published passes are still readable.
+        if [[ -n "$cache_receipt_path" && -f "$cache_receipt_path" ]]; then
           cached_fingerprint="$(head -n 1 "$cache_receipt_path" 2>/dev/null || true)"
         fi
       fi
-      if [[ "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]]; then
+      if { [[ "$waited" -eq 1 ]] &&
+          { [[ "$(preflight_input_key "$snapshot" "$execution_script" "$snapshot_git_context")" != "$cache_input_key" ||
+               "$(preflight_cache_context "$worktree" "$script_path" normal)" != "$cache_context" ]] ||
+            ! preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint"; }; } ||
+        [[ "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]]; then
         finish_progress failed preflight "preflight inputs changed"
         echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
         return 1
@@ -1110,7 +1113,7 @@ run_preflight() (
         fi
       fi
       if [[ -n "$cache_input_key" ]]; then
-        used_key_path="$(mktemp "${cache_receipt_path%/*}/guardex-preflight-key.XXXXXX" 2>/dev/null)" || used_key_path=""
+        used_key_path="$(mktemp "${cache_prefix%/*}/guardex-preflight-key.XXXXXX" 2>/dev/null)" || used_key_path=""
       fi
     fi
   fi
@@ -1166,7 +1169,7 @@ run_preflight() (
       [[ -n "$final_cache_context" && "$final_cache_context" != "$cache_context" ]] ||
       { [[ -n "$snapshot" ]] && [[ "$final_cache_context" != "$cache_context" ]]; } ||
       [[ -n "$pinned_revision" && "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]] ||
-      { { [[ "$waited" -eq 1 && "$tracked_clean_before_lock" -eq 1 ]] ||
+      { { [[ "$waited" -eq 1 ]] ||
           [[ -n "$cache_context" && -z "$final_cache_context" ]]; } &&
         ! { preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" no; }; }; then
       finish_progress failed preflight "preflight inputs changed"
@@ -1176,7 +1179,8 @@ run_preflight() (
     require_unmodified_preflight_snapshot "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" || return 1
     # The snapshot's index and raw bytes are pinned, and new untracked files
     # prevent receipts.
-    if [[ -n "$snapshot" && -n "$used_input_key" && "$used_input_key" == "$final_input_key" ]] &&
+    if [[ -n "$cache_receipt_path" && -n "$used_input_key" &&
+        "$used_input_key" == "$locked_input_key" && "$used_input_key" == "$final_input_key" ]] &&
       preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" receipt &&
       preflight_worktree_clean "$worktree"; then
       write_preflight_cache_receipt "$cache_receipt_path" "$cache_context $used_input_key"

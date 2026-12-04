@@ -547,7 +547,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(fs.readdirSync(tmpDir), []);
   });
-  for (const [exit, waiterExit, fallback, worktreeChange, changedInput, retry] of [
+  for (const [exit, waiterExit, fallback, worktreeChange, changedInput, retry, distinctKey] of [
     ['0', '0', false, false],
     ['1', '1', false, false],
     ['1', '0', false, false],
@@ -557,10 +557,11 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     ['0', '0', false, 'tracked'],
     ['0', '0', false, 'hidden'],
     ['0', '1', false, false, true],
-    ['1', '0', false, false, false, true]
+    ['1', '0', false, false, false, true],
+    ['0', '1', false, false, true, false, true]
   ]) {
     await t.test(
-      `concurrent preflight: owner=${exit} waiter=${waiterExit} fallback=${fallback} worktreeChange=${worktreeChange} changedInput=${!!changedInput} retry=${!!retry}`,
+      `concurrent preflight: owner=${exit} waiter=${waiterExit} fallback=${fallback} worktreeChange=${worktreeChange} changedInput=${!!changedInput} retry=${!!retry} distinctKey=${!!distinctKey}`,
       { skip: fallback && !pythonFlock },
       async () => {
         git('commit', '-qm', `concurrent ${exit}`, '--allow-empty');
@@ -605,11 +606,14 @@ test('overlapping preflight verifies only the pinned revision and never publishe
         try {
           const first = start(exit);
           await waitFor(() => count() === 1);
+          if (distinctKey) fs.writeFileSync(ignoredInput, '1\n');
           const second = start(waiterExit);
           await waitFor(
             () => /waiting for concurrent preflight/i.test(second.stderr) || count() > 1
           );
-          assert.equal(count(), 1, 'the second finish must wait instead of starting preflight');
+          const independent = distinctKey || (!changedInput && !retry && exit !== waiterExit);
+          assert.equal(count(), independent ? 2 : 1,
+            independent ? 'different inputs must not wait behind the owner' : 'matching inputs must share the lock');
           if (worktreeChange === 'untracked') fs.writeFileSync(path.join(repoDir, 'new-input'), 'new preflight input');
           if (worktreeChange === 'tracked') fs.writeFileSync(trackedInput, 'edited input');
           if (worktreeChange === 'hidden') {
@@ -623,8 +627,12 @@ test('overlapping preflight verifies only the pinned revision and never publishe
             await Promise.all(processes),
             worktreeChange || changedInput ? [1, 1] : [Number(exit), Number(waiterExit)]
           );
-          if (changedInput) assert.match(first.stderr, /pre-flight inputs changed/i);
-          assert.equal(count(), !worktreeChange && (exit !== '0' || waiterExit !== '0') ? 2 : 1);
+          if (changedInput) {
+            assert.match(first.stderr, /pre-flight inputs changed/i);
+            if (!distinctKey) assert.match(second.stderr, /pre-flight inputs changed/i);
+          }
+          const retriedAfterFailure = !worktreeChange && !changedInput && (exit !== '0' || waiterExit !== '0');
+          assert.equal(count(), independent || retriedAfterFailure ? 2 : 1);
           if (exit === waiterExit && exit === '1') {
             const retry = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision });
             assert.equal(retry.status, 0, retry.stderr);
@@ -640,6 +648,35 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       }
     );
   }
+  await t.test('distinct exact inputs keep both successful receipts', () => {
+    fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
+    const revision = git('rev-parse', 'HEAD');
+    for (const [variant, reused] of [['a', false], ['b', false], ['a', true], ['b', true]]) {
+      const result = run({ GUARDEX_FINISH_REVIEWED_HEAD: revision, PREFLIGHT_VARIANT: variant });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(/reusing cached successful result/i.test(result.stderr), reused, result.stderr);
+    }
+    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\nchecked\n');
+  });
+
+  await t.test('an unavailable initial key skips the mutex and runs a fresh check', () => {
+    const failProbe = path.join(root, 'fail-initial-probe');
+    fs.writeFileSync(failProbe, '');
+    fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
+    const result = cp.spawnSync('bash', ['-ec', [
+      extractPreflightFunctions(),
+      'finish_progress() { :; }',
+      'PREFLIGHT_ENABLED=1 PREFLIGHT_REQUIRED=0 PREFLIGHT_CACHE_ENABLED=1',
+      'SOURCE_BRANCH=agent/overlap start_ref=main PREFLIGHT_SCRIPT_RAW="$2"',
+      'preflight_lock() { echo "unexpected receipt lock" >&2; return 200; }',
+      'run_preflight "$1"'
+    ].join('\n'), 'unavailable-key', repoDir, preflightPath],
+    { env: { ...env, PREFLIGHT_PROBE_FAIL: failProbe }, encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stderr, /unexpected receipt lock|reusing cached successful result/i);
+    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\n');
+  });
+
   await t.test('optional preflight runs and caches a pass without a lock backend', () => {
     fs.writeFileSync(path.join(fallbackBin, 'python3'), [
       '#!/bin/sh',
@@ -852,7 +889,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     assert.match(waiter.stderr, /waiting for concurrent preflight/i);
     assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), '');
     assert.equal(waiter.status, 1, waiter.stderr);
-    assert.match(waiter.stderr, /could not prepare a stable-input private checkout/i);
+    assert.match(waiter.stderr, /pre-flight inputs changed/i);
   });
 
   await t.test('stable verification uses a private checkout when the receipt directory is unavailable', () => {
@@ -986,7 +1023,7 @@ test('a checkout path containing a newline reuses success only while both commit
       env: { ...process.env, PREFLIGHT_COUNTER: `${counterPath}.waiter` }
     });
     assert.equal(dirtyWaiter.status, 1, dirtyWaiter.stderr);
-    assert.match(dirtyWaiter.stderr, /waiting for concurrent preflight/i);
+    assert.doesNotMatch(dirtyWaiter.stderr, /waiting for concurrent preflight/i);
     assert.match(dirtyWaiter.stderr, /could not prepare a stable-input private checkout/i);
     assert.equal(fs.existsSync(`${counterPath}.waiter`), false);
 
