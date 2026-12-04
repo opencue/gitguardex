@@ -76,12 +76,9 @@ function clipWatchLine(line, width) {
 }
 
 function summarizeRun(events, now, snapshot) {
-  let latest = null;
-  let failure = null;
-  let failed = false;
-  let preflightFailed = false;
-  let lastHeartbeatAt = null;
-  const stages = new Map();
+  if (snapshot?.run === FINISHED) return FINISHED;
+  let { latest, failure, failed, preflightFailed, lastHeartbeatAt } = snapshot ?? {};
+  const stages = snapshot?.stages ?? new Map();
   for (const event of events) {
     if (typeof event.timestamp !== 'string') continue;
     const timestamp = Date.parse(event.timestamp);
@@ -112,15 +109,6 @@ function summarizeRun(events, now, snapshot) {
       continue;
     }
     if (failed) continue;
-    if (event.state === 'failed' || event.kind === 'guard-failure') {
-      if (event.stage === 'preflight' && event.kind !== 'guard-failure') {
-        preflightFailed = true;
-        stages.delete('preflight');
-      } else {
-        failed = true;
-      }
-      continue;
-    }
     if (
       typeof event.stage !== 'string' ||
       !event.stage.trim() ||
@@ -128,10 +116,20 @@ function summarizeRun(events, now, snapshot) {
       !Number.isSafeInteger(event.total) ||
       event.index < 1 ||
       event.index > event.total ||
-      !displayText(event.label, 80) ||
-      !VISIBLE_STATES.has(event.state)
+      !displayText(event.label, 80)
     )
       continue;
+    if (event.state === 'failed' || event.kind === 'guard-failure') {
+      if (event.stage === 'preflight' && event.kind !== 'guard-failure') {
+        preflightFailed = true;
+        stages.delete('preflight');
+        latest = null;
+      } else {
+        failed = true;
+      }
+      continue;
+    }
+    if (!VISIBLE_STATES.has(event.state)) continue;
     const previous = stages.get(event.stage);
     if (event.kind === 'heartbeat') {
       if (event.stage === 'preflight' && (preflightFailed || failure)) continue;
@@ -158,8 +156,11 @@ function summarizeRun(events, now, snapshot) {
     stages.delete(event.stage);
     stages.set(event.stage, { ...event, startedAt, waitingFor });
   }
-  if (failure) return { ...failure, lastHeartbeatAt };
-  if (failed || preflightFailed || !latest) return null;
+  if (snapshot) {
+    Object.assign(snapshot, { latest, failure, failed, preflightFailed, lastHeartbeatAt, stages });
+  }
+  if (failure) return { ...failure, lastHeartbeatAt: lastHeartbeatAt ?? null };
+  if (failed || !latest) return null;
   const event =
     [...stages.values()]
       .reverse()
@@ -174,7 +175,7 @@ function summarizeRun(events, now, snapshot) {
     label: displayText(event.label, 80),
     updatedAt: latest.timestamp,
     stageStartedAt: event.state === 'running' ? event.startedAt : null,
-    lastHeartbeatAt,
+    lastHeartbeatAt: lastHeartbeatAt ?? null,
     waitingFor: event.state === 'running' ? event.waitingFor : null
   };
 }
@@ -230,19 +231,23 @@ function createFinishStatusReader(repoRoot) {
         const stat = fs.lstatSync(file);
         const recent = now - Math.max(stat.mtimeMs, stat.ctimeMs) <= FAILURE_MAX_AGE_MS + 5_000;
         if (!checkActive && !recent) continue;
-        const { events, truncated } = readEventTail(root, id);
-        let run = summarizeRun(events, now);
-        if (truncated && run !== FINISHED) {
-          // Keep the summary until the file changes or a failure crosses its display window.
+        const cached = previousHistories.get(file);
+        const tail = cached ? null : readEventTail(root, id);
+        let run = tail ? summarizeRun(tail.events, now) : cached.run;
+        if (cached || (tail.truncated && run !== FINISHED)) {
           const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-          const cached = previousHistories.get(file);
-          const snapshot =
-            cached?.version === version && now >= cached.readAt && now < cached.validUntil
-              ? cached
-              : { version, readAt: now, validUntil: Infinity };
-          if (snapshot !== cached) {
-            snapshot.run = readEventHistory(root, id, (history) =>
-              summarizeRun(history, now, snapshot)
+          const current = cached && now >= cached.readAt && now < cached.validUntil;
+          let snapshot = cached;
+          if (!current || cached.version !== version) {
+            snapshot = readEventHistory(
+              root,
+              id,
+              (history, checkpoint, resumed) => {
+                const next = resumed ? cached : { validUntil: Infinity };
+                next.run = summarizeRun(history, now, next);
+                return Object.assign(next, { version, readAt: now, checkpoint });
+              },
+              current ? cached.checkpoint : undefined
             );
           }
           histories.set(file, snapshot);

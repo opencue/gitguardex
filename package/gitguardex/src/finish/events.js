@@ -148,20 +148,32 @@ function* watchEvents(lines, runId) {
   }
 }
 
-function readEventHistory(repoRoot, runId, summarize) {
-  return withEventFile(repoRoot, runId, (fd, { size }) => {
+function readEventHistory(repoRoot, runId, summarize, previous) {
+  return withEventFile(repoRoot, runId, (fd, { dev, ino, size }) => {
+    const anchorAt = (position) => {
+      const anchor = Buffer.alloc(Math.min(64, position));
+      const count = fs.readSync(fd, anchor, 0, anchor.length, position - anchor.length);
+      if (count !== anchor.length) throw new Error('Finish event file was truncated');
+      return anchor;
+    };
+    const resumed =
+      previous?.dev === dev &&
+      previous.ino === ino &&
+      size > previous.size &&
+      previous.anchor.equals(anchorAt(previous.offset));
+    const startOffset = resumed ? previous.offset : 0;
+    const buffer = Buffer.alloc(Math.min(MAX_READ_BYTES, size - startOffset));
+    // Keep the cursor at the last newline so a partial append is read again once complete.
+    let completeSize = size;
+    while (completeSize > startOffset) {
+      const start = Math.max(startOffset, completeSize - buffer.length);
+      const count = fs.readSync(fd, buffer, 0, completeSize - start, start);
+      const end = buffer.subarray(0, count).lastIndexOf(10) + 1;
+      completeSize = start + end;
+      if (end) break;
+    }
     function* events() {
-      const buffer = Buffer.alloc(Math.min(MAX_READ_BYTES, size));
-      // Find the last complete record without retaining any of the unfinished suffix.
-      let completeSize = size;
-      while (completeSize > 0) {
-        const start = Math.max(0, completeSize - buffer.length);
-        const count = fs.readSync(fd, buffer, 0, completeSize - start, start);
-        const end = buffer.subarray(0, count).lastIndexOf(10) + 1;
-        completeSize = start + end;
-        if (end) break;
-      }
-      let offset = 0;
+      let offset = startOffset;
       let unfinishedBytes = 0;
       const fragments = [];
       while (offset < completeSize) {
@@ -172,7 +184,7 @@ function readEventHistory(repoRoot, runId, summarize) {
           Math.min(buffer.length, completeSize - offset),
           offset
         );
-        if (!count) break;
+        if (!count) throw new Error('Finish event file was truncated');
         offset += count;
         const bytes = buffer.subarray(0, count);
         let start = 0;
@@ -206,7 +218,8 @@ function readEventHistory(repoRoot, runId, summarize) {
         }
       }
     }
-    return summarize(events());
+    const checkpoint = { dev, ino, size, offset: completeSize, anchor: anchorAt(completeSize) };
+    return summarize(events(), checkpoint, resumed);
   });
 }
 

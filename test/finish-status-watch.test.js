@@ -122,6 +122,17 @@ test('watch requires write access and append mode on the same descriptor', (t) =
   assert.equal(read(now)?.runId, path.basename(file, '.jsonl'));
 });
 
+test('watch shows another live stage after a preflight failure expires', (t) => {
+  const { root, now, emit } = fixture(t);
+  const preflight = { stage: 'preflight', index: 2, label: 'Local preflight', state: 'failed' };
+  emit({ ...preflight, kind: 'preflight-test-summary', detail: 'Failed tests' });
+  emit(preflight);
+  const read = createFinishStatusReader(root);
+  assert.equal(read(now)?.state, 'failed');
+  emit({ kind: 'heartbeat', timestamp: new Date(now + 60_001).toISOString() });
+  assert.equal(read(now + 60_001)?.stage, 'review');
+});
+
 test('watch favors the last appended running stage when timestamps tie', (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'earlier review' });
@@ -253,8 +264,25 @@ test('watch keeps stage timing when older events fall outside the journal tail',
   const refreshed = read(now + 18_000);
   assert.equal(refreshed.stageElapsedMs, 18_000);
   assert.equal(refreshed.lastHeartbeatAgeMs, 3000);
-  emit({ detail: 'round 3 via Codex', timestamp: new Date(now + 18_000).toISOString() });
-  assert.equal(read(now + 18_000)?.waitingFor, 'round 3 via Codex');
+  const appendOffset = fs.statSync(file).size;
+  const readSync = fs.readSync;
+  const positions = [];
+  t.mock.method(fs, 'readSync', (...args) => {
+    positions.push(args[4]);
+    return readSync(...args);
+  });
+  emit({
+    kind: 'heartbeat',
+    detail: 'round 3 via Codex',
+    timestamp: new Date(now + 18_000).toISOString()
+  });
+  fs.truncateSync(file, fs.statSync(file).size - 1);
+  assert.equal(read(now + 18_000)?.waitingFor, 'round 2 via Codex');
+  fs.appendFileSync(file, '\n');
+  const appended = read(now + 19_000);
+  assert.equal(appended?.waitingFor, 'round 3 via Codex');
+  assert.equal(appended?.stageElapsedMs, 19_000);
+  assert.ok(positions.length > 0 && positions.every((position) => position >= appendOffset - 64));
 });
 
 test('watch recovers a live update behind an oversized incomplete append', (t) => {
@@ -276,6 +304,15 @@ test('watch keeps a valid running label after a malformed update', (t) => {
   emit({});
   emit({ label: { text: 'invalid' } });
   assert.equal(createFinishStatusReader(root)(now)?.label, 'AI review');
+});
+
+test('watch ignores failed records with invalid stage or progress', (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({});
+  emit({ state: 'failed', stage: undefined });
+  emit({ state: 'failed', index: 0 });
+  emit({ kind: 'heartbeat', detail: 'still waiting for Codex' });
+  assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'still waiting for Codex');
 });
 
 test('watch keeps a live run after a record with an invalid timestamp object', (t) => {
