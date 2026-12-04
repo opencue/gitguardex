@@ -46,6 +46,31 @@ Want to see it first? Run `node examples/agent-collision-demo.js` from a checkou
 
 ![Simulated GitGuardex PR: claim files in a worktree, open the PR, fix a blocking review finding, and squash-merge after checks pass.](./docs/images/pr-workflow.svg)
 
+## Protect a shared Linux workstation
+
+Run foreground builds, tests, typechecks, and dev servers with `gx run-heavy -- <command>`.
+The shared queue keeps RAM in reserve; `gx mem-doctor` shows admission and scope status.
+Where available, a systemd user scope limits the whole job tree, not just the parent
+Node heap: up to 4 GiB `MemoryHigh`, 6 GiB `MemoryMax`, and 1 GiB swap per job.
+Set `GUARDEX_HEAVY_MEMORY_MAX_BYTES` and `GUARDEX_HEAVY_SWAP_MAX_BYTES` for jobs
+that need different caps, for example
+`GUARDEX_HEAVY_MEMORY_MAX_BYTES=8589934592 gx run-heavy -- pnpm build`.
+Use a positive RAM cap and a nonnegative swap cap, both in bytes.
+Set `NODE_OPTIONS=--max-old-space-size=<MiB>` if a Node process also needs a larger heap.
+
+On a shared workstation, set `GUARDEX_HEAVY_MAX_JOBS=2` and
+`GUARDEX_HEAVY_REQUIRE_SCOPE=1` in the environment used to launch GitGuardex.
+Strict mode refuses to launch if it cannot establish a hard-limited scope
+(for example, in a sandbox without access to the systemd user manager).
+In optional mode, GitGuardex retries rejected hard limits with `MemoryHigh` alone
+and can run through the queue without a scope if setup still fails.
+
+For local Codex and Claude Code, register a shell `PreToolUse` hook with
+`python3 /path/to/gitguardex/.claude/hooks/skill_guard.py --heavy-only` and
+match `Bash` (also `exec_command` if emitted by your Codex surface). This
+prompts agents to queue common direct commands; it is not a general shell
+parser or a security boundary. Existing jobs are not retroactively contained.
+
 ## Code-assist review gate
 
 For AI code review, install and authenticate the Codex or Claude Code CLI.
