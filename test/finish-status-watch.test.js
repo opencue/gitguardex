@@ -419,6 +419,17 @@ test('a late completion does not overwrite a newer running update for the same s
   assert.equal(run.waitingFor, 'current review');
 });
 
+test('a late completion does not displace a newer completed stage', async (t) => {
+  const { root, now, emit } = fixture(t);
+  const at = (offset) => new Date(now + offset).toISOString();
+  emit({});
+  emit({ stage: 'ci', state: 'complete', timestamp: at(20) });
+  emit({ state: 'complete', timestamp: at(10) });
+  const run = await createFinishStatusReader(root)(now + 20);
+  assert.equal(run.stage, 'ci');
+  assert.equal(run.updatedAt, at(20));
+});
+
 test('watch completes its scan when all recent journals are terminal', async (t) => {
   const { root, file, now } = fixture(t);
   for (let offset = 0; offset < 41; offset++) {
@@ -569,6 +580,27 @@ test('watch rechecks a terminal marker inside the reread window', async (t) => {
     assert.ok(fs.statSync(file).size >= size);
     assert.equal((await read(now))?.waitingFor, 'running after terminal rewrite');
   }
+});
+
+test('watch keeps a terminal marker outside the tail after a suffix trim', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({ state: 'finished' });
+  fs.appendFileSync(file, ' '.repeat(2040 * 1024) + '\n');
+  const trimTo = fs.statSync(file).size;
+  fs.appendFileSync(file, ' '.repeat(1024));
+  const read = createFinishStatusReader(root);
+  assert.equal(await read(now), null);
+
+  fs.truncateSync(file, trimTo);
+  emit({});
+  const exited = fixture(t, 2147483647, now + 1);
+  exited.emit({});
+  fs.appendFileSync(exited.file, ' '.repeat(2 * 1024 * 1024) + '\n');
+  fs.utimesSync(exited.file, (now + 10_000) / 1000, (now + 10_000) / 1000);
+  fs.renameSync(exited.file, path.join(path.dirname(file), path.basename(exited.file)));
+
+  assert.deepEqual(await read(now), { state: 'scanning', scanLimited: true });
+  assert.equal(await read(now), null);
 });
 
 test('watch reports an unknown stage when a changed failure is outside the available history', async (t) => {

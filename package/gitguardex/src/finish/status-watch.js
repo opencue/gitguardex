@@ -238,11 +238,10 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       }
     };
   }
-  const recentStages = [...stages.values()].reverse();
-  const event =
-    recentStages
-      .filter((item) => item.state === 'running')
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0] || recentStages[0];
+  const recentStages = [...stages.values()]
+    .reverse()
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const event = recentStages.find((item) => item.state === 'running') ?? recentStages[0];
   if (!event) return preflightStoppedAt === -Infinity ? null : { state: STOPPED_PREFLIGHT };
   return {
     runId: event.runId,
@@ -251,11 +250,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     index: event.index,
     total: event.total,
     label: displayText(event.label, 80),
-    updatedAt: recentStages.reduce(
-      (latest, stage) =>
-        Date.parse(stage.updatedAt) > Date.parse(latest) ? stage.updatedAt : latest,
-      event.updatedAt
-    ),
+    updatedAt: recentStages[0].updatedAt,
     stageStartedAt: event.state === 'running' ? event.startedAt : null,
     lastHeartbeatAt: lastHeartbeatAt ?? null,
     waitingFor: event.state === 'running' ? event.waitingFor : null
@@ -448,7 +443,7 @@ function createFinishStatusReader(repoRoot, signal) {
           terminal &&
           view.stat.dev === terminal.stat.dev &&
           view.stat.ino === terminal.stat.ino &&
-          view.stat.size >= terminal.stat.size &&
+          view.stat.size >= terminal.record.offset + terminal.record.length &&
           view.offset >= terminal.offset
         ) {
           const matches = matchesWatchRecord(root, id, terminal.record, view.stat, budget);
