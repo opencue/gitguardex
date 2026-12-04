@@ -119,7 +119,7 @@ function clipWatchLine(line, width) {
 
 function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
   let failure;
-  let failedOffset;
+  let terminalFailure;
   // A tail alone cannot establish that a preflight heartbeat belongs to a live attempt.
   let preflightFailed = truncated;
   let preflightStoppedAt = -Infinity;
@@ -139,13 +139,15 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     if (typeof event.timestamp !== 'string') continue;
     const timestamp = Date.parse(event.timestamp);
     if (!Number.isFinite(timestamp)) continue;
-    if (event.state === 'finished') return { state: FINISHED, offset };
+    if (event.state === 'finished') return { state: FINISHED, offset, standalone: true };
     const previous = stages.get(event.stage);
     if (event.kind !== 'guard-failure') {
       if (previous && timestamp < Date.parse(previous.updatedAt)) continue;
       if (event.stage === 'preflight' && timestamp < preflightStoppedAt) continue;
     }
     if (event.kind === 'preflight-test-summary') {
+      // An omitted prefix can contain a newer preflight attempt.
+      if (truncated) continue;
       const age = now - timestamp;
       if (event.stage === 'preflight' && event.state === 'failed') {
         if (snapshot && age <= FAILURE_MAX_AGE_MS) {
@@ -176,7 +178,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       }
       continue;
     }
-    if (failedOffset !== undefined) continue;
+    if (terminalFailure) continue;
     if (
       typeof event.stage !== 'string' ||
       !event.stage.trim() ||
@@ -188,12 +190,17 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     )
       continue;
     if (event.state === 'failed' || event.kind === 'guard-failure') {
+      if (truncated && event.kind !== 'guard-failure') continue;
       if (event.stage === 'preflight' && event.kind !== 'guard-failure') {
         preflightFailed = true;
         preflightStoppedAt = timestamp;
         stages.delete('preflight');
       } else {
-        failedOffset = offset;
+        terminalFailure = {
+          state: TERMINAL_FAILURE,
+          offset,
+          standalone: event.kind === 'guard-failure'
+        };
       }
       continue;
     }
@@ -215,17 +222,16 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       event.kind === 'heartbeat' && Number.isFinite(event.elapsedMs)
         ? Math.max(0, event.elapsedMs)
         : 0;
-    const startedAt = Math.min(
-      timestamp - elapsed,
-      previous?.state === 'running' ? previous.startedAt : timestamp
-    );
+    const sameAttempt =
+      previous?.state === 'running' && (!stagesSinceGap || stagesSinceGap.has(event.stage));
+    const startedAt = Math.min(timestamp - elapsed, sameAttempt ? previous.startedAt : timestamp);
     const waitingFor = displayText(event.detail)
       ? event.detail
       : ((event.kind === 'heartbeat' ? previous?.waitingFor : null) ?? null);
     stages.delete(event.stage);
     // A stage inferred from a heartbeat needs the full journal on replay.
     const startContext = event.kind === 'heartbeat' ? 0 : offset;
-    const startedOffset = previous?.state === 'running' ? previous.startedOffset : startContext;
+    const startedOffset = sameAttempt ? previous.startedOffset : startContext;
     stagesSinceGap?.add(event.stage);
     stages.set(event.stage, {
       ...event,
@@ -235,7 +241,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       waitingFor
     });
   }
-  if (failedOffset !== undefined) return { state: TERMINAL_FAILURE, offset: failedOffset };
+  if (terminalFailure) return terminalFailure;
   if (failure) {
     if (snapshot) {
       const expiry = Date.parse(failure.updatedAt) + FAILURE_MAX_AGE_MS + 1;
@@ -457,10 +463,13 @@ function createFinishStatusReader(repoRoot, signal) {
         }
         let { run } = view;
         failures.delete(file);
-        // A fallback tail can omit a newer stage update that invalidates a late failure.
-        if (run?.state === TERMINAL_FAILURE && deferredReads.has(file)) continue;
         if (run?.state === FINISHED || run?.state === TERMINAL_FAILURE) {
-          terminals.set(file, { stat: view.stat, offset: run.offset, record: view.terminalRecord });
+          terminals.set(file, {
+            stat: view.stat,
+            offset: run.offset,
+            standalone: run.standalone,
+            record: view.terminalRecord
+          });
           replays.delete(file);
           continue;
         }
@@ -468,7 +477,7 @@ function createFinishStatusReader(repoRoot, signal) {
         // A record outside the window may have been rewritten in place.
         if (
           view.truncated &&
-          terminal &&
+          terminal?.standalone &&
           view.stat.dev === terminal.stat.dev &&
           view.stat.ino === terminal.stat.ino &&
           view.stat.size >= terminal.record.offset + terminal.record.length &&
@@ -483,7 +492,10 @@ function createFinishStatusReader(repoRoot, signal) {
           if (matches !== false) continue;
         }
         terminals.delete(file);
-        if (run?.state === STOPPED_PREFLIGHT) continue;
+        if (run?.state === STOPPED_PREFLIGHT) {
+          inactive.set(file, journalVersion(view.stat));
+          continue;
+        }
         if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
           failures.set(file, { stat: view.stat, run, ...run[FAILURE_OFFSET] });
@@ -616,12 +628,14 @@ async function watchFinishStatus({ target, json }) {
   const interactive = stdout.isTTY && !json;
   let drawn = false;
   const interrupt = () => {
+    if (controller.signal.aborted) return;
     process.exitCode = 130;
     // A queued pipe write can keep the process alive even after aborting the loop.
     if (!stdout.isTTY && stdout.writableLength > 0) process.exit(130);
     controller.abort();
   };
   const terminate = () => {
+    if (controller.signal.aborted) return;
     process.exitCode = 143;
     controller.abort();
   };
@@ -642,8 +656,8 @@ async function watchFinishStatus({ target, json }) {
       signal?.removeEventListener('abort', unblock);
     }
   };
-  process.once('SIGINT', interrupt);
-  if (interactive) process.once('SIGTERM', terminate);
+  process.on('SIGINT', interrupt);
+  if (interactive) process.on('SIGTERM', terminate);
   stdout.on('error', onOutputError);
   try {
     while (!controller.signal.aborted) {
@@ -667,8 +681,6 @@ async function watchFinishStatus({ target, json }) {
   } catch (error) {
     if (!controller.signal.aborted) throw error;
   } finally {
-    process.removeListener('SIGINT', interrupt);
-    if (interactive) process.removeListener('SIGTERM', terminate);
     if (drawn && !stdout.destroyed) {
       // Try to restore the alternate screen without hanging on a stalled TTY.
       const deadline = setTimeout(
@@ -683,6 +695,8 @@ async function watchFinishStatus({ target, json }) {
     }
     // A failed write's callback can run before the stream emits its error.
     await new Promise((resolve) => setImmediate(resolve));
+    process.removeListener('SIGINT', interrupt);
+    if (interactive) process.removeListener('SIGTERM', terminate);
     stdout.removeListener('error', onOutputError);
   }
 }

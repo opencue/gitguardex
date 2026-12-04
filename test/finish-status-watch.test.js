@@ -361,6 +361,25 @@ test('watch keeps preflight stopped after a summary-only failure expires', async
   assert.equal((await read(now + 60_001))?.state, 'skipped');
 });
 
+test('watch finishes scanning unchanged journals with expired preflight failures', async (t) => {
+  const { root, file, now } = fixture(t);
+  for (let offset = 0; offset < 100; offset++) {
+    const stopped = fixture(t, 2147483647, now + offset);
+    stopped.emit({
+      stage: 'preflight',
+      kind: 'preflight-test-summary',
+      state: 'failed',
+      detail: 'expired test summary',
+      timestamp: new Date(now - 60_001).toISOString()
+    });
+    fs.renameSync(stopped.file, path.join(path.dirname(file), path.basename(stopped.file)));
+  }
+  const read = createFinishStatusReader(root);
+  assert.deepEqual(await read(now), { state: 'scanning', scanLimited: true });
+  for (let scan = 0; scan < 5; scan++) await read(now);
+  assert.equal(await read(now), null);
+});
+
 test('watch needs a new preflight start to accept heartbeats in a bounded history', async (t) => {
   const { root, file, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
@@ -611,10 +630,52 @@ test('watch retries a deferred tail with a potentially stale terminal failure', 
   fs.utimesSync(newest, (now + 10_000) / 1000, (now + 10_000) / 1000);
 
   const read = createFinishStatusReader(root);
-  assert.deepEqual(await read(now), { state: 'scanning', scanLimited: true });
+  assert.deepEqual(await read(now), {
+    runId: path.basename(file, '.jsonl'),
+    state: 'unknown',
+    historyLimited: true,
+    scanLimited: true
+  });
   assert.equal((await read(now))?.waitingFor, 'current review');
   emit({ state: 'failed' });
   assert.equal(await read(now), null);
+});
+
+test('watch does not accept a failure from a suffix that omits its ordering context', async (t) => {
+  for (const stage of ['review', 'preflight']) {
+    const { root, file, now, emit } = fixture(t);
+    emit({ stage });
+    fs.appendFileSync(file, ' '.repeat(2 * 1024 * 1024) + '\n');
+    emit({
+      stage,
+      state: 'failed',
+      timestamp: new Date(now - 1).toISOString(),
+      ...(stage === 'preflight' && { kind: 'preflight-test-summary', detail: 'stale failure' })
+    });
+    const run = await createFinishStatusReader(root)(now);
+    assert.equal(run?.state, 'unknown', stage);
+    assert.equal(run.historyLimited, true);
+  }
+});
+
+test('watch does not reuse an ordinary terminal record after its ordering context changes', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  const start = new Date(now - 1).toISOString();
+  emit({ timestamp: start });
+  emit({ state: 'failed' });
+  const read = createFinishStatusReader(root);
+  assert.equal(await read(now), null);
+
+  const editor = fs.openSync(file, 'r+');
+  try {
+    const timestampOffset = fs.readFileSync(file).indexOf(start);
+    fs.writeSync(editor, new Date(now + 1).toISOString(), timestampOffset);
+  } finally {
+    fs.closeSync(editor);
+  }
+  fs.appendFileSync(file, ' '.repeat(2 * 1024 * 1024) + '\n');
+  emit({ detail: 'live review', timestamp: new Date(now + 2).toISOString() });
+  assert.equal((await read(now + 2))?.waitingFor, 'live review');
 });
 
 test('watch reuses verified terminal markers until their journal changes', async (t) => {
@@ -1244,9 +1305,12 @@ test('watch requires a new review update after an oversized completion record', 
   assert.equal(limited.lastHeartbeatAgeMs, null);
   assert.equal(limited.historyLimited, true);
 
-  emit({});
-  emit({ kind: 'heartbeat', detail: 'new heartbeat' });
-  assert.equal((await read(now))?.waitingFor, 'new heartbeat');
+  const restart = new Date(now + 1000).toISOString();
+  emit({ timestamp: restart });
+  emit({ kind: 'heartbeat', timestamp: restart, detail: 'new heartbeat' });
+  const restarted = await read(now + 1500);
+  assert.equal(restarted?.waitingFor, 'new heartbeat');
+  assert.equal(restarted.stageElapsedMs, 500);
 });
 
 test('watch suppresses a guard failure even with limited history and an open writer', async (t) => {
@@ -1743,6 +1807,40 @@ test('interactive watch exits on signals even if stdout stops accepting writes',
   }
 });
 
+test('interactive watch restores stdout before a repeated signal can terminate it', (t) => {
+  const { root } = fixture(t);
+  const result = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      `
+    const { Writable } = require('node:stream');
+    require(${JSON.stringify(require.resolve('../package/gitguardex/src/git'))}).resolveRepoRoot = () => ${JSON.stringify(root)};
+    const { watchFinishStatus } = require(${JSON.stringify(require.resolve('../package/gitguardex/src/finish/status-watch'))});
+    const output = process.stdout;
+    const stdout = new Writable({
+      write(chunk, encoding, callback) {
+        if (String(chunk) === '\\x1b[?1049l') {
+          process.kill(process.pid, 'SIGTERM');
+          setTimeout(() => output.write(chunk, callback), 50);
+        } else {
+          process.emit('SIGTERM');
+          callback();
+        }
+      }
+    });
+    stdout.isTTY = true;
+    Object.defineProperty(process, 'stdout', { value: stdout });
+    watchFinishStatus({ json: false });
+  `
+    ],
+    { encoding: 'utf8', timeout: 5000 }
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 143);
+  assert.equal(result.stdout, '\x1b[?1049l');
+});
+
 test('watch reports elapsed time, last heartbeat, and exact wait reason from the journal', async (t) => {
   const { root, file, now, emit } = fixture(t);
   const waitReason = 'round 1 via  Codex';
@@ -1803,11 +1901,9 @@ test(
     const { root, emit } = fixture(t);
     execFileSync('git', ['init', '-q', root], { stdio: 'inherit' });
     const linked = path.join(root, 'linked');
-    execFileSync(
-      'git',
-      ['-C', root, 'worktree', 'add', '-q', '--orphan', '-b', 'linked', linked],
-      { stdio: 'inherit' }
-    );
+    execFileSync('git', ['-C', root, 'worktree', 'add', '-q', '--orphan', '-b', 'linked', linked], {
+      stdio: 'inherit'
+    });
     emit({ detail: '' });
     const child = spawn(
       process.execPath,
