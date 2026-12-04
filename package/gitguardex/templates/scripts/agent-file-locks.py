@@ -764,7 +764,7 @@ def claim_worktree_registration(root: Path, anchor: Path, common: Path) -> dict[
 
 def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any],
                          committed: bool, allow_pending: bool, require_destination: bool,
-                         sources_validated: bool) -> set[str]:
+                         validate_sources: Callable[[], None] | None) -> set[str]:
     transfer_id = pending['barrier_id']
     if not re.fullmatch(r'[a-f0-9]{32}', transfer_id):
         raise ValueError('invalid claim barrier ID')
@@ -801,8 +801,15 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
 
     publish = committed and not pending.get('validation_pending', False)
     destination = None
-    # Older journals could record an attempt before the registry was written.
+    staged_registry = journal.with_suffix(f'.{transfer_id}.publication')
     publication_completed = pending.get('publication_completed', False)
+    if publish and pending.get('publication_staged'):
+        # Publication consumes the staged registry in the shared Git directory.
+        # The evidence survives removal or replacement of the destination.
+        try:
+            staged_registry.lstat()
+        except FileNotFoundError:
+            publication_completed = True
     if publish and 'destination' in pending:
         destination = next((target for target in targets if target[2] == pending['destination']), None)
         publish = destination is not None or publication_completed
@@ -811,7 +818,7 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         root, _, _, scope, _, _ = destination
         current = load_state(root)['locks']
         if any(current.get(path) == barrier for path in scope):
-            publish = sources_validated
+            publish = validate_sources is not None
             if publish:
                 # The destination registry is the first durable publication.
                 # A crash while it is still fenced must restore every source.
@@ -851,7 +858,17 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
                 for other, other_id, other_registration, *_ in targets:
                     if other_registration is not None:
                         check_target(other, other_id, other_registration)
-            write_state(root, {'locks': locks})
+            if (validate_sources is not None and not publication_completed
+                    and destination is not None and registration == destination[2]):
+                # Only barriers change here, so no handoff receipt needs preservation.
+                write_json(staged_registry, {'locks': locks})
+                write_json(journal.with_suffix('.cleanup'), {**pending, 'publication_staged': True})
+                pending['publication_staged'] = True
+                check_target(root, identity, registration)
+                validate_sources()
+                staged_registry.replace(lock_file_path(root))
+            else:
+                write_state(root, {'locks': locks})
         if not publication_completed and destination is not None and registration == destination[2]:
             # A committed destination's fences are gone after the atomic write,
             # including on retry after a journal-unaware release.
@@ -869,6 +886,8 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         check_target(root, identity, registration)
         if actual is not None and any(actual.get(path) != entry for path, entry in claimed.items()):
             raise LockError('the destination moved or was removed during claim transfer')
+    staged_registry.with_suffix('.publication.tmp').unlink(missing_ok=True)
+    staged_registry.unlink(missing_ok=True)
     (journal.with_suffix('.cleanup') if committed else journal).unlink()
     if require_destination and destination is None:
         raise LockError('the destination moved or was removed during claim transfer')
@@ -876,7 +895,8 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
 
 
 def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False,
-                  require_destination: bool = False, sources_validated: bool = False) -> set[str]:
+                  require_destination: bool = False,
+                  validate_sources: Callable[[], None] | None = None) -> set[str]:
     cleanup = journal.with_suffix('.cleanup')
     committed = False
     paths = None
@@ -916,7 +936,7 @@ def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False
             while True:
                 try:
                     return recover_fenced_claim(repo_root, journal, pending, committed, allow_pending,
-                                                require_destination, sources_validated)
+                                                require_destination, validate_sources)
                 except ClaimWorktreeMoved:
                     # Resume committed cleanup using the current Git backlinks.
                     continue
@@ -1348,11 +1368,11 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                             changed.append((file_path, entry))
 
             def metadata_changed() -> bool:
-                return (any(metadata_stamp(path) != stamp for path, stamp in metadata)
+                return (any(worktree_directory_id(root) != identity
+                            for root, identity in worktree_ids.items())
+                        or any(metadata_stamp(path) != stamp for path, stamp in metadata)
                         or any(list(session_file_stamp(root / file_path) or ()) != entry['session_release']['file']
-                               for root, candidates in releases.items() for file_path, entry in candidates)
-                        or any(worktree_directory_id(root) != identity
-                               for root, identity in worktree_ids.items()))
+                               for root, candidates in releases.items() for file_path, entry in candidates))
 
             def validate_sources() -> None:
                 read_claim_input(check_source_contents)
@@ -1366,22 +1386,17 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             # Keep rollback recoverable through the cleanup journal write
             # and the subsequent source check.
             journal.replace(cleanup)
+            write_json(cleanup, {**intent, 'validate_before_publication': True})
             try:
-                write_json(cleanup, {**intent, 'validate_before_publication': True})
-                validate_sources()
-            except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired):
-                recover_claim(repo_root, journal)
-                raise
-            try:
-                recover_claim(repo_root, journal, require_destination=True, sources_validated=True)
+                recover_claim(repo_root, journal, require_destination=True, validate_sources=validate_sources)
             except LockError as exc:
                 if not isinstance(exc.__cause__, OSError):
                     raise
-                recover_claim(repo_root, journal, require_destination=True, sources_validated=True)
+                recover_claim(repo_root, journal, require_destination=True, validate_sources=validate_sources)
         else:
             write_state(repo_root, state)
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
-        if reusable and journal.exists():
+        if reusable and (journal.exists() or journal.with_suffix('.cleanup').exists()):
             recover_claim(repo_root, journal)
         if isinstance(exc, (OSError, subprocess.TimeoutExpired)):
             raise LockError(f'cannot publish the claim: {exc}') from exc

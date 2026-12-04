@@ -1071,19 +1071,25 @@ script, source, phase, *files = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', *files]
 destination = Path.cwd()
 after_commit = phase in ('after destination publication', 'legacy release after publication',
-                         'legacy release and removal after publication')
+                         'legacy release and removal after publication', 'remove immediately after publication')
 before_publish = phase == 'remove at destination publication'
 registry = (destination if after_commit or before_publish else Path(source)) / '.omx/state/agent-file-locks.json'
 replace = Path.replace
 read_text = Path.read_text
 unlink = Path.unlink
 journal_writes = 0
+recovering = False
 def retire(src, *args, **kwargs):
     if phase in ('remove after primary cleanup', 'legacy claim after primary cleanup') and src.name == 'agent-file-locks.pending.cleanup':
         os.kill(os.getpid(), signal.SIGKILL)
     return unlink(src, *args, **kwargs)
 def read(src, *args, **kwargs):
+    global recovering
     content = read_text(src, *args, **kwargs)
+    if src.name == 'agent-file-locks.pending.cleanup':
+        recovering = True
+    if phase == 'edit at recovery registry read' and recovering and src == destination / '.omx/state/agent-file-locks.json':
+        (Path(source) / files[0]).write_text('edited at recovery registry read\\n')
     if phase == 'remove before publication' and src.name == 'agent-file-locks.pending.cleanup' and destination.exists():
         subprocess.run(['git', 'worktree', 'remove', '--force', str(destination)],
                        cwd=Path(source).parent, check=True)
@@ -1122,6 +1128,7 @@ def publish(src, dest):
         return result
     if phase in ('edit at intent publication', 'before destination publication',
                  'edit at journal rename', 'edit at cleanup write', 'interrupt at cleanup write',
+                 'edit at recovery registration', 'edit at recovery registry read',
                  'remove before publication', 'remove after primary cleanup',
                  'legacy claim after primary cleanup'):
         return replace(src, dest)
@@ -1145,20 +1152,23 @@ def publish(src, dest):
         (Path(source) / files[0]).write_text('edited at registry publication\\n')
     replace(src, dest)
     os.kill(os.getpid(), signal.SIGKILL)
-if phase == 'source moves during recovery':
+if phase in ('source moves during recovery', 'edit at recovery registration'):
     main = runpy.run_path(script)['main']
     resolve = main.__globals__['claim_recovery_root']
     moved = Path(source).with_name('moved-source')
     source_checks = 0
     def move_source(repo_root, common, registration):
         global source_checks
-        if registration['git_dir'] == 'worktrees/source-worktree':
+        if phase == 'edit at recovery registration' and recovering:
+            (Path(source) / files[0]).write_text('edited at recovery registration\\n')
+        elif phase == 'source moves during recovery' and registration['git_dir'] == 'worktrees/source-worktree':
             source_checks += 1
             if source_checks == 2:
                 subprocess.run(['git', 'worktree', 'move', source, str(moved)],
                                cwd=Path(source).parent, check=True)
         return resolve(repo_root, common, registration)
     main.__globals__['claim_recovery_root'] = move_source
+    Path.read_text = read
     raise SystemExit(main())
 Path.replace = publish
 Path.read_text = read
@@ -1228,7 +1238,11 @@ runpy.run_path(script, run_name='__main__')
       assert.equal(locksAt(other, ['claim', '--branch', 'agent/c', clean]).status, 0);
       return;
     }
-    if (change === 'remove after source cleanup' || change === 'remove after primary cleanup') {
+    if (
+      change === 'remove immediately after publication' ||
+      change === 'remove after source cleanup' ||
+      change === 'remove after primary cleanup'
+    ) {
       const remove = runHumanCmd('git', ['worktree', 'remove', '--force', sibling], main);
       assert.equal(remove.status, 0, remove.stderr);
       assert.equal(locksAt(main, ['claim', '--branch', 'agent/c', file, clean]).status, 0);
@@ -1381,11 +1395,23 @@ runpy.run_path(script, run_name='__main__')
     ['edit at intent publication', 'an edit at intent publication preserves the source claim'],
     ['edit at journal rename', 'an edit at journal rename preserves the source claim'],
     ['edit at cleanup write', 'an edit at cleanup write preserves the source claim'],
+    [
+      'edit at recovery registration',
+      'an edit during recovery registration preserves the source claim'
+    ],
+    [
+      'edit at recovery registry read',
+      'an edit during recovery registry reads preserves the source claim'
+    ],
     ['interrupt at cleanup write', 'recovery preserves an edited source after a cleanup write'],
     ['remove before publication', 'destination removal during committed recovery preserves the source claim'],
     [
       'remove at destination publication',
       'destination removal after an interrupted registry write restores the source claim'
+    ],
+    [
+      'remove immediately after publication',
+      'destination removal immediately after publication leaves the files claimable'
     ],
     [
       'remove after source cleanup',
