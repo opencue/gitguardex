@@ -142,6 +142,7 @@ def in_heavy_scope():
                and scope.parent.name in ("app-gxheavy.slice", "session-gxheavy.slice")
                and scope.parent.parent.parent == manager
                and number(scope / "memory.max") is not None
+               and number(scope / "memory.swap.max") is not None
                for scope in (group, *group.parents))
 
 
