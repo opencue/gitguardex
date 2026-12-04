@@ -84,14 +84,17 @@ test('watch ignores a replaced journal even when its writer PID is still alive',
   assert.equal(createFinishStatusReader(root)(now), null);
 });
 
-test('watch resumes after a successful preflight retry', (t) => {
+test('watch resumes when a failed preflight is retried or skipped', (t) => {
   const { root, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
-  emit({ ...preflight, state: 'failed', kind: 'preflight-test-summary', detail: 'Failed tests' });
-  emit({ ...preflight, state: 'failed' });
   const read = createFinishStatusReader(root);
-  assert.equal(read(now)?.state, 'failed');
-  emit({ ...preflight, state: 'complete' });
+  for (const state of ['running', 'complete', 'skipped']) {
+    emit({ ...preflight, state: 'failed', kind: 'preflight-test-summary', detail: 'Failed tests' });
+    emit({ ...preflight, state: 'failed' });
+    assert.equal(read(now)?.state, 'failed');
+    emit({ ...preflight, state });
+    assert.equal(read(now)?.state, state);
+  }
   emit({ detail: 'waiting for review' });
   assert.equal(read(now)?.waitingFor, 'waiting for review');
   assert.equal(read(now + 60_001)?.waitingFor, 'waiting for review');

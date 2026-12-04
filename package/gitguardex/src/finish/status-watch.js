@@ -139,7 +139,7 @@ function summarizeRun(events, now, snapshot) {
       if (previous && previous.state !== 'running') continue;
       lastHeartbeatAt = event.timestamp;
     }
-    if (event.stage === 'preflight' && event.state === 'complete') {
+    if (event.stage === 'preflight') {
       failure = null;
       preflightFailed = false;
     }
