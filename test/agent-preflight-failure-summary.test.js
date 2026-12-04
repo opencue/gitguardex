@@ -184,6 +184,10 @@ process.exitCode = 1;
       ['child failure']
     ],
     [
+      'TAP version 13\n# Subtest: interrupted suite\n    not ok 1 - child failure',
+      ['child failure']
+    ],
+    [
       '# Subtest: passing suite\nok 1 - passing suite\n# Subtest: interrupted suite\n' +
         '    not ok 1 - child failure\n    1..1\n1..2',
       ['child failure']
@@ -243,6 +247,16 @@ process.exitCode = 1;
     ],
     [
       'TAP version 13\n    1..1\n    ok 1 - planned child\n        not ok 1 - postamble\nnot ok 1 - parent',
+      ['parent']
+    ],
+    [
+      'TAP version 13\n    not ok 1 - application output\n    1..1\n' +
+        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
+      ['parent']
+    ],
+    [
+      'TAP version 13\n1..1\n    not ok 1 - application output\n    1..1\n' +
+        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...',
       ['parent']
     ],
     ['1..2\nok 1 - first test\nnot ok 1 - duplicate\nnot ok 2 - second test', ['second test']],
@@ -327,10 +341,12 @@ process.exitCode = 1;
     'TAP version 13\nok 1 - first test\nnot ok 2 - stray output\n1..1',
     'TAP version 13\n    not ok 1 - indented application output\nok 1 - passing test\n1..1',
     'TAP version 13\nok 1 - first test\n    not ok 1 - teardown output\n1..1',
+    'TAP version 13\nok 1 - first test\n    not ok 1 - teardown output',
     'TAP version 13\n# Subtest: missing parent\n    not ok 1 - orphaned failure\n1..1',
     '1..0 # SKIP no tests\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     '    not ok 1 - indented application output',
     '    not ok 1 - indented application output\nok application started',
+    '    not ok 1 - indented application output\nnot ok 1 - result log\n# Subtest: empty marker',
     '1..1\n# Subtest: only planned test\nok 1 - only planned test\n    not ok 1 - log output\nok application started',
     '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     'ok 1 - only planned test\n1..1\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',

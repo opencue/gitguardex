@@ -103,7 +103,7 @@ summarize_failed_tests() {
     const nestedResults = new Map();
     // A nested plan can validate a child even when the reporter never emits its parent result.
     const hasSubtestEvidence = () => hasSubtestMarker && results.slice(streamStart).some(
-      ({ depth, scope }, index, stream) => depth > 0 && (stream[index + 1]?.depth === 0 ||
+      ({ markerDepth, scope }, index, stream) => markerDepth >= 0 && (stream[index + 1]?.depth === 0 ||
         scope?.hasSubtestPlan)
     );
     const clearChildren = (depth) => {
@@ -278,8 +278,7 @@ summarize_failed_tests() {
             const validSlot = slot >= 1 && slot <= planSize && !seen.has(slot);
             for (let child = start; child < i; child++) {
               const result = results[child];
-              if (!isChild(result, depth) ||
-                  (validSlot && (result.markerDepth >= depth || result.scope?.size !== undefined))) {
+              if (!isChild(result, depth) || (validSlot && result.markerDepth >= depth)) {
                 results[kept++] = result;
               }
             }
@@ -371,7 +370,7 @@ summarize_failed_tests() {
           // A valid top-level slot does not validate indented output.
           for (let i = results.length - 1; i >= streamStart && results[i].depth > depth; i--) {
             const result = results[i];
-            if (result.markerDepth < depth && result.scope?.size === undefined) results.splice(i, 1);
+            if (result.markerDepth < depth) results.splice(i, 1);
           }
         }
         lastResult.testNumber = number ? testNumber : null;
@@ -404,6 +403,10 @@ summarize_failed_tests() {
     if ((completedPlan !== null && !subtestEvidence) ||
         (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !subtestEvidence)))) {
       results.length = streamStart;
+    }
+    // At EOF, an indented result without a parent needs its own subtest marker.
+    for (let i = results.length - 1; i >= streamStart && results[i].depth > 0; i--) {
+      if (results[i].markerDepth < 0) results.splice(i, 1);
     }
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
     const retained = new Set(results);
