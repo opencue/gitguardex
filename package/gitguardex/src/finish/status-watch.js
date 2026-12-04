@@ -446,7 +446,7 @@ function createFinishStatusReader(repoRoot, signal) {
         if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
           failures.set(file, { stat: view.stat, run, ...run[FAILURE_OFFSET] });
-        } else if (checkActive) {
+        } else if ((run || historyLimited || view.firstRecordPending) && checkActive) {
           probes.push({
             id,
             file,
