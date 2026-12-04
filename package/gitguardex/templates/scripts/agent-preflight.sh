@@ -97,7 +97,7 @@ summarize_failed_tests() {
     // A nested plan can validate a child even when the reporter never emits its parent result.
     const hasSubtestEvidence = () => hasSubtestMarker && results.slice(streamStart).some(
       ({ depth, scope }, index, stream) => depth > 0 && (stream[index + 1]?.depth === 0 ||
-        (scope?.size !== undefined && nestedResults.get(depth) === scope))
+        scope?.hasSubtestPlan)
     );
     const clearChildren = (depth) => {
       for (const nestedDepth of nestedResults.keys()) {
@@ -179,6 +179,7 @@ summarize_failed_tests() {
         clearChildren(depth);
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
         scope.size = Number(nestedPlan[2]);
+        scope.hasSubtestPlan = hasSubtestMarker;
         // Deeper results at the end have no enclosing result before the plan.
         while (results.length > streamStart && results.at(-1).depth > depth) results.pop();
         // A trailing plan can invalidate already buffered results and their children.

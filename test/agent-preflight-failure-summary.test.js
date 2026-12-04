@@ -183,6 +183,10 @@ process.exitCode = 1;
       ['child failure']
     ],
     [
+      '# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1\n# Subtest: next suite',
+      ['child failure']
+    ],
+    [
       '# Subtest: headerless suite\n    not ok 1 - child failure\n    1..1\nnot ok - headerless suite\n' +
         'TAP version 13\n1..1\nok 1 - next stream',
       ['child failure', 'headerless suite']
@@ -256,6 +260,7 @@ process.exitCode = 1;
   for (const output of [
     'TAP version 13\n    not ok 1 - stray output\n1..1\nok 1 - the only planned test',
     '    not ok 1 - stray output\n    1..1',
+    '    not ok 1 - stray output\n    1..1\n# Subtest: next suite',
     'ok 1 - first test\nnot ok 2 - stray output\n1..1',
     'TAP version 13\nok 1 - first test\nnot ok 2 - stray output\n1..1',
     'TAP version 13\nok 1 - first test\n    not ok 1 - teardown output\n1..1',
