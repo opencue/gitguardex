@@ -284,6 +284,10 @@ if snapshot:
     os.environ.update(child_env)
 
 def tracked_entries(root=b".", env=None):
+    if snapshot:
+        # A check may temporarily switch revisions without touching tracked bytes.
+        head_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "HEAD")[:-1]
+        stamps[head_path] = stamp(os.lstat(head_path))
     if sys.argv[2] == "receipt" and git_at(root, env, "ls-files", "-z", "--others", "--exclude-standard"):
         sys.exit(1)
     index = git_at(root, env, "ls-files", "-v", "--stage", "-z")

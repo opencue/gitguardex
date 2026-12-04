@@ -108,7 +108,11 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
     'live_fingerprint="$(preflight_tracked_fingerprint "$1")"',
     'snapshot_fingerprint="$(preflight_tracked_fingerprint "$2" snapshot "$1")"',
     '[[ "${snapshot_fingerprint%% *}" == "$live_fingerprint" ]]',
-    '[[ "$(preflight_tracked_fingerprint "$2" snapshot)" == "$snapshot_fingerprint" ]]'
+    '[[ "$(preflight_tracked_fingerprint "$2" snapshot)" == "$snapshot_fingerprint" ]]',
+    'original_head="$(git -C "$2" symbolic-ref HEAD)"',
+    'git -C "$2" symbolic-ref HEAD refs/heads/temporary-check',
+    'git -C "$2" symbolic-ref HEAD "$original_head"',
+    '[[ "$(preflight_tracked_fingerprint "$2" snapshot)" != "$snapshot_fingerprint" ]]'
   ].join('\n'), 'snapshot-test', live, snapshot], { env, encoding: 'utf8' });
   assert.equal(fs.statSync(snapshot).mode & 0o777, 0o751);
   assert.equal(fs.statSync(path.join(snapshot, 'payload')).mode & 0o777, 0o750);
