@@ -47,7 +47,7 @@ function fixture(t, pid = process.pid, startedAt = Date.now()) {
   return { root, file, now, emit };
 }
 
-test('watch keeps a short preflight failure behind newer successful runs', (t) => {
+test('watch keeps a short preflight failure behind newer successful runs', async (t) => {
   const { root, file, now, emit } = fixture(t, 2147483647);
   const preflight = { stage: 'preflight', state: 'failed', index: 2, label: 'Local preflight' };
   const detail = 'Failed tests: missing host package; fetches pinned Abide';
@@ -60,7 +60,7 @@ test('watch keeps a short preflight failure behind newer successful runs', (t) =
     fs.renameSync(finished.file, path.join(path.dirname(file), path.basename(finished.file)));
   }
   const read = createFinishStatusReader(root);
-  const failure = read(now + 2_000);
+  const failure = await read(now + 2_000);
   assert.equal(failure.state, 'failed');
   assert.equal(failure.failureDetail, detail);
   assert.equal(failure.lastHeartbeatAgeMs, 2_000);
@@ -72,43 +72,43 @@ test('watch keeps a short preflight failure behind newer successful runs', (t) =
     renderFinishStatus(failure, '\n  '),
     /heartbeat 00:02 ago\n  Failed tests: missing host package; fetches pinned Abide/
   );
-  assert.equal(read(now + 60_001), null);
+  assert.equal(await read(now + 60_001), null);
 });
 
-test('watch ignores a replaced journal even when its writer PID is still alive', (t) => {
+test('watch ignores a replaced journal even when its writer PID is still alive', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({});
   // Replace the file so the live process no longer owns its writable descriptor.
   fs.renameSync(file, file + '.old');
   fs.copyFileSync(file + '.old', file);
-  assert.equal(createFinishStatusReader(root)(now), null);
+  assert.equal(await createFinishStatusReader(root)(now), null);
 });
 
-test('watch resumes when a failed preflight is retried or skipped', (t) => {
+test('watch resumes when a failed preflight is retried or skipped', async (t) => {
   const { root, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
   const read = createFinishStatusReader(root);
   for (const state of ['running', 'complete', 'skipped']) {
     emit({ ...preflight, state: 'failed', kind: 'preflight-test-summary', detail: 'Failed tests' });
     emit({ ...preflight, state: 'running', kind: 'heartbeat' });
-    assert.equal(read(now)?.failureDetail, 'Failed tests');
+    assert.equal((await read(now))?.failureDetail, 'Failed tests');
     emit({ ...preflight, state: 'failed' });
-    assert.equal(read(now)?.state, 'failed');
+    assert.equal((await read(now))?.state, 'failed');
     emit({ ...preflight, state: 'running', kind: 'heartbeat' });
-    assert.equal(read(now)?.state, 'failed');
+    assert.equal((await read(now))?.state, 'failed');
     const heartbeat = new Date(now + 100).toISOString();
     emit({ kind: 'heartbeat', timestamp: heartbeat });
-    assert.equal(read(now + 100)?.lastHeartbeatAt, heartbeat);
+    assert.equal((await read(now + 100))?.lastHeartbeatAt, heartbeat);
     emit({ state: 'complete' });
     emit({ ...preflight, state });
-    assert.equal(read(now)?.state, state);
+    assert.equal((await read(now))?.state, state);
   }
   emit({ detail: 'waiting for review' });
-  assert.equal(read(now)?.waitingFor, 'waiting for review');
-  assert.equal(read(now + 60_001)?.waitingFor, 'waiting for review');
+  assert.equal((await read(now))?.waitingFor, 'waiting for review');
+  assert.equal((await read(now + 60_001))?.waitingFor, 'waiting for review');
 });
 
-test('watch requires write access and append mode on the same descriptor', (t) => {
+test('watch requires write access and append mode on the same descriptor', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({}, false);
   const writable = fs.openSync(file, 'r+');
@@ -116,40 +116,40 @@ test('watch requires write access and append mode on the same descriptor', (t) =
   t.after(() => fs.closeSync(writable));
   t.after(() => fs.closeSync(readOnlyAppend));
   const read = createFinishStatusReader(root);
-  assert.equal(read(now), null);
+  assert.equal(await read(now), null);
   const append = fs.openSync(file, 'a');
   t.after(() => fs.closeSync(append));
-  assert.equal(read(now)?.runId, path.basename(file, '.jsonl'));
+  assert.equal((await read(now))?.runId, path.basename(file, '.jsonl'));
 });
 
-test('watch shows another live stage when a preflight failure has no visible summary', (t) => {
+test('watch shows another live stage when a preflight failure has no visible summary', async (t) => {
   const { root, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight', state: 'failed' };
   emit({});
   emit({ ...preflight, state: 'running' });
   emit(preflight);
   const read = createFinishStatusReader(root);
-  assert.equal(read(now)?.stage, 'review');
+  assert.equal((await read(now))?.stage, 'review');
   emit({ ...preflight, kind: 'preflight-test-summary', detail: 'Failed tests' });
-  assert.equal(read(now)?.state, 'failed');
-  assert.equal(read(now + 60_001)?.stage, 'review');
+  assert.equal((await read(now))?.state, 'failed');
+  assert.equal((await read(now + 60_001))?.stage, 'review');
   emit({ kind: 'heartbeat', timestamp: new Date(now + 60_001).toISOString() });
-  assert.equal(read(now + 60_001)?.stage, 'review');
+  assert.equal((await read(now + 60_001))?.stage, 'review');
 });
 
-test('watch shows the previous completed stage when preflight fails without a summary', (t) => {
+test('watch shows the previous completed stage when preflight fails without a summary', async (t) => {
   const { root, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
   emit({ stage: 'prepare', index: 1, label: 'Prepare', state: 'complete' });
   emit(preflight);
   emit({ ...preflight, state: 'failed' });
 
-  const run = createFinishStatusReader(root)(now);
+  const run = await createFinishStatusReader(root)(now);
   assert.equal(run?.stage, 'prepare');
   assert.equal(run.state, 'complete');
 });
 
-test('watch keeps preflight stopped after a summary-only failure expires', (t) => {
+test('watch keeps preflight stopped after a summary-only failure expires', async (t) => {
   const { root, file, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
   emit(preflight);
@@ -158,39 +158,39 @@ test('watch keeps preflight stopped after a summary-only failure expires', (t) =
   emit({ ...preflight, kind: 'heartbeat' });
 
   const read = createFinishStatusReader(root);
-  assert.equal(read(now)?.state, 'failed');
-  assert.equal(read(now + 60_001), null);
+  assert.equal((await read(now))?.state, 'failed');
+  assert.equal(await read(now + 60_001), null);
   emit({ ...preflight, state: 'skipped' });
-  assert.equal(read(now + 60_001)?.state, 'skipped');
+  assert.equal((await read(now + 60_001))?.state, 'skipped');
 });
 
-test('watch stops preflight after a failed summary with blank detail', (t) => {
+test('watch stops preflight after a failed summary with blank detail', async (t) => {
   const { root, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
   const read = createFinishStatusReader(root);
   for (const detail of ['', ' \t ']) {
     emit(preflight);
-    assert.equal(read(now)?.stage, 'preflight');
+    assert.equal((await read(now))?.stage, 'preflight');
     const summary = { ...preflight, kind: 'preflight-test-summary', state: 'failed' };
     emit({ ...summary, detail: 'Failed tests' });
-    assert.equal(read(now)?.failureDetail, 'Failed tests');
+    assert.equal((await read(now))?.failureDetail, 'Failed tests');
     emit({ ...summary, detail, timestamp: new Date(now + 1).toISOString() });
-    assert.equal(read(now + 1), null);
+    assert.equal(await read(now + 1), null);
     emit({ ...preflight, kind: 'heartbeat' });
-    assert.equal(read(now + 1), null);
+    assert.equal(await read(now + 1), null);
   }
 });
 
-test('watch favors the last appended running stage when timestamps tie', (t) => {
+test('watch favors the last appended running stage when timestamps tie', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'earlier review' });
   emit({ stage: 'ci', detail: 'earlier checks' });
   emit({ detail: 'waiting for Codex' });
   emit({ stage: 'ci', detail: 'latest checks' });
-  assert.equal(createFinishStatusReader(root)(now).waitingFor, 'latest checks');
+  assert.equal((await createFinishStatusReader(root)(now)).waitingFor, 'latest checks');
 });
 
-test('watch rotates through thousands of exited journals within its PID probe budget', (t) => {
+test('watch rotates through thousands of exited journals within its PID probe budget', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({ detail: 'older live run' });
   const dir = path.dirname(file);
@@ -221,23 +221,23 @@ test('watch rotates through thousands of exited journals within its PID probe bu
   let run;
   for (let refresh = 0; refresh < 60 && !run; refresh += 1) {
     probes = 0;
-    run = read(now + refresh * 1000);
+    run = await read(now + refresh * 1000);
     assert.ok(probes <= 40, `refresh ${refresh} made ${probes} PID probes`);
   }
   assert.equal(run?.waitingFor, 'older live run');
-  assert.equal(read(now).waitingFor, 'older live run');
+  assert.equal((await read(now)).waitingFor, 'older live run');
 
   const newer = fixture(t, process.pid, now + 2049);
   newer.emit({ detail: 'newer live run', timestamp: new Date(now + 100).toISOString() });
   fs.renameSync(newer.file, path.join(dir, path.basename(newer.file)));
-  assert.equal(read(now + 100)?.waitingFor, 'newer live run');
+  assert.equal((await read(now + 100))?.waitingFor, 'newer live run');
   fs.unlinkSync(path.join(dir, path.basename(newer.file)));
   probes = 0;
-  assert.equal(read(now + 101)?.waitingFor, 'older live run');
+  assert.equal((await read(now + 101))?.waitingFor, 'older live run');
   assert.ok(probes <= 40);
 });
 
-test('a live finish with a fresh heartbeat outranks a recent failure even after a day', (t) => {
+test('a live finish with a fresh heartbeat outranks a recent failure even after a day', async (t) => {
   const { root, file, now, emit } = fixture(t);
   const later = now + 25 * 60 * 60 * 1000;
   emit({
@@ -254,10 +254,10 @@ test('a live finish with a fresh heartbeat outranks a recent failure even after 
     timestamp: new Date(later + 10).toISOString()
   });
   fs.renameSync(exited.file, path.join(path.dirname(file), path.basename(exited.file)));
-  assert.equal(createFinishStatusReader(root)(later + 20).waitingFor, 'waiting for Codex');
+  assert.equal((await createFinishStatusReader(root)(later + 20)).waitingFor, 'waiting for Codex');
 });
 
-test('watch retains the freshest verified writer when discovery rotates past it', (t) => {
+test('watch retains the freshest verified writer when discovery rotates past it', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({ detail: 'freshest writer', timestamp: new Date(now + 100).toISOString() });
   for (let offset = -45; offset <= 19; offset += 1) {
@@ -267,18 +267,18 @@ test('watch retains the freshest verified writer when discovery rotates past it'
     fs.renameSync(writer.file, path.join(path.dirname(file), path.basename(writer.file)));
   }
   const read = createFinishStatusReader(root);
-  assert.equal(read(now + 100)?.waitingFor, 'freshest writer');
-  assert.equal(read(now + 101)?.waitingFor, 'freshest writer');
+  assert.equal((await read(now + 100))?.waitingFor, 'freshest writer');
+  assert.equal((await read(now + 101))?.waitingFor, 'freshest writer');
 });
 
-test('watch keeps a stale heartbeat while the writer still owns the journal', (t) => {
+test('watch keeps a stale heartbeat while the writer still owns the journal', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({ kind: 'heartbeat' });
   const age = 25 * 60 * 60 * 1000;
-  assert.equal(createFinishStatusReader(root)(now + age)?.lastHeartbeatAgeMs, age);
+  assert.equal((await createFinishStatusReader(root)(now + age))?.lastHeartbeatAgeMs, age);
 });
 
-test('keeps a finish entry that starts on the journal tail boundary', (t) => {
+test('keeps a finish entry that starts on the journal tail boundary', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({
     kind: 'heartbeat',
@@ -290,10 +290,11 @@ test('keeps a finish entry that starts on the journal tail boundary', (t) => {
     file,
     '{}\n' + event + ' '.repeat(256 * 1024 - Buffer.byteLength(event) - 1) + '\n'
   );
-  assert.equal(createFinishStatusReader(root)(now).lastHeartbeatAt, new Date(now).toISOString());
+  const run = await createFinishStatusReader(root)(now);
+  assert.equal(run.lastHeartbeatAt, new Date(now).toISOString());
 });
 
-test('watch keeps stage timing when older events fall outside the journal tail', (t) => {
+test('watch keeps stage timing when older events fall outside the journal tail', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({});
   emit({
@@ -305,7 +306,7 @@ test('watch keeps stage timing when older events fall outside the journal tail',
   emit({ detail: 'round 2 via Codex', timestamp: new Date(now + 16_000).toISOString() });
 
   const read = createFinishStatusReader(root);
-  const run = read(now + 17_000);
+  const run = await read(now + 17_000);
   assert.equal(run.stageElapsedMs, 17_000);
   assert.equal(run.lastHeartbeatAgeMs, 2000);
   assert.equal(run.waitingFor, 'round 2 via Codex');
@@ -315,7 +316,7 @@ test('watch keeps stage timing when older events fall outside the journal tail',
     positions.push(args[4]);
     return readSync(...args);
   });
-  const refreshed = read(now + 18_000);
+  const refreshed = await read(now + 18_000);
   assert.equal(refreshed.stageElapsedMs, 18_000);
   assert.equal(refreshed.lastHeartbeatAgeMs, 3000);
   assert.deepEqual(positions, []);
@@ -325,28 +326,28 @@ test('watch keeps stage timing when older events fall outside the journal tail',
     timestamp: new Date(now + 18_000).toISOString()
   });
   fs.truncateSync(file, fs.statSync(file).size - 1);
-  assert.equal(read(now + 18_000)?.waitingFor, 'round 2 via Codex');
+  assert.equal((await read(now + 18_000))?.waitingFor, 'round 2 via Codex');
   fs.appendFileSync(file, '\n');
-  const appended = read(now + 19_000);
+  const appended = await read(now + 19_000);
   assert.equal(appended?.waitingFor, 'round 3 via Codex');
   assert.equal(appended?.stageElapsedMs, 19_000);
 });
 
-test('watch replays a growing journal after an earlier record is rewritten', (t) => {
+test('watch replays a growing journal after an earlier record is rewritten', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({ stage: 'prepare', detail: 'stale prepare state' });
   fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
   emit({ state: 'complete' });
 
   const read = createFinishStatusReader(root);
-  assert.equal(read(now)?.stage, 'prepare');
+  assert.equal((await read(now))?.stage, 'prepare');
   const journal = fs.readFileSync(file, 'utf8').replace('"stage":"prepare"', '"stage":"cleanup"');
   fs.writeFileSync(file, journal);
   emit({ stage: 'merge', state: 'complete' });
-  assert.equal(read(now)?.stage, 'cleanup');
+  assert.equal((await read(now))?.stage, 'cleanup');
 });
 
-test('watch reads a fixed window on each append and marks older history unchecked', (t) => {
+test('watch reads a fixed window on each append and marks older history unchecked', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({ stage: 'prepare', detail: 'outside the watch window' });
   fs.appendFileSync(file, ' '.repeat(5 * 1024 * 1024) + '\n');
@@ -363,7 +364,7 @@ test('watch reads a fixed window on each append and marks older history unchecke
   for (const stage of ['review', 'ci', 'merge']) {
     emit({ stage, detail: 'progress' });
     bytes = 0;
-    const run = read(now);
+    const run = await read(now);
     assert.ok(bytes <= 3 * 1024 * 1024, `read ${bytes} bytes in one refresh`);
     assert.equal(run?.stage, stage);
     assert.equal(run.historyLimited, true);
@@ -371,7 +372,7 @@ test('watch reads a fixed window on each append and marks older history unchecke
   }
 });
 
-test('watch recovers a live update behind an oversized incomplete append', (t) => {
+test('watch recovers a live update behind an oversized incomplete append', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({ detail: 'waiting for Codex' });
   fs.appendFileSync(file, '{"partial":"' + 'x'.repeat(3 * 256 * 1024));
@@ -381,79 +382,79 @@ test('watch recovers a live update behind an oversized incomplete append', (t) =
     if (Buffer.isBuffer(args[0])) copiedBytes += args[0].length;
     return from(...args);
   });
-  assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for Codex');
+  assert.equal((await createFinishStatusReader(root)(now))?.waitingFor, 'waiting for Codex');
   assert.ok(copiedBytes <= 256 * 1024, `copied ${copiedBytes} bytes of unfinished data`);
 });
 
-test('watch marks history limited when it skips an oversized complete record', (t) => {
+test('watch marks history limited when it skips an oversized complete record', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({});
   emit({ state: 'finished', detail: 'x'.repeat(1024 * 1024) });
 
-  const run = createFinishStatusReader(root)(now);
+  const run = await createFinishStatusReader(root)(now);
   assert.equal(run?.stage, 'review');
   assert.equal(run.historyLimited, true);
   assert.match(renderFinishStatus(run), /older history unchecked/);
 });
 
-test('watch marks the stage unknown when no complete event fits in the history window', (t) => {
+test('watch marks the stage unknown when no complete event fits in the history window', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({});
   fs.appendFileSync(file, ' '.repeat(3 * 1024 * 1024));
-  const run = createFinishStatusReader(root)(now);
+  const run = await createFinishStatusReader(root)(now);
   assert.equal(run?.state, 'unknown');
   assert.equal(run.historyLimited, true);
   assert.match(renderFinishStatus(run), /unknown stage.*older history unchecked/);
 });
 
-test('watch keeps a valid running label after a malformed update', (t) => {
+test('watch keeps a valid running label after a malformed update', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({});
   emit({ label: { text: 'invalid' } });
-  assert.equal(createFinishStatusReader(root)(now)?.label, 'AI review');
+  assert.equal((await createFinishStatusReader(root)(now))?.label, 'AI review');
 });
 
-test('watch ignores failed records with invalid stage or progress', (t) => {
+test('watch ignores failed records with invalid stage or progress', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({});
   emit({ state: 'failed', stage: undefined });
   emit({ state: 'failed', index: 0 });
   emit({ kind: 'heartbeat', detail: 'still waiting for Codex' });
-  assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'still waiting for Codex');
+  assert.equal((await createFinishStatusReader(root)(now))?.waitingFor, 'still waiting for Codex');
 });
 
-test('preflight failure keeps another stage visible while the finish writer is active', (t) => {
+test('preflight failure keeps another stage visible while the finish writer is active', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({ stage: 'prepare', state: 'complete' });
   emit({ stage: 'preflight', state: 'failed' });
-  const status = createFinishStatusReader(root)(now);
+  const status = await createFinishStatusReader(root)(now);
   assert.equal(status?.stage, 'prepare');
   assert.equal(status?.state, 'complete');
 });
 
-test('watch keeps a live run after a record with an invalid timestamp object', (t) => {
+test('watch keeps a live run after a record with an invalid timestamp object', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'waiting for Codex' });
   emit({ timestamp: { toString: null } });
-  assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for Codex');
+  assert.equal((await createFinishStatusReader(root)(now))?.waitingFor, 'waiting for Codex');
 });
 
-test('watch honors an oversized complete finish record while the writer still owns the journal', (t) => {
+test('watch honors an oversized complete finish record while the writer still owns the journal', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({});
   emit({ state: 'finished', detail: '界'.repeat(200 * 1024) });
-  assert.equal(createFinishStatusReader(root)(now), null);
+  assert.equal(await createFinishStatusReader(root)(now), null);
 });
 
-test('watch skips records over its memory limit and resumes at the next newline', (t) => {
+test('watch skips records over its memory limit and resumes at the next newline', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'waiting for review' });
   emit({ state: 'finished', detail: '界'.repeat(1024 * 1024) });
   emit({ detail: 'waiting for CI' });
-  assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for CI');
+  assert.equal((await createFinishStatusReader(root)(now))?.waitingFor, 'waiting for CI');
 });
 
-test('watch keeps a live update after a complete record that cannot be decoded', (t) => {
+test('watch keeps a live update after a complete record that cannot be decoded', async (t) => {
   const { root, file, now, emit } = fixture(t);
   const recordSize = 512 * 1024;
   emit({ detail: 'waiting for review' });
@@ -465,10 +466,10 @@ test('watch keeps a live update after a complete record that cannot be decoded',
     if (this.length === recordSize) throw new RangeError('Cannot create a string this long');
     return bufferToString.apply(this, args);
   });
-  assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for CI');
+  assert.equal((await createFinishStatusReader(root)(now))?.waitingFor, 'waiting for CI');
 });
 
-test('watch skips history on each refresh when the tail records a successful finish', (t) => {
+test('watch skips history on each refresh when the tail records a successful finish', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'x'.repeat(256 * 1024) });
   emit({ state: 'finished' });
@@ -479,13 +480,13 @@ test('watch skips history on each refresh when the tail records a successful fin
     return readSync(...args);
   });
   const read = createFinishStatusReader(root);
-  assert.equal(read(now), null);
-  assert.equal(read(now + 1000), null);
+  assert.equal(await read(now), null);
+  assert.equal(await read(now + 1000), null);
   assert.equal(positions.length, 2);
   assert.ok(positions.every((position) => position > 0));
 });
 
-test('watch keeps a recent failure outside the tail after its writer exits', (t) => {
+test('watch keeps a recent failure outside the tail after its writer exits', async (t) => {
   const { root, file, now, emit } = fixture(t, 2147483647);
   const failure = { stage: 'preflight', state: 'failed', index: 2, label: 'Local preflight' };
   const detail = 'Failed tests: detects the failing test';
@@ -502,15 +503,15 @@ test('watch keeps a recent failure outside the tail after its writer exits', (t)
     return readSync(...args);
   });
   const read = createFinishStatusReader(root);
-  assert.equal(read(now)?.failureDetail, detail);
+  assert.equal((await read(now))?.failureDetail, detail);
   assert.ok(positions.includes(0));
   positions.length = 0;
-  assert.equal(read(now + 1000)?.failureDetail, detail);
+  assert.equal((await read(now + 1000))?.failureDetail, detail);
   assert.ok(positions.every((position) => position > 0));
-  assert.equal(read(now + 60_001), null);
+  assert.equal(await read(now + 60_001), null);
 });
 
-test('watch displays a fresh failure with a preserved old mtime outside the PID probe batch', (t) => {
+test('watch displays a fresh failure with a preserved old mtime outside the PID probe batch', async (t) => {
   const { root, file, now, emit } = fixture(t, 2147483647);
   for (let offset = 1; offset <= 40; offset += 1) {
     const other = fixture(t, 2147483647, now + offset);
@@ -525,26 +526,26 @@ test('watch displays a fresh failure with a preserved old mtime outside the PID 
   });
   const staleMtime = new Date(now - 66_000);
   fs.utimesSync(file, staleMtime, staleMtime);
-  assert.equal(createFinishStatusReader(root)(now)?.failureDetail, 'Failed tests');
+  assert.equal((await createFinishStatusReader(root)(now))?.failureDetail, 'Failed tests');
 });
 
-test('a later finish closes a failed run in both short and truncated journals', (t) => {
+test('a later finish closes a failed run in both short and truncated journals', async (t) => {
   const { root, file, now, emit } = fixture(t, 2147483647);
   const failure = { stage: 'preflight', state: 'failed' };
   emit({ ...failure, kind: 'preflight-test-summary', detail: 'Failed tests: fixture' });
   emit(failure);
   const read = createFinishStatusReader(root);
-  assert.equal(read(now)?.state, 'failed');
+  assert.equal((await read(now))?.state, 'failed');
   const prior = fs.readFileSync(file, 'utf8');
   emit({ state: 'finished' });
-  const short = read(now);
+  const short = await read(now);
   fs.writeFileSync(file, prior + ' '.repeat(256 * 1024) + '\n');
   emit({ state: 'finished' });
-  assert.equal(read(now), null);
+  assert.equal(await read(now), null);
   assert.equal(short, null);
 });
 
-test('watch recovers a failed run heartbeat outside the journal tail', (t) => {
+test('watch recovers a failed run heartbeat outside the journal tail', async (t) => {
   const { root, file, now, emit } = fixture(t, 2147483647);
   const failure = { stage: 'preflight', state: 'failed', index: 2, label: 'Local preflight' };
   emit({ kind: 'heartbeat' });
@@ -554,7 +555,7 @@ test('watch recovers a failed run heartbeat outside the journal tail', (t) => {
   emit({ ...failure, kind: 'preflight-test-summary', detail: 'Failed tests: fixture' });
   emit(failure);
 
-  const run = createFinishStatusReader(root)(now + 100);
+  const run = await createFinishStatusReader(root)(now + 100);
   assert.equal(run.state, 'failed');
   assert.equal(run.lastHeartbeatAt, new Date(now).toISOString());
   assert.equal(run.lastHeartbeatAgeMs, 100);
@@ -587,6 +588,64 @@ test('native Windows watch explains the WSL requirement instead of waiting forev
 test('interactive watch clips wide characters before they can wrap', () => {
   assert.equal(clipWatchLine('abc漢字', 6), 'abc漢…');
   assert.equal(clipWatchLine('漢字', 4), '漢字');
+});
+
+test('interactive watch keeps heartbeat age in narrow summaries', () => {
+  const run = {
+    index: 4,
+    total: 8,
+    label: 'AI review',
+    state: 'running',
+    stageElapsedMs: 17_000,
+    lastHeartbeatAgeMs: 2_000
+  };
+  for (const [status, width] of [
+    [run, 24],
+    [{ ...run, failureDetail: 'Failed tests' }, 12]
+  ]) {
+    const [summary] = renderFinishStatus(status, '\n  ', width).split('\n');
+    assert.equal(clipWatchLine(summary, width), summary);
+    assert.match(summary, /00:02/);
+  }
+});
+
+test('macOS watch starts ownership probes together and cancels them on abort', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({});
+  const other = fixture(t, process.pid, now + 1);
+  other.emit({});
+  fs.renameSync(other.file, path.join(path.dirname(file), path.basename(other.file)));
+  const modulePath = require.resolve('../package/gitguardex/src/finish/status-watch');
+  const originalModule = require.cache[modulePath];
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  t.after(() => {
+    require.cache[modulePath] = originalModule;
+    Object.defineProperty(process, 'platform', platform);
+  });
+  Object.defineProperty(process, 'platform', { value: 'darwin' });
+  const controller = new AbortController();
+  let cancelled = 0;
+  const execFile = t.mock.method(
+    require('node:child_process'),
+    'execFile',
+    (_file, _args, { signal }, callback) => {
+      signal.addEventListener(
+        'abort',
+        () => {
+          cancelled++;
+          callback(new Error('aborted'));
+        },
+        { once: true }
+      );
+    }
+  );
+  delete require.cache[modulePath];
+  const read = require(modulePath).createFinishStatusReader(root, controller.signal);
+  const refresh = read(now);
+  assert.equal(execFile.mock.callCount(), 2);
+  controller.abort();
+  assert.equal(await refresh, null);
+  assert.equal(cancelled, 2);
 });
 
 test('watch rejects combinations with strict and verbose scan options', () => {
@@ -634,7 +693,7 @@ test('watch keeps exit status 130 when a pending stdout write fails after Ctrl-C
   assert.equal(result.status, 130);
 });
 
-test('watch reports elapsed time, last heartbeat, and exact wait reason from the journal', (t) => {
+test('watch reports elapsed time, last heartbeat, and exact wait reason from the journal', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({ detail: 'round 1 via Codex' });
   emit({
@@ -644,7 +703,7 @@ test('watch reports elapsed time, last heartbeat, and exact wait reason from the
   });
   fs.appendFileSync(file, '{"partial":');
   const read = createFinishStatusReader(root);
-  const active = read(now + 17_000);
+  const active = await read(now + 17_000);
   assert.equal(active.stageElapsedMs, 17_000);
   assert.equal(active.lastHeartbeatAgeMs, 2000);
   assert.equal(active.waitingFor, 'round 1 via Codex');
@@ -663,7 +722,7 @@ test('watch reports elapsed time, last heartbeat, and exact wait reason from the
   fs.appendFileSync(file, 'true}\n');
   emit({ detail: 'round 2 via Codex', timestamp: new Date(now + 16_000).toISOString() });
   emit({ state: '\x1b[2J', timestamp: new Date(now + 16_500).toISOString() });
-  const updated = read(now + 17_000);
+  const updated = await read(now + 17_000);
   assert.equal(updated.stageElapsedMs, 17_000);
   assert.equal(updated.waitingFor, 'round 2 via Codex');
   emit({ state: 'complete', timestamp: new Date(now + 17_000).toISOString() });
@@ -681,9 +740,9 @@ test('watch reports elapsed time, last heartbeat, and exact wait reason from the
     state: 'complete',
     timestamp: new Date(now + 19_000).toISOString()
   });
-  assert.equal(read(now + 20_000).stage, 'ci');
+  assert.equal((await read(now + 20_000)).stage, 'ci');
   emit({ stage: 'cleanup', state: 'finished' });
-  assert.equal(read(), null);
+  assert.equal(await read(), null);
 });
 
 test(

@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { execFile } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { resolveRepoRoot } = require('../git');
 const { FINISH_RUN_ID_RE, primaryCheckout } = require('./event-location');
@@ -12,7 +12,7 @@ const PID_PROBE_BUDGET = 40;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 const FINISHED = Symbol('finished');
 
-function ownsJournal({ pid, file }) {
+function ownsJournal({ pid, file }, signal) {
   try {
     process.kill(pid, 0);
   } catch (error) {
@@ -36,17 +36,27 @@ function ownsJournal({ pid, file }) {
     });
   }
   // macOS lacks /proc; a live PID alone cannot establish ownership.
-  const result = spawnSync('lsof', ['-nP', '-a', '-p', String(pid), '+fG', '-FfaG', '--', file], {
-    encoding: 'utf8',
-    env: { ...process.env, PATH: '/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin' },
-    timeout: 500
-  });
-  return (
-    result.status === 0 &&
-    result.stdout.split(/^f/m).some((descriptor) => {
-      const flags = Number.parseInt(descriptor.match(/^G0x([0-9a-f]+)/im)?.[1], 16);
-      return /^a[wu]$/m.test(descriptor) && (flags & fs.constants.O_APPEND) !== 0;
-    })
+  return new Promise((resolve) =>
+    execFile(
+      'lsof',
+      ['-nP', '-a', '-p', String(pid), '+fG', '-FfaG', '--', file],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: '/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin' },
+        timeout: 500,
+        killSignal: 'SIGKILL',
+        signal
+      },
+      (error, stdout) => {
+        resolve(
+          !error &&
+            stdout.split(/^f/m).some((descriptor) => {
+              const flags = Number.parseInt(descriptor.match(/^G0x([0-9a-f]+)/im)?.[1], 16);
+              return /^a[wu]$/m.test(descriptor) && (flags & fs.constants.O_APPEND) !== 0;
+            })
+        );
+      }
+    )
   );
 }
 
@@ -187,12 +197,12 @@ function summarizeRun(events, now, snapshot) {
   };
 }
 
-function createFinishStatusReader(repoRoot) {
+function createFinishStatusReader(repoRoot, signal) {
   const roots = [...new Set([repoRoot, primaryCheckout(repoRoot)])];
   let cursor = 0;
   let activeFiles = new Set();
   let histories = new Map();
-  return (now = Date.now()) => {
+  return async (now = Date.now()) => {
     const previousHistories = histories;
     histories = new Map();
     const candidates = [];
@@ -200,6 +210,7 @@ function createFinishStatusReader(repoRoot) {
     let activeFile;
     let recentFailure = null;
     let unknown = null;
+    const probes = [];
     for (const root of roots) {
       try {
         const directory = finishEventDirectory(root);
@@ -263,18 +274,25 @@ function createFinishStatusReader(repoRoot) {
         if (run?.state === 'failed') {
           if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
             recentFailure = run;
-        } else if ((run || historyLimited) && checkActive && ownsJournal(candidate)) {
-          // Reserve one retained slot for the displayed writer and half the probes for discovery.
-          if (activeFiles.size < PID_PROBE_BUDGET / 2 - 2) activeFiles.add(file);
-          if (!run) {
-            unknown ??= { runId: id, state: 'unknown', historyLimited: true };
-          } else if (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) {
-            active = run;
-            activeFile = file;
-          }
+        } else if ((run || historyLimited) && checkActive) {
+          probes.push({ id, file, run, owned: ownsJournal(candidate, signal) });
         }
       } catch {
         // Finish journals can rotate or disappear independently of each other.
+      }
+    }
+    // Start the whole batch before waiting, then keep selection in journal order.
+    const ownership = await Promise.allSettled(probes.map(({ owned }) => owned));
+    if (signal?.aborted) return null;
+    for (const [index, { id, file, run }] of probes.entries()) {
+      if (ownership[index].status !== 'fulfilled' || !ownership[index].value) continue;
+      // Reserve one retained slot for the displayed writer and half the probes for discovery.
+      if (activeFiles.size < PID_PROBE_BUDGET / 2 - 2) activeFiles.add(file);
+      if (!run) {
+        unknown ??= { runId: id, state: 'unknown', historyLimited: true };
+      } else if (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) {
+        active = run;
+        activeFile = file;
       }
     }
     if (activeFile) activeFiles.add(activeFile);
@@ -299,13 +317,19 @@ function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
     return `GITGUARDEX FINISH · unknown stage${detailSeparator}older history unchecked`;
   }
   const heading = `GITGUARDEX FINISH ${run.index}/${run.total} · ${run.label}`;
-  const heartbeat =
-    run.lastHeartbeatAgeMs === null
-      ? 'not yet reported'
-      : `${formatElapsed(run.lastHeartbeatAgeMs)} ago`;
+  const heartbeatAge =
+    run.lastHeartbeatAgeMs === null ? null : formatElapsed(run.lastHeartbeatAgeMs);
+  const heartbeat = heartbeatAge === null ? 'not yet reported' : `${heartbeatAge} ago`;
   // UTF-8 byte length is a conservative cell estimate for the timing suffix.
-  const summary = (suffix) =>
-    clipWatchLine(heading, Math.max(1, width - Buffer.byteLength(suffix) - 1)) + suffix;
+  const summary = (suffix) => {
+    const headingWidth = width - Buffer.byteLength(suffix) - 1;
+    if (headingWidth >= 1) return clipWatchLine(heading, headingWidth) + suffix;
+    const timing = suffix.replace(/^ (?:· )?/, '');
+    if (Buffer.byteLength(timing) <= width || heartbeatAge === null) return timing;
+    const lastHeartbeat = `heartbeat ${heartbeat}`;
+    if (lastHeartbeat.length <= width) return lastHeartbeat;
+    return heartbeat.length <= width ? heartbeat : heartbeatAge;
+  };
   if (run.failureDetail) {
     const lastHeartbeat = run.lastHeartbeatAgeMs === null ? '' : ` · heartbeat ${heartbeat}`;
     return `${summary(` failed${lastHeartbeat}`)}${detailSeparator}${historyNote}${run.failureDetail}`;
@@ -317,8 +341,8 @@ function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
 
 async function watchFinishStatus({ target, json }) {
   if (process.platform === 'win32') throw new Error('gx status --watch: use WSL on Windows');
-  const read = createFinishStatusReader(resolveRepoRoot(target));
   const controller = new AbortController();
+  const read = createFinishStatusReader(resolveRepoRoot(target), controller.signal);
   const stdout = process.stdout;
   const interactive = stdout.isTTY && !json;
   let drawn = false;
@@ -337,7 +361,8 @@ async function watchFinishStatus({ target, json }) {
   stdout.on('error', onOutputError);
   try {
     while (!controller.signal.aborted) {
-      const run = read();
+      const run = await read();
+      if (controller.signal.aborted) break;
       let output;
       if (interactive) {
         const width = Math.max(1, (stdout.columns || 80) - 1);
