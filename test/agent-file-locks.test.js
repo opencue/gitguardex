@@ -40,8 +40,7 @@ function makeRepo() {
 }
 
 function fireSessionHook(cwd, client, event, env = {}, { throughCli = false } = {}) {
-  // Use the launcher only when checking its own policy; workers must finish
-  // before assertions about cleanup inspect the file registry.
+  // Only policy checks use the launcher, which may detach its worker.
   const [runner, ...prefix] = throughCli ? [process.execPath, cliPath, 'locks'] : ['python3', LOCK_PY];
   const result = cp.spawnSync(runner, [...prefix, 'session-end', client], {
     cwd,
@@ -646,7 +645,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
 
     assert.deepEqual(listedLocks(repo), [included]);
 
-    // Change the rules without refreshing the index or populating the file.
+    // Leave the index and file untouched.
     const rules = runHumanCmd('git', ['rev-parse', '--git-path', 'info/sparse-checkout'], repo);
     assert.equal(rules.status, 0, rules.stderr);
     fs.appendFileSync(path.resolve(repo, rules.stdout.trim()), '/excluded/\n');
@@ -874,7 +873,7 @@ PATH="$GUARDEX_TEST_REAL_PATH" exec git "$@"
         { mode: 0o755 }
       );
 
-      // Wait for the worker itself, not the CLI hook that can detach it.
+      // Wait for cleanup, not launcher exit.
       const stopped = cp.spawnSync('python3', [LOCK_PY, 'session-end', 'codex'], {
         cwd: repo,
         env: {
@@ -1236,7 +1235,7 @@ runpy.run_path(script, run_name='__main__')
       assert.equal(validation.status, 0, validation.stderr);
       assert.deepEqual(listedLocks(other, '--branch', 'agent/c'), [file, unrelated].sort());
       assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 1);
-      // The completed transfer must not resurrect source locks after its destination is removed.
+      // Removing the recipient must not resurrect the source lock.
       assert.equal(locksAt(other, ['claim', '--branch', 'agent/c', clean]).status, 0);
       return;
     }
@@ -1336,10 +1335,10 @@ runpy.run_path(script, run_name='__main__')
       assert.equal(fs.existsSync(path.join(main, '.git/agent-file-locks.pending.json')), false);
       return;
     }
-    // The next claimant recovers the interrupted transfer even without a status probe.
+    // The next claim recovers without a status probe.
     const retried = locksAt(sibling, ['claim', '--branch', 'agent/b', clean]);
     if (change === 'source is copied and repaired') {
-      // Copying also changes the clean file's stamp, so its original claim stays.
+      // The copy changes the stamp, preserving the original claim.
       assert.equal(retried.status, 1, retried.stderr);
       assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), ['unrelated.txt']);
       assert.deepEqual(listedLocks(sibling, '--branch', branch).sort(), [file, clean].sort());
@@ -2388,7 +2387,7 @@ exit "$result"
         })
       );
       const exit = await once(hook, 'exit');
-      // The CLI's deadline message and exit both arrive before we unblock the worker.
+      // The CLI reports its deadline and exits before we unblock the worker.
       const stderr = fs.readFileSync(stderrPath, 'utf8');
       assert.deepEqual(exit, [0, null], stderr);
       assert.equal(holder.exitCode, null, 'the hook returned before the mutex owner released it');
@@ -2418,14 +2417,14 @@ with open(sys.argv[1]) as lock:
       assert.deepEqual(Object.keys(readRegistry().locks).sort(), files);
       assert.ok(Object.values(readRegistry().locks).every((entry) => !entry.session_release));
       assert.match(stderr, /Session-end cleanup is still running/);
-      // Simulate a claim refreshed by the current mutex holder after the close hook started.
+      // Refresh a claim after the close hook starts.
       const renewed = readRegistry();
       renewed.locks['resumed.txt'].claimed_at = new Date().toISOString();
       fs.writeFileSync(registry, JSON.stringify(renewed));
       holder.stdin.end();
       assert.deepEqual(await holderExit, [0, null]);
       const until = Date.now() + 2000;
-      // The clean claim is processed last, so its release proves the worker reached the end.
+      // The last claim's release proves cleanup completed.
       while (!readRegistry().locks['zz-clean.txt'].session_release && Date.now() < until)
         await delay(25);
       const { 'zz-clean.txt': clean, ...held } = readRegistry().locks;
@@ -2437,7 +2436,7 @@ with open(sys.argv[1]) as lock:
         fs.readFileSync(path.join(repo, 'changed.txt'), 'utf8'),
         'edited after status\n'
       );
-      // The clean claim is no longer active; dirty and pending claims are still active.
+      // Dirty and pending claims stay active.
       assert.deepEqual(listedLocks(repo), [
         'changed.txt',
         'dirty.txt',

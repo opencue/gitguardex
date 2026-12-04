@@ -31,18 +31,12 @@ current and writable, its title gets an `[I63 R21]`-style prefix.
 
 ## Agent handoffs
 
-Run `gx codex install` or `gx claude install` to wire session-close cleanup.
-In Codex, accept the new hook in `/hooks`. A supported client’s `SessionEnd`
-event makes clean local claims made under that client’s session ID available
-for another explicit claim, not on every completed turn. Guardex checks all
-source worktrees before and after one acquisition point. Changes that
-invalidate a check keep the original claim. Guardex serializes ownership
-operations, not direct filesystem edits or Git commands outside Guardex.
-Dirty files, directory claims (including checked-out submodules), pending
-handoffs, shared Git locks, and claims without an
-unambiguous owner session stay locked. If the client cannot deliver the close
-hook (for example after a forced kill), the normal lock maintenance commands
-still apply.
+Install with `gx codex install` (accept the hook in `/hooks`) or
+`gx claude install`. On `SessionEnd`, not at turn end, clean local claims owned
+by that session become reclaimable. Guardex rechecks source worktrees during
+acquisition but cannot serialize external edits. Dirty files, directories
+(including submodules), pending handoffs, shared Git locks, and ambiguous owners
+stay locked. Use normal lock maintenance if the close hook never runs.
 
 - Request a contested file with `gx locks handoff-request -- <path>`. The owner
   sees it in `gx agents inbox`, or can run `gx locks handoffs --mine` without a
