@@ -6,10 +6,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
-const { agentContext } = require('../src/cli/commands/context');
-const { editContext } = require('../src/mcp/collect');
+const { agentContext } = require('../package/gitguardex/src/cli/commands/context');
+const { editContext } = require('../package/gitguardex/src/mcp/collect');
 
-const cli = path.resolve(__dirname, '../bin/multiagent-safety.js');
+const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
 const env = { ...process.env, GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: '1' };
 
 function fixture(t) {

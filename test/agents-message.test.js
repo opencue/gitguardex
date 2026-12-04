@@ -17,7 +17,7 @@ const {
   sendAgentMessage,
   sendOrQueueAgentMessage,
   verifySourceCaller
-} = require('../src/agents/message');
+} = require('../package/gitguardex/src/agents/message');
 
 function session(overrides = {}) {
   return {
@@ -499,7 +499,7 @@ if (args[1] === 'view') {
 `,
     { mode: 0o700 }
   );
-  t.mock.getter(require('../src/context'), 'GH_BIN', () => gh);
+  t.mock.getter(require('../package/gitguardex/src/context'), 'GH_BIN', () => gh);
   const { options, deps } = prHandoffFixture();
   delete deps.runGh;
   const summary = 'public handoff\nwith a second line';

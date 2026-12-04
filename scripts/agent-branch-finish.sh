@@ -1,1 +1,1 @@
-../templates/scripts/agent-branch-finish.sh
+../package/gitguardex/templates/scripts/agent-branch-finish.sh

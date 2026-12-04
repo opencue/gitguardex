@@ -3,9 +3,9 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const cockpit = require('../src/cockpit');
-const { openKittyCockpit } = require('../src/cockpit/kitty-layout');
-const kittyTerminal = require('../src/terminal/kitty');
+const cockpit = require('../package/gitguardex/src/cockpit');
+const { openKittyCockpit } = require('../package/gitguardex/src/cockpit/kitty-layout');
+const kittyTerminal = require('../package/gitguardex/src/terminal/kitty');
 
 function fakeSession(id, extra = {}) {
   return {

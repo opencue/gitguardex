@@ -1,6 +1,6 @@
 # Workflow (OpenSpec opt-in)
 
-Guardex defaults to direct implementation in code and tests. OpenSpec becomes
+GitGuardex defaults to direct implementation in code and tests. OpenSpec becomes
 the change SSOT only when the user requests it, an existing OpenSpec change is
 being continued, or T2/T3 is explicitly selected.
 

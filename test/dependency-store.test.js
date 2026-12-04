@@ -7,8 +7,8 @@ const {
   dependencyKey,
   provisionDependency,
   pruneSnapshots
-} = require('../src/scaffold/dependency-store');
-const { copyDirectory } = require('../src/scaffold/provision-config');
+} = require('../package/gitguardex/src/scaffold/dependency-store');
+const { copyDirectory } = require('../package/gitguardex/src/scaffold/provision-config');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-dependency-'));

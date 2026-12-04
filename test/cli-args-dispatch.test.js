@@ -9,8 +9,8 @@ const {
   CLI_COMMAND_DESCRIPTIONS,
   MAINTAINER_RELEASE_REPO,
   toDestinationPath,
-} = require('../src/context');
-const scaffold = require('../src/scaffold');
+} = require('../package/gitguardex/src/context');
+const scaffold = require('../package/gitguardex/src/scaffold');
 const {
   parseSetupArgs,
   parseDoctorArgs,
@@ -19,13 +19,13 @@ const {
   parseCleanupArgs,
   parseMergeArgs,
   parseFinishArgs,
-} = require('../src/cli/args');
+} = require('../package/gitguardex/src/cli/args');
 const {
   maybeSuggestCommand,
   normalizeCommandOrThrow,
   warnDeprecatedAlias,
   extractFlag,
-} = require('../src/cli/dispatch');
+} = require('../package/gitguardex/src/cli/dispatch');
 
 const repoRoot = path.resolve(__dirname, '..');
 
@@ -468,23 +468,23 @@ test('scaffold reuses the shared destination-path helper from context', () => {
 });
 
 test('cli main no longer keeps local copies of extracted shared helpers or dead cleanup code', () => {
-  const source = fs.readFileSync(path.join(repoRoot, 'src', 'cli', 'main.js'), 'utf8');
-  const doctorSource = fs.readFileSync(path.join(repoRoot, 'src', 'doctor', 'index.js'), 'utf8');
-  const gitSource = fs.readFileSync(path.join(repoRoot, 'src', 'git', 'index.js'), 'utf8');
+  const source = fs.readFileSync(path.join(repoRoot, 'package/gitguardex/src', 'cli', 'main.js'), 'utf8');
+  const doctorSource = fs.readFileSync(path.join(repoRoot, 'package/gitguardex/src', 'doctor', 'index.js'), 'utf8');
+  const gitSource = fs.readFileSync(path.join(repoRoot, 'package/gitguardex/src', 'git', 'index.js'), 'utf8');
   const doctorCmdSource = fs.readFileSync(
-    path.join(repoRoot, 'src', 'cli', 'commands', 'doctor.js'),
+    path.join(repoRoot, 'package/gitguardex/src', 'cli', 'commands', 'doctor.js'),
     'utf8',
   );
   const bootstrapCmdSource = fs.readFileSync(
-    path.join(repoRoot, 'src', 'cli', 'commands', 'bootstrap.js'),
+    path.join(repoRoot, 'package/gitguardex/src', 'cli', 'commands', 'bootstrap.js'),
     'utf8',
   );
   const finishCmdSource = fs.readFileSync(
-    path.join(repoRoot, 'src', 'cli', 'commands', 'finish.js'),
+    path.join(repoRoot, 'package/gitguardex/src', 'cli', 'commands', 'finish.js'),
     'utf8',
   );
   const miscCmdSource = fs.readFileSync(
-    path.join(repoRoot, 'src', 'cli', 'commands', 'misc.js'),
+    path.join(repoRoot, 'package/gitguardex/src', 'cli', 'commands', 'misc.js'),
     'utf8',
   );
 

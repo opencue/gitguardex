@@ -60,7 +60,7 @@ const {
   sanitizeSlug,
   defineSpawnSuite,
 } = require('./helpers/install-test-helpers');
-const sessionSeverityReport = require('../src/report/session-severity');
+const sessionSeverityReport = require('../package/gitguardex/src/report/session-severity');
 
 defineSpawnSuite('report integration suite', () => {
 

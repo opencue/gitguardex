@@ -8,8 +8,8 @@ const {
   filterEntries,
   readLogs,
   tallyLevels,
-} = require('../src/cockpit/logs-reader');
-const { applyCockpitAction } = require('../src/cockpit/control');
+} = require('../package/gitguardex/src/cockpit/logs-reader');
+const { applyCockpitAction } = require('../package/gitguardex/src/cockpit/control');
 
 function fakeFs(tree) {
   function lookup(p) {
@@ -138,7 +138,7 @@ test('logs mode keys 1-5 swap the active filter', () => {
 });
 
 test('logs mode renders summary, filter row, and tagged entries', () => {
-  const { renderControlFrame } = require('../src/cockpit/control');
+  const { renderControlFrame } = require('../package/gitguardex/src/cockpit/control');
   const seeded = {
     mode: 'logs',
     sessions: [],

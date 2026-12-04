@@ -11,7 +11,7 @@ const {
   renderAgentSelectionPanel,
   selectionsFromPanelState,
   selectedAgentCount,
-} = require('../src/agents/selection-panel');
+} = require('../package/gitguardex/src/agents/selection-panel');
 
 test('parseAgentSelectionSpec accepts repeated agent counts', () => {
   assert.deepEqual(parseAgentSelectionSpec('codex:3,claude,gemini=2'), [

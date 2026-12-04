@@ -3,8 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const approval = require('../src/scaffold/provision-approvals');
-const provision = require('../src/scaffold/provision-config');
+const approval = require('../package/gitguardex/src/scaffold/provision-approvals');
+const provision = require('../package/gitguardex/src/scaffold/provision-config');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-approval-'));

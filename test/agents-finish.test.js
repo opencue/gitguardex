@@ -4,9 +4,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { parseAgentsArgs } = require('../src/cli/args');
-const { finishAgentSession } = require('../src/agents/finish');
-const { createAgentSession, readAgentSession } = require('../src/agents/sessions');
+const { parseAgentsArgs } = require('../package/gitguardex/src/cli/args');
+const { finishAgentSession } = require('../package/gitguardex/src/agents/finish');
+const { createAgentSession, readAgentSession } = require('../package/gitguardex/src/agents/sessions');
 
 function makeRepoRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-agent-finish-'));

@@ -3,9 +3,9 @@ const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const reviewGate = require('../../src/finish/review-gate');
+const reviewGate = require('../../package/gitguardex/src/finish/review-gate');
 const { runReviewGate, waitForGreenCi } = reviewGate;
-const { reviewReceipt } = require('../../src/finish/review-receipt');
+const { reviewReceipt } = require('../../package/gitguardex/src/finish/review-receipt');
 
 const [root, number, interrupt] = process.argv.slice(2);
 const file = path.join(root, `pr-${number}.json`);
@@ -120,12 +120,12 @@ const deps = {
 // Bind the real branch command to the fake repo. Its shell dispatch is the
 // observable boundary, so a skipped, duplicate, or stale dispatch fails.
 reviewGate.runReviewGate = (input) => runReviewGate({ ...input, worktreePath: root }, deps);
-Object.assign(require('../../src/git'), {
+Object.assign(require('../../package/gitguardex/src/git'), {
   resolveRepoRoot: () => root,
   resolveFinishBaseBranch: (_repo, _branch, base) => base,
   listAgentWorktrees: () => []
 });
-Object.assign(require('../../src/core/runtime'), {
+Object.assign(require('../../package/gitguardex/src/core/runtime'), {
   invokePackageAsset: () => assert.fail('the offline fixture must not launch a shell script'),
   run: (bin, args) => {
     assert.equal(bin, 'git');
@@ -155,7 +155,7 @@ Object.assign(require('../../src/core/runtime'), {
   }
 });
 
-require('../../src/cli/commands/branch').branch([
+require('../../package/gitguardex/src/cli/commands/branch').branch([
   'finish',
   '--branch',
   `agent/test/pr-${number}`,

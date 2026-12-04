@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { readEventPage, readStatePage, waitForEvents, finishEvents } = require('../src/finish/events');
+const { readEventPage, readStatePage, waitForEvents, finishEvents } = require('../package/gitguardex/src/finish/events');
 const { runHumanCmd, runNodeWithEnv } = require('./helpers/install-test-helpers');
 
 const runId = 'finish-abc-123-abcdef12';

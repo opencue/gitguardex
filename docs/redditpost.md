@@ -37,9 +37,11 @@ Useful follow-up commands:
 
 ```bash
 gx doctor
-bash scripts/agent-branch-start.sh "task" "agent-name"
-python3 scripts/agent-file-locks.py claim --branch "$(git rev-parse --abbrev-ref HEAD)" <file...>
-bash scripts/agent-branch-finish.sh --branch "$(git rev-parse --abbrev-ref HEAD)"
+gx branch start "task" "agent-name" --base "<base>" --no-transfer
+# Enter the printed worktree, then claim the files you plan to edit.
+gx locks claim --branch "$(git branch --show-current)" path/to/file
+# After editing and testing:
+gx ship --base "<base>"
 ```
 
 If you run Codex/Claude-style parallel workflows, I would value feedback on edge cases your team hits in production.

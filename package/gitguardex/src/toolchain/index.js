@@ -270,7 +270,7 @@ function describeMissingGlobalDependencyWarnings(packageNames) {
     .filter((service) => service.dependencyUrl)
     .map(
       (service) =>
-        `Guardex needs ${service.name} as a dependency: ${service.dependencyUrl}`,
+        `GitGuardex needs ${service.name} as a dependency: ${service.dependencyUrl}`,
     );
 }
 
@@ -903,7 +903,7 @@ function restoreCodegraphBackups(backups, targets) {
   });
 }
 
-// CodeGraph owns the Codex TOML/AGENTS serialization. Guardex only invokes its
+// CodeGraph owns the Codex TOML/AGENTS serialization. GitGuardex only invokes its
 // documented non-interactive installer after global companion approval, and
 // snapshots any existing user config before that external writer runs.
 function configureCodegraphForCodex(options = {}) {

@@ -3,12 +3,12 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const cockpit = require('../src/cockpit');
+const cockpit = require('../package/gitguardex/src/cockpit');
 const {
   normalizeBackendName,
   selectTerminalBackend,
   kitty,
-} = require('../src/terminal');
+} = require('../package/gitguardex/src/terminal');
 
 function cockpitBackendHarness({ kittyAvailable = true } = {}) {
   const stdout = [];

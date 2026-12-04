@@ -15,10 +15,10 @@ const {
   persistFinishedCleanup,
   retryPendingFinishedCleanup,
   runDeferredCleanupWorker
-} = require('../src/finish/post-branch-finish-cleanup');
+} = require('../package/gitguardex/src/finish/post-branch-finish-cleanup');
 const {
   scheduleFinishedDetachedWorktreeCleanup
-} = require('../src/finish/post-branch-finish-cleanup');
+} = require('../package/gitguardex/src/finish/post-branch-finish-cleanup');
 const { cp, runNode, withGuardexHome } = require('./helpers/install-test-helpers');
 const { once } = require('node:events');
 

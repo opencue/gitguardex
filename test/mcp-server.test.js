@@ -2,10 +2,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { PassThrough } = require('node:stream');
 
-const server = require('../src/mcp/server');
+const server = require('../package/gitguardex/src/mcp/server');
 
 test('my_context alone exposes and forwards the opt-in JSON byte budget', () => {
-  const collect = require('../src/mcp/collect');
+  const collect = require('../package/gitguardex/src/mcp/collect');
   const original = collect.editContext;
   const tools = server.dispatch({ jsonrpc: '2.0', id: 1, method: 'tools/list' }).result.tools;
   assert.equal(tools.find((tool) => tool.name === 'my_context').inputSchema.properties.max_bytes.type, 'integer');
@@ -52,7 +52,7 @@ test('tools/list returns radar and authenticated messaging tools, each with a sc
 });
 
 test('my_context batches edit ownership and repo radar while PR lookups stay opt-in', () => {
-  const collect = require('../src/mcp/collect');
+  const collect = require('../package/gitguardex/src/mcp/collect');
   const originalEditContext = collect.editContext;
   const originalCollectAllAgents = collect.collectAllAgents;
   const calls = [];
@@ -79,7 +79,7 @@ test('my_context batches edit ownership and repo radar while PR lookups stay opt
 });
 
 test('messaging tools map MCP arguments onto authenticated message operations', () => {
-  const message = require('../src/agents/message');
+  const message = require('../package/gitguardex/src/agents/message');
   const originals = {
     send: message.sendOrQueueAgentMessage,
     read: message.readAgentInbox,
@@ -185,7 +185,7 @@ test('serve() reports a malformed line as a JSON-RPC parse error (-32700, id nul
 test('list_agents is a compact radar by default and full records with detail:true', () => {
   // Stub the collector with one synthetic lane so coverage does not depend on
   // the environment having active agent worktrees (CI has none).
-  const collect = require('../src/mcp/collect');
+  const collect = require('../package/gitguardex/src/mcp/collect');
   const orig = collect.collectAllAgents;
   collect.collectAllAgents = () => ({
     agents: [

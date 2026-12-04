@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { normalizeReviewValue, reviewValueLines } = require('../src/pr-value');
+const { normalizeReviewValue, reviewValueLines } = require('../package/gitguardex/src/pr-value');
 
 const lines = new Map([['src/panel.js', new Set([12, 18, 24])]]);
 const driver = (

@@ -8,12 +8,12 @@ const path = require('node:path');
 const reconcilerPath = path.resolve(
   __dirname,
   '..',
-  'templates',
+  'package/gitguardex/templates',
   'scripts',
   'agent-reconcile-openspec-tasks.js'
 );
 const finishScript = fs.readFileSync(
-  path.resolve(__dirname, '..', 'templates', 'scripts', 'agent-branch-finish.sh'),
+  path.resolve(__dirname, '..', 'package/gitguardex/templates', 'scripts', 'agent-branch-finish.sh'),
   'utf8'
 );
 const { isOpenSpecTasksPath, mergeTaskDocuments } = require(reconcilerPath);
@@ -44,7 +44,7 @@ function createConflict({ ours, theirs }) {
   fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
   git(repo, ['init', '-b', 'main']);
   git(repo, ['config', 'core.hooksPath', '/dev/null']);
-  git(repo, ['config', 'user.name', 'Guardex Test']);
+  git(repo, ['config', 'user.name', 'GitGuardex Test']);
   git(repo, ['config', 'user.email', 'guardex@example.test']);
   fs.writeFileSync(absolutePath, '# Tasks\n\n- [ ] 1. First\n- [ ] 2. Second\n');
   git(repo, ['add', relativePath]);
@@ -71,7 +71,7 @@ function createRebaseConflict() {
   fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
   git(repo, ['init', '-b', 'main']);
   git(repo, ['config', 'core.hooksPath', '/dev/null']);
-  git(repo, ['config', 'user.name', 'Guardex Test']);
+  git(repo, ['config', 'user.name', 'GitGuardex Test']);
   git(repo, ['config', 'user.email', 'guardex@example.test']);
   fs.writeFileSync(absolutePath, '# Tasks\n\n- [ ] 1. First\n- [ ] 2. Second\n');
   git(repo, ['add', relativePath]);

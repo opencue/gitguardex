@@ -6,7 +6,7 @@ const { test } = require('node:test');
 const { run } = require('../package/gitguardex/src/core/runtime');
 const { projectDrizzleSnapshot } = require('../package/gitguardex/src/review/drizzle-snapshot');
 const { projectSourceMap } = require('../package/gitguardex/src/review/source-map');
-const { runPrReview } = require('../src/pr-review');
+const { runPrReview } = require('../package/gitguardex/src/pr-review');
 
 const meta = 'db/migrations/meta';
 const snapshotPath = `${meta}/0002_snapshot.json`;
@@ -292,7 +292,7 @@ test('complete review combines both projections without altering the intervening
   const map = (source) =>
     JSON.stringify({
       version: 3,
-      sources: ['../src/index.ts'],
+      sources: ['../package/gitguardex/src/index.ts'],
       sourcesContent: [unchanged + source],
       mappings: 'AAAA',
       names: []

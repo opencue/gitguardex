@@ -1,1 +1,1 @@
-../templates/scripts/review-bot-watch.sh
+../package/gitguardex/templates/scripts/review-bot-watch.sh

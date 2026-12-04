@@ -3,10 +3,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const activity = require('../src/agents/activity');
-const tmux = require('../src/terminal/tmux');
-const kitty = require('../src/terminal/kitty');
-const { parseAgentsArgs } = require('../src/cli/args');
+const activity = require('../package/gitguardex/src/agents/activity');
+const tmux = require('../package/gitguardex/src/terminal/tmux');
+const kitty = require('../package/gitguardex/src/terminal/kitty');
+const { parseAgentsArgs } = require('../package/gitguardex/src/cli/args');
 
 test('opt-in surface deduplication persists receipts but renews every heartbeat', () => {
   let session = { id: 'one', createdAt: 'one', branch: 'agent/test', tmux: { target: '%1' }, metadata: { keep: true } };
