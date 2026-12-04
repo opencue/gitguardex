@@ -9,6 +9,8 @@ const { formatElapsed } = require('./heartbeat');
 
 const FAILURE_MAX_AGE_MS = 60_000;
 const PID_PROBE_BUDGET = 40;
+const RECENT_READ_BUDGET = 40;
+const WATCH_READ_BUDGET = 4 * 1024 * 1024;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 const FINISHED = Symbol('finished');
 
@@ -200,6 +202,7 @@ function summarizeRun(events, now, snapshot) {
 function createFinishStatusReader(repoRoot, signal) {
   const roots = [...new Set([repoRoot, primaryCheckout(repoRoot)])];
   let cursor = 0;
+  let recentCursor = 0;
   let activeFiles = new Set();
   let histories = new Map();
   return async (now = Date.now()) => {
@@ -210,6 +213,8 @@ function createFinishStatusReader(repoRoot, signal) {
     let activeFile;
     let recentFailure = null;
     let unknown = null;
+    let scanLimited = false;
+    const budget = { remaining: WATCH_READ_BUDGET };
     const probes = [];
     for (const root of roots) {
       try {
@@ -222,14 +227,21 @@ function createFinishStatusReader(repoRoot, signal) {
           const startedAt = Number.parseInt(time, 36);
           const pid = Number(processId);
           if (!Number.isSafeInteger(startedAt) || !Number.isSafeInteger(pid) || pid <= 0) continue;
-          candidates.push({ root, id, startedAt, pid, file: path.join(directory, entry.name) });
+          const file = path.join(directory, entry.name);
+          try {
+            const stat = fs.lstatSync(file);
+            if (stat.isFile()) candidates.push({ root, id, startedAt, pid, file, stat });
+          } catch {
+            // A writer can rotate its journal during discovery.
+          }
         }
       } catch {
         continue;
       }
     }
     candidates.sort((a, b) => b.startedAt - a.startedAt || a.file.localeCompare(b.file));
-    const selected = new Set(candidates.slice(0, 1));
+    const newestWrites = [...candidates].sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+    const selected = new Set(newestWrites.slice(0, 4));
     for (const candidate of candidates) {
       if (activeFiles.has(candidate.file)) selected.add(candidate);
     }
@@ -242,16 +254,29 @@ function createFinishStatusReader(repoRoot, signal) {
       selected.add(candidates[cursor++]);
     }
     activeFiles = new Set();
-    for (const candidate of candidates) {
-      const { root, id, file } = candidate;
+    // Recent failures do not need a PID probe, but their scan must also be
+    // bounded so a burst of writes cannot block repaint or cancellation.
+    const otherRecent = newestWrites.filter(
+      (candidate) =>
+        !selected.has(candidate) &&
+        now - Math.max(candidate.stat.mtimeMs, candidate.stat.ctimeMs) <= FAILURE_MAX_AGE_MS + 5_000
+    );
+    const recent = [];
+    for (let scanned = 0; scanned < Math.min(otherRecent.length, RECENT_READ_BUDGET); scanned++) {
+      recentCursor %= otherRecent.length;
+      recent.push(otherRecent[recentCursor++]);
+    }
+    scanLimited = recent.length < otherRecent.length;
+    for (const candidate of [...selected, ...recent]) {
+      const { root, id, file, stat } = candidate;
       const checkActive = selected.has(candidate);
       try {
-        // Recent failures are eligible independently of the rotating PID budget.
-        const stat = fs.lstatSync(file);
-        const recent = now - Math.max(stat.mtimeMs, stat.ctimeMs) <= FAILURE_MAX_AGE_MS + 5_000;
-        if (!checkActive && !recent) continue;
         const cached = previousHistories.get(file);
-        const tail = cached ? null : readEventTail(root, id);
+        const tail = cached ? null : readEventTail(root, id, budget);
+        if (!cached && !tail) {
+          scanLimited = true;
+          continue;
+        }
         let run = tail ? summarizeRun(tail.events, now) : cached.run;
         let historyLimited = false;
         if (cached || (tail.truncated && run !== FINISHED)) {
@@ -260,14 +285,23 @@ function createFinishStatusReader(repoRoot, signal) {
           let snapshot = cached;
           if (!current || cached.version !== version) {
             snapshot = { validUntil: Infinity, version, readAt: now };
-            const result = readEventHistory(root, id, (history) =>
-              summarizeRun(history, now, snapshot)
+            const result = readEventHistory(
+              root,
+              id,
+              (history) => summarizeRun(history, now, snapshot),
+              budget
             );
-            Object.assign(snapshot, result);
+            if (result) {
+              Object.assign(snapshot, result);
+            } else {
+              scanLimited = true;
+              snapshot = null;
+              if (!tail) continue;
+            }
           }
-          histories.set(file, snapshot);
-          run = snapshot.run;
-          historyLimited = snapshot.limited;
+          if (snapshot) histories.set(file, snapshot);
+          run = snapshot ? snapshot.run : run;
+          historyLimited = snapshot ? snapshot.limited : true;
         }
         if (run === FINISHED) continue;
         if (run && historyLimited) run = { ...run, historyLimited: true };
@@ -296,12 +330,13 @@ function createFinishStatusReader(repoRoot, signal) {
       }
     }
     if (activeFile) activeFiles.add(activeFile);
-    if (!active && unknown) return unknown;
+    if (!active && unknown) return { ...unknown, ...(scanLimited ? { scanLimited } : {}) };
     const run = active ?? recentFailure;
-    if (!run) return null;
+    if (!run) return scanLimited ? { state: 'scanning', scanLimited } : null;
     const { stageStartedAt, ...status } = run;
     return {
       ...status,
+      ...(scanLimited ? { scanLimited } : {}),
       stageElapsedMs: stageStartedAt === null ? null : Math.max(0, now - stageStartedAt),
       lastHeartbeatAgeMs: run.lastHeartbeatAt
         ? Math.max(0, now - Date.parse(run.lastHeartbeatAt))
@@ -312,7 +347,10 @@ function createFinishStatusReader(repoRoot, signal) {
 
 function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
   if (!run) return 'GITGUARDEX FINISH · no active run';
-  const historyNote = run.historyLimited ? 'older history unchecked · ' : '';
+  if (run.state === 'scanning') return 'GITGUARDEX FINISH · scan limited; more runs unchecked';
+  const historyNote =
+    (run.historyLimited ? 'older history unchecked · ' : '') +
+    (run.scanLimited ? 'more runs unchecked · ' : '');
   if (run.state === 'unknown') {
     return `GITGUARDEX FINISH · unknown stage${detailSeparator}older history unchecked`;
   }

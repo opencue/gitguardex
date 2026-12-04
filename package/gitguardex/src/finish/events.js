@@ -124,11 +124,21 @@ function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
   });
 }
 
-function readEventTail(repoRoot, runId) {
+function watchReadSize(size, limit, budget) {
+  const length = Math.min(limit + 1, size);
+  if (!budget) return length;
+  if (length > budget.remaining) return null;
+  budget.remaining -= length;
+  return length;
+}
+
+function readEventTail(repoRoot, runId, budget) {
   return withEventFile(repoRoot, runId, (fd, stat) => {
     const truncated = stat.size > MAX_READ_BYTES;
     // Include the byte before the tail so a newline there preserves the first full entry.
-    const bytes = Buffer.alloc(Math.min(MAX_READ_BYTES + 1, stat.size));
+    const length = watchReadSize(stat.size, MAX_READ_BYTES, budget);
+    if (length === null) return null;
+    const bytes = Buffer.alloc(length);
     const offset = stat.size - bytes.length;
     const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
     const lines = bytes.toString('utf8', 0, count).split('\n');
@@ -149,9 +159,11 @@ function* watchEvents(lines, runId) {
   }
 }
 
-function readEventHistory(repoRoot, runId, summarize) {
+function readEventHistory(repoRoot, runId, summarize, budget) {
   return withEventFile(repoRoot, runId, (fd, { size }) => {
-    const bytes = Buffer.alloc(Math.min(MAX_WATCH_HISTORY_BYTES + 1, size));
+    const length = watchReadSize(size, MAX_WATCH_HISTORY_BYTES, budget);
+    if (length === null) return null;
+    const bytes = Buffer.alloc(length);
     const offset = size - bytes.length;
     const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
     const window = bytes.subarray(0, count);

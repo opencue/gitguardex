@@ -218,13 +218,8 @@ test('watch rotates through thousands of exited journals within its PID probe bu
     return kill(...args);
   });
   const read = createFinishStatusReader(root);
-  let run;
-  for (let refresh = 0; refresh < 60 && !run; refresh += 1) {
-    probes = 0;
-    run = await read(now + refresh * 1000);
-    assert.ok(probes <= 40, `refresh ${refresh} made ${probes} PID probes`);
-  }
-  assert.equal(run?.waitingFor, 'older live run');
+  assert.equal((await read(now))?.waitingFor, 'older live run');
+  assert.ok(probes <= 40);
   assert.equal((await read(now)).waitingFor, 'older live run');
 
   const newer = fixture(t, process.pid, now + 2049);
@@ -235,6 +230,28 @@ test('watch rotates through thousands of exited journals within its PID probe bu
   probes = 0;
   assert.equal((await read(now + 101))?.waitingFor, 'older live run');
   assert.ok(probes <= 40);
+});
+
+test('one refresh bounds the aggregate journal bytes even if many journals are recent', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  const longRecord = ' '.repeat(2 * 1024 * 1024) + '\n';
+  for (let offset = 1; offset <= 64; offset += 1) {
+    const writer = fixture(t, 2147483647, now + offset);
+    writer.emit({});
+    fs.appendFileSync(writer.file, longRecord);
+    fs.renameSync(writer.file, path.join(path.dirname(file), path.basename(writer.file)));
+  }
+  emit({ detail: 'keep rendering the live run' });
+  let bytes = 0;
+  const readSync = fs.readSync;
+  t.mock.method(fs, 'readSync', (...args) => {
+    bytes += args[3];
+    return readSync(...args);
+  });
+  const run = await createFinishStatusReader(root)(now);
+  assert.ok(bytes <= 4 * 1024 * 1024, `refresh read ${bytes} journal bytes`);
+  assert.equal(run?.waitingFor, 'keep rendering the live run');
+  assert.equal(run.scanLimited, true);
 });
 
 test('a live finish with a fresh heartbeat outranks a recent failure even after a day', async (t) => {
