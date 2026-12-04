@@ -18,7 +18,7 @@ const {
   initRepo,
   seedCommit,
   runHumanCmd,
-  defineSpawnSuite,
+  defineSpawnSuite
 } = require('./helpers/install-test-helpers');
 
 function writeFile(repoDir, rel, content = 'x\n') {
@@ -39,7 +39,7 @@ function fireSessionHook(cwd, client, event, env = {}) {
     cwd,
     env: { ...process.env, GUARDEX_ON: '1', GUARDEX_SHARED_STATE: '', ...env },
     encoding: 'utf8',
-    input: JSON.stringify({ cwd, ...event }),
+    input: JSON.stringify({ cwd, ...event })
   });
   assert.equal(result.status, 0, result.stderr);
 }
@@ -47,23 +47,39 @@ function fireSessionHook(cwd, client, event, env = {}) {
 defineSpawnSuite('agent-file-locks agent identity', () => {
   for (const [client, idEnv] of [
     ['codex', 'CODEX_THREAD_ID'],
-    ['claude', 'CLAUDE_CODE_SESSION_ID'],
+    ['claude', 'CLAUDE_CODE_SESSION_ID']
   ]) {
     test(`${client} session close releases only its clean, unshared local claims`, () => {
       const repoDir = initRepo({ branch: 'agent/team/shared' });
       const branch = 'agent/team/shared';
-      const clean = ['clean.txt', 'dirty.txt', 'staged.txt', 'shared.txt', 'live.txt', 'legacy.txt', 'hidden.txt'];
+      const clean = [
+        'clean.txt',
+        'dirty.txt',
+        'staged.txt',
+        'shared.txt',
+        'live.txt',
+        'legacy.txt',
+        'hidden.txt'
+      ];
       for (const file of clean) writeFile(repoDir, file);
       seedCommit(repoDir);
       const claim = (id, ...files) => {
         const result = runLockTool(['claim', '--branch', branch, ...files], repoDir, {
           CODEX_THREAD_ID: '',
           CLAUDE_CODE_SESSION_ID: '',
-          [idEnv]: id,
+          [idEnv]: id
         });
         assert.equal(result.status, 0, result.stderr);
       };
-      claim('closing', 'clean.txt', 'dirty.txt', 'staged.txt', 'shared.txt', 'untracked.txt', 'hidden.txt');
+      claim(
+        'closing',
+        'clean.txt',
+        'dirty.txt',
+        'staged.txt',
+        'shared.txt',
+        'untracked.txt',
+        'hidden.txt'
+      );
       claim('live', 'live.txt', 'shared.txt');
       claim('closing', 'shared.txt'); // ambiguity must survive another refresh
       claim('', 'legacy.txt');
@@ -72,13 +88,21 @@ defineSpawnSuite('agent-file-locks agent identity', () => {
       writeFile(repoDir, 'staged.txt', 'staged\n');
       writeFile(repoDir, 'untracked.txt');
       assert.equal(runHumanCmd('git', ['add', 'staged.txt'], repoDir).status, 0);
-      assert.equal(runHumanCmd('git', ['update-index', '--assume-unchanged', 'hidden.txt'], repoDir).status, 0);
+      assert.equal(
+        runHumanCmd('git', ['update-index', '--assume-unchanged', 'hidden.txt'], repoDir).status,
+        0
+      );
       writeFile(repoDir, 'hidden.txt', 'hidden edit\n');
 
       const lockFile = path.join(repoDir, '.omx/state/agent-file-locks.json');
       const locks = () => fs.readFileSync(lockFile, 'utf8');
       const event = (name, env, reason = client === 'codex' ? 'other' : 'prompt_input_exit') =>
-        fireSessionHook(repoDir, client, { hook_event_name: name, session_id: ' closing ', reason }, env);
+        fireSessionHook(
+          repoDir,
+          client,
+          { hook_event_name: name, session_id: ' closing ', reason },
+          env
+        );
       const before = locks();
       event('Stop');
       event('SessionEnd', { GUARDEX_ON: '0' });
@@ -88,7 +112,13 @@ defineSpawnSuite('agent-file-locks agent identity', () => {
       event('SessionEnd');
       const after = locks();
       assert.deepEqual(listedLocks(repoDir), [
-        'dirty.txt', 'hidden.txt', 'legacy.txt', 'live.txt', 'shared.txt', 'staged.txt', 'untracked.txt',
+        'dirty.txt',
+        'hidden.txt',
+        'legacy.txt',
+        'live.txt',
+        'shared.txt',
+        'staged.txt',
+        'untracked.txt'
       ]);
       event('SessionEnd');
       assert.equal(locks(), after);
@@ -100,14 +130,20 @@ defineSpawnSuite('agent-file-locks agent identity', () => {
     writeFile(repoDir, 'fileA.txt');
     const branch = 'agent/team/shared';
 
-    const first = runLockTool(['claim', '--branch', branch, '--agent', 'alice', 'fileA.txt'], repoDir);
+    const first = runLockTool(
+      ['claim', '--branch', branch, '--agent', 'alice', 'fileA.txt'],
+      repoDir
+    );
     assert.equal(first.status, 0, first.stderr || first.stdout);
 
-    const second = runLockTool(['claim', '--branch', branch, '--agent', 'bob', 'fileA.txt'], repoDir);
+    const second = runLockTool(
+      ['claim', '--branch', branch, '--agent', 'bob', 'fileA.txt'],
+      repoDir
+    );
     assert.equal(
       second.status,
       1,
-      `expected same-branch foreign-agent claim to be rejected, got ${second.status}: ${second.stdout}${second.stderr}`,
+      `expected same-branch foreign-agent claim to be rejected, got ${second.status}: ${second.stdout}${second.stderr}`
     );
     assert.match(second.stderr, /alice/, 'conflict message should name the current owner');
   });
@@ -117,8 +153,14 @@ defineSpawnSuite('agent-file-locks agent identity', () => {
     writeFile(repoDir, 'fileA.txt');
     const branch = 'agent/team/shared';
 
-    assert.equal(runLockTool(['claim', '--branch', branch, '--agent', 'alice', 'fileA.txt'], repoDir).status, 0);
-    const again = runLockTool(['claim', '--branch', branch, '--agent', 'alice', 'fileA.txt'], repoDir);
+    assert.equal(
+      runLockTool(['claim', '--branch', branch, '--agent', 'alice', 'fileA.txt'], repoDir).status,
+      0
+    );
+    const again = runLockTool(
+      ['claim', '--branch', branch, '--agent', 'alice', 'fileA.txt'],
+      repoDir
+    );
     assert.equal(again.status, 0, again.stderr || again.stdout);
   });
 
@@ -127,19 +169,19 @@ defineSpawnSuite('agent-file-locks agent identity', () => {
     writeFile(repoDir, 'fileA.txt');
     const branch = 'agent/team/shared';
 
-    const first = runNodeWithEnv(
-      ['locks', 'claim', '--branch', branch, 'fileA.txt'],
-      repoDir,
-      { GUARDEX_AGENT_ID: 'alice' },
-    );
+    const first = runNodeWithEnv(['locks', 'claim', '--branch', branch, 'fileA.txt'], repoDir, {
+      GUARDEX_AGENT_ID: 'alice'
+    });
     assert.equal(first.status, 0, first.stderr || first.stdout);
 
-    const second = runNodeWithEnv(
-      ['locks', 'claim', '--branch', branch, 'fileA.txt'],
-      repoDir,
-      { GUARDEX_AGENT_ID: 'bob' },
+    const second = runNodeWithEnv(['locks', 'claim', '--branch', branch, 'fileA.txt'], repoDir, {
+      GUARDEX_AGENT_ID: 'bob'
+    });
+    assert.equal(
+      second.status,
+      1,
+      `expected env-identity conflict, got ${second.status}: ${second.stderr}`
     );
-    assert.equal(second.status, 1, `expected env-identity conflict, got ${second.status}: ${second.stderr}`);
   });
 
   test('backward compatible: with no agent identity, branch-only semantics hold', () => {
@@ -160,13 +202,26 @@ defineSpawnSuite('agent-file-locks agent identity', () => {
     writeFile(repoDir, 'fileA.txt');
     const branch = 'agent/team/shared';
 
-    assert.equal(runLockTool(['claim', '--branch', branch, '--agent', 'alice', 'fileA.txt'], repoDir).status, 0);
+    assert.equal(
+      runLockTool(['claim', '--branch', branch, '--agent', 'alice', 'fileA.txt'], repoDir).status,
+      0
+    );
     assert.equal(runHumanCmd('git', ['add', 'fileA.txt'], repoDir).status, 0);
 
-    const foreign = runLockTool(['validate', '--branch', branch, '--agent', 'bob', '--staged'], repoDir);
-    assert.equal(foreign.status, 1, `expected foreign-agent validate to block, got ${foreign.status}: ${foreign.stderr}`);
+    const foreign = runLockTool(
+      ['validate', '--branch', branch, '--agent', 'bob', '--staged'],
+      repoDir
+    );
+    assert.equal(
+      foreign.status,
+      1,
+      `expected foreign-agent validate to block, got ${foreign.status}: ${foreign.stderr}`
+    );
 
-    const owner = runLockTool(['validate', '--branch', branch, '--agent', 'alice', '--staged'], repoDir);
+    const owner = runLockTool(
+      ['validate', '--branch', branch, '--agent', 'alice', '--staged'],
+      repoDir
+    );
     assert.equal(owner.status, 0, owner.stderr || owner.stdout);
   });
 });
@@ -182,16 +237,26 @@ defineSpawnSuite('agent-file-locks migration path', () => {
 
     // An agent id is now in play (fleet rollout). The owner must be able to
     // re-claim and commit its own file, not get locked out.
-    const adopt = runLockTool(['claim', '--branch', branch, '--agent', 'alice', 'fileA.txt'], repoDir);
+    const adopt = runLockTool(
+      ['claim', '--branch', branch, '--agent', 'alice', 'fileA.txt'],
+      repoDir
+    );
     assert.equal(adopt.status, 0, `named agent must adopt anonymous lock: ${adopt.stderr}`);
 
     assert.equal(runHumanCmd('git', ['add', 'fileA.txt'], repoDir).status, 0);
-    const val = runLockTool(['validate', '--branch', branch, '--agent', 'alice', '--staged'], repoDir);
+    const val = runLockTool(
+      ['validate', '--branch', branch, '--agent', 'alice', '--staged'],
+      repoDir
+    );
     assert.equal(val.status, 0, `owner must commit after adopting: ${val.stderr}`);
 
     // After adoption a DIFFERENT named agent is still excluded.
     const bob = runLockTool(['claim', '--branch', branch, '--agent', 'bob', 'fileA.txt'], repoDir);
-    assert.equal(bob.status, 1, `different agent still blocked after adoption: ${bob.stdout}${bob.stderr}`);
+    assert.equal(
+      bob.status,
+      1,
+      `different agent still blocked after adoption: ${bob.stdout}${bob.stderr}`
+    );
   });
 });
 
@@ -203,32 +268,35 @@ defineSpawnSuite('agent-file-locks adaptive direct coordination', () => {
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(
       path.join(stateDir, 'adaptive-direct-session.json'),
-      `${JSON.stringify({ session_id: 'direct-owner', last_seen_epoch: Date.now() / 1000 })}\n`,
+      `${JSON.stringify({ session_id: 'direct-owner', last_seen_epoch: Date.now() / 1000 })}\n`
     );
 
     const blocked = runLockTool(
       ['claim', '--branch', 'agent/other/lane', '--agent', 'isolated-owner', 'fileA.txt'],
-      repoDir,
+      repoDir
     );
     assert.equal(blocked.status, 1, blocked.stderr || blocked.stdout);
     assert.match(blocked.stderr, /adaptive direct work owns the primary checkout as direct-owner/);
 
     const spoofedOwner = runLockTool(
       ['claim', '--branch', 'main', '--agent', 'direct-owner', 'fileA.txt'],
-      repoDir,
+      repoDir
     );
     assert.equal(spoofedOwner.status, 1, spoofedOwner.stderr || spoofedOwner.stdout);
 
     const owner = runNodeWithEnv(
       ['locks', 'claim', '--branch', 'main', '--agent', 'direct-owner', 'fileA.txt'],
       repoDir,
-      { CODEX_THREAD_ID: 'direct-owner' },
+      { CODEX_THREAD_ID: 'direct-owner' }
     );
     assert.equal(owner.status, 0, owner.stderr || owner.stdout);
   });
 });
 
-const LOCK_PY = path.resolve(__dirname, '../package/gitguardex/templates/scripts/agent-file-locks.py');
+const LOCK_PY = path.resolve(
+  __dirname,
+  '../package/gitguardex/templates/scripts/agent-file-locks.py'
+);
 // Drive the python tool directly with an explicit cwd so a LINKED worktree
 // resolves to itself (git rev-parse --show-toplevel), exercising the real
 // cross-worktree path rather than whatever the CLI collapses cwd to.
@@ -237,14 +305,16 @@ function locksAt(cwd, args, env = {}, timeout) {
     cwd,
     encoding: 'utf8',
     env: { ...process.env, ...env },
-    timeout,
+    timeout
   });
 }
 
 function listedLocks(cwd, ...args) {
   const result = locksAt(cwd, ['status', ...args], { GUARDEX_AGENT_ID: '' }, 2000);
   assert.equal(result.status, 0, result.error?.message || result.stderr);
-  return result.stdout.split('\n').filter((line) => line.startsWith('  - '))
+  return result.stdout
+    .split('\n')
+    .filter((line) => line.startsWith('  - '))
     .map((line) => line.slice(4).split(' | ')[0]);
 }
 
@@ -254,13 +324,16 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const repo = initRepo({ branch });
     const file = 'new.txt';
     const claim = locksAt(repo, ['claim', '--branch', branch, file], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+      CODEX_THREAD_ID: 'closing',
+      CLAUDE_CODE_SESSION_ID: ''
     });
     assert.equal(claim.status, 0, claim.stderr);
     writeFile(repo, file);
     seedCommit(repo);
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
     assert.deepEqual(listedLocks(repo), []);
   });
@@ -268,12 +341,18 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
   test('session end releases an absent planned file on an unborn branch', () => {
     const repo = initRepo({ branch: 'agent/a' });
     const owner = { CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '' };
-    const claim = locksAt(repo, ['claim', '--branch', 'agent/a', 'planned.txt', 'staged.txt'], owner);
+    const claim = locksAt(
+      repo,
+      ['claim', '--branch', 'agent/a', 'planned.txt', 'staged.txt'],
+      owner
+    );
     assert.equal(claim.status, 0, claim.stderr);
     writeFile(repo, 'staged.txt');
     assert.equal(runHumanCmd('git', ['add', 'staged.txt'], repo).status, 0);
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
     const acquired = locksAt(repo, ['claim', '--branch', 'agent/b', 'planned.txt']);
     assert.equal(acquired.status, 0, acquired.stderr);
@@ -286,11 +365,16 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     seedCommit(repo);
     for (const session of ['first', 'second']) {
       const claim = locksAt(repo, ['claim', '--branch', 'agent/a', '--agent', 'alice', file], {
-        CODEX_THREAD_ID: session, CLAUDE_CODE_SESSION_ID: '',
+        CODEX_THREAD_ID: session,
+        CLAUDE_CODE_SESSION_ID: ''
       });
       assert.equal(claim.status, 0, claim.stderr);
       assert.deepEqual(listedLocks(repo), [file]);
-      fireSessionHook(repo, 'codex', { hook_event_name: 'SessionEnd', session_id: session, reason: 'other' });
+      fireSessionHook(repo, 'codex', {
+        hook_event_name: 'SessionEnd',
+        session_id: session,
+        reason: 'other'
+      });
       assert.deepEqual(listedLocks(repo), []);
     }
   });
@@ -306,7 +390,8 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     seedCommit(repo);
     assert.equal(runHumanCmd('git', ['config', 'core.trustctime', 'false'], repo).status, 0);
     const claim = locksAt(repo, ['claim', '--branch', branch, changed, clean], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+      CODEX_THREAD_ID: 'closing',
+      CLAUDE_CODE_SESSION_ID: ''
     });
     assert.equal(claim.status, 0, claim.stderr);
     writeFile(repo, changed, 'new\n');
@@ -316,7 +401,9 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     assert.equal(status.stdout, '', 'the regular index must hide the same-size edit');
 
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
 
     assert.deepEqual(listedLocks(repo), [changed]);
@@ -328,9 +415,13 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const changed = writeFile(repo, 'changed.txt', 'old\n');
     seedCommit(repo);
     assert.equal(runHumanCmd('git', ['config', 'core.ignoreStat', 'true'], repo).status, 0);
-    assert.equal(runHumanCmd('git', ['update-index', '--assume-unchanged', changed], repo).status, 0);
+    assert.equal(
+      runHumanCmd('git', ['update-index', '--assume-unchanged', changed], repo).status,
+      0
+    );
     const claim = locksAt(repo, ['claim', '--branch', branch, changed], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+      CODEX_THREAD_ID: 'closing',
+      CLAUDE_CODE_SESSION_ID: ''
     });
     assert.equal(claim.status, 0, claim.stderr);
     writeFile(repo, changed, 'new\n');
@@ -338,7 +429,9 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     assert.equal(status.status, 0, status.stderr);
     assert.equal(status.stdout, '');
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
     assert.deepEqual(listedLocks(repo), [changed]);
   });
@@ -349,17 +442,24 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const repo = initRepo({ branch });
     const clean = writeFile(repo, 'clean.txt');
     seedCommit(repo);
-    const added = runHumanCmd('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', sub, 'sub'], repo);
+    const added = runHumanCmd(
+      'git',
+      ['-c', 'protocol.file.allow=always', 'submodule', 'add', sub, 'sub'],
+      repo
+    );
     assert.equal(added.status, 0, added.stderr);
     const committed = runHumanCmd('git', ['commit', '-m', 'add submodule'], repo);
     assert.equal(committed.status, 0, committed.stderr);
     const claim = locksAt(repo, ['claim', '--branch', branch, clean, 'sub'], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+      CODEX_THREAD_ID: 'closing',
+      CLAUDE_CODE_SESSION_ID: ''
     });
     assert.equal(claim.status, 0, claim.stderr);
 
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
 
     assert.deepEqual(listedLocks(repo), ['sub']);
@@ -371,7 +471,9 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     assert.equal(fs.existsSync(path.join(repo, 'sub')), false);
 
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
     assert.deepEqual(listedLocks(repo), ['sub']);
   });
@@ -383,17 +485,27 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const clean = writeFile(repo, 'clean.txt');
     writeFile(repo, 'dir/tracked.txt');
     seedCommit(repo);
-    assert.equal(runHumanCmd('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', sub, 'sub'], repo).status, 0);
+    assert.equal(
+      runHumanCmd('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', sub, 'sub'], repo)
+        .status,
+      0
+    );
     assert.equal(runHumanCmd('git', ['commit', '-m', 'add submodule'], repo).status, 0);
     assert.equal(runHumanCmd('git', ['rm', '-r', 'dir', 'sub'], repo).status, 0);
     const claim = locksAt(repo, ['claim', '--branch', branch, clean, 'dir', 'sub'], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+      CODEX_THREAD_ID: 'closing',
+      CLAUDE_CODE_SESSION_ID: ''
     });
     assert.equal(claim.status, 0, claim.stderr);
-    assert.equal(runHumanCmd('git', ['commit', '-m', 'remove directory and submodule'], repo).status, 0);
+    assert.equal(
+      runHumanCmd('git', ['commit', '-m', 'remove directory and submodule'], repo).status,
+      0
+    );
 
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
 
     assert.deepEqual(listedLocks(repo), ['dir', 'sub']);
@@ -410,19 +522,26 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const nested = 'sub/tracked.txt';
     const deleted = 'sub/deleted.txt';
     seedCommit(repo);
-    const added = runHumanCmd('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', sub, 'sub'], repo);
+    const added = runHumanCmd(
+      'git',
+      ['-c', 'protocol.file.allow=always', 'submodule', 'add', sub, 'sub'],
+      repo
+    );
     assert.equal(added.status, 0, added.stderr);
     const committed = runHumanCmd('git', ['commit', '-m', 'add submodule'], repo);
     assert.equal(committed.status, 0, committed.stderr);
     const claim = locksAt(repo, ['claim', '--branch', branch, clean, nested, deleted], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+      CODEX_THREAD_ID: 'closing',
+      CLAUDE_CODE_SESSION_ID: ''
     });
     assert.equal(claim.status, 0, claim.stderr);
     writeFile(repo, nested, 'edited in submodule\n');
     fs.unlinkSync(path.join(repo, deleted));
 
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
 
     assert.deepEqual(listedLocks(repo), [deleted, nested]);
@@ -431,11 +550,15 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
   test('session end releases a sparse-excluded claim and keeps an edited included claim', () => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
-    const excluded = writeFile(repo, process.platform === 'win32' ? 'excluded/file.txt' : 'excluded/file\rname.txt');
+    const excluded = writeFile(
+      repo,
+      process.platform === 'win32' ? 'excluded/file.txt' : 'excluded/file\rname.txt'
+    );
     const included = writeFile(repo, 'included/file.txt');
     seedCommit(repo);
     const claim = locksAt(repo, ['claim', '--branch', branch, excluded, included], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+      CODEX_THREAD_ID: 'closing',
+      CLAUDE_CODE_SESSION_ID: ''
     });
     assert.equal(claim.status, 0, claim.stderr);
     const sparse = runHumanCmd('git', ['sparse-checkout', 'set', '--cone', 'included'], repo);
@@ -445,7 +568,9 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     writeFile(repo, included, 'edited in sparse checkout\n');
 
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
 
     assert.deepEqual(listedLocks(repo), [included]);
@@ -459,23 +584,30 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     assert.deepEqual(listedLocks(repo), [excluded, included]);
   });
 
-  test('session end keeps a planned claim that becomes a FIFO', { skip: process.platform === 'win32' }, () => {
-    const branch = 'agent/a';
-    const repo = initRepo({ branch });
-    const clean = writeFile(repo, 'clean.txt');
-    seedCommit(repo);
-    const claim = locksAt(repo, ['claim', '--branch', branch, clean, 'pipe'], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    });
-    assert.equal(claim.status, 0, claim.stderr);
-    cp.execFileSync('mkfifo', [path.join(repo, 'pipe')]);
+  test(
+    'session end keeps a planned claim that becomes a FIFO',
+    { skip: process.platform === 'win32' },
+    () => {
+      const branch = 'agent/a';
+      const repo = initRepo({ branch });
+      const clean = writeFile(repo, 'clean.txt');
+      seedCommit(repo);
+      const claim = locksAt(repo, ['claim', '--branch', branch, clean, 'pipe'], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      });
+      assert.equal(claim.status, 0, claim.stderr);
+      cp.execFileSync('mkfifo', [path.join(repo, 'pipe')]);
 
-    fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
-    });
+      fireSessionHook(repo, 'codex', {
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      });
 
-    assert.deepEqual(listedLocks(repo), ['pipe']);
-  });
+      assert.deepEqual(listedLocks(repo), ['pipe']);
+    }
+  );
 
   test('session end ignores Git overrides and keeps claims in a corrupt worktree', () => {
     const repo = initRepo({ branch: 'agent/a' });
@@ -487,21 +619,37 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const identity = { CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '' };
     const mainClaim = locksAt(repo, ['claim', '--branch', 'agent/a', 'corrupt.txt'], identity);
     assert.equal(mainClaim.status, 0, mainClaim.stderr);
-    const linkedClaim = locksAt(linked, ['claim', '--branch', 'agent/b', 'clean.txt', 'dirty.txt'], identity);
+    const linkedClaim = locksAt(
+      linked,
+      ['claim', '--branch', 'agent/b', 'clean.txt', 'dirty.txt'],
+      identity
+    );
     assert.equal(linkedClaim.status, 0, linkedClaim.stderr);
     writeFile(linked, 'dirty.txt', 'linked edit\n');
     const alternateIndex = path.join(repo, '.git', 'alternate-index');
     fs.copyFileSync(path.join(repo, '.git', 'index'), alternateIndex);
     fs.writeFileSync(path.join(repo, '.git', 'index'), 'broken index');
 
-    fireSessionHook(linked, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
-    }, { GIT_DIR: path.join(repo, '.git'), GIT_WORK_TREE: repo, GIT_INDEX_FILE: alternateIndex });
+    fireSessionHook(
+      linked,
+      'codex',
+      {
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      },
+      { GIT_DIR: path.join(repo, '.git'), GIT_WORK_TREE: repo, GIT_INDEX_FILE: alternateIndex }
+    );
 
     assert.deepEqual(listedLocks(linked, '--branch', 'agent/a'), ['corrupt.txt']);
     assert.deepEqual(listedLocks(linked, '--branch', 'agent/b'), ['dirty.txt']);
-    assert.match(fs.readFileSync(path.join(repo, '.git', 'worktrees', 'next-worktree',
-      'guardex-session-end.log'), 'utf8'), /corrupt\.txt.*index/);
+    assert.match(
+      fs.readFileSync(
+        path.join(repo, '.git', 'worktrees', 'next-worktree', 'guardex-session-end.log'),
+        'utf8'
+      ),
+      /corrupt\.txt.*index/
+    );
   });
 
   test('session end cannot release a nested worktree claim through the enclosing repository', () => {
@@ -509,9 +657,13 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const linked = path.join(repo, 'nested-worktree');
     const branch = 'agent/nested';
     const file = 'absent.txt';
-    assert.equal(runHumanCmd('git', ['worktree', 'add', '-q', '-b', branch, linked], repo).status, 0);
+    assert.equal(
+      runHumanCmd('git', ['worktree', 'add', '-q', '-b', branch, linked], repo).status,
+      0
+    );
     const claim = locksAt(linked, ['claim', '--branch', branch, file], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+      CODEX_THREAD_ID: 'closing',
+      CLAUDE_CODE_SESSION_ID: ''
     });
     assert.equal(claim.status, 0, claim.stderr);
     const registry = path.join(linked, '.omx/state/agent-file-locks.json');
@@ -519,7 +671,9 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     fs.renameSync(path.join(linked, '.git'), path.join(linked, '.git.unavailable'));
 
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
 
     assert.equal(fs.readFileSync(registry, 'utf8'), before);
@@ -532,28 +686,43 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const file = writeFile(repo, 'cached.txt');
     seedCommit(repo);
     const claim = locksAt(repo, ['claim', '--branch', branch, file], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+      CODEX_THREAD_ID: 'closing',
+      CLAUDE_CODE_SESSION_ID: ''
     });
     assert.equal(claim.status, 0, claim.stderr);
     const fakeBin = path.join(repo, 'fake-bin');
     fs.mkdirSync(fakeBin);
-    fs.writeFileSync(path.join(fakeBin, 'git'), `#!/bin/sh
+    fs.writeFileSync(
+      path.join(fakeBin, 'git'),
+      `#!/bin/sh
 export PATH="$GUARDEX_TEST_REAL_PATH"
 git "$@" || exit $?
 case " $* " in
   *" status "*" -- cached.txt ") git update-index --force-remove -- cached.txt ;;
 esac
-`, { mode: 0o755 });
+`,
+      { mode: 0o755 }
+    );
 
-    fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
-    }, {
-      PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
-      GUARDEX_TEST_REAL_PATH: process.env.PATH,
-    });
+    fireSessionHook(
+      repo,
+      'codex',
+      {
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      },
+      {
+        PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+        GUARDEX_TEST_REAL_PATH: process.env.PATH
+      }
+    );
 
     assert.equal(fs.readFileSync(path.join(repo, file), 'utf8'), 'x\n');
-    assert.match(runHumanCmd('git', ['status', '--porcelain', '--', file], repo).stdout, /^D  cached\.txt/m);
+    assert.match(
+      runHumanCmd('git', ['status', '--porcelain', '--', file], repo).stdout,
+      /^D  cached\.txt/m
+    );
     assert.deepEqual(listedLocks(repo), [file]);
   });
 
@@ -566,12 +735,15 @@ esac
     writeFile(repo, changed, 'after\n');
     seedCommit(repo);
     const claim = locksAt(repo, ['claim', '--branch', branch, changed, clean], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
+      CODEX_THREAD_ID: 'closing',
+      CLAUDE_CODE_SESSION_ID: ''
     });
     assert.equal(claim.status, 0, claim.stderr);
     const fakeBin = path.join(repo, 'fake-bin');
     fs.mkdirSync(fakeBin);
-    fs.writeFileSync(path.join(fakeBin, 'git'), `#!/bin/sh
+    fs.writeFileSync(
+      path.join(fakeBin, 'git'),
+      `#!/bin/sh
 export PATH="$GUARDEX_TEST_REAL_PATH"
 git "$@" || exit $?
 case " $* " in
@@ -582,14 +754,23 @@ case " $* " in
     fi
     ;;
 esac
-`, { mode: 0o755 });
+`,
+      { mode: 0o755 }
+    );
 
-    fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
-    }, {
-      PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
-      GUARDEX_TEST_REAL_PATH: process.env.PATH,
-    });
+    fireSessionHook(
+      repo,
+      'codex',
+      {
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      },
+      {
+        PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+        GUARDEX_TEST_REAL_PATH: process.env.PATH
+      }
+    );
 
     const status = runHumanCmd('git', ['status', '--porcelain', '--', changed], repo);
     assert.equal(status.status, 0, status.stderr);
@@ -597,20 +778,26 @@ esac
     assert.deepEqual(listedLocks(repo), [changed]);
   });
 
-  test('an interrupted final session-end check leaves the original claim on disk', { skip: process.platform === 'win32' }, () => {
-    const branch = 'agent/a';
-    const repo = initRepo({ branch });
-    const file = writeFile(repo, 'changing.txt');
-    seedCommit(repo);
-    const claim = locksAt(repo, ['claim', '--branch', branch, file], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    });
-    assert.equal(claim.status, 0, claim.stderr);
-    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    const before = fs.readFileSync(registry, 'utf8');
-    const fakeBin = path.join(repo, 'fake-bin');
-    fs.mkdirSync(fakeBin);
-    fs.writeFileSync(path.join(fakeBin, 'git'), `#!/bin/sh
+  test(
+    'an interrupted final session-end check leaves the original claim on disk',
+    { skip: process.platform === 'win32' },
+    () => {
+      const branch = 'agent/a';
+      const repo = initRepo({ branch });
+      const file = writeFile(repo, 'changing.txt');
+      seedCommit(repo);
+      const claim = locksAt(repo, ['claim', '--branch', branch, file], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      });
+      assert.equal(claim.status, 0, claim.stderr);
+      const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+      const before = fs.readFileSync(registry, 'utf8');
+      const fakeBin = path.join(repo, 'fake-bin');
+      fs.mkdirSync(fakeBin);
+      fs.writeFileSync(
+        path.join(fakeBin, 'git'),
+        `#!/bin/sh
 case " $* " in
   *" diff --cached "*" -- changing.txt ")
     printf 'edited during final validation\n' > changing.txt
@@ -618,43 +805,67 @@ case " $* " in
     exit 1 ;;
 esac
 PATH="$GUARDEX_TEST_REAL_PATH" exec git "$@"
-`, { mode: 0o755 });
+`,
+        { mode: 0o755 }
+      );
 
-    // Wait for the worker itself, not the CLI hook that can detach it.
-    const stopped = cp.spawnSync('python3', [LOCK_PY, 'session-end', 'codex'], {
-      cwd: repo,
-      env: {
-        ...process.env,
-        PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
-        GUARDEX_TEST_REAL_PATH: process.env.PATH,
-      },
-      input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }),
-      encoding: 'utf8',
-      timeout: 5000,
-    });
-    assert.equal(stopped.signal, 'SIGKILL', stopped.stderr);
-    assert.equal(fs.readFileSync(path.join(repo, file), 'utf8'), 'edited during final validation\n');
-    assert.equal(fs.readFileSync(registry, 'utf8'), before);
-    const other = locksAt(repo, ['claim', '--branch', 'agent/b', file]);
-    assert.equal(other.status, 1, other.stderr || other.stdout);
-  });
+      // Wait for the worker itself, not the CLI hook that can detach it.
+      const stopped = cp.spawnSync('python3', [LOCK_PY, 'session-end', 'codex'], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+          GUARDEX_TEST_REAL_PATH: process.env.PATH
+        },
+        input: JSON.stringify({
+          hook_event_name: 'SessionEnd',
+          session_id: 'closing',
+          reason: 'other'
+        }),
+        encoding: 'utf8',
+        timeout: 5000
+      });
+      assert.equal(stopped.signal, 'SIGKILL', stopped.stderr);
+      assert.equal(
+        fs.readFileSync(path.join(repo, file), 'utf8'),
+        'edited during final validation\n'
+      );
+      assert.equal(fs.readFileSync(registry, 'utf8'), before);
+      const other = locksAt(repo, ['claim', '--branch', 'agent/b', file]);
+      assert.equal(other.status, 1, other.stderr || other.stdout);
+    }
+  );
 
-  test('session end preserves a claim edited at registry publication, even if the worker dies', {
-    skip: process.platform === 'win32',
-  }, () => {
-    const branch = 'agent/a';
-    const repo = initRepo({ branch });
-    const file = writeFile(repo, 'changing.txt');
-    const clean = writeFile(repo, 'clean.txt');
-    const later = writeFile(repo, 'later.txt');
-    seedCommit(repo);
-    const sibling = path.join(repo, 'next-worktree');
-    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', sibling], repo).status, 0);
-    assert.equal(locksAt(repo, ['claim', '--branch', branch, file, clean, later], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    }).status, 0);
+  test(
+    'session end preserves a claim edited at registry publication, even if the worker dies',
+    {
+      skip: process.platform === 'win32'
+    },
+    () => {
+      const branch = 'agent/a';
+      const repo = initRepo({ branch });
+      const file = writeFile(repo, 'changing.txt');
+      const clean = writeFile(repo, 'clean.txt');
+      const later = writeFile(repo, 'later.txt');
+      seedCommit(repo);
+      const sibling = path.join(repo, 'next-worktree');
+      assert.equal(
+        runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', sibling], repo).status,
+        0
+      );
+      assert.equal(
+        locksAt(repo, ['claim', '--branch', branch, file, clean, later], {
+          CODEX_THREAD_ID: 'closing',
+          CLAUDE_CODE_SESSION_ID: ''
+        }).status,
+        0
+      );
 
-    const worker = cp.spawnSync('python3', ['-c', `
+      const worker = cp.spawnSync(
+        'python3',
+        [
+          '-c',
+          `
 from pathlib import Path
 import os, runpy, signal, sys
 scope = runpy.run_path(sys.argv[1])['cmd_session_end'].__globals__
@@ -669,29 +880,40 @@ def publish(src, dest):
     return res
 Path.replace = publish
 scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
-`, LOCK_PY], {
-      cwd: repo,
-      encoding: 'utf8',
-      input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }),
-      timeout: 5000,
-    });
-    assert.equal(worker.signal, 'SIGKILL', worker.stderr);
-    const denied = locksAt(sibling, ['claim', '--branch', 'agent/b', file]);
-    assert.equal(denied.status, 1, denied.stderr || denied.stdout);
-    assert.match(denied.stderr, /already locked by another owner/);
+`,
+          LOCK_PY
+        ],
+        {
+          cwd: repo,
+          encoding: 'utf8',
+          input: JSON.stringify({
+            hook_event_name: 'SessionEnd',
+            session_id: 'closing',
+            reason: 'other'
+          }),
+          timeout: 5000
+        }
+      );
+      assert.equal(worker.signal, 'SIGKILL', worker.stderr);
+      const denied = locksAt(sibling, ['claim', '--branch', 'agent/b', file]);
+      assert.equal(denied.status, 1, denied.stderr || denied.stdout);
+      assert.match(denied.stderr, /already locked by another owner/);
 
-    fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
-    });
-    assert.deepEqual(listedLocks(repo), [file]);
-    writeFile(repo, later, 'edited after session close\n');
-    const changed = locksAt(sibling, ['claim', '--branch', 'agent/b', later]);
-    assert.equal(changed.status, 1, changed.stderr || changed.stdout);
-    const acquired = locksAt(sibling, ['claim', '--branch', 'agent/b', clean]);
-    assert.equal(acquired.status, 0, acquired.stderr);
-    const oldOwner = locksAt(repo, ['claim', '--branch', branch, clean]);
-    assert.equal(oldOwner.status, 1, oldOwner.stderr || oldOwner.stdout);
-  });
+      fireSessionHook(repo, 'codex', {
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      });
+      assert.deepEqual(listedLocks(repo), [file]);
+      writeFile(repo, later, 'edited after session close\n');
+      const changed = locksAt(sibling, ['claim', '--branch', 'agent/b', later]);
+      assert.equal(changed.status, 1, changed.stderr || changed.stdout);
+      const acquired = locksAt(sibling, ['claim', '--branch', 'agent/b', clean]);
+      assert.equal(acquired.status, 0, acquired.stderr);
+      const oldOwner = locksAt(repo, ['claim', '--branch', branch, clean]);
+      assert.equal(oldOwner.status, 1, oldOwner.stderr || oldOwner.stdout);
+    }
+  );
 
   function checkInterruptedAcquisition(change) {
     const branch = 'agent/a';
@@ -704,38 +926,97 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     const clean = writeFile(repo, 'clean.txt');
     seedCommit(repo);
     assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', sibling], main).status, 0);
-    assert.equal(locksAt(repo, ['claim', '--branch', branch, file, clean], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    }).status, 0);
+    assert.equal(
+      locksAt(repo, ['claim', '--branch', branch, file, clean], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      }).status,
+      0
+    );
     const closed = cp.spawnSync('python3', [LOCK_PY, 'session-end', 'codex'], {
       cwd: repo,
       encoding: 'utf8',
-      input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }),
+      input: JSON.stringify({
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      })
     });
     assert.equal(closed.status, 0, closed.stderr);
     assert.deepEqual(listedLocks(repo), []);
 
-    const worker = cp.spawnSync('python3', ['-c', `
+    const afterCommit = change === 'after destination publication';
+    const worker = cp.spawnSync(
+      'python3',
+      [
+        '-c',
+        `
 from pathlib import Path
-import os, runpy, signal, sys
-script, source, *files = sys.argv[1:]
+import json, os, runpy, signal, sys
+script, source, phase, *files = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', *files]
-registry = Path(source) / '.omx/state/agent-file-locks.json'
+after_commit = phase == 'after'
+registry = (Path.cwd() if after_commit else Path(source)) / '.omx/state/agent-file-locks.json'
 replace = Path.replace
 def publish(src, dest):
     if dest != registry:
         return replace(src, dest)
-    (Path(source) / files[0]).write_text('edited at registry publication\\n')
+    if after_commit:
+        if json.loads(src.read_text())['locks'].get(files[0], {}).get('branch') != 'agent/b':
+            return replace(src, dest)
+    else:
+        (Path(source) / files[0]).write_text('edited at registry publication\\n')
     replace(src, dest)
     os.kill(os.getpid(), signal.SIGKILL)
 Path.replace = publish
 runpy.run_path(script, run_name='__main__')
-`, LOCK_PY, repo, file, clean], {
-      cwd: sibling,
-      encoding: 'utf8',
-      timeout: 5000,
-    });
+`,
+        LOCK_PY,
+        repo,
+        afterCommit ? 'after' : 'before',
+        file,
+        clean
+      ],
+      {
+        cwd: sibling,
+        encoding: 'utf8',
+        timeout: 5000
+      }
+    );
     assert.equal(worker.signal, 'SIGKILL', worker.stderr);
+    if (afterCommit || change === 'before transfer validation') {
+      // Older clients run the operation under the same mutex but don't see
+      // the transfer journal. Bypass only journal discovery.
+      const approval = cp.spawnSync(
+        'python3',
+        [
+          '-c',
+          `
+import argparse, runpy, sys
+from pathlib import Path
+helper = runpy.run_path(sys.argv[1])
+args = argparse.Namespace(branch='agent/b', agent='', files=[sys.argv[2]])
+raise SystemExit(helper['cmd_allow_delete'](args, Path.cwd(), set()))
+`,
+          LOCK_PY,
+          file
+        ],
+        { cwd: sibling, encoding: 'utf8' }
+      );
+      assert.equal(approval.status, afterCommit ? 0 : 1, approval.stderr || approval.stdout);
+      if (afterCommit) {
+        assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', file, clean]).status, 0);
+        const state = JSON.parse(
+          fs.readFileSync(path.join(sibling, '.omx/state/agent-file-locks.json'), 'utf8')
+        );
+        assert.equal(state.locks[file].allow_delete, true);
+        assert.deepEqual(listedLocks(sibling, '--branch', branch), []);
+      } else {
+        assert.equal(locksAt(sibling, ['claim', '--branch', 'agent/b', file]).status, 1);
+        assert.deepEqual(listedLocks(sibling, '--branch', branch), [file]);
+      }
+      return;
+    }
     const moved = path.join(main, 'moved-worktree');
     if (change === 'destination moves') {
       const move = runHumanCmd('git', ['worktree', 'move', sibling, moved], main);
@@ -752,13 +1033,19 @@ runpy.run_path(script, run_name='__main__')
       const claimed = locksAt(sibling, ['claim', '--branch', 'agent/b', unrelated]);
       assert.equal(claimed.status, 0, claimed.stderr);
       assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', unrelated]).status, 0);
-      assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', file, unrelated]).status, 2);
+      assert.equal(
+        locksAt(sibling, ['validate', '--branch', 'agent/b', file, unrelated]).status,
+        2
+      );
       const repair = runHumanCmd('git', ['worktree', 'repair', moved], main);
       assert.equal(repair.status, 0, repair.stderr);
       repo = moved;
     } else {
       const unrelated = path.join(main, 'unrelated-worktree');
-      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/c', unrelated], main).status, 0);
+      assert.equal(
+        runHumanCmd('git', ['worktree', 'add', '-b', 'agent/c', unrelated], main).status,
+        0
+      );
       fs.renameSync(unrelated, moved);
       const remove = runHumanCmd('git', ['worktree', 'remove', '--force', sibling], main);
       assert.equal(remove.status, 0, remove.stderr);
@@ -788,12 +1075,30 @@ runpy.run_path(script, run_name='__main__')
   for (const change of [
     'destination moves',
     'source is copied and repaired',
-    'destination is removed while another checkout is offline',
+    'destination is removed while another checkout is offline'
   ]) {
-    test(`an interrupted acquisition restores the source claim after the ${change}`, {
-      skip: process.platform === 'win32',
-    }, () => checkInterruptedAcquisition(change));
+    test(
+      `an interrupted acquisition restores the source claim after the ${change}`,
+      {
+        skip: process.platform === 'win32'
+      },
+      () => checkInterruptedAcquisition(change)
+    );
   }
+  test(
+    'a journal-unaware helper cannot approve deletion before transfer validation',
+    {
+      skip: process.platform === 'win32'
+    },
+    () => checkInterruptedAcquisition('before transfer validation')
+  );
+  test(
+    'transfer recovery preserves a journal-unaware helper approval after publication',
+    {
+      skip: process.platform === 'win32'
+    },
+    () => checkInterruptedAcquisition('after destination publication')
+  );
 
   test('an interrupted acquisition with a removed worktree does not block release', () => {
     const branch = 'agent/a';
@@ -801,7 +1106,10 @@ runpy.run_path(script, run_name='__main__')
     const file = writeFile(repo, 'clean.txt');
     seedCommit(repo);
     const destination = path.join(repo, 'destination');
-    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', destination], repo).status, 0);
+    assert.equal(
+      runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', destination], repo).status,
+      0
+    );
     assert.equal(locksAt(repo, ['claim', '--branch', branch, file]).status, 0);
     const journal = path.join(repo, '.git/agent-file-locks.pending.json');
     const registry = path.join(repo, '.omx/state/agent-file-locks.json');
@@ -810,9 +1118,15 @@ runpy.run_path(script, run_name='__main__')
       const { dev, ino } = fs.statSync(root);
       return [dev, ino];
     };
-    fs.writeFileSync(journal, JSON.stringify({
-      registries: [[identity(destination), { locks: {} }], [identity(repo), snapshot]],
-    }));
+    fs.writeFileSync(
+      journal,
+      JSON.stringify({
+        registries: [
+          [identity(destination), { locks: {} }],
+          [identity(repo), snapshot]
+        ]
+      })
+    );
     fs.writeFileSync(registry, JSON.stringify({ locks: {} }));
     const offline = path.join(repo, 'offline-destination');
     fs.renameSync(destination, offline);
@@ -857,10 +1171,15 @@ runpy.run_path(script, run_name='__main__')
       return [dev, ino];
     };
     const journal = path.join(repo, '.git/agent-file-locks.pending.json');
-    fs.writeFileSync(journal, JSON.stringify({ registries: [
-      [identity(repo), empty],
-      [identity(source), original],
-    ] }));
+    fs.writeFileSync(
+      journal,
+      JSON.stringify({
+        registries: [
+          [identity(repo), empty],
+          [identity(source), original]
+        ]
+      })
+    );
 
     fs.renameSync(source, offline);
     try {
@@ -890,8 +1209,14 @@ runpy.run_path(script, run_name='__main__')
       seedCommit(repo);
     }
     if (change === 'worktree config edit') {
-      assert.equal(runHumanCmd('git', ['config', 'extensions.worktreeConfig', 'true'], repo).status, 0);
-      assert.equal(runHumanCmd('git', ['config', '--worktree', 'core.fileMode', 'false'], repo).status, 0);
+      assert.equal(
+        runHumanCmd('git', ['config', 'extensions.worktreeConfig', 'true'], repo).status,
+        0
+      );
+      assert.equal(
+        runHumanCmd('git', ['config', '--worktree', 'core.fileMode', 'false'], repo).status,
+        0
+      );
       fs.chmodSync(path.join(repo, first), 0o755);
     }
     const next = path.join(repo, 'next-worktree');
@@ -899,22 +1224,36 @@ runpy.run_path(script, run_name='__main__')
     const laterRoot = acrossWorktrees ? path.join(repo, 'later-worktree') : repo;
     const ownerEnv = { CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '' };
     if (acrossWorktrees) {
-      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/c', laterRoot], repo).status, 0);
+      assert.equal(
+        runHumanCmd('git', ['worktree', 'add', '-b', 'agent/c', laterRoot], repo).status,
+        0
+      );
       assert.equal(locksAt(laterRoot, ['claim', '--branch', 'agent/c', later], ownerEnv).status, 0);
     }
     const firstFiles = acrossWorktrees ? [first] : [first, later];
-    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', ...firstFiles], ownerEnv).status, 0);
+    assert.equal(
+      locksAt(repo, ['claim', '--branch', 'agent/a', ...firstFiles], ownerEnv).status,
+      0
+    );
     const closed = cp.spawnSync('python3', [LOCK_PY, 'session-end', 'codex'], {
       cwd: repo,
       encoding: 'utf8',
-      input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }),
-      timeout: 5000,
+      input: JSON.stringify({
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      }),
+      timeout: 5000
     });
     assert.equal(closed.status, 0, closed.error?.message || closed.stderr);
     assert.deepEqual(listedLocks(repo), []);
     if (acrossWorktrees) assert.deepEqual(listedLocks(laterRoot), []);
 
-    const result = cp.spawnSync('python3', ['-c', `
+    const result = cp.spawnSync(
+      'python3',
+      [
+        '-c',
+        `
 from pathlib import Path
 from threading import Event
 import runpy, subprocess, sys
@@ -970,20 +1309,37 @@ def inputs(root, name):
 main.__globals__['session_release_ready'] = ready
 main.__globals__['session_release_inputs'] = inputs
 raise SystemExit(main())
-`, LOCK_PY, repo, first, later, change, String(pass)], {
-      cwd: next,
-      encoding: 'utf8',
-      timeout: 5000,
-    });
-    assert.equal(result.status, change === 'stalled read' ? 2 : 1, result.error?.message || result.stderr);
+`,
+        LOCK_PY,
+        repo,
+        first,
+        later,
+        change,
+        String(pass)
+      ],
+      {
+        cwd: next,
+        encoding: 'utf8',
+        timeout: 5000
+      }
+    );
+    assert.equal(
+      result.status,
+      change === 'stalled read' ? 2 : 1,
+      result.error?.message || result.stderr
+    );
     if (change === 'stalled read') {
       assert.match(result.stderr, /timed out checking source file contents/);
       assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.json')), false);
     } else {
       assert.match(result.stderr, /Cannot claim files already locked by another owner/);
     }
-    const expected = change === 'stalled read' ? []
-      : change === 'soft reset' && !acrossWorktrees ? [first, later] : [first];
+    const expected =
+      change === 'stalled read'
+        ? []
+        : change === 'soft reset' && !acrossWorktrees
+          ? [first, later]
+          : [first];
     assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), expected);
     assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
     const registry = '.omx/state/agent-file-locks.json';
@@ -999,7 +1355,8 @@ raise SystemExit(main())
     }
   }
   for (const change of ['staged edit', 'unstaged edit', 'soft reset']) {
-    test(`${change} during the final reclaim check preserves the source claim`, () => checkReclaimRace(change));
+    test(`${change} during the final reclaim check preserves the source claim`, () =>
+      checkReclaimRace(change));
   }
   test('a stalled final reclaim read rolls back the transfer and releases the mutex', () => {
     checkReclaimRace('stalled read');
@@ -1008,7 +1365,11 @@ raise SystemExit(main())
     test(`an absent claim stays protected when ${command} times out`, () => {
       const repo = initRepo({ branch: 'agent/a' });
       seedCommit(repo);
-      const result = cp.spawnSync('python3', ['-c', `
+      const result = cp.spawnSync(
+        'python3',
+        [
+          '-c',
+          `
 import runpy, subprocess, sys
 script, command = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/a', 'absent.txt']
@@ -1021,14 +1382,23 @@ def git(args, cwd, **kw):
     return original(args, cwd, **kw)
 main.__globals__['run_git'] = git
 raise SystemExit(main())
-`, LOCK_PY, command], {
-        cwd: repo,
-        encoding: 'utf8',
-        timeout: 5000,
-        env: { ...process.env, CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '' },
-      });
+`,
+          LOCK_PY,
+          command
+        ],
+        {
+          cwd: repo,
+          encoding: 'utf8',
+          timeout: 5000,
+          env: { ...process.env, CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '' }
+        }
+      );
       assert.equal(result.status, 0, result.error?.message || result.stderr);
-      fireSessionHook(repo, 'codex', { hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' });
+      fireSessionHook(repo, 'codex', {
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      });
       assert.deepEqual(listedLocks(repo), ['absent.txt']);
     });
   }
@@ -1040,9 +1410,13 @@ raise SystemExit(main())
       checkReclaimRace(change, true, 2);
     });
   }
-  test('a worktree config edit during the second reclaim pass preserves the earlier source claim', {
-    skip: process.platform === 'win32',
-  }, () => checkReclaimRace('worktree config edit', true, 2));
+  test(
+    'a worktree config edit during the second reclaim pass preserves the earlier source claim',
+    {
+      skip: process.platform === 'win32'
+    },
+    () => checkReclaimRace('worktree config edit', true, 2)
+  );
   test('an attributes edit during the second reclaim pass preserves the earlier source claim', () => {
     checkReclaimRace('attributes edit', true, 2);
   });
@@ -1053,25 +1427,38 @@ raise SystemExit(main())
     checkReclaimRace('packed replacement ref', true);
   });
 
-  test('reclaim preserves a source claim if tracking executable changes is enabled during transfer', {
-    skip: process.platform === 'win32',
-  }, () => {
-    const repo = initRepo({ branch: 'agent/a' });
-    const file = writeFile(repo, 'script.sh');
-    seedCommit(repo);
-    assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'false'], repo).status, 0);
-    fs.chmodSync(path.join(repo, file), 0o755);
-    const next = path.join(repo, 'next-worktree');
-    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
-    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    }).status, 0);
-    fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
-    });
-    assert.deepEqual(listedLocks(repo), []);
+  test(
+    'reclaim preserves a source claim if tracking executable changes is enabled during transfer',
+    {
+      skip: process.platform === 'win32'
+    },
+    () => {
+      const repo = initRepo({ branch: 'agent/a' });
+      const file = writeFile(repo, 'script.sh');
+      seedCommit(repo);
+      assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'false'], repo).status, 0);
+      fs.chmodSync(path.join(repo, file), 0o755);
+      const next = path.join(repo, 'next-worktree');
+      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
+      assert.equal(
+        locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+          CODEX_THREAD_ID: 'closing',
+          CLAUDE_CODE_SESSION_ID: ''
+        }).status,
+        0
+      );
+      fireSessionHook(repo, 'codex', {
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      });
+      assert.deepEqual(listedLocks(repo), []);
 
-    const result = cp.spawnSync('python3', ['-c', `
+      const result = cp.spawnSync(
+        'python3',
+        [
+          '-c',
+          `
 from pathlib import Path
 import runpy, subprocess, sys
 script, source, file = sys.argv[1:]
@@ -1086,11 +1473,18 @@ def ready(root, name, entry, *, check_clean=False):
     return allowed
 main.__globals__['session_release_ready'] = ready
 raise SystemExit(main())
-`, LOCK_PY, repo, file], { cwd: next, encoding: 'utf8', timeout: 5000 });
-    assert.equal(result.status, 1, result.error?.message || result.stderr);
-    assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), [file]);
-    assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
-  });
+`,
+          LOCK_PY,
+          repo,
+          file
+        ],
+        { cwd: next, encoding: 'utf8', timeout: 5000 }
+      );
+      assert.equal(result.status, 1, result.error?.message || result.stderr);
+      assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), [file]);
+      assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
+    }
+  );
 
   test('reclaim preserves a claim when a clean filter input can change during publication', () => {
     const repo = initRepo({ branch: 'agent/a' });
@@ -1099,14 +1493,24 @@ raise SystemExit(main())
     const filter = 'if test -f .git/filter-changed; then printf dirty; else cat; fi';
     assert.equal(runHumanCmd('git', ['config', 'filter.example.clean', filter], repo).status, 0);
     seedCommit(repo);
-    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    }).status, 0);
+    assert.equal(
+      locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      }).status,
+      0
+    );
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
 
-    const result = cp.spawnSync('python3', ['-c', `
+    const result = cp.spawnSync(
+      'python3',
+      [
+        '-c',
+        `
 from pathlib import Path
 import runpy, sys
 script, file = sys.argv[1:]
@@ -1119,7 +1523,12 @@ def publish(path, state):
         Path('.git/filter-changed').touch()
 main.__globals__['write_json'] = publish
 raise SystemExit(main())
-`, LOCK_PY, file], { cwd: repo, encoding: 'utf8', timeout: 5000 });
+`,
+        LOCK_PY,
+        file
+      ],
+      { cwd: repo, encoding: 'utf8', timeout: 5000 }
+    );
     assert.equal(result.status, 1, result.error?.message || result.stderr);
     assert.deepEqual(listedLocks(repo, '--branch', 'agent/a'), [file]);
     assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), []);
@@ -1137,11 +1546,17 @@ raise SystemExit(main())
     writeFile(repo, 'filter-input');
     assert.equal(runHumanCmd('git', ['add', 'filter-input'], repo).status, 0);
     writeFile(repo, file, 'dirty\n');
-    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    }).status, 0);
+    assert.equal(
+      locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      }).status,
+      0
+    );
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
     const result = locksAt(repo, ['claim', '--branch', 'agent/b', file]);
     assert.equal(result.status, 1, result.error?.message || result.stderr || result.stdout);
@@ -1153,12 +1568,18 @@ raise SystemExit(main())
     const repo = initRepo({ branch: 'agent/a' });
     const file = writeFile(repo, 'clean.txt');
     seedCommit(repo);
-    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    }).status, 0);
+    assert.equal(
+      locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      }).status,
+      0
+    );
     assert.equal(runHumanCmd('git', ['switch', '--detach'], repo).status, 0);
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
 
     const result = locksAt(repo, ['claim', '--branch', 'agent/b', file]);
@@ -1172,16 +1593,26 @@ raise SystemExit(main())
     seedCommit(repo);
     const next = path.join(repo, 'next-worktree');
     assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
-    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/a', file], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    }).status, 0);
+    assert.equal(
+      locksAt(repo, ['claim', '--branch', 'agent/a', file], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      }).status,
+      0
+    );
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
     assert.deepEqual(listedLocks(repo), []);
 
     const moved = path.join(repo, 'moved-worktree');
-    const result = cp.spawnSync('python3', ['-c', `
+    const result = cp.spawnSync(
+      'python3',
+      [
+        '-c',
+        `
 import runpy, subprocess, sys
 script, source, destination, moved, file = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', file]
@@ -1193,10 +1624,21 @@ def publish(path, state):
         subprocess.check_call(['git', 'worktree', 'move', destination, moved], cwd=source)
 main.__globals__['write_json'] = publish
 raise SystemExit(main())
-`, LOCK_PY, repo, next, moved, file], { cwd: next, encoding: 'utf8', timeout: 5000 });
+`,
+        LOCK_PY,
+        repo,
+        next,
+        moved,
+        file
+      ],
+      { cwd: next, encoding: 'utf8', timeout: 5000 }
+    );
     assert.equal(result.status, 2, result.error?.message || result.stderr || result.stdout);
     const registry = '.omx/state/agent-file-locks.json';
-    assert.equal(JSON.parse(fs.readFileSync(path.join(repo, registry), 'utf8')).locks[file].branch, 'agent/a');
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(repo, registry), 'utf8')).locks[file].branch,
+      'agent/a'
+    );
     assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.json')), false);
     assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), []);
   });
@@ -1207,14 +1649,24 @@ raise SystemExit(main())
     seedCommit(repo);
     const next = path.join(repo, 'next-worktree');
     assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
-    assert.equal(locksAt(next, ['claim', '--branch', 'agent/b', file], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    }).status, 0);
+    assert.equal(
+      locksAt(next, ['claim', '--branch', 'agent/b', file], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      }).status,
+      0
+    );
     fireSessionHook(next, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
     });
 
-    const result = cp.spawnSync('python3', ['-c', `
+    const result = cp.spawnSync(
+      'python3',
+      [
+        '-c',
+        `
 from pathlib import Path
 import runpy, subprocess, sys
 script, destination, source, file = sys.argv[1:]
@@ -1231,40 +1683,57 @@ def load_and_transfer(root):
     return state
 scope['load_state'] = load_and_transfer
 raise SystemExit(main())
-`, LOCK_PY, repo, next, file], {
-      cwd: repo,
-      encoding: 'utf8',
-      timeout: 5000,
-    });
+`,
+        LOCK_PY,
+        repo,
+        next,
+        file
+      ],
+      {
+        cwd: repo,
+        encoding: 'utf8',
+        timeout: 5000
+      }
+    );
     assert.equal(result.status, 2, result.error?.message || result.stdout || result.stderr);
     assert.match(result.stderr, /retry status/);
     assert.deepEqual(listedLocks(repo, '--branch', 'agent/a'), [file]);
   });
 
-  test('status keeps a released claim and its owner can refresh when core.fileMode exposes a dirty mode', {
-    skip: process.platform === 'win32',
-  }, () => {
-    const branch = 'agent/a';
-    const repo = initRepo({ branch });
-    const file = writeFile(repo, 'script.sh');
-    seedCommit(repo);
-    assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'false'], repo).status, 0);
-    assert.equal(locksAt(repo, ['claim', '--branch', branch, file], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    }).status, 0);
-    fs.chmodSync(path.join(repo, file), 0o755);
-    fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other',
-    });
-    assert.deepEqual(listedLocks(repo), []);
-    assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'true'], repo).status, 0);
-    assert.equal(locksAt(repo, ['claim', '--branch', 'agent/b', file]).status, 1);
-    assert.deepEqual(listedLocks(repo), [file]);
-    const refreshed = locksAt(repo, ['claim', '--branch', branch, file]);
-    assert.equal(refreshed.status, 0, refreshed.stderr);
-    assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'false'], repo).status, 0);
-    assert.deepEqual(listedLocks(repo), [file]);
-  });
+  test(
+    'status keeps a released claim and its owner can refresh when core.fileMode exposes a dirty mode',
+    {
+      skip: process.platform === 'win32'
+    },
+    () => {
+      const branch = 'agent/a';
+      const repo = initRepo({ branch });
+      const file = writeFile(repo, 'script.sh');
+      seedCommit(repo);
+      assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'false'], repo).status, 0);
+      assert.equal(
+        locksAt(repo, ['claim', '--branch', branch, file], {
+          CODEX_THREAD_ID: 'closing',
+          CLAUDE_CODE_SESSION_ID: ''
+        }).status,
+        0
+      );
+      fs.chmodSync(path.join(repo, file), 0o755);
+      fireSessionHook(repo, 'codex', {
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      });
+      assert.deepEqual(listedLocks(repo), []);
+      assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'true'], repo).status, 0);
+      assert.equal(locksAt(repo, ['claim', '--branch', 'agent/b', file]).status, 1);
+      assert.deepEqual(listedLocks(repo), [file]);
+      const refreshed = locksAt(repo, ['claim', '--branch', branch, file]);
+      assert.equal(refreshed.status, 0, refreshed.stderr);
+      assert.equal(runHumanCmd('git', ['config', 'core.fileMode', 'false'], repo).status, 0);
+      assert.deepEqual(listedLocks(repo), [file]);
+    }
+  );
 
   test('session end retains a timed-out claim and rechecks HEAD at publication', () => {
     const branch = 'agent/a';
@@ -1274,11 +1743,19 @@ raise SystemExit(main())
     seedCommit(repo);
     writeFile(repo, 'changed.txt', 'after\n');
     seedCommit(repo);
-    assert.equal(locksAt(repo, ['claim', '--branch', branch, ...files], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    }).status, 0);
+    assert.equal(
+      locksAt(repo, ['claim', '--branch', branch, ...files], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      }).status,
+      0
+    );
 
-    const result = cp.spawnSync('python3', ['-c', `
+    const result = cp.spawnSync(
+      'python3',
+      [
+        '-c',
+        `
 from pathlib import Path
 import json, runpy, subprocess, sys
 scope = runpy.run_path(sys.argv[1])['cmd_session_end'].__globals__
@@ -1297,12 +1774,20 @@ def publish(src, dest):
 scope['run_git'] = git
 Path.replace = publish
 scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
-`, LOCK_PY], {
-      cwd: repo,
-      encoding: 'utf8',
-      input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }),
-      timeout: 5000,
-    });
+`,
+        LOCK_PY
+      ],
+      {
+        cwd: repo,
+        encoding: 'utf8',
+        input: JSON.stringify({
+          hook_event_name: 'SessionEnd',
+          session_id: 'closing',
+          reason: 'other'
+        }),
+        timeout: 5000
+      }
+    );
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stderr, /blocked\.txt.*timed out/);
     assert.deepEqual(listedLocks(repo), files.slice(0, 2));
@@ -1314,7 +1799,12 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     seedCommit(repo);
     const next = path.join(repo, 'next-worktree');
     assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', next], repo).status, 0);
-    const run = (cwd, branch) => cp.spawnSync('python3', ['-c', `
+    const run = (cwd, branch) =>
+      cp.spawnSync(
+        'python3',
+        [
+          '-c',
+          `
 import runpy, sys
 script, branch, file = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', branch, file]
@@ -1328,7 +1818,13 @@ main.__globals__['load_all_locks'] = counted
 result = main()
 assert len(scans) == 1, scans
 raise SystemExit(result)
-`, LOCK_PY, branch, file], { cwd, encoding: 'utf8', timeout: 5000 });
+`,
+          LOCK_PY,
+          branch,
+          file
+        ],
+        { cwd, encoding: 'utf8', timeout: 5000 }
+      );
     const first = run(repo, 'agent/a');
     assert.equal(first.status, 0, first.stderr);
     const competing = run(next, 'agent/b');
@@ -1337,102 +1833,139 @@ raise SystemExit(result)
     assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
   });
 
-  test('session end exits at its deadline with the cross-worktree lock held, then releases only eligible claims', { timeout: 10000 }, async (t) => {
-    const branch = 'agent/a';
-    const repo = initRepo({ branch });
-    const next = path.join(repo, 'next-worktree');
-    const files = ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt', 'zz-clean.txt'];
-    for (const file of files) writeFile(repo, file);
-    seedCommit(repo);
-    const worktree = runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/b', next], repo);
-    assert.equal(worktree.status, 0, worktree.stderr);
-    const claim = locksAt(repo, ['claim', '--branch', branch, ...files], {
-      CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '',
-    });
-    assert.equal(claim.status, 0, claim.stderr);
-    const pending = locksAt(next, ['handoff-request', 'pending.txt']);
-    assert.equal(pending.status, 0, pending.stderr);
-    writeFile(repo, 'dirty.txt', 'unstaged\n');
+  test(
+    'session end exits at its deadline with the cross-worktree lock held, then releases only eligible claims',
+    { timeout: 10000 },
+    async (t) => {
+      const branch = 'agent/a';
+      const repo = initRepo({ branch });
+      const next = path.join(repo, 'next-worktree');
+      const files = ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt', 'zz-clean.txt'];
+      for (const file of files) writeFile(repo, file);
+      seedCommit(repo);
+      const worktree = runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/b', next], repo);
+      assert.equal(worktree.status, 0, worktree.stderr);
+      const claim = locksAt(repo, ['claim', '--branch', branch, ...files], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      });
+      assert.equal(claim.status, 0, claim.stderr);
+      const pending = locksAt(next, ['handoff-request', 'pending.txt']);
+      assert.equal(pending.status, 0, pending.stderr);
+      writeFile(repo, 'dirty.txt', 'unstaged\n');
 
-    const fakeBin = path.join(repo, 'fake-bin');
-    fs.mkdirSync(fakeBin);
-    fs.writeFileSync(path.join(fakeBin, 'git'), `#!/bin/sh
+      const fakeBin = path.join(repo, 'fake-bin');
+      fs.mkdirSync(fakeBin);
+      fs.writeFileSync(
+        path.join(fakeBin, 'git'),
+        `#!/bin/sh
 PATH="$GUARDEX_TEST_REAL_PATH" git "$@"
 result=$?
 case " $* " in
   *" status "*" -- changed.txt ") printf 'edited after status\\n' > changed.txt ;;
 esac
 exit "$result"
-`, { mode: 0o755 });
+`,
+        { mode: 0o755 }
+      );
 
-    const mutexPath = path.join(repo, '.git/agent-file-locks.lock');
-    const holder = cp.spawn('python3', [
-      '-c',
-      "import fcntl,sys; f=open(sys.argv[1],'a+'); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); sys.stdin.read()",
-      mutexPath,
-    ]);
-    t.after(() => holder.kill());
-    const holderExit = once(holder, 'exit');
-    assert.equal(String((await once(holder.stdout, 'data'))[0]).trim(), 'ready');
+      const mutexPath = path.join(repo, '.git/agent-file-locks.lock');
+      const holder = cp.spawn('python3', [
+        '-c',
+        "import fcntl,sys; f=open(sys.argv[1],'a+'); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); sys.stdin.read()",
+        mutexPath
+      ]);
+      t.after(() => holder.kill());
+      const holderExit = once(holder, 'exit');
+      assert.equal(String((await once(holder.stdout, 'data'))[0]).trim(), 'ready');
 
-    const registry = path.join(repo, '.omx/state/agent-file-locks.json');
-    const stderrPath = path.join(repo, '.git', 'session-end-hook.stderr');
-    const stderrFd = fs.openSync(stderrPath, 'w');
-    t.after(() => fs.closeSync(stderrFd));
-    const hook = cp.spawn(process.execPath, [cliPath, 'locks', 'session-end', 'codex'], {
-      cwd: next,
-      env: {
-        ...process.env,
-        GUARDEX_ON: '1',
-        GUARDEX_SHARED_STATE: '',
-        PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
-        GUARDEX_TEST_REAL_PATH: process.env.PATH,
-      },
-      stdio: ['pipe', 'ignore', stderrFd],
-      timeout: 5000,
-    });
-    hook.stdin.end(JSON.stringify({ cwd: next, hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }));
-    const exit = await once(hook, 'exit');
-    // The CLI's deadline message and exit both arrive before we unblock the worker.
-    const stderr = fs.readFileSync(stderrPath, 'utf8');
-    assert.deepEqual(exit, [0, null], stderr);
-    assert.equal(holder.exitCode, null, 'the hook returned before the mutex owner released it');
-    assert.equal(holder.signalCode, null);
-    const mutexProbe = cp.spawnSync('python3', ['-c', `
+      const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+      const stderrPath = path.join(repo, '.git', 'session-end-hook.stderr');
+      const stderrFd = fs.openSync(stderrPath, 'w');
+      t.after(() => fs.closeSync(stderrFd));
+      const hook = cp.spawn(process.execPath, [cliPath, 'locks', 'session-end', 'codex'], {
+        cwd: next,
+        env: {
+          ...process.env,
+          GUARDEX_ON: '1',
+          GUARDEX_SHARED_STATE: '',
+          PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`,
+          GUARDEX_TEST_REAL_PATH: process.env.PATH
+        },
+        stdio: ['pipe', 'ignore', stderrFd],
+        timeout: 5000
+      });
+      hook.stdin.end(
+        JSON.stringify({
+          cwd: next,
+          hook_event_name: 'SessionEnd',
+          session_id: 'closing',
+          reason: 'other'
+        })
+      );
+      const exit = await once(hook, 'exit');
+      // The CLI's deadline message and exit both arrive before we unblock the worker.
+      const stderr = fs.readFileSync(stderrPath, 'utf8');
+      assert.deepEqual(exit, [0, null], stderr);
+      assert.equal(holder.exitCode, null, 'the hook returned before the mutex owner released it');
+      assert.equal(holder.signalCode, null);
+      const mutexProbe = cp.spawnSync(
+        'python3',
+        [
+          '-c',
+          `
 import fcntl, sys
 with open(sys.argv[1]) as lock:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit(73)
-`, mutexPath], { encoding: 'utf8' });
-    assert.equal(mutexProbe.status, 73, mutexProbe.stderr || 'cross-worktree lock must still be held after CLI exit');
-    const readRegistry = () => JSON.parse(fs.readFileSync(registry, 'utf8'));
-    assert.deepEqual(Object.keys(readRegistry().locks).sort(), files);
-    assert.ok(Object.values(readRegistry().locks).every((entry) => !entry.session_release));
-    assert.match(stderr, /Session-end cleanup is still running/);
-    // Simulate a claim refreshed by the current mutex holder after the close hook started.
-    const renewed = readRegistry();
-    renewed.locks['resumed.txt'].claimed_at = new Date().toISOString();
-    fs.writeFileSync(registry, JSON.stringify(renewed));
-    holder.stdin.end();
-    assert.deepEqual(await holderExit, [0, null]);
-    const until = Date.now() + 2000;
-    // The clean claim is processed last, so its release proves the worker reached the end.
-    while (!readRegistry().locks['zz-clean.txt'].session_release && Date.now() < until) await delay(25);
-    const { 'zz-clean.txt': clean, ...held } = readRegistry().locks;
-    assert.ok(clean.session_release);
-    const { 'zz-clean.txt': originalClean, ...expectedHeld } = renewed.locks;
-    assert.deepEqual(clean, { ...originalClean, session_release: clean.session_release });
-    assert.deepEqual(held, expectedHeld);
-    assert.equal(fs.readFileSync(path.join(repo, 'changed.txt'), 'utf8'), 'edited after status\n');
-    // The clean claim is no longer active; dirty and pending claims are still active.
-    assert.deepEqual(listedLocks(repo), ['changed.txt', 'dirty.txt', 'pending.txt', 'resumed.txt']);
-    const acquired = locksAt(next, ['claim', '--branch', 'agent/b', 'zz-clean.txt']);
-    assert.equal(acquired.status, 0, acquired.stderr);
-    assert.deepEqual(readRegistry().locks, expectedHeld);
-    assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), ['zz-clean.txt']);
-  });
+`,
+          mutexPath
+        ],
+        { encoding: 'utf8' }
+      );
+      assert.equal(
+        mutexProbe.status,
+        73,
+        mutexProbe.stderr || 'cross-worktree lock must still be held after CLI exit'
+      );
+      const readRegistry = () => JSON.parse(fs.readFileSync(registry, 'utf8'));
+      assert.deepEqual(Object.keys(readRegistry().locks).sort(), files);
+      assert.ok(Object.values(readRegistry().locks).every((entry) => !entry.session_release));
+      assert.match(stderr, /Session-end cleanup is still running/);
+      // Simulate a claim refreshed by the current mutex holder after the close hook started.
+      const renewed = readRegistry();
+      renewed.locks['resumed.txt'].claimed_at = new Date().toISOString();
+      fs.writeFileSync(registry, JSON.stringify(renewed));
+      holder.stdin.end();
+      assert.deepEqual(await holderExit, [0, null]);
+      const until = Date.now() + 2000;
+      // The clean claim is processed last, so its release proves the worker reached the end.
+      while (!readRegistry().locks['zz-clean.txt'].session_release && Date.now() < until)
+        await delay(25);
+      const { 'zz-clean.txt': clean, ...held } = readRegistry().locks;
+      assert.ok(clean.session_release);
+      const { 'zz-clean.txt': originalClean, ...expectedHeld } = renewed.locks;
+      assert.deepEqual(clean, { ...originalClean, session_release: clean.session_release });
+      assert.deepEqual(held, expectedHeld);
+      assert.equal(
+        fs.readFileSync(path.join(repo, 'changed.txt'), 'utf8'),
+        'edited after status\n'
+      );
+      // The clean claim is no longer active; dirty and pending claims are still active.
+      assert.deepEqual(listedLocks(repo), [
+        'changed.txt',
+        'dirty.txt',
+        'pending.txt',
+        'resumed.txt'
+      ]);
+      const acquired = locksAt(next, ['claim', '--branch', 'agent/b', 'zz-clean.txt']);
+      assert.equal(acquired.status, 0, acquired.stderr);
+      assert.deepEqual(readRegistry().locks, expectedHeld);
+      assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), ['zz-clean.txt']);
+    }
+  );
 
   test('claim ignores a lock whose deleted lane pane has moved to another branch', () => {
     const repoDir = makeRepo();
@@ -1441,35 +1974,37 @@ with open(sys.argv[1]) as lock:
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(
       path.join(stateDir, 'agent-file-locks.json'),
-      `${JSON.stringify({
-        locks: {
-          '.vscode/settings.json': {
-            branch: 'agent/codex/deleted-lane',
-            claimed_at: '2026-06-05T12:00:00+00:00',
-            allow_delete: false,
-            agent: 'codex',
-            pane: '%22',
-          },
+      `${JSON.stringify(
+        {
+          locks: {
+            '.vscode/settings.json': {
+              branch: 'agent/codex/deleted-lane',
+              claimed_at: '2026-06-05T12:00:00+00:00',
+              allow_delete: false,
+              agent: 'codex',
+              pane: '%22'
+            }
+          }
         },
-      }, null, 2)}\n`,
+        null,
+        2
+      )}\n`
     );
     const fakeBin = path.join(repoDir, 'fake-bin');
     fs.mkdirSync(fakeBin);
-    fs.writeFileSync(
-      path.join(fakeBin, 'tmux'),
-      `#!/bin/sh\nprintf '%s\\n' '${repoDir}'\n`,
-      { mode: 0o755 },
-    );
+    fs.writeFileSync(path.join(fakeBin, 'tmux'), `#!/bin/sh\nprintf '%s\\n' '${repoDir}'\n`, {
+      mode: 0o755
+    });
 
     const currentBranch = runHumanCmd('git', ['branch', '--show-current'], repoDir).stdout.trim();
-    const claim = locksAt(
-      repoDir,
-      ['claim', '--branch', currentBranch, '.vscode/settings.json'],
-      { PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` },
-    );
+    const claim = locksAt(repoDir, ['claim', '--branch', currentBranch, '.vscode/settings.json'], {
+      PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`
+    });
 
     assert.equal(claim.status, 0, claim.stderr || claim.stdout);
-    const locks = JSON.parse(fs.readFileSync(path.join(stateDir, 'agent-file-locks.json'), 'utf8')).locks;
+    const locks = JSON.parse(
+      fs.readFileSync(path.join(stateDir, 'agent-file-locks.json'), 'utf8')
+    ).locks;
     assert.equal(locks['.vscode/settings.json'].branch, currentBranch);
   });
 
@@ -1482,34 +2017,38 @@ with open(sys.argv[1]) as lock:
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(
       path.join(stateDir, 'agent-file-locks.json'),
-      `${JSON.stringify({
-        locks: {
-          'shared.txt': {
-            branch: liveBranch,
-            claimed_at: '2026-06-05T12:00:00+00:00',
-            allow_delete: false,
-            agent: 'codex',
-            pane: '%22',
-          },
+      `${JSON.stringify(
+        {
+          locks: {
+            'shared.txt': {
+              branch: liveBranch,
+              claimed_at: '2026-06-05T12:00:00+00:00',
+              allow_delete: false,
+              agent: 'codex',
+              pane: '%22'
+            }
+          }
         },
-      }, null, 2)}\n`,
+        null,
+        2
+      )}\n`
     );
     const fakeBin = path.join(repoDir, 'fake-bin');
     fs.mkdirSync(fakeBin);
-    fs.writeFileSync(
-      path.join(fakeBin, 'tmux'),
-      `#!/bin/sh\nprintf '%s\\n' '${repoDir}'\n`,
-      { mode: 0o755 },
-    );
+    fs.writeFileSync(path.join(fakeBin, 'tmux'), `#!/bin/sh\nprintf '%s\\n' '${repoDir}'\n`, {
+      mode: 0o755
+    });
     const currentBranch = runHumanCmd('git', ['branch', '--show-current'], repoDir).stdout.trim();
 
-    const claim = locksAt(
-      repoDir,
-      ['claim', '--branch', currentBranch, 'shared.txt'],
-      { PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` },
-    );
+    const claim = locksAt(repoDir, ['claim', '--branch', currentBranch, 'shared.txt'], {
+      PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`
+    });
 
-    assert.equal(claim.status, 1, 'an existing branch remains authoritative even if its pane moved');
+    assert.equal(
+      claim.status,
+      1,
+      'an existing branch remains authoritative even if its pane moved'
+    );
     assert.match(claim.stderr, new RegExp(liveBranch.replaceAll('/', '\\/')));
   });
 
@@ -1520,37 +2059,37 @@ with open(sys.argv[1]) as lock:
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(
       path.join(stateDir, 'agent-file-locks.json'),
-      `${JSON.stringify({
-        locks: {
-          'shared.txt': {
-            branch: 'agent/codex/unresolved-lane',
-            claimed_at: '2026-06-05T12:00:00+00:00',
-            allow_delete: false,
-            agent: 'codex',
-            pane: '%22',
-          },
+      `${JSON.stringify(
+        {
+          locks: {
+            'shared.txt': {
+              branch: 'agent/codex/unresolved-lane',
+              claimed_at: '2026-06-05T12:00:00+00:00',
+              allow_delete: false,
+              agent: 'codex',
+              pane: '%22'
+            }
+          }
         },
-      }, null, 2)}\n`,
+        null,
+        2
+      )}\n`
     );
     const fakeBin = path.join(repoDir, 'fake-bin');
     fs.mkdirSync(fakeBin);
-    fs.writeFileSync(
-      path.join(fakeBin, 'tmux'),
-      `#!/bin/sh\nprintf '%s\\n' '${repoDir}'\n`,
-      { mode: 0o755 },
-    );
+    fs.writeFileSync(path.join(fakeBin, 'tmux'), `#!/bin/sh\nprintf '%s\\n' '${repoDir}'\n`, {
+      mode: 0o755
+    });
     fs.writeFileSync(
       path.join(fakeBin, 'git'),
       `#!/bin/sh\nif [ "$1" = rev-parse ] && [ "$2" = --abbrev-ref ]; then exit 1; fi\nexec /usr/bin/git "$@"\n`,
-      { mode: 0o755 },
+      { mode: 0o755 }
     );
     const currentBranch = runHumanCmd('git', ['branch', '--show-current'], repoDir).stdout.trim();
 
-    const claim = locksAt(
-      repoDir,
-      ['claim', '--branch', currentBranch, 'shared.txt'],
-      { PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` },
-    );
+    const claim = locksAt(repoDir, ['claim', '--branch', currentBranch, 'shared.txt'], {
+      PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`
+    });
 
     assert.equal(claim.status, 1, 'uncertain Git state must preserve the existing lock');
     assert.match(claim.stderr, /agent\/codex\/unresolved-lane/);
@@ -1563,28 +2102,30 @@ with open(sys.argv[1]) as lock:
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(
       path.join(stateDir, 'agent-file-locks.json'),
-      `${JSON.stringify({
-        locks: {
-          'shared.txt': {
-            branch: 'agent/codex/unresolved-lane',
-            claimed_at: '2026-06-05T12:00:00+00:00',
-            allow_delete: false,
-            agent: 'codex',
-            pane: '%22',
-          },
+      `${JSON.stringify(
+        {
+          locks: {
+            'shared.txt': {
+              branch: 'agent/codex/unresolved-lane',
+              claimed_at: '2026-06-05T12:00:00+00:00',
+              allow_delete: false,
+              agent: 'codex',
+              pane: '%22'
+            }
+          }
         },
-      }, null, 2)}\n`,
+        null,
+        2
+      )}\n`
     );
     const fakeBin = path.join(repoDir, 'fake-bin');
     fs.mkdirSync(fakeBin);
     fs.writeFileSync(path.join(fakeBin, 'tmux'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
     const currentBranch = runHumanCmd('git', ['branch', '--show-current'], repoDir).stdout.trim();
 
-    const claim = locksAt(
-      repoDir,
-      ['claim', '--branch', currentBranch, 'shared.txt'],
-      { PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` },
-    );
+    const claim = locksAt(repoDir, ['claim', '--branch', currentBranch, 'shared.txt'], {
+      PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`
+    });
 
     assert.equal(claim.status, 1, 'unknown tmux state must preserve the existing lock');
     assert.match(claim.stderr, /agent\/codex\/unresolved-lane/);
@@ -1597,24 +2138,30 @@ with open(sys.argv[1]) as lock:
     assert.equal(
       runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/two/lane', wt2], repoDir).status,
       0,
-      'git worktree add must succeed',
+      'git worktree add must succeed'
     );
 
     // wt2 (agent/two/lane) claims shared.txt.
-    const c2 = locksAt(
-      wt2,
-      ['claim', '--branch', 'agent/two/lane', 'shared.txt'],
-      { TMUX_PANE: '%42' },
-    );
+    const c2 = locksAt(wt2, ['claim', '--branch', 'agent/two/lane', 'shared.txt'], {
+      TMUX_PANE: '%42'
+    });
     assert.equal(c2.status, 0, c2.stderr || c2.stdout);
 
     // wt1 (agent/one/lane) tries to claim the SAME repo-relative file -> blocked
     // by the sibling worktree's claim (cross-worktree enforcement).
     const c1 = locksAt(repoDir, ['claim', '--branch', 'agent/one/lane', 'shared.txt']);
-    assert.equal(c1.status, 1, `cross-worktree claim must conflict: ${c1.status} ${c1.stdout}${c1.stderr}`);
+    assert.equal(
+      c1.status,
+      1,
+      `cross-worktree claim must conflict: ${c1.status} ${c1.stdout}${c1.stderr}`
+    );
     assert.match(c1.stderr, /agent\/two\/lane/, 'names the sibling owner');
     assert.match(c1.stderr, /pane %42/, 'names the locking pane immediately');
-    assert.match(c1.stderr, new RegExp(wt2.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'names the owner worktree');
+    assert.match(
+      c1.stderr,
+      new RegExp(wt2.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+      'names the owner worktree'
+    );
 
     // wt1 stages shared.txt and validates -> blocked (foreign owner in wt2).
     assert.equal(runHumanCmd('git', ['add', 'shared.txt'], repoDir).status, 0);
@@ -1631,18 +2178,29 @@ with open(sys.argv[1]) as lock:
     const subSrc = makeRepo();
     const parent = makeRepo();
     assert.equal(
-      runHumanCmd('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', subSrc, 'sub'], parent).status,
+      runHumanCmd(
+        'git',
+        ['-c', 'protocol.file.allow=always', 'submodule', 'add', subSrc, 'sub'],
+        parent
+      ).status,
       0,
-      'submodule add must succeed',
+      'submodule add must succeed'
     );
     assert.equal(runHumanCmd('git', ['commit', '-m', 'add submodule'], parent).status, 0);
 
     const wtSub = path.join(parent, '..', 'wt-sub');
-    assert.equal(runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/sub/lane', wtSub], parent).status, 0);
     assert.equal(
-      runHumanCmd('git', ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--init'], wtSub).status,
+      runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/sub/lane', wtSub], parent).status,
+      0
+    );
+    assert.equal(
+      runHumanCmd(
+        'git',
+        ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--init'],
+        wtSub
+      ).status,
       0,
-      'submodule init inside the linked worktree must succeed',
+      'submodule init inside the linked worktree must succeed'
     );
 
     const subWt = path.join(wtSub, 'sub');
@@ -1660,13 +2218,27 @@ with open(sys.argv[1]) as lock:
     const repoDir = makeRepo();
     writeFile(repoDir, 'handover.txt');
     const wt2 = path.join(repoDir, '..', 'wt2-release');
-    assert.equal(runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/two/lane', wt2], repoDir).status, 0);
+    assert.equal(
+      runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/two/lane', wt2], repoDir).status,
+      0
+    );
     assert.equal(locksAt(wt2, ['claim', '--branch', 'agent/two/lane', 'handover.txt']).status, 0);
 
     const gh = path.join(repoDir, 'mock-gh');
-    fs.writeFileSync(gh, '#!/bin/sh\n' + `echo '[{"headRefName":"agent/two/lane","url":"https://github.com/test/repo/pull/1577","isCrossRepository":false}]'\n`, { mode: 0o755 });
-    assert.equal(runHumanCmd('git', ['remote', 'add', 'origin', 'https://github.com/test/repo.git'], repoDir).status, 0);
-    const blocked = locksAt(repoDir, ['claim', '--branch', 'agent/one/lane', 'handover.txt'], { GUARDEX_GH_BIN: gh });
+    fs.writeFileSync(
+      gh,
+      '#!/bin/sh\n' +
+        `echo '[{"headRefName":"agent/two/lane","url":"https://github.com/test/repo/pull/1577","isCrossRepository":false}]'\n`,
+      { mode: 0o755 }
+    );
+    assert.equal(
+      runHumanCmd('git', ['remote', 'add', 'origin', 'https://github.com/test/repo.git'], repoDir)
+        .status,
+      0
+    );
+    const blocked = locksAt(repoDir, ['claim', '--branch', 'agent/one/lane', 'handover.txt'], {
+      GUARDEX_GH_BIN: gh
+    });
     assert.equal(blocked.status, 1);
     assert.match(blocked.stderr, /gx locks handoff-request -- handover\.txt/);
     assert.match(blocked.stderr, /PR https:\/\/github\.com\/test\/repo\/pull\/1577/);
@@ -1679,7 +2251,7 @@ with open(sys.argv[1]) as lock:
     assert.equal(
       locksAt(repoDir, ['claim', '--branch', 'agent/one/lane', 'handover.txt']).status,
       0,
-      'the file is claimable once its owner lock is released',
+      'the file is claimable once its owner lock is released'
     );
     // Releasing a branch that owns nothing anywhere stays a harmless no-op.
     const none = locksAt(repoDir, ['release', '--branch', 'agent/none/lane', 'handover.txt']);
@@ -1709,19 +2281,35 @@ with open(sys.argv[1]) as lock:
     assert.match(pending.stdout, /GUARDEX_AGENT_ID=alice gx locks handoff-approve/);
     const receipt = path.join(repo, '.git', 'agent-file-lock-handoffs', `${id}.json`);
     const pendingReceipt = fs.readFileSync(receipt, 'utf8');
-    assert.match(locksAt(next, ['handoff-request', file], b).stdout, new RegExp(`${id} is already pending`));
+    assert.match(
+      locksAt(next, ['handoff-request', file], b).stdout,
+      new RegExp(`${id} is already pending`)
+    );
     assert.equal(locksAt(owner, ['claim', '--branch', 'agent/a', 'unused.txt'], a).status, 0);
     fireSessionHook(repo, 'codex', {
-      hook_event_name: 'SessionEnd', session_id: 'owner-session', reason: 'other',
+      hook_event_name: 'SessionEnd',
+      session_id: 'owner-session',
+      reason: 'other'
     });
-    const surviving = JSON.parse(fs.readFileSync(path.join(owner, '.omx/state/agent-file-locks.json'), 'utf8'));
+    const surviving = JSON.parse(
+      fs.readFileSync(path.join(owner, '.omx/state/agent-file-locks.json'), 'utf8')
+    );
     assert.deepEqual(listedLocks(owner), [file]);
-    assert.equal(surviving.locks[file].session_release, undefined, 'pending handoff must not become reclaimable');
+    assert.equal(
+      surviving.locks[file].session_release,
+      undefined,
+      'pending handoff must not become reclaimable'
+    );
     assert.equal(fs.readFileSync(receipt, 'utf8'), pendingReceipt);
-    const mine = (cwd, env) => JSON.parse(locksAt(cwd, ['handoffs', '--mine', '--json'], env).stdout);
+    const mine = (cwd, env) =>
+      JSON.parse(locksAt(cwd, ['handoffs', '--mine', '--json'], env).stdout);
     const expected = { id, file, requester: 'agent/b as bob', acknowledged: false };
     const inbox = (sessionId) => {
-      const result = cp.spawnSync(process.execPath, ['-e', `
+      const result = cp.spawnSync(
+        process.execPath,
+        [
+          '-e',
+          `
         const { runInboxCommand } = require(${JSON.stringify(require.resolve('../package/gitguardex/src/agents/message'))});
         const id = process.argv[1];
         const worktree = process.cwd();
@@ -1729,7 +2317,11 @@ with open(sys.argv[1]) as lock:
           listAgentSessions: () => [{ id, worktreePath: worktree, status: 'active' }],
           verifySourceCaller: () => ({ ok: true })
         }).stdout);
-      `, sessionId], { cwd: owner, encoding: 'utf8', env: { ...process.env, ...a } });
+      `,
+          sessionId
+        ],
+        { cwd: owner, encoding: 'utf8', env: { ...process.env, ...a } }
+      );
       assert.equal(result.status, 0, result.stderr);
       return JSON.parse(result.stdout).lockHandoffs;
     };
@@ -1739,7 +2331,7 @@ with open(sys.argv[1]) as lock:
     assert.deepEqual(mine(owner, b), []);
     assert.notEqual(
       runLockTool(['handoffs', '--min', '--json', '--target', owner], next, a).status,
-      0,
+      0
     );
     const unreadable = path.join(path.dirname(receipt), `${'0'.repeat(32)}.json`);
     fs.writeFileSync(unreadable, '{');
@@ -1755,11 +2347,14 @@ with open(sys.argv[1]) as lock:
     assert.equal(locksAt(next, ['handoff-approve', id], b).status, 2);
     assert.equal(locksAt(owner, ['handoff-approve', id], b).status, 2);
     assert.notEqual(runLockTool(['handoff-approve', id, '--target', owner], next, a).status, 0);
-    assert.match(runLockTool(['handoffs'], next, { GUARDEX_SHARED_STATE: 'git' }).stderr, /only supported for local worktrees/);
+    assert.match(
+      runLockTool(['handoffs'], next, { GUARDEX_SHARED_STATE: 'git' }).stderr,
+      /only supported for local worktrees/
+    );
     assert.equal(locksAt(next, ['claim', '--branch', 'agent/b', file], b).status, 1);
 
     fs.appendFileSync(path.join(repo, '.git', 'info', 'exclude'), `\n${file}\n`);
-    writeFile(owner, file, 'the owner\'s changes\n');
+    writeFile(owner, file, "the owner's changes\n");
     assert.match(locksAt(owner, ['handoff-approve', id], a).stderr, /uncommitted/);
     git(owner, 'add', '-f', file);
     git(owner, 'commit', '--no-verify', '-m', 'Owner edits');
@@ -1788,7 +2383,14 @@ with open(sys.argv[1]) as lock:
     assert.equal(fs.readFileSync(receipt, 'utf8'), pendingReceipt);
     fs.writeFileSync(sourceRegistry, originalClaim);
     fs.writeFileSync(recipientRegistry, preparedClaim);
-    git(owner, 'commit', '--no-verify', '--allow-empty', '-m', 'Unrelated commit after interruption');
+    git(
+      owner,
+      'commit',
+      '--no-verify',
+      '--allow-empty',
+      '-m',
+      'Unrelated commit after interruption'
+    );
     const resumed = locksAt(owner, ['handoff-approve', id], a);
     assert.equal(resumed.status, 0, resumed.stderr);
     assert.match(locksAt(next, ['handoffs'], b).stdout, new RegExp(commit));
@@ -1799,7 +2401,10 @@ with open(sys.argv[1]) as lock:
     assert.match(locksAt(owner, ['handoff-approve', id], a).stdout, /was already approved/);
     fs.unlinkSync(path.join(next, file));
     git(next, 'add', '-u', '--', file);
-    assert.match(locksAt(next, ['validate', '--branch', 'agent/b', '--staged'], b).stderr, /allow-delete/);
+    assert.match(
+      locksAt(next, ['validate', '--branch', 'agent/b', '--staged'], b).stderr,
+      /allow-delete/
+    );
     // Simulate interruption after the lock moved but before recording the receipt.
     fs.writeFileSync(receipt, pendingReceipt);
     assert.equal(locksAt(next, ['release', '--branch', 'agent/b', file], b).status, 0);
@@ -1810,20 +2415,30 @@ with open(sys.argv[1]) as lock:
     assert.equal(locksAt(owner, ['claim', '--branch', 'agent/a', obsolete], a).status, 0);
     assert.equal(locksAt(next, ['handoff-request', obsolete], b).status, 0);
     assert.equal(locksAt(owner, ['release', '--branch', 'agent/a', obsolete], a).status, 0);
-    assert.match(locksAt(next, ['handoffs'], b).stdout, /stale \(owner lock changed\): obsolete\.txt/);
+    assert.match(
+      locksAt(next, ['handoffs'], b).stdout,
+      /stale \(owner lock changed\): obsolete\.txt/
+    );
   });
 
   test('a lane can still claim + commit a file no other worktree owns', () => {
     const repoDir = makeRepo();
     writeFile(repoDir, 'mine.txt');
     const wt2 = path.join(repoDir, '..', 'wt2b');
-    assert.equal(runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/two/lane', wt2], repoDir).status, 0);
+    assert.equal(
+      runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/two/lane', wt2], repoDir).status,
+      0
+    );
 
     // wt2 claims a DIFFERENT file; wt1's own file stays free.
     writeFile(wt2, 'theirs.txt');
     assert.equal(locksAt(wt2, ['claim', '--branch', 'agent/two/lane', 'theirs.txt']).status, 0);
 
-    assert.equal(locksAt(repoDir, ['claim', '--branch', 'agent/one/lane', 'mine.txt']).status, 0, 'own claim succeeds');
+    assert.equal(
+      locksAt(repoDir, ['claim', '--branch', 'agent/one/lane', 'mine.txt']).status,
+      0,
+      'own claim succeeds'
+    );
     assert.equal(runHumanCmd('git', ['add', 'mine.txt'], repoDir).status, 0);
     const v = locksAt(repoDir, ['validate', '--branch', 'agent/one/lane', '--staged']);
     assert.equal(v.status, 0, `committing one's own claim must pass: ${v.stderr}`);
@@ -1834,27 +2449,23 @@ with open(sys.argv[1]) as lock:
     writeFile(repoDir, 'shared.txt');
     const wt2 = path.join(repoDir, '..', 'wt-corrupt-locks');
     assert.equal(
-      runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/corrupt/lane', wt2], repoDir).status,
-      0,
+      runHumanCmd('git', ['worktree', 'add', '-q', '-b', 'agent/corrupt/lane', wt2], repoDir)
+        .status,
+      0
     );
 
     const siblingRegistry = path.join(wt2, '.omx', 'state', 'agent-file-locks.json');
     fs.mkdirSync(path.dirname(siblingRegistry), { recursive: true });
     fs.writeFileSync(siblingRegistry, '{not valid json\n', 'utf8');
 
-    const result = locksAt(repoDir, [
-      'claim',
-      '--branch',
-      'agent/one/lane',
-      'shared.txt',
-    ]);
+    const result = locksAt(repoDir, ['claim', '--branch', 'agent/one/lane', 'shared.txt']);
 
     assert.equal(result.status, 2, result.stderr || result.stdout);
     assert.match(result.stderr, /cannot safely inspect sibling lock registry/i);
     assert.equal(
       fs.existsSync(path.join(repoDir, '.omx', 'state', 'agent-file-locks.json')),
       false,
-      'a degraded claim must not write a local ownership record',
+      'a degraded claim must not write a local ownership record'
     );
   });
 });
@@ -1866,10 +2477,12 @@ function claimAsync(cwd, branch, file, agent, env = {}) {
   return new Promise((resolve) => {
     const child = cp.spawn('python3', [LOCK_PY, ...args], {
       cwd,
-      env: { ...process.env, ...env },
+      env: { ...process.env, ...env }
     });
     let err = '';
-    child.stderr.on('data', (d) => { err += d; });
+    child.stderr.on('data', (d) => {
+      err += d;
+    });
     child.on('close', (code) => resolve({ code, err }));
   });
 }
@@ -1893,7 +2506,7 @@ defineSpawnSuite('agent-file-locks atomic claims (G3)', () => {
     assert.equal(
       Object.keys(locks).length,
       N,
-      `all ${N} concurrent claims must survive the shared lock, got ${Object.keys(locks).length}`,
+      `all ${N} concurrent claims must survive the shared lock, got ${Object.keys(locks).length}`
     );
   });
 
@@ -1905,31 +2518,35 @@ defineSpawnSuite('agent-file-locks atomic claims (G3)', () => {
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(
       path.join(stateDir, 'agent-file-locks.json'),
-      `${JSON.stringify({
-        locks: {
-          'first.txt': {
-            branch: 'agent/codex/deleted-lane',
-            claimed_at: '2026-06-05T12:00:00+00:00',
-            allow_delete: false,
-            agent: 'codex',
-            pane: '%22',
-          },
+      `${JSON.stringify(
+        {
+          locks: {
+            'first.txt': {
+              branch: 'agent/codex/deleted-lane',
+              claimed_at: '2026-06-05T12:00:00+00:00',
+              allow_delete: false,
+              agent: 'codex',
+              pane: '%22'
+            }
+          }
         },
-      }, null, 2)}\n`,
+        null,
+        2
+      )}\n`
     );
     const fakeBin = path.join(repoDir, 'fake-bin');
     fs.mkdirSync(fakeBin);
     fs.writeFileSync(
       path.join(fakeBin, 'tmux'),
       `#!/bin/sh\nsleep 0.1\nprintf '%s\\n' '${repoDir}'\n`,
-      { mode: 0o755 },
+      { mode: 0o755 }
     );
     const branch = runHumanCmd('git', ['branch', '--show-current'], repoDir).stdout.trim();
     const env = { PATH: `${fakeBin}${path.delimiter}${process.env.PATH}` };
 
     const results = await Promise.all([
       claimAsync(repoDir, branch, 'first.txt', undefined, env),
-      claimAsync(repoDir, branch, 'second.txt', undefined, env),
+      claimAsync(repoDir, branch, 'second.txt', undefined, env)
     ]);
     for (const result of results) assert.equal(result.code, 0, result.err);
 
@@ -1944,7 +2561,7 @@ defineSpawnSuite('agent-file-locks atomic claims (G3)', () => {
     const agents = ['a', 'b', 'c', 'd', 'e'];
 
     const results = await Promise.all(
-      agents.map((a) => claimAsync(repoDir, 'agent/x/lane', 'contested.txt', a)),
+      agents.map((a) => claimAsync(repoDir, 'agent/x/lane', 'contested.txt', a))
     );
     const winners = results.filter((r) => r.code === 0).length;
     assert.equal(winners, 1, `exactly one claimant must win the contested file, got ${winners}`);

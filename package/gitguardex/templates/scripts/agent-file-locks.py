@@ -702,16 +702,31 @@ def claim_recovery_root(repo_root: Path, common: Path, registration: dict[str, A
     raise ClaimWorktreeUnavailable('cannot recover the interrupted claim: a worktree is unavailable')
 
 
+def claim_barrier(transfer_id: str) -> dict[str, Any]:
+    # Journal-unaware helpers treat this as a foreign lock. There is no branch
+    # or timestamp for the legacy orphan and TTL checks to reap.
+    return LockEntry(branch='', claimed_at='', allow_delete=False,
+                     agent=f'guardex-transfer-{transfer_id}', pane='').__dict__
+
+
 def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False) -> set[str]:
     paths = None
+    barrier = None
     try:
         pending = json.loads(journal.read_text())
-        if 'path_registries' in pending:
+        if 'path_registries' in pending or 'barrier_registries' in pending:
             files = pending['paths']
             if not isinstance(files, list) or not files or any(not isinstance(path, str) for path in files):
                 raise ValueError('invalid claim paths')
             paths = set(files)
-            original = pending['path_registries']
+            if 'barrier_registries' in pending:
+                transfer_id = pending['barrier_id']
+                if not re.fullmatch(r'[a-f0-9]{32}', transfer_id):
+                    raise ValueError('invalid claim barrier ID')
+                barrier = claim_barrier(transfer_id)
+                original = pending['barrier_registries']
+            else:
+                original = pending['path_registries']
         else:
             original = pending['registries']
     except FileNotFoundError:
@@ -774,15 +789,18 @@ def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False
             restore.append((root, identity, state))
         if blocked_paths:
             return blocked_paths
-        # Restore source registries before withdrawing the destination claim.
+        # Finish the source registries before unblocking the destination.
         for root, identity, state in restore:
             if worktree_directory_id(root) != identity:
                 raise LockError('cannot recover the interrupted claim: a worktree moved')
             current = load_state(root)
             if paths is not None:
-                # Disjoint operations may have updated this registry while recovery waited.
-                locks = {path: entry for path, entry in current['locks'].items() if path not in paths}
-                locks.update((path, entry) for path, entry in state['locks'].items() if path in paths)
+                # Only replace surviving barriers: an old helper could have
+                # changed even the same path before or after it was protected.
+                affected = (paths if barrier is None else
+                            {path for path in paths if current['locks'].get(path) == barrier})
+                locks = {path: entry for path, entry in current['locks'].items() if path not in affected}
+                locks.update((path, entry) for path, entry in state['locks'].items() if path in affected)
                 state = {'locks': locks}
             if current != state:
                 write_state(root, state)
@@ -1010,10 +1028,12 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
         if changed:
             raise ClaimConflict(changed, claim_agent, False)
 
-    # Keep the original registries recoverable until publication and final
-    # validation succeed. The next lock holder rolls back an interrupted claim.
+    # Protect the batch with legacy-visible foreign claims until validation.
+    # The pending journal initially rolls back, then atomically switches to
+    # rolling forward before any claim becomes usable.
     original = {repo_root: {'locks': before_claims}}
     updates = {repo_root: state}
+    registries = {}
 
     if reusable:
         if pending_paths:
@@ -1027,7 +1047,6 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                 if root == repo_root:
                     continue
                 original[root] = load_state(root)
-            registries = []
             for root, snapshot in original.items():
                 git_dir = worktree_git_dir(root)
                 registration = {'git_dir': str(git_dir.relative_to(journal.parent)),
@@ -1035,24 +1054,28 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                 # Bind the rollback registration to the checkout we read.
                 if worktree_directory_id(root) != worktree_ids[root]:
                     raise LockError(f'worktree moved during claim: {root}')
-                registries.append((registration, snapshot))
+                registries[root] = registration
                 if root != repo_root:
                     remaining = dict(snapshot['locks'])
                     for file_path, _ in releases[root]:
                         del remaining[file_path]
                     updates[root] = {'locks': remaining}
-            # Older helpers must fail closed instead of restoring whole registries.
-            write_json(journal, {'path_registries': registries, 'paths': files})
+            transfer_id = uuid4().hex
+            barrier = claim_barrier(transfer_id)
+            transaction = {'paths': files, 'barrier_id': transfer_id}
+            write_json(journal, {**transaction, 'barrier_registries': [
+                (registration, original[root]) for root, registration in registries.items()]})
             # Publish while the journal is visible, before any registry changes.
-            write_json(journal.with_suffix('.generation'), {'id': uuid4().hex})
+            write_json(journal.with_suffix('.generation'), {'id': transfer_id})
         except OSError as exc:
             raise LockError(f'cannot write the claim journal: {exc}') from exc
     try:
-        for root, update in updates.items():
-            if reusable and worktree_directory_id(root) != worktree_ids[root]:
-                raise LockError(f'worktree moved during claim: {root}')
-            write_state(root, update)
         if reusable:
+            for root, snapshot in original.items():
+                if worktree_directory_id(root) != worktree_ids[root]:
+                    raise LockError(f'worktree moved during claim: {root}')
+                protected = files if root == repo_root else [path for path, _ in releases[root]]
+                write_state(root, {'locks': {**snapshot['locks'], **dict.fromkeys(protected, barrier)}})
             check_releases()
             # Recheck source metadata across the batch while the journal is pending.
             def read_metadata():
@@ -1094,7 +1117,11 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             for root, identity in worktree_ids.items():
                 if worktree_directory_id(root) != identity:
                     raise LockError(f'worktree moved during claim: {root}')
-            journal.unlink()
+            write_json(journal, {**transaction, 'barrier_registries': [
+                (registration, updates[root]) for root, registration in registries.items()]})
+            recover_claim(repo_root, journal)
+        else:
+            write_state(repo_root, state)
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
         if reusable:
             recover_claim(repo_root, journal)
