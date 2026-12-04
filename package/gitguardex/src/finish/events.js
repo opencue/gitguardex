@@ -144,7 +144,9 @@ function readEventTail(repoRoot, runId, budget) {
     const lines = bytes.toString('utf8', 0, count).split('\n');
     lines.pop(); // The writer may still be appending the last record.
     if (truncated) lines.shift();
-    return { events: watchEvents(lines, runId), truncated };
+    const boundary = truncated ? bytes.subarray(0, count).indexOf(10) : -1;
+    const firstRecordOffset = offset + (boundary < 0 && truncated ? count : boundary + 1);
+    return { events: watchEvents(lines, runId), truncated, firstRecordOffset };
   });
 }
 
@@ -189,7 +191,7 @@ function readEventHistory(repoRoot, runId, summarize, budget) {
         start = end + 1;
       }
     }
-    const run = summarize(events());
+    const run = summarize(events(), { truncated: offset > 0 });
     return { run, limited };
   });
 }

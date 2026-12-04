@@ -66,13 +66,13 @@ test('watch keeps a short preflight failure behind newer successful runs', async
   assert.equal(failure.lastHeartbeatAgeMs, 2_000);
   assert.match(
     renderFinishStatus(failure),
-    /heartbeat 00:02 ago · Failed tests: missing host package; fetches pinned Abide/
+    /heartbeat 00:02 ago · more runs unchecked · Failed tests: missing host package; fetches pinned Abide/
   );
   assert.match(
     renderFinishStatus(failure, '\n  '),
-    /heartbeat 00:02 ago\n  Failed tests: missing host package; fetches pinned Abide/
+    /heartbeat 00:02 ago\n  more runs unchecked · Failed tests: missing host package; fetches pinned Abide/
   );
-  assert.equal(await read(now + 60_001), null);
+  assert.deepEqual(await read(now + 60_001), { state: 'scanning', scanLimited: true });
 });
 
 test('watch ignores a replaced journal even when its writer PID is still alive', async (t) => {
@@ -82,6 +82,28 @@ test('watch ignores a replaced journal even when its writer PID is still alive',
   fs.renameSync(file, file + '.old');
   fs.copyFileSync(file + '.old', file);
   assert.equal(await createFinishStatusReader(root)(now), null);
+});
+
+test('watch stops showing a cached failure when its journal changes outside the current scan', async (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  emit({
+    stage: 'preflight',
+    state: 'failed',
+    kind: 'preflight-test-summary',
+    detail: 'Failed tests'
+  });
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.state, 'failed');
+
+  emit({ state: 'finished' });
+  const old = new Date(now - 30_000);
+  fs.utimesSync(file, old, old);
+  for (let offset = 1; offset <= 90; offset++) {
+    const finished = fixture(t, 2147483647, now + offset);
+    finished.emit({ state: 'finished' });
+    fs.renameSync(finished.file, path.join(path.dirname(file), path.basename(finished.file)));
+  }
+  assert.deepEqual(await read(now + 1000), { state: 'scanning', scanLimited: true });
 });
 
 test('watch resumes when a failed preflight is retried or skipped', async (t) => {
@@ -182,6 +204,20 @@ test('watch keeps preflight stopped after a summary-only failure expires', async
   assert.equal(await read(now + 60_001), null);
   emit({ ...preflight, state: 'skipped' });
   assert.equal((await read(now + 60_001))?.state, 'skipped');
+});
+
+test('watch needs a new preflight start to accept heartbeats in a bounded history', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
+  emit({ ...preflight, state: 'failed' });
+  fs.appendFileSync(file, ' '.repeat(3 * 1024 * 1024) + '\n');
+  emit({ ...preflight, kind: 'heartbeat' });
+
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.state, 'unknown');
+  emit(preflight);
+  emit({ ...preflight, kind: 'heartbeat' });
+  assert.equal((await read(now))?.stage, 'preflight');
 });
 
 test('watch stops preflight after a failed summary with blank detail', async (t) => {
@@ -755,7 +791,7 @@ test('interactive watch keeps heartbeat age in narrow summaries', () => {
   }
 });
 
-test('macOS watch starts ownership probes together and cancels them on abort', async (t) => {
+test('macOS watch distinguishes failed probes and cancels in-flight probes together', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({});
   const other = fixture(t, process.pid, now + 1);
@@ -771,10 +807,15 @@ test('macOS watch starts ownership probes together and cancels them on abort', a
   Object.defineProperty(process, 'platform', { value: 'darwin' });
   const controller = new AbortController();
   let cancelled = 0;
+  let probeError;
   const execFile = t.mock.method(
     require('node:child_process'),
     'execFile',
     (_file, _args, { signal }, callback) => {
+      if (probeError) {
+        callback(probeError, '', '');
+        return;
+      }
       signal.addEventListener(
         'abort',
         () => {
@@ -792,6 +833,14 @@ test('macOS watch starts ownership probes together and cancels them on abort', a
   controller.abort();
   assert.equal(await refresh, null);
   assert.equal(cancelled, 2);
+
+  const readWithoutAbort = require(modulePath).createFinishStatusReader(root);
+  probeError = Object.assign(new Error('no matching descriptor'), { code: 1 });
+  assert.equal(await readWithoutAbort(now), null);
+  for (const fields of [{ code: 'ENOENT' }, { killed: true, signal: 'SIGKILL' }]) {
+    probeError = Object.assign(new Error('could not check ownership'), fields);
+    assert.deepEqual(await readWithoutAbort(now), { state: 'scanning', scanLimited: true });
+  }
 });
 
 test('watch rejects combinations with strict and verbose scan options', () => {

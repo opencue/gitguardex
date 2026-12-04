@@ -38,7 +38,7 @@ async function ownsJournal({ pid, file }, signal) {
     });
   }
   // macOS lacks /proc; a live PID alone cannot establish ownership.
-  return new Promise((resolve) =>
+  return new Promise((resolve, reject) =>
     execFile(
       'lsof',
       ['-nP', '-a', '-p', String(pid), '+fG', '-FfaG', '--', file],
@@ -49,13 +49,18 @@ async function ownsJournal({ pid, file }, signal) {
         killSignal: 'SIGKILL',
         signal
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
+        if (error) {
+          // A normal no-match exit is negative evidence; a failed probe is not.
+          if (error.code === 1 && !error.signal && !stderr?.trim()) resolve(false);
+          else reject(error);
+          return;
+        }
         resolve(
-          !error &&
-            stdout.split(/^f/m).some((descriptor) => {
-              const flags = Number.parseInt(descriptor.match(/^G0x([0-9a-f]+)/im)?.[1], 16);
-              return /^a[wu]$/m.test(descriptor) && (flags & fs.constants.O_APPEND) !== 0;
-            })
+          stdout.split(/^f/m).some((descriptor) => {
+            const flags = Number.parseInt(descriptor.match(/^G0x([0-9a-f]+)/im)?.[1], 16);
+            return /^a[wu]$/m.test(descriptor) && (flags & fs.constants.O_APPEND) !== 0;
+          })
         );
       }
     )
@@ -258,7 +263,9 @@ function createFinishStatusReader(repoRoot, signal) {
         age <= FAILURE_MAX_AGE_MS &&
         candidate.stat.dev === stat.dev &&
         candidate.stat.ino === stat.ino &&
-        candidate.stat.size >= stat.size
+        candidate.stat.size === stat.size &&
+        candidate.stat.mtimeMs === stat.mtimeMs &&
+        candidate.stat.ctimeMs === stat.ctimeMs
       ) {
         failures.set(candidate.file, previous);
       }
@@ -301,11 +308,28 @@ function createFinishStatusReader(repoRoot, signal) {
           scanLimited = true;
           continue;
         }
-        const previousFailure = failures.get(file)?.run;
+        const previous = previousFailures.get(file);
+        const tailFailure = (view) => {
+          if (!view.truncated || !previous) return undefined;
+          if (failures.has(file)) return previous.run;
+          const age = now - Date.parse(previous.run.updatedAt);
+          // A changed file is usable only if the tail replays all newly appended records.
+          if (
+            age >= -5_000 &&
+            age <= FAILURE_MAX_AGE_MS &&
+            stat.dev === previous.stat.dev &&
+            stat.ino === previous.stat.ino &&
+            stat.size > previous.stat.size &&
+            view.firstRecordOffset <= previous.stat.size
+          ) {
+            return previous.run;
+          }
+          return undefined;
+        };
         let run = tail
           ? summarizeRun(tail.events, now, undefined, {
               truncated: tail.truncated,
-              previousFailure: tail.truncated ? previousFailure : undefined
+              previousFailure: tailFailure(tail)
             })
           : cached.run;
         let historyLimited = false;
@@ -318,7 +342,7 @@ function createFinishStatusReader(repoRoot, signal) {
             const result = readEventHistory(
               root,
               id,
-              (history) => summarizeRun(history, now, snapshot),
+              (history, options) => summarizeRun(history, now, snapshot, options),
               budget
             );
             if (result) {
@@ -332,7 +356,7 @@ function createFinishStatusReader(repoRoot, signal) {
                 if (!fallback) continue;
                 run = summarizeRun(fallback.events, now, undefined, {
                   truncated: fallback.truncated,
-                  previousFailure: fallback.truncated ? previousFailure : undefined
+                  previousFailure: tailFailure(fallback)
                 });
               }
             }
