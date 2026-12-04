@@ -1,1 +1,1 @@
-../../templates/scripts/lib/guardex-base-branch.sh
+../../package/gitguardex/templates/scripts/lib/guardex-base-branch.sh

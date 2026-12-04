@@ -29,4 +29,4 @@ If branch protection blocks the merge, the flow returns the PR URL and
 sets auto-merge. Re-run `/gx-pr watch` to follow it.
 
 Do NOT replace this with standalone `git push` + `gh pr create` — those
-skip Guardex's cleanup, lock release, and worktree prune.
+skip GitGuardex's cleanup, lock release, and worktree prune.

@@ -1,5 +1,5 @@
 const { test, assert } = require('./helpers/install-test-helpers');
-const { runReviewGate, resolveCarriedFindings } = require('../src/finish/review-gate');
+const { runReviewGate, resolveCarriedFindings } = require('../package/gitguardex/src/finish/review-gate');
 
 const HIGH = {
   path: 'src/components/product-card-compact.tsx', line: 184, severity: 'high', message: 'drops the set-total price line',

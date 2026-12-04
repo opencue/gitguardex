@@ -20,7 +20,7 @@ const path = require('node:path');
 
 // scripts/ is a symlink to templates/scripts/ — read the canonical source.
 const script = fs.readFileSync(
-  path.join(__dirname, '../templates/scripts/agent-branch-finish.sh'),
+  path.join(__dirname, '../package/gitguardex/templates/scripts/agent-branch-finish.sh'),
   'utf8'
 );
 

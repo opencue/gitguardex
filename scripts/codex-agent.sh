@@ -1,1 +1,1 @@
-../templates/scripts/codex-agent.sh
+../package/gitguardex/templates/scripts/codex-agent.sh

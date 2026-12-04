@@ -1,1 +1,1 @@
-../templates/scripts/agent-reconcile-openspec-tasks.js
+../package/gitguardex/templates/scripts/agent-reconcile-openspec-tasks.js

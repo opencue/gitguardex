@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { hook } = require('../src/hooks/index.js');
+const { hook } = require('../package/gitguardex/src/hooks/index.js');
 
 const HOOK_NAMES = ['pre-commit', 'pre-push', 'post-merge', 'post-checkout'];
 

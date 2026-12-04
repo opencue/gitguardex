@@ -3,7 +3,7 @@
 
 ### Toggle
 
-Guardex is enabled by default. Disable via repo-root `.env` with `GUARDEX_ON=0|false|no|off`. Re-enable with `GUARDEX_ON=1`.
+GitGuardex is enabled by default. Disable via repo-root `.env` with `GUARDEX_ON=0|false|no|off`. Re-enable with `GUARDEX_ON=1`.
 
 Worktree policy defaults to strict `always`. Opt a repository into adaptive
 routing with `GUARDEX_WORKTREE_MODE=adaptive` in `.env` or
@@ -29,7 +29,7 @@ For typos, single-file tweaks, one-liners, version bumps, comment-only changes, 
 
 Lightweight escape prefixes: `quick:`, `simple:`, `tiny:`, `minor:`, `small:`, `just:`, `only:`.
 
-Promote to an isolated Guardex lane when scope grows into a multi-file behavior
+Promote to an isolated GitGuardex lane when scope grows into a multi-file behavior
 change, API/schema work, refactor, migration, architecture, cross-cutting or
 long-lived work, or multi-agent execution. Orchestration alone does not require
 OpenSpec.
@@ -193,7 +193,7 @@ Use the finish flow instead of standalone `git push` / `gh pr` commands. The fin
 
 ### External approval boundary
 
-Guardex cannot bypass Codex host approval prompts or external-remote policy decisions. When the host blocks a publish or finish command, request approval for the narrow `gx branch finish ...` command, or for the exact session wrapper that invokes it, and continue after approval. Do not replace the finish flow with repeated standalone `git push` / `gh pr` attempts — that increases approval churn and can strand state.
+GitGuardex cannot bypass Codex host approval prompts or external-remote policy decisions. When the host blocks a publish or finish command, request approval for the narrow `gx branch finish ...` command, or for the exact session wrapper that invokes it, and continue after approval. Do not replace the finish flow with repeated standalone `git push` / `gh pr` attempts — that increases approval churn and can strand state.
 
 ### Parallel safety
 

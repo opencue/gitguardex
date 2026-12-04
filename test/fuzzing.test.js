@@ -13,7 +13,7 @@ try {
   }
 }
 
-const cliPath = path.resolve(__dirname, '..', 'bin', 'multiagent-safety.js');
+const cliPath = path.resolve(__dirname, '..', 'package/gitguardex/bin', 'multiagent-safety.js');
 
 const KNOWN_COMMON_FLAGS = new Set([
   '--target',

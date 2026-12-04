@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { renderSettingsScreen } = require('../src/cockpit/settings-render');
+const { renderSettingsScreen } = require('../package/gitguardex/src/cockpit/settings-render');
 
 test('renderSettingsScreen shows settings sections and current values', () => {
   const output = renderSettingsScreen({

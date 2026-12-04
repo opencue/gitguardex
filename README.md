@@ -26,6 +26,9 @@ before installing `gitguardex` to avoid a conflict with the existing `gx` comman
 
 `gx setup` runs once per repo. It adds the hooks and the agent rules (`AGENTS.md` / `CLAUDE.md`) that Codex and Claude Code follow.
 
+For the CLI overview, run `gx --help`. For the options for a specific workflow,
+run `gx branch start --help` or `gx ship --help`.
+
 ## Use it
 
 **With Codex or Claude Code:** give the agent a task as usual. The rules from `gx setup` tell it to open its own worktree, claim the files it edits, and ship a PR when it is done. Start as many agents as you like. Each one works in its own lane, and none of them edits `main` directly.
@@ -141,15 +144,30 @@ GitGuardex works with Git, GitHub, and your existing agent CLI. It does not repl
 <summary>Agent skills and maintainer releases</summary>
 
 ```sh
-npx skills add recodee/gitguardex
+gx install-agent-skills --dry-run  # preview the files to be written
+gx install-agent-skills
 gx release  # create/update the current GitHub release from README notes
 ```
 
-`gx setup` does not auto-run `npx skills add ...`. If the picker does not show a separate `guardex` skill, that is expected; use the `gitguardex` skill.
+`gx setup` configures the current repository. Run `gx install-agent-skills`
+separately to install the bundled skills for Codex and Claude Code in your home directory.
+Then use `$gitguardex` in Codex or `/gitguardex` in Claude Code for help with
+the current repo's worktree and PR workflow. Existing custom skill files are
+preserved unless you pass `--force`.
 
 `gx release` is the maintainer path for package releases. It reads `README.md`, finds the last published GitHub release, and writes one grouped GitHub release body.
 
 </details>
+
+## Repository layout
+
+| Path | What lives there |
+| --- | --- |
+| [`package/gitguardex/`](./package/gitguardex/) | Published CLI: entry points, implementation, skills, and setup templates. |
+| [`package/frontend/`](./package/frontend/) | GitGuardex website, with its own dependencies and deployment. |
+| [`test/`](./test/) | Unit, integration, and end-to-end tests for the CLI. |
+| [`scripts/`](./scripts/) and [`.github/`](./.github/) | Repository maintenance, CI, and release automation. |
+| [`docs/`](./docs/), [`examples/`](./examples/), and [`openspec/`](./openspec/) | Guides, runnable examples, and design specifications. |
 
 [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md) · [Issues](https://github.com/opencue/gitguardex/issues) · [Third-party notices](./THIRD-PARTY-NOTICES.md)
 
@@ -160,13 +178,14 @@ GitGuardex is independent and is not affiliated with OpenAI or Anthropic.
 GitGuardex can look up relevant context when starting a lane and save a Markdown
 summary when finishing one. Set up the endpoint and credentials in your local
 Git config or environment. Local Git config is shared by all linked worktrees.
+Replace the example account, resource root, and key file path with your own.
 
 ```bash
 git config --local guardex.openviking.url http://127.0.0.1:1933
-git config --local guardex.openviking.account haszno-dev
+git config --local guardex.openviking.account example-dev
 git config --local guardex.openviking.user agent
-git config --local guardex.openviking.root viking://resources/haszno-dev
-git config --local guardex.openviking.keyFile '~/.config/haszno/openviking.env'
+git config --local guardex.openviking.root viking://resources/example-dev
+git config --local guardex.openviking.keyFile '~/.config/example-project/openviking.env'
 git config --local guardex.openviking.keyVar OV_ROOT_API_KEY
 ```
 
@@ -234,7 +253,7 @@ preserve the lane command's result. `gx doctor` reports the local configuration 
 - Added `gx branch finish --fast` for small tasks that should use the PR +
   squash-merge path without repeating local preflight or opt-in AI review.
 - Removed the legacy `cr.yml` AI-review workflow; repository policy and explicit
-  Guardex review gates now control merge readiness.
+  GitGuardex review gates now control merge readiness.
 
 </details>
 
@@ -251,3 +270,12 @@ preserve the lane command's result. `gx doctor` reports the local configuration 
   the committed metadata so packed and signed assets stay aligned.
 
 </details>
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=opencue%2Fgitguardex&amp;type=date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=opencue/gitguardex&amp;type=Date&amp;theme=dark">
+    <img alt="GitHub Star History for opencue/gitguardex" src="https://api.star-history.com/svg?repos=opencue/gitguardex&amp;type=Date">
+  </picture>
+</a>

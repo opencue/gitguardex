@@ -3,12 +3,12 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { runCockpitAction } = require('../src/cockpit/action-runner');
+const { runCockpitAction } = require('../package/gitguardex/src/cockpit/action-runner');
 const {
   buildCockpitActionContext,
   resolveSelectedSession,
   runCockpitControlAction,
-} = require('../src/cockpit/control');
+} = require('../package/gitguardex/src/cockpit/control');
 
 function mockContext(overrides = {}) {
   const calls = [];

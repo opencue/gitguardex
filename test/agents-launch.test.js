@@ -7,7 +7,7 @@ const os = require('node:os');
 const {
   buildAgentLaunchCommand,
   buildAgentResumeCommand,
-} = require('../src/agents/launch');
+} = require('../package/gitguardex/src/agents/launch');
 
 const JOBS = Math.max(2, Math.floor((os.cpus().length || 8) / 4));
 const CARGO = `CARGO_BUILD_JOBS=${JOBS}`;

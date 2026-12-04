@@ -4,8 +4,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { reviewReceipt } = require('../src/finish/review-receipt');
-const { runReviewGate } = require('../src/finish/review-gate');
+const { reviewReceipt } = require('../package/gitguardex/src/finish/review-receipt');
+const { runReviewGate } = require('../package/gitguardex/src/finish/review-gate');
 
 test('a verified receipt is reusable only for the same revision, policy and posted review', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-review-receipt-'));

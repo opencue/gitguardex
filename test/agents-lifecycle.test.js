@@ -9,9 +9,9 @@ const {
   seedCommit,
 } = require('./helpers/install-test-helpers');
 
-const { startAgentLane } = require('../src/agents/start');
-const { finishAgentSession } = require('../src/agents/finish');
-const { readAgentSession } = require('../src/agents/sessions');
+const { startAgentLane } = require('../package/gitguardex/src/agents/start');
+const { finishAgentSession } = require('../package/gitguardex/src/agents/finish');
+const { readAgentSession } = require('../package/gitguardex/src/agents/sessions');
 
 function sessionPath(repoRoot, sessionId) {
   return path.join(repoRoot, '.guardex', 'agents', 'sessions', `${sessionId}.json`);

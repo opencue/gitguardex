@@ -251,6 +251,11 @@ function branch(rawArgs) {
   }
   if (subcommand === 'start') {
     const { target, passthrough } = extractTargetedArgs(rest);
+    if (passthrough[0] === '--help' || passthrough[0] === '-h') {
+      invokePackageAsset('branchStart', passthrough);
+      process.stdout.write('  --json               With --task-id, emit a versioned task result on stdout\n');
+      return;
+    }
     const repoRoot = resolveRepoRoot(target);
     const readOnly = isReadOnlyBranchStart(passthrough);
     const jsonIndices = branchStartOptionIndices(passthrough, '--json');
@@ -289,9 +294,6 @@ function branch(rawArgs) {
       return;
     }
     invokePackageAsset('branchStart', passthrough, { cwd: repoRoot });
-    if (passthrough[0] === '--help' || passthrough[0] === '-h') {
-      process.stdout.write('  --json               With --task-id, emit a versioned task result on stdout\n');
-    }
     return;
   }
   if (subcommand === 'finish') {
@@ -337,7 +339,7 @@ function branch(rawArgs) {
     const finishWorktree = listAgentWorktrees(repoRoot)
       .find((entry) => entry.branch === finishBranch)?.worktreePath || '';
     // Keep the legacy behavior for agent branches checked out directly in the
-    // primary repository. Guardex-managed lanes are linked worktrees; limiting
+    // primary repository. GitGuardex-managed lanes are linked worktrees; limiting
     // auto-commit to those avoids scooping primary-checkout runtime artifacts
     // into an otherwise already-committed branch.
     const autoCommitWorktree = finishWorktree && isLinkedAgentWorktree(finishWorktree)

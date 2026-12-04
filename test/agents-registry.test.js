@@ -11,10 +11,10 @@ const {
   getAgentDefinition,
   getAgentDefinitions,
   getDefaultEnabledAgents,
-} = require('../src/agents/registry');
+} = require('../package/gitguardex/src/agents/registry');
 
 const repoRoot = path.resolve(__dirname, '..');
-const registryPath = path.join(repoRoot, 'src', 'agents', 'registry.js');
+const registryPath = path.join(repoRoot, 'package/gitguardex/src', 'agents', 'registry.js');
 
 test('AGENT_IDS lists the supported agent ids in registry order', () => {
   assert.deepEqual(AGENT_IDS, ['codex', 'claude', 'opencode', 'cursor', 'gemini']);

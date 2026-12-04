@@ -9,23 +9,23 @@ Use this skill when you only want to promote Codex skill file updates into the b
 
 ## What this merges
 
-- `skills/**/SKILL.md`
+- `package/gitguardex/skills/**/SKILL.md`
 - `.codex/skills/**/SKILL.md`
-- `templates/codex/skills/**/SKILL.md`
+- `package/gitguardex/templates/codex/skills/**/SKILL.md`
 
 ## Merge runbook (safe path)
 
-1. Resolve the base branch:
+1. Use the verified destination branch. Do not guess the base:
 
 ```sh
-BASE_BRANCH="$(git config --get multiagent.baseBranch || echo dev)"
-echo "$BASE_BRANCH"
+BASE_BRANCH="<base-branch>"
+git ls-remote --exit-code origin "refs/heads/${BASE_BRANCH}"
 ```
 
 2. Start a dedicated integration sandbox from base:
 
 ```sh
-gx branch start "merge-skill-files-to-${BASE_BRANCH}" "skill-merge" "$BASE_BRANCH"
+gx branch start "merge-skill-files-to-${BASE_BRANCH}" "skill-merge" --base "$BASE_BRANCH" --no-transfer
 ```
 
 3. Enter the sandbox worktree printed by the command above.
@@ -34,7 +34,7 @@ gx branch start "merge-skill-files-to-${BASE_BRANCH}" "skill-merge" "$BASE_BRANC
 
 ```sh
 SOURCE_BRANCH="<agent-branch>"
-git checkout "$SOURCE_BRANCH" -- ':(glob)skills/**/SKILL.md' ':(glob).codex/skills/**/SKILL.md' ':(glob)templates/codex/skills/**/SKILL.md'
+git checkout "$SOURCE_BRANCH" -- ':(glob)package/gitguardex/skills/**/SKILL.md' ':(glob).codex/skills/**/SKILL.md' ':(glob)package/gitguardex/templates/codex/skills/**/SKILL.md'
 ```
 
 5. Verify scope before commit:
@@ -44,12 +44,13 @@ git status --short
 git diff --name-only
 ```
 
-6. Commit and merge back to base using guardex finish flow:
+6. Commit and deliver through the repository's gated `gx branch finish` flow:
 
 ```sh
-git add skills .codex/skills templates/codex/skills
+git add package/gitguardex/skills .codex/skills package/gitguardex/templates/codex/skills
 git commit -m "Merge skill file updates into ${BASE_BRANCH}"
-gx branch finish --branch "$(git rev-parse --abbrev-ref HEAD)" --base "$BASE_BRANCH" --via-pr --wait-for-merge --cleanup
+gx branch finish --branch "$(git branch --show-current)" --base "$BASE_BRANCH" \
+  --via-pr --wait-for-merge --cleanup --gate-review --gate-autofix
 ```
 
 ## Notes

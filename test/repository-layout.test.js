@@ -25,14 +25,18 @@ test('the CLI workspace, not the private repository root, owns the npm release',
   for (const entry of Object.values(manifest.bin)) {
     assert.ok(fs.statSync(path.join(cli, entry)).isFile());
   }
-  assert.equal(
-    fs.realpathSync(path.join(root, 'bin/multiagent-safety.js')),
-    fs.realpathSync(path.join(cli, manifest.bin.gx))
-  );
   const output = execFileSync(process.execPath, [path.join(cli, manifest.bin.gx), '--version'], {
     encoding: 'utf8'
   });
   assert.match(output, new RegExp(manifest.version.replace(/\./g, '\\.')));
+});
+
+test('root CLI aliases are retired while Claude and Codex share their instructions', () => {
+  for (const dir of ['bin', 'src', 'skills', 'templates']) {
+    assert.throws(() => fs.lstatSync(path.join(root, dir)), { code: 'ENOENT' }, dir);
+    assert.ok(fs.statSync(path.join(cli, dir)).isDirectory(), dir);
+  }
+  assert.equal(fs.readlinkSync(path.join(root, 'CLAUDE.md')), 'AGENTS.md');
 });
 
 test('the frontend retains its own deployable manifest and lockfile', () => {

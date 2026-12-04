@@ -223,7 +223,7 @@ Finish by session id when a session record is available:
 gx agents finish --session session-finish-1 --base main
 ```
 
-`gx agents finish` delegates to the existing Guardex finish flow for the
+`gx agents finish` delegates to the existing GitGuardex finish flow for the
 selected session branch. The normal finish path commits the sandbox,
 pushes the branch, opens or updates a PR, waits for merge when requested
 by finish flags, and prunes the worktree.

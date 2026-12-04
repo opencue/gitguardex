@@ -6,8 +6,8 @@ const {
   waitForGreenCi,
   waitForPullRequestHead,
   runReviewGate,
-} = require('../src/finish/review-gate');
-const { parseFinishArgs } = require('../src/cli/args');
+} = require('../package/gitguardex/src/finish/review-gate');
+const { parseFinishArgs } = require('../package/gitguardex/src/cli/args');
 
 // ---- evaluateReviewGate (pure) ------------------------------------------
 

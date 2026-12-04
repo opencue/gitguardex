@@ -17,7 +17,7 @@ const {
   defineSpawnSuite
 } = require('./helpers/install-test-helpers');
 
-const { mergeDoctorSandboxRepairsBackToProtectedBase } = require('../src/doctor');
+const { mergeDoctorSandboxRepairsBackToProtectedBase } = require('../package/gitguardex/src/doctor');
 
 // Build a PATH-prepended fake git binary that fails on `git … stash apply …`
 // while delegating every other subcommand to the real git.

@@ -219,7 +219,7 @@ function setup(rawArgs) {
       baseBranch: currentBaseBranch,
     });
     const prunePayload = scanResult.guardexEnabled === false
-      ? { enabled: false, ran: false, status: 'skipped', details: ['Guardex disabled for this repo.'] }
+      ? { enabled: false, ran: false, status: 'skipped', details: ['GitGuardex disabled for this repo.'] }
       : doctorModule.pruneStaleAgentWorktrees(scanResult.repoRoot, {
         baseBranch: currentBaseBranch,
         dryRun: perRepoOptions.dryRun,

@@ -15,7 +15,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { runCleanupWatchLoop } = require('../src/finish/index');
+const { runCleanupWatchLoop } = require('../package/gitguardex/src/finish/index');
 const {
   runNode,
   runNodeWithEnv,

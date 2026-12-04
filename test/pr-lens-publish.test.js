@@ -6,7 +6,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { createFakeBin, runNodeWithEnv } = require('./helpers/install-test-helpers');
 const { runPrReview } = require('../package/gitguardex/src/review/pull-request');
-const { parsePrReviewArgs } = require('../src/cli/args');
+const { parsePrReviewArgs } = require('../package/gitguardex/src/cli/args');
 
 const URL = 'https://github.com/example/repo/actions/runs/12/artifacts/34';
 const SHA = 'b'.repeat(40);

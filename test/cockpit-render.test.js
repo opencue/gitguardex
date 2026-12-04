@@ -5,11 +5,11 @@ const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
 
-const { renderCockpit } = require('../src/cockpit/render');
-const { readCockpitState } = require('../src/cockpit/state');
-const { render } = require('../src/cockpit');
-const { buildAgentsStatusPayload } = require('../src/agents/status');
-const { createAgentSession } = require('../src/agents/sessions');
+const { renderCockpit } = require('../package/gitguardex/src/cockpit/render');
+const { readCockpitState } = require('../package/gitguardex/src/cockpit/state');
+const { render } = require('../package/gitguardex/src/cockpit');
+const { buildAgentsStatusPayload } = require('../package/gitguardex/src/agents/status');
+const { createAgentSession } = require('../package/gitguardex/src/agents/sessions');
 
 function initRepo() {
   const repoPath = fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-cockpit-'));

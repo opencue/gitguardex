@@ -59,7 +59,10 @@ function escapedText(value) {
 }
 
 function bugHunterStatusLine(result) {
-  if (result?.status === 'unavailable') return 'BugHunter did not complete; no BugHunter verdict.';
+  if (result?.status === 'unavailable') {
+    const reason = result.reason ? `: ${result.reason}` : '';
+    return `BugHunter did not complete${reason}; no BugHunter verdict.`;
+  }
   if (result?.status === 'partial')
     return 'Partial result: the diff was truncated or some findings could not be verified.';
   if (result?.status === 'clean') return 'No behavioral findings in the supplied diff.';
