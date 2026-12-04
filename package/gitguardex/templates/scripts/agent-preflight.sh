@@ -132,7 +132,7 @@ summarize_failed_tests() {
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
         // A bailout can precede both the enclosing subtest result and the plan.
-        if (completedPlan === "leading" ||
+        if ((completedPlan === "leading" && numberedResults === 0) ||
             (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || topLevelResults === 0))) {
           results.length = streamStart;
         }
@@ -228,7 +228,7 @@ summarize_failed_tests() {
       clearChildren(indent.length);
       if (plannedResults !== null && topLevelResults >= plannedResults) {
         if (indent || (number && Number(number) !== 1)) continue;
-        // A new top-level sequence needs a trailing plan to distinguish it from teardown output.
+        // A new top-level sequence needs a trailing plan or numbered results before a bailout.
         streamStart = results.length;
         hasTapMarker = false;
         plannedResults = null;
@@ -280,7 +280,9 @@ summarize_failed_tests() {
       results.push(lastResult);
     }
     // Without a header or plan, require explicit sequence numbers or a completed subtest.
-    const hasCompletedSubtest = hasSubtestMarker && topLevelResults > 0 && results[streamStart]?.depth > 0;
+    const hasCompletedSubtest = hasSubtestMarker && results.slice(streamStart).some(
+      (result, index, stream) => result.depth > 0 && stream[index + 1]?.depth === 0
+    );
     if (completedPlan !== null ||
         (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !hasCompletedSubtest)))) {
       results.length = streamStart;
