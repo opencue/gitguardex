@@ -319,6 +319,37 @@ function listedLocks(cwd, ...args) {
 }
 
 defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
+  test('status keeps a clean claim visible with a separate primary Git directory', () => {
+    const branch = 'agent/a';
+    const repo = initRepo({ branch });
+    const file = 'planned.txt';
+    const gitDir = path.join(path.dirname(repo), 'separate-git');
+    const init = runHumanCmd('git', ['init', '--separate-git-dir', gitDir], repo);
+    assert.equal(init.status, 0, init.stderr);
+    const claim = locksAt(repo, ['claim', '--branch', branch, file], {
+      CODEX_THREAD_ID: 'closing',
+      CLAUDE_CODE_SESSION_ID: ''
+    });
+    assert.equal(claim.status, 0, claim.stderr);
+    const closed = cp.spawnSync('python3', [LOCK_PY, 'session-end', 'codex'], {
+      cwd: repo,
+      encoding: 'utf8',
+      input: JSON.stringify({
+        hook_event_name: 'SessionEnd',
+        session_id: 'closing',
+        reason: 'other'
+      })
+    });
+    assert.equal(closed.status, 0, closed.stderr);
+    const competing = locksAt(repo, ['claim', '--branch', branch, '--agent', 'competitor', file], {
+      CODEX_THREAD_ID: 'new-session',
+      CLAUDE_CODE_SESSION_ID: ''
+    });
+    assert.equal(competing.status, 2, competing.stderr);
+    assert.match(competing.stderr, /not a linked worktree|needs a primary registry/);
+    assert.deepEqual(listedLocks(repo), [file]);
+  });
+
   test('session end releases a file claimed before the first commit', () => {
     const branch = 'agent/a';
     const repo = initRepo({ branch });
@@ -995,7 +1026,12 @@ after_commit = phase in ('after destination publication', 'legacy release after 
 registry = (destination if after_commit else Path(source)) / '.omx/state/agent-file-locks.json'
 replace = Path.replace
 read_text = Path.read_text
+unlink = Path.unlink
 journal_writes = 0
+def retire(src, *args, **kwargs):
+    if phase == 'remove after primary cleanup' and src.name == 'agent-file-locks.pending.cleanup':
+        os.kill(os.getpid(), signal.SIGKILL)
+    return unlink(src, *args, **kwargs)
 def read(src, *args, **kwargs):
     content = read_text(src, *args, **kwargs)
     if phase == 'remove before publication' and src.name == 'agent-file-locks.pending.cleanup' and destination.exists():
@@ -1016,7 +1052,7 @@ def publish(src, dest):
                 replace(src, dest)
                 os.kill(os.getpid(), signal.SIGKILL)
     if phase in ('edit at intent publication', 'before destination publication',
-                 'edit at journal rename', 'remove before publication'):
+                 'edit at journal rename', 'remove before publication', 'remove after primary cleanup'):
         return replace(src, dest)
     if dest != registry:
         return replace(src, dest)
@@ -1036,6 +1072,7 @@ def publish(src, dest):
     os.kill(os.getpid(), signal.SIGKILL)
 Path.replace = publish
 Path.read_text = read
+Path.unlink = retire
 runpy.run_path(script, run_name='__main__')
 `,
         LOCK_PY,
@@ -1063,7 +1100,7 @@ runpy.run_path(script, run_name='__main__')
       return;
     }
     assert.equal(worker.signal, 'SIGKILL', worker.stderr);
-    if (change === 'remove after source cleanup') {
+    if (change === 'remove after source cleanup' || change === 'remove after primary cleanup') {
       const remove = runHumanCmd('git', ['worktree', 'remove', '--force', sibling], main);
       assert.equal(remove.status, 0, remove.stderr);
       assert.equal(locksAt(repo, ['validate', '--branch', branch, file, clean]).status, 0);
@@ -1206,6 +1243,10 @@ runpy.run_path(script, run_name='__main__')
     [
       'remove after source cleanup',
       'destination removal after linked source cleanup restores its claim'
+    ],
+    [
+      'remove after primary cleanup',
+      'destination removal after primary fence cleanup restores the source claim'
     ],
     [
       'independent source checkout',

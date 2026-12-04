@@ -719,6 +719,15 @@ def shared_claim_root(repo_root: Path, common: Path) -> Path:
     return root
 
 
+def claim_worktree_registration(root: Path, anchor: Path, common: Path) -> dict[str, Any] | None:
+    if root == anchor:
+        return None
+    git_dir = worktree_git_dir(root)
+    if git_dir.parent != common / 'worktrees':
+        raise LockError(f'{root} is not a linked worktree of this repository')
+    return {'git_dir': str(git_dir.relative_to(common)), 'id': list(worktree_directory_id(git_dir))}
+
+
 def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any],
                          committed: bool, allow_pending: bool) -> set[str]:
     transfer_id = pending['barrier_id']
@@ -756,14 +765,12 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         return blocked
 
     publish = committed and not pending.get('validation_pending', False)
-    restore_cleared: set[str] = set()
+    restore_cleared = False
     if publish and 'destination' in pending:
-        # A removed recipient cannot take ownership. The primary fence still
-        # protects source claims cleared by an unfinished cleanup.
+        # A removed recipient cannot take ownership. The journal still records
+        # cleared source claims even if cleanup already retired the primary fence.
         publish = any(registration == pending['destination'] for _, _, registration, *_ in targets)
-        if not publish:
-            anchor_locks = load_state(anchor)['locks']
-            restore_cleared = {path for path in paths if anchor_locks.get(path) == barrier}
+        restore_cleared = not publish
 
     def check_target(root, identity, registration):
         resolved = (shared_claim_root(repo_root, journal.parent) if registration is None else
@@ -777,8 +784,9 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         check_target(root, identity, registration)
         locks = load_state(root)['locks']
         affected = {path for path in scope if locks.get(path) == barrier}
-        affected.update(path for path in scope if path in restore_cleared
-                        and path in before and path not in after and path not in locks)
+        if restore_cleared:
+            affected.update(path for path in scope
+                            if path in before and path not in after and path not in locks)
         if affected:
             # Preserve legacy releases and approvals on a published destination.
             replacement = after if publish else before
@@ -1189,13 +1197,7 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                 scope = files if root in (repo_root, anchor) else sorted(released)
                 after = ({path: locks[path] for path in scope} if root == repo_root else
                          {path: before[path] for path in scope if path in before and path not in released})
-                registration = None
-                if root != anchor:
-                    git_dir = worktree_git_dir(root)
-                    if git_dir.parent != journal.parent / 'worktrees':
-                        raise LockError(f'{root} is not a linked worktree of this repository')
-                    registration = {'git_dir': str(git_dir.relative_to(journal.parent)),
-                                    'id': list(worktree_directory_id(git_dir))}
+                registration = claim_worktree_registration(root, anchor, journal.parent)
                 fences[root] = (registration, before, scope, after)
                 if worktree_directory_id(root) != worktree_ids[root]:
                     raise LockError(f'worktree moved during claim: {root}')
@@ -2127,6 +2129,7 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
 
     rows: list[tuple[str, str, str, str, bool, str]] = []
     for root in roots:
+        can_transfer = None
         try:
             locks = load_state(root)['locks']
         except LockError as exc:
@@ -2144,9 +2147,16 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
             if agent_filter and agent != agent_filter:
                 continue
             if entry.get('session_release'):
+                if can_transfer is None:
+                    try:
+                        anchor = shared_claim_root(repo_root, journal.parent)
+                        claim_worktree_registration(root, anchor, journal.parent)
+                        can_transfer = True
+                    except (LockError, OSError):
+                        can_transfer = False
                 if pending is None:
                     pending = session_pending_handoffs(repo_root)
-                if ({**entry, '_worktree': str(root)} not in pending.get(file_path, [])
+                if (can_transfer and {**entry, '_worktree': str(root)} not in pending.get(file_path, [])
                         and session_clean_inputs(root, file_path, entry) is not None):
                     continue
             claimed_at = str(entry.get('claimed_at', ''))
