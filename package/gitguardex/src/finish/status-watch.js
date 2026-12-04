@@ -160,12 +160,13 @@ function summarizeRun(events, now, snapshot) {
     Object.assign(snapshot, { latest, failure, failed, preflightFailed, lastHeartbeatAt, stages });
   }
   if (failure) return { ...failure, lastHeartbeatAt: lastHeartbeatAt ?? null };
-  if (failed || !latest) return null;
+  if (failed) return null;
   const event =
     [...stages.values()]
       .reverse()
       .filter((item) => item.state === 'running')
       .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))[0] || latest;
+  if (!event) return null;
   return {
     runId: event.runId,
     stage: event.stage,
@@ -173,7 +174,7 @@ function summarizeRun(events, now, snapshot) {
     index: event.index,
     total: event.total,
     label: displayText(event.label, 80),
-    updatedAt: latest.timestamp,
+    updatedAt: latest?.timestamp ?? event.timestamp,
     stageStartedAt: event.state === 'running' ? event.startedAt : null,
     lastHeartbeatAt: lastHeartbeatAt ?? null,
     waitingFor: event.state === 'running' ? event.waitingFor : null

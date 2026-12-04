@@ -122,13 +122,17 @@ test('watch requires write access and append mode on the same descriptor', (t) =
   assert.equal(read(now)?.runId, path.basename(file, '.jsonl'));
 });
 
-test('watch shows another live stage after a preflight failure expires', (t) => {
+test('watch shows another live stage when a preflight failure has no visible summary', (t) => {
   const { root, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight', state: 'failed' };
-  emit({ ...preflight, kind: 'preflight-test-summary', detail: 'Failed tests' });
+  emit({});
+  emit({ ...preflight, state: 'running' });
   emit(preflight);
   const read = createFinishStatusReader(root);
+  assert.equal(read(now)?.stage, 'review');
+  emit({ ...preflight, kind: 'preflight-test-summary', detail: 'Failed tests' });
   assert.equal(read(now)?.state, 'failed');
+  assert.equal(read(now + 60_001)?.stage, 'review');
   emit({ kind: 'heartbeat', timestamp: new Date(now + 60_001).toISOString() });
   assert.equal(read(now + 60_001)?.stage, 'review');
 });
