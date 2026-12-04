@@ -7,8 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const hooks = require('../package/gitguardex/src/worktree/hooks');
-const { runWorktreeHooksCommand } = require('../src/cli/commands/worktree-hooks');
-const legacy = require('../src/scaffold/provision-approvals');
+const { runWorktreeHooksCommand } = require('../package/gitguardex/src/cli/commands/worktree-hooks');
+const legacy = require('../package/gitguardex/src/scaffold/provision-approvals');
 
 function fixture(t, config) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-hooks-'));
@@ -259,7 +259,7 @@ test('post-remove runs from source after deletion, preserving removed path in th
 
 test('CLI source dry-run emits JSON without execution and rejects misleading approval flags', async (t) => {
   const { repo, deps } = fixture(t, { hooks: { 'pre-start': write('ran') } });
-  const cli = path.resolve(__dirname, '../src/cli/commands/worktree-hooks.js');
+  const cli = path.resolve(__dirname, '../package/gitguardex/src/cli/commands/worktree-hooks.js');
   const child = spawnSync(
     process.execPath,
     [

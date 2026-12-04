@@ -10,7 +10,7 @@
     <text x="118" y="238">npm i -g guardex</text>
 
     <text x="78" y="302">2) Bootstrap safety in this repo:</text>
-    <text x="118" y="344">guardex setup</text>
+    <text x="118" y="344">gx setup</text>
 
     <text x="118" y="408">- Setup detects global OMX/OpenSpec first.</text>
     <text x="118" y="450">- If one is missing and setup asks for approval, reply explicitly:</text>
@@ -18,21 +18,21 @@
     <text x="158" y="534">- n = skip global installs</text>
 
     <text x="78" y="598">3) If setup reports warnings/errors, repair + re-check:</text>
-    <text x="118" y="640">guardex doctor</text>
+    <text x="118" y="640">gx doctor</text>
 
     <text x="78" y="704">4) Confirm next safe agent workflow commands:</text>
-    <text x="118" y="746">bash scripts/agent-branch-start.sh "task" "agent-name"</text>
-    <text x="118" y="788">python3 scripts/agent-file-locks.py claim --branch "$(git rev-parse --abbrev-ref HEAD)" &lt;file...&gt;</text>
-    <text x="118" y="830">bash scripts/agent-branch-finish.sh --branch "$(git rev-parse --abbrev-ref HEAD)"</text>
+    <text x="118" y="746">gx branch start "task" "agent-name"</text>
+    <text x="118" y="788">gx locks claim --branch "$(git rev-parse --abbrev-ref HEAD)" &lt;file...&gt;</text>
+    <text x="118" y="830">gx branch finish --branch "$(git rev-parse --abbrev-ref HEAD)"</text>
 
     <text x="78" y="894">5) Optional: create OpenSpec planning workspace:</text>
     <text x="118" y="936">bash scripts/openspec/init-plan-workspace.sh "&lt;plan-slug&gt;"</text>
 
     <text x="78" y="1000">6) Optional: protect extra branches:</text>
-    <text x="118" y="1042">guardex protect add release staging</text>
+    <text x="118" y="1042">gx protect add release staging</text>
 
     <text x="78" y="1106">7) Optional: sync your current agent branch with latest dev:</text>
-    <text x="118" y="1148">guardex sync --check</text>
-    <text x="118" y="1190">guardex sync</text>
+    <text x="118" y="1148">gx sync --check</text>
+    <text x="118" y="1190">gx sync</text>
   </g>
 </svg>

@@ -10,7 +10,7 @@ const {
   resolveBaseBranch,
   resolveFinishBaseBranch,
   inferBaseBranchFromHistory,
-} = require('../src/git');
+} = require('../package/gitguardex/src/git');
 
 test('detectDefaultBaseBranch returns the local default branch when main exists', () => {
   const repoDir = initRepo({ branch: 'main' });

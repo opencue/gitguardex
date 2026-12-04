@@ -7,7 +7,7 @@ const {
   runNodeWithEnv,
   initRepo,
 } = require('./helpers/install-test-helpers');
-const cockpit = require('../src/cockpit');
+const cockpit = require('../package/gitguardex/src/cockpit');
 
 function fakeTmux(scriptBody) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-fake-tmux-'));

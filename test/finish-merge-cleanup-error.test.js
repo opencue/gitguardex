@@ -15,7 +15,7 @@ const path = require('node:path');
 // branch" cleanup fail as a matter of course — so this classifier is on the
 // normal path, not an edge case.
 const script = fs.readFileSync(
-  path.resolve(__dirname, '..', 'templates', 'scripts', 'agent-branch-finish.sh'),
+  path.resolve(__dirname, '..', 'package/gitguardex/templates', 'scripts', 'agent-branch-finish.sh'),
   'utf8',
 );
 

@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const claudeModule = require('../src/cli/commands/claude');
+const claudeModule = require('../package/gitguardex/src/cli/commands/claude');
 
 function makeRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-claude-'));

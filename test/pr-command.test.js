@@ -5,7 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { parsePrArgs, renderChecksLine, buildChecksFailedDetail, buildTimeoutDetail, printUsage } = require('../src/cli/commands/pr');
+const { parsePrArgs, renderChecksLine, buildChecksFailedDetail, buildTimeoutDetail, printUsage } = require('../package/gitguardex/src/cli/commands/pr');
 
 function captureStdout(run) {
   const originalLog = console.log;

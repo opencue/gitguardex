@@ -269,7 +269,7 @@ function describeMissingGlobalDependencyWarnings(packageNames) {
     .filter((service) => service.dependencyUrl)
     .map(
       (service) =>
-        `Guardex needs ${service.name} as a dependency: ${service.dependencyUrl}`,
+        `GitGuardex needs ${service.name} as a dependency: ${service.dependencyUrl}`,
     );
 }
 

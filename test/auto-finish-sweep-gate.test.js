@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { runAutoShipGateForBranch } = require('../src/doctor/index');
+const { runAutoShipGateForBranch } = require('../package/gitguardex/src/doctor/index');
 
 const BRANCH_INPUT = {
   repoRoot: '/repo',

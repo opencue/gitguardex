@@ -8,7 +8,7 @@ const {
   initRepo,
   seedCommit,
 } = require('./helpers/install-test-helpers');
-const { createAgentSession, readAgentSession } = require('../src/agents/sessions');
+const { createAgentSession, readAgentSession } = require('../package/gitguardex/src/agents/sessions');
 
 function makeRepo() {
   const repoDir = initRepo();

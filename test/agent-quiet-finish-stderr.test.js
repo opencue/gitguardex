@@ -12,29 +12,29 @@ function loadBranchWithRunResult(runResult) {
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports };
   };
 
-  stub('src/git/index.js', {
+  stub('package/gitguardex/src/git/index.js', {
     resolveRepoRoot: () => '/fake/repo',
     resolveFinishBaseBranch: (_root, _branch, base) => base || 'main',
     currentBranchName: () => 'agent/claude/quiet-test',
     listAgentWorktrees: () => []
   });
-  stub('src/core/runtime.js', {
+  stub('package/gitguardex/src/core/runtime.js', {
     run: () => {},
     extractTargetedArgs: (args) => ({ target: undefined, passthrough: args }),
     runPackageAsset: (_asset, _args, _options) => runResult,
     invokePackageAsset: () => {}
   });
-  stub('src/finish/review-gate.js', { runReviewGate: () => undefined });
-  stub('src/finish/index.js', {
+  stub('package/gitguardex/src/finish/review-gate.js', { runReviewGate: () => undefined });
+  stub('package/gitguardex/src/finish/index.js', {
     autoCommitWorktreeForFinish: () => ({ changed: false, committed: false })
   });
   // progress.js is not stubbed: createFinishProgress is fail-open when the repo
   // root does not exist (createEventStream catches all errors and returns null),
   // and summarizeFinishRun works correctly with a null eventFile.
-  stub('src/cli/commands/finish.js', { finish: () => {}, merge: () => {} });
+  stub('package/gitguardex/src/cli/commands/finish.js', { finish: () => {}, merge: () => {} });
 
-  delete require.cache[require.resolve(path.join(repoRoot, 'src/cli/commands/branch.js'))];
-  const { branch } = require(path.join(repoRoot, 'src/cli/commands/branch.js'));
+  delete require.cache[require.resolve(path.join(repoRoot, 'package/gitguardex/src/cli/commands/branch.js'))];
+  const { branch } = require(path.join(repoRoot, 'package/gitguardex/src/cli/commands/branch.js'));
   return branch;
 }
 

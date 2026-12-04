@@ -1,1 +1,1 @@
-../templates/scripts/install-agent-git-hooks.sh
+../package/gitguardex/templates/scripts/install-agent-git-hooks.sh

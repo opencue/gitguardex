@@ -17,10 +17,11 @@ const os = require('node:os');
 const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
-const BIN = path.join(REPO_ROOT, 'bin', 'multiagent-safety.js');
-const { CLI_COMMAND_GROUPS, CLI_COMMAND_HELP } = require('../src/context.js');
-const { commandCatalogJson, commandHelpLines } = require('../src/output/index.js');
-const { hasRenderableHelp, helpFlagIsTopLevel, normalizeHelpArgv } = require('../src/cli/main.js');
+const CLI_ROOT = path.join(REPO_ROOT, 'package/gitguardex');
+const BIN = path.join(CLI_ROOT, 'bin', 'multiagent-safety.js');
+const { CLI_COMMAND_GROUPS, CLI_COMMAND_HELP } = require('../package/gitguardex/src/context.js');
+const { commandCatalogJson, commandHelpLines } = require('../package/gitguardex/src/output/index.js');
+const { hasRenderableHelp, helpFlagIsTopLevel, normalizeHelpArgv } = require('../package/gitguardex/src/cli/main.js');
 
 const CATALOG_COMMANDS = [
   ...new Set(
@@ -40,13 +41,13 @@ const DISPATCHER_COMMANDS = [
   ...new Set(
     [
       ...fs
-        .readFileSync(path.join(REPO_ROOT, 'src', 'cli', 'main.js'), 'utf8')
+        .readFileSync(path.join(CLI_ROOT, 'src', 'cli', 'main.js'), 'utf8')
         .matchAll(/command === '([a-z][a-z0-9-]*)'/g)
     ].map((match) => match[1])
   )
 ].filter((name) => name !== 'help' && name !== 'version');
 
-const TABLE_SOURCE = path.join(REPO_ROOT, 'src', 'context.js');
+const TABLE_SOURCE = path.join(CLI_ROOT, 'src', 'context.js');
 
 // The haystack for the drift guards below. It must EXCLUDE src/context.js:
 // that is where CLI_COMMAND_HELP itself lives, so including it would let the
@@ -90,9 +91,9 @@ function sandboxRepo() {
   return sandbox;
 }
 
-function runCli(args) {
+function runCli(args, cwd = sandboxRepo()) {
   return spawnSync(process.execPath, [BIN, ...args], {
-    cwd: sandboxRepo(),
+    cwd,
     encoding: 'utf8',
     timeout: 60_000,
     env: { ...process.env, GUARDEX_AUTO_DOCTOR: '0' }
@@ -105,7 +106,7 @@ test('top-level help does not initialize specialized command modules', () => {
     const assert = require('node:assert/strict');
     process.on('exit', () => {
       for (const name of ['toolchain', 'budget', 'ci-init', 'speckit', 'finish/post-branch-finish-cleanup']) {
-        const modulePath = require.resolve('./src/' + name);
+        const modulePath = require.resolve('./package/gitguardex/src/' + name);
         assert.ok(!require.cache[modulePath], name + ' was loaded for help');
       }
     });
@@ -133,6 +134,24 @@ test('every catalogued command answers --help and exits 0', () => {
     }
   }
   assert.deepEqual(failures, [], `commands whose --help still fails:\n${failures.join('\n')}`);
+});
+
+test('gx help exposes skill setup, preview and invocation', () => {
+  const group = CLI_COMMAND_GROUPS.find(({ label }) => label === 'Setup & health');
+  assert.ok(group?.commands.some(([name]) => name === 'install-agent-skills'));
+  const help = runCli(['install-agent-skills', '--help']);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /gx install-agent-skills --dry-run/);
+  assert.match(help.stdout, /\$gitguardex in Codex or \/gitguardex in Claude Code/);
+});
+
+test('worktree help uses the gx command name outside a repository', (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-branch-help-'));
+  t.after(() => fs.rmSync(cwd, { force: true, recursive: true }));
+  const help = runCli(['branch', 'start', '--help'], cwd);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /^Usage: gx branch start /m);
+  assert.match(help.stdout, /--json /);
 });
 
 test('every command the DISPATCHER knows answers --help and exits 0', () => {
@@ -173,10 +192,10 @@ test('interception never shadows help a command prints itself', () => {
     ['mcp', 'list-agents'],
     ['hook', 'pre-commit'],
     ['locks', 'agent-file-locks'],
-    ['protect', 'gitguardex protect'],
+    ['protect', 'gx protect reset'],
     ['speckit', 'ignore-agent-tools'],
     ['prompt', 'shell-ready'],
-    ['pivot', 'agent-branch-start'],
+    ['pivot', '--remember-sparse'],
     ['onboard', '--reset']
   ];
   for (const [command, fingerprint] of FINGERPRINTS) {
@@ -325,7 +344,7 @@ test('gx --help --json is parseable and covers every catalogued command', () => 
 });
 
 test('the help table never names a flag that nothing in src/ parses', () => {
-  const haystack = collectSources([path.join(REPO_ROOT, 'src')], /\.js$/);
+  const haystack = collectSources([path.join(CLI_ROOT, 'src')], /\.js$/);
   const phantom = [];
   for (const [command, entry] of Object.entries(CLI_COMMAND_HELP)) {
     for (const [spelling] of entry.flags || []) {
@@ -352,7 +371,7 @@ test('the help table never shows a flag in an example that nothing accepts', () 
   // pr-review example carried `--only-pr`, which is real but belongs to
   // `gx review`, the bot watcher. Only reading the parser catches that one.
   const text = collectSources(
-    [path.join(REPO_ROOT, 'src'), path.join(REPO_ROOT, 'templates')],
+    [path.join(CLI_ROOT, 'src'), path.join(CLI_ROOT, 'templates')],
     /\.(js|sh|py)$/
   );
   const phantom = [];

@@ -1,1 +1,1 @@
-../templates/scripts/agent-branch-merge.sh
+../package/gitguardex/templates/scripts/agent-branch-merge.sh

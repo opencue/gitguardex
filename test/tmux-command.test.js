@@ -1,8 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const runtime = require('../src/core/runtime');
-const tmuxCommand = require('../src/tmux/command');
+const runtime = require('../package/gitguardex/src/core/runtime');
+const tmuxCommand = require('../package/gitguardex/src/tmux/command');
 
 test('runTmux delegates to runtime command helper with argv array', () => {
   const calls = [];

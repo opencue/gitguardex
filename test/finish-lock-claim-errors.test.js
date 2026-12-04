@@ -11,10 +11,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
-const repoRoot = path.resolve(__dirname, '..');
+const cliRoot = path.resolve(__dirname, '../package/gitguardex');
 
 function stub(relPath, stubExports) {
-  const resolved = require.resolve(path.join(repoRoot, relPath));
+  const resolved = require.resolve(path.join(cliRoot, relPath));
   require.cache[resolved] = {
     id: resolved,
     filename: resolved,
@@ -48,7 +48,7 @@ function loadFinishWithMocks({ runPackageAsset, gitOutputLines }) {
     runLifecycleHookSync: () => {}
   });
 
-  const finishPath = require.resolve(path.join(repoRoot, 'src/finish/index.js'));
+  const finishPath = require.resolve(path.join(cliRoot, 'src/finish/index.js'));
   delete require.cache[finishPath];
 
   try {

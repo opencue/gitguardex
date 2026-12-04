@@ -7,8 +7,8 @@ const {
   PANE_MENU_ACTION_IDS,
   buildLaneMenu,
   renderLaneMenu,
-} = require('../src/cockpit/menu');
-const { stripAnsi } = require('../src/cockpit/theme');
+} = require('../package/gitguardex/src/cockpit/menu');
+const { stripAnsi } = require('../package/gitguardex/src/cockpit/theme');
 
 function itemById(menu, id) {
   return menu.items.find((item) => item.id === id);

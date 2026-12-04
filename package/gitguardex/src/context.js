@@ -144,7 +144,7 @@ function toDestinationPath(relativeTemplatePath) {
 // scripts/ ↔ templates/scripts/ layout convention (single source of truth):
 //
 // 1. PAIRED files: tracked on both sides; scripts/<file> is a symlink
-//    to ../templates/scripts/<file> per PR #548. See
+//    to ../package/gitguardex/templates/scripts/<file>. See
 //    scripts/check-script-symlinks.sh for the exact list. CI + the
 //    .githooks/pre-commit shim both enforce that no symlink is ever
 //    replaced with a regular file. Edit only the templates/scripts/ copy;
@@ -414,6 +414,7 @@ const CLI_COMMAND_GROUPS = [
     commands: [
       ['onboard', 'Guided first-run tour: where you are + the exact next command (alias: welcome)'],
       ['setup', 'Install, repair, and verify guardrails (flags: --repair, --install-only, --target, --current)'],
+      ['install-agent-skills', 'Install the bundled Codex and Claude Code skills for your user'],
       ['doctor', 'Repair drift + verify (flags: --target, --current; auto-sandboxes on protected main)'],
       ['status', 'Show GitGuardex CLI + service health without modifying files'],
       ['update', 'Check for a GitGuardex update and ask before installing it'],
@@ -456,7 +457,6 @@ const CLI_COMMAND_GROUPS = [
       ['agents', 'Start/stop repo-scoped review + cleanup bots'],
       ['pr-review', 'Run local Codex/Claude PR review; post inline GitHub comments, write an artifact, or --fix the findings'],
       ['cockpit', 'Create or attach to a repo tmux cockpit session'],
-      ['install-agent-skills', 'Install Guardex Codex/Claude skills into the user home'],
       ['speckit', 'Install Spec Kit (specify-cli) SDD slash skills (/speckit-specify, /speckit-plan, ...) into the current repo'],
       ['prompt', 'Print AI setup checklist or named slices (--exec, --part, --list-parts, --snippet)'],
       ['report', 'Security/safety reports (e.g. OpenSSF scorecard, session severity)'],
@@ -759,12 +759,16 @@ const CLI_COMMAND_HELP = {
 
   'install-agent-skills': {
     usage: 'gx install-agent-skills [options]',
-    summary: 'Install the Guardex Codex/Claude skills into the user home.',
+    summary: 'Install the bundled GitGuardex skills for Codex and Claude Code in your home directory.',
     flags: [
-      ['--force', 'Overwrite skills that are already installed'],
-      ['--dry-run', 'Print what would be written'],
+      ['--dry-run', 'Preview the files that would change without writing them'],
+      ['--force', 'Overwrite existing files that differ from the bundle'],
     ],
-    examples: ['gx install-agent-skills'],
+    examples: ['gx install-agent-skills --dry-run', 'gx install-agent-skills'],
+    notes: [
+      'Use $gitguardex in Codex or /gitguardex in Claude Code after installing.',
+      'Existing custom files are preserved by default. Use gx setup separately to configure a repo.',
+    ],
   },
 
   report: {

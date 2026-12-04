@@ -1208,7 +1208,7 @@ test('threadToFinding carries a human reviewer follow-up comment', () => {
 
 test('review-bot-watch avoids bash-4-only associative arrays for auto-respond state', () => {
   const script = fs.readFileSync(
-    path.resolve(__dirname, '..', 'templates', 'scripts', 'review-bot-watch.sh'),
+    path.resolve(__dirname, '..', 'package/gitguardex/templates', 'scripts', 'review-bot-watch.sh'),
     'utf8'
   );
   assert.doesNotMatch(
@@ -1219,7 +1219,7 @@ test('review-bot-watch avoids bash-4-only associative arrays for auto-respond st
 });
 
 test('parseRespondArgs rejects a non-numeric or missing --pr', () => {
-  const { parseRespondArgs } = require('../src/cli/commands/pr');
+  const { parseRespondArgs } = require('../package/gitguardex/src/cli/commands/pr');
   assert.equal(parseRespondArgs(['--pr', '42']).pr, '42');
   assert.throws(() => parseRespondArgs(['--pr', 'https://github.com/x/y/pull/1']), /Invalid --pr/);
   assert.throws(() => parseRespondArgs(['--pr', 'agent/x']), /Invalid --pr/);

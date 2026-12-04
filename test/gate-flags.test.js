@@ -7,8 +7,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 
-const { applyGateFlagAt, REVIEW_PROVIDERS } = require('../src/cli/shared/gate-flags');
-const { parseInstallArgs } = require('../src/cli/commands/claude');
+const { applyGateFlagAt, REVIEW_PROVIDERS } = require('../package/gitguardex/src/cli/shared/gate-flags');
+const { parseInstallArgs } = require('../package/gitguardex/src/cli/commands/claude');
 
 // ---------------------------------------------------------------------------
 // applyGateFlagAt — shared gate-flag parser
@@ -192,9 +192,9 @@ test('parseInstallArgs throws when --target is followed by another flag', () => 
 
 test('branch finish gives a clear error on detached HEAD when --branch is omitted', () => {
   // Stub the modules that branch.js binds before the function runs.
-  const repoRoot = path.resolve(__dirname, '..');
+  const cliRoot = path.resolve(__dirname, '../package/gitguardex');
   const stub = (relPath, exports) => {
-    const resolved = require.resolve(path.join(repoRoot, relPath));
+    const resolved = require.resolve(path.join(cliRoot, relPath));
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports };
   };
 
@@ -231,15 +231,15 @@ test('branch finish gives a clear error on detached HEAD when --branch is omitte
   stub('src/cli/shared-locks.js', { locks: () => {} });
 
   // Delete the cached branch module so it picks up our stubs.
-  const branchPath = require.resolve(path.join(repoRoot, 'src/cli/commands/branch'));
+  const branchPath = require.resolve(path.join(cliRoot, 'src/cli/commands/branch'));
   delete require.cache[branchPath];
 
   try {
-    const { branch } = require(path.join(repoRoot, 'src/cli/commands/branch'));
+    const { branch } = require(path.join(cliRoot, 'src/cli/commands/branch'));
     assert.throws(() => branch(['finish', '--via-pr']), /Detached HEAD: pass --branch/);
   } finally {
     // Clean up: remove the branch module and stubs from cache.
-    delete require.cache[require.resolve(path.join(repoRoot, 'src/cli/commands/branch'))];
+    delete require.cache[require.resolve(path.join(cliRoot, 'src/cli/commands/branch'))];
     for (const rel of [
       'src/git/index.js',
       'src/core/runtime.js',
@@ -249,15 +249,15 @@ test('branch finish gives a clear error on detached HEAD when --branch is omitte
       'src/cli/commands/finish.js',
       'src/cli/shared-locks.js'
     ]) {
-      delete require.cache[require.resolve(path.join(repoRoot, rel))];
+      delete require.cache[require.resolve(path.join(cliRoot, rel))];
     }
   }
 });
 
 test('branch finish does NOT give a detached HEAD error when --branch is provided', () => {
-  const repoRoot = path.resolve(__dirname, '..');
+  const cliRoot = path.resolve(__dirname, '../package/gitguardex');
   const stub = (relPath, exports) => {
-    const resolved = require.resolve(path.join(repoRoot, relPath));
+    const resolved = require.resolve(path.join(cliRoot, relPath));
     require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports };
   };
 
@@ -296,16 +296,16 @@ test('branch finish does NOT give a detached HEAD error when --branch is provide
   stub('src/cli/commands/finish.js', { finish: () => {}, merge: () => {} });
   stub('src/cli/shared-locks.js', { locks: () => {} });
 
-  const branchPath = require.resolve(path.join(repoRoot, 'src/cli/commands/branch'));
+  const branchPath = require.resolve(path.join(cliRoot, 'src/cli/commands/branch'));
   delete require.cache[branchPath];
 
   try {
-    const { branch } = require(path.join(repoRoot, 'src/cli/commands/branch'));
+    const { branch } = require(path.join(cliRoot, 'src/cli/commands/branch'));
     // Should not throw — --branch bypasses currentBranchName.
     assert.doesNotThrow(() => branch(['finish', '--branch', 'agent/x/task', '--via-pr']));
     assert.ok(scriptCallArgs, 'invokePackageAsset should have been called');
   } finally {
-    delete require.cache[require.resolve(path.join(repoRoot, 'src/cli/commands/branch'))];
+    delete require.cache[require.resolve(path.join(cliRoot, 'src/cli/commands/branch'))];
     for (const rel of [
       'src/git/index.js',
       'src/core/runtime.js',
@@ -315,7 +315,7 @@ test('branch finish does NOT give a detached HEAD error when --branch is provide
       'src/cli/commands/finish.js',
       'src/cli/shared-locks.js'
     ]) {
-      delete require.cache[require.resolve(path.join(repoRoot, rel))];
+      delete require.cache[require.resolve(path.join(cliRoot, rel))];
     }
   }
 });

@@ -1,5 +1,5 @@
 const { test, assert } = require('./helpers/install-test-helpers');
-const { waitForGreenCi, runReviewGate } = require('../src/finish/review-gate');
+const { waitForGreenCi, runReviewGate } = require('../package/gitguardex/src/finish/review-gate');
 const { checkOutcomes, baselineFailures } = require('../package/gitguardex/src/pull-request/index');
 
 // A PR snapshot with `red` failing checks out of `total`.
