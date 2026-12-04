@@ -133,7 +133,7 @@ console.log('  ---');
 console.log('  failureType: "subtestsFailed"');
 console.log('  ...');
 console.log('1..1');
-console.log('not ok 1 - headerless failure before bailout');
+console.log('not ok - headerless failure before bailout');
 console.log('Bail out! stopped before the plan');
 console.log('# Subtest: an interrupted headerless stream');
 console.log('    not ok 1 - child failure before bailout');
@@ -165,6 +165,7 @@ process.exitCode = 1;
     '    not ok 1 - indented application output',
     '    not ok 1 - indented application output\nok application started',
     '1..1\n# Subtest: only planned test\nok 1 - only planned test\n    not ok 1 - log output\nok application started',
+    '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     'not ok 1 - application output',
     'ok application started\nnot ok application stopped'
   ]) {

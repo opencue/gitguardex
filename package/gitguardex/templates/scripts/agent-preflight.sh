@@ -130,7 +130,7 @@ summarize_failed_tests() {
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
         // A bailout can precede both the enclosing subtest result and the plan.
-        if (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || numberedResults === 0)) {
+        if (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || topLevelResults === 0)) {
           results.length = streamStart;
         }
         bailedOut = true;
@@ -147,7 +147,17 @@ summarize_failed_tests() {
       }
       const subtest = text.match(/^([ \t]*)# Subtest: /);
       if (subtest) {
-        if (!subtest[1]) hasSubtestMarker = true;
+        if (!subtest[1]) {
+          if (plannedResults !== null && topLevelResults >= plannedResults) {
+            streamStart = results.length;
+            hasTapMarker = false;
+            plannedResults = null;
+            topLevelResults = 0;
+            numberedResults = 0;
+            sequentialResults = true;
+          }
+          hasSubtestMarker = true;
+        }
         clearChildren(subtest[1].length);
         continue;
       }
@@ -209,16 +219,7 @@ summarize_failed_tests() {
       // Rejected results still own their diagnostic blocks.
       lastResult = { depth: indent.length };
       clearChildren(indent.length);
-      if (plannedResults !== null && topLevelResults >= plannedResults) {
-        // A new stream can report subtest children before its first top-level result.
-        if (!indent && number && Number(number) !== 1) continue;
-        streamStart = results.length;
-        hasTapMarker = false;
-        plannedResults = null;
-        topLevelResults = 0;
-        numberedResults = 0;
-        sequentialResults = true;
-      }
+      if (plannedResults !== null && topLevelResults >= plannedResults) continue;
       if (indent) {
         const depth = indent.length;
         const scope = nestedResults.get(depth) ?? { count: 0 };
