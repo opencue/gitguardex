@@ -90,10 +90,16 @@ test('watch resumes when a failed preflight is retried or skipped', (t) => {
   const read = createFinishStatusReader(root);
   for (const state of ['running', 'complete', 'skipped']) {
     emit({ ...preflight, state: 'failed', kind: 'preflight-test-summary', detail: 'Failed tests' });
+    emit({ ...preflight, state: 'running', kind: 'heartbeat' });
+    assert.equal(read(now)?.failureDetail, 'Failed tests');
     emit({ ...preflight, state: 'failed' });
     assert.equal(read(now)?.state, 'failed');
     emit({ ...preflight, state: 'running', kind: 'heartbeat' });
     assert.equal(read(now)?.state, 'failed');
+    const heartbeat = new Date(now + 100).toISOString();
+    emit({ kind: 'heartbeat', timestamp: heartbeat });
+    assert.equal(read(now + 100)?.lastHeartbeatAt, heartbeat);
+    emit({ state: 'complete' });
     emit({ ...preflight, state });
     assert.equal(read(now)?.state, state);
   }
@@ -286,6 +292,14 @@ test('watch honors an oversized complete finish record while the writer still ow
   assert.equal(createFinishStatusReader(root)(now), null);
 });
 
+test('watch skips records over its memory limit and resumes at the next newline', (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({ detail: 'waiting for review' });
+  emit({ state: 'finished', detail: '界'.repeat(1024 * 1024) });
+  emit({ detail: 'waiting for CI' });
+  assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for CI');
+});
+
 test('watch keeps a live update after a complete record that cannot be decoded', (t) => {
   const { root, file, now, emit } = fixture(t);
   const recordSize = 512 * 1024;
@@ -341,6 +355,24 @@ test('watch keeps a recent failure outside the tail after its writer exits', (t)
   assert.equal(read(now + 1000)?.failureDetail, detail);
   assert.ok(positions.every((position) => position > 0));
   assert.equal(read(now + 60_001), null);
+});
+
+test('watch displays a fresh failure with a preserved old mtime outside the PID probe batch', (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  for (let offset = 1; offset <= 40; offset += 1) {
+    const other = fixture(t, 2147483647, now + offset);
+    other.emit({ state: 'finished' });
+    fs.renameSync(other.file, path.join(path.dirname(file), path.basename(other.file)));
+  }
+  emit({
+    stage: 'preflight',
+    state: 'failed',
+    kind: 'preflight-test-summary',
+    detail: 'Failed tests'
+  });
+  const staleMtime = new Date(now - 66_000);
+  fs.utimesSync(file, staleMtime, staleMtime);
+  assert.equal(createFinishStatusReader(root)(now)?.failureDetail, 'Failed tests');
 });
 
 test('a later finish closes a failed run in both short and truncated journals', (t) => {

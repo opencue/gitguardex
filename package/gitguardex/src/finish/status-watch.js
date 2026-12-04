@@ -92,8 +92,7 @@ function summarizeRun(events, now, snapshot) {
       const failureDetail = displayText(event.detail, 680);
       if (event.stage === 'preflight' && event.state === 'failed' && failureDetail) {
         if (snapshot && age <= FAILURE_MAX_AGE_MS) {
-          const nextChange =
-            age < -5_000 ? timestamp - 5_000 : timestamp + FAILURE_MAX_AGE_MS + 1;
+          const nextChange = age < -5_000 ? timestamp - 5_000 : timestamp + FAILURE_MAX_AGE_MS + 1;
           snapshot.validUntil = Math.min(snapshot.validUntil, nextChange);
         }
         if (age < -5_000 || age > FAILURE_MAX_AGE_MS) continue;
@@ -106,7 +105,6 @@ function summarizeRun(events, now, snapshot) {
           label: 'Local preflight',
           updatedAt: event.timestamp,
           stageStartedAt: null,
-          lastHeartbeatAt,
           waitingFor: null,
           failureDetail
         };
@@ -136,7 +134,7 @@ function summarizeRun(events, now, snapshot) {
       continue;
     const previous = stages.get(event.stage);
     if (event.kind === 'heartbeat') {
-      if (event.stage === 'preflight' && preflightFailed) continue;
+      if (event.stage === 'preflight' && (preflightFailed || failure)) continue;
       if (previous && previous.state !== 'running') continue;
       lastHeartbeatAt = event.timestamp;
     }
@@ -160,7 +158,8 @@ function summarizeRun(events, now, snapshot) {
     stages.delete(event.stage);
     stages.set(event.stage, { ...event, startedAt, waitingFor });
   }
-  if (failed || preflightFailed || failure || !latest) return failure;
+  if (failure) return { ...failure, lastHeartbeatAt };
+  if (failed || preflightFailed || !latest) return null;
   const event =
     [...stages.values()]
       .reverse()
@@ -229,7 +228,7 @@ function createFinishStatusReader(repoRoot) {
       try {
         // Recent failures are eligible independently of the rotating PID budget.
         const stat = fs.lstatSync(file);
-        const recent = now - stat.mtimeMs <= FAILURE_MAX_AGE_MS + 5_000;
+        const recent = now - Math.max(stat.mtimeMs, stat.ctimeMs) <= FAILURE_MAX_AGE_MS + 5_000;
         if (!checkActive && !recent) continue;
         const { events, truncated } = readEventTail(root, id);
         let run = summarizeRun(events, now);
@@ -242,7 +241,9 @@ function createFinishStatusReader(repoRoot) {
               ? cached
               : { version, readAt: now, validUntil: Infinity };
           if (snapshot !== cached) {
-            snapshot.run = readEventHistory(root, id, (history) => summarizeRun(history, now, snapshot));
+            snapshot.run = readEventHistory(root, id, (history) =>
+              summarizeRun(history, now, snapshot)
+            );
           }
           histories.set(file, snapshot);
           run = snapshot.run;

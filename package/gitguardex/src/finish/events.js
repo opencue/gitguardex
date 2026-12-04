@@ -5,6 +5,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { EVENT_DIRECTORY, FINISH_RUN_ID_RE, primaryCheckout } = require('./event-location');
 
 const MAX_READ_BYTES = 256 * 1024;
+const MAX_HISTORY_RECORD_BYTES = 4 * MAX_READ_BYTES;
 
 function finishEventDirectory(repoRoot) {
   let directory = fs.realpathSync(repoRoot);
@@ -161,6 +162,7 @@ function readEventHistory(repoRoot, runId, summarize) {
         if (end) break;
       }
       let offset = 0;
+      let unfinishedBytes = 0;
       const fragments = [];
       while (offset < completeSize) {
         const count = fs.readSync(
@@ -176,14 +178,17 @@ function readEventHistory(repoRoot, runId, summarize) {
         let start = 0;
         const end = bytes.lastIndexOf(10) + 1;
         if (end) {
-          if (fragments.length) {
+          if (unfinishedBytes) {
             start = bytes.indexOf(10) + 1;
-            fragments.push(bytes.subarray(0, start - 1));
-            try {
-              yield* watchEvents([Buffer.concat(fragments).toString('utf8')], runId);
-            } catch {
-              // Skip records that exceed Node's decoding limits.
+            if (unfinishedBytes + start - 1 <= MAX_HISTORY_RECORD_BYTES) {
+              fragments.push(bytes.subarray(0, start - 1));
+              try {
+                yield* watchEvents([Buffer.concat(fragments).toString('utf8')], runId);
+              } catch {
+                // Continue at the next record if this one cannot be decoded.
+              }
             }
+            unfinishedBytes = 0;
             fragments.length = 0;
           }
           if (start < end) {
@@ -191,7 +196,14 @@ function readEventHistory(repoRoot, runId, summarize) {
           }
         }
         // Decode across chunk boundaries only once the record has a newline.
-        if (end < count) fragments.push(Buffer.from(bytes.subarray(end)));
+        if (end < count) {
+          unfinishedBytes += count - end;
+          if (unfinishedBytes <= MAX_HISTORY_RECORD_BYTES) {
+            fragments.push(Buffer.from(bytes.subarray(end)));
+          } else {
+            fragments.length = 0;
+          }
+        }
       }
     }
     return summarize(events());
