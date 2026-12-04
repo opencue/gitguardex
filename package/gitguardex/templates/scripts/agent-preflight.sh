@@ -270,19 +270,22 @@ summarize_failed_tests() {
           const seen = new Set();
           let start = streamStart;
           let kept = streamStart;
-          // Keep children of enclosing results that fit the plan.
+          // A valid parent slot does not validate indented logs.
           for (let i = streamStart; i < results.length; i++) {
             const { depth, testNumber } = results[i];
             if (depth > 0) continue;
             const slot = testNumber ?? seen.size + 1;
-            if (slot >= 1 && slot <= planSize && !seen.has(slot)) {
-              seen.add(slot);
-              results.copyWithin(kept, start, i + 1);
-              kept += i - start + 1;
-            } else {
-              for (let child = start; child < i; child++) {
-                if (!isChild(results[child], depth)) results[kept++] = results[child];
+            const validSlot = slot >= 1 && slot <= planSize && !seen.has(slot);
+            for (let child = start; child < i; child++) {
+              const result = results[child];
+              if (!isChild(result, depth) ||
+                  (validSlot && (result.markerDepth >= depth || result.scope?.size !== undefined))) {
+                results[kept++] = result;
               }
+            }
+            if (validSlot) {
+              seen.add(slot);
+              results[kept++] = results[i];
             }
             start = i + 1;
           }
