@@ -125,10 +125,13 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
   let preflightStoppedAt = -Infinity;
   let lastHeartbeatAt;
   let heartbeatContextOffset;
+  let stagesSinceGap = truncated ? new Set() : null;
   const stages = new Map();
   for (const { event, offset } of events) {
     if (event === null) {
-      // A skipped record could have ended the current preflight attempt.
+      // A skipped record could have ended any running stage.
+      stagesSinceGap ??= new Set();
+      stagesSinceGap.clear();
       preflightFailed = true;
       stages.delete('preflight');
       continue;
@@ -138,8 +141,10 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     if (!Number.isFinite(timestamp)) continue;
     if (event.state === 'finished') return { state: FINISHED, offset };
     const previous = stages.get(event.stage);
-    if (previous && timestamp < Date.parse(previous.updatedAt)) continue;
-    if (event.stage === 'preflight' && timestamp < preflightStoppedAt) continue;
+    if (event.kind !== 'guard-failure') {
+      if (previous && timestamp < Date.parse(previous.updatedAt)) continue;
+      if (event.stage === 'preflight' && timestamp < preflightStoppedAt) continue;
+    }
     if (event.kind === 'preflight-test-summary') {
       const age = now - timestamp;
       if (event.stage === 'preflight' && event.state === 'failed') {
@@ -195,7 +200,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     if (!VISIBLE_STATES.has(event.state)) continue;
     if (event.kind === 'heartbeat') {
       if (event.stage === 'preflight' && preflightFailed) continue;
-      if (truncated && !previous) continue;
+      if (stagesSinceGap && !stagesSinceGap.has(event.stage)) continue;
       if (previous && previous.state !== 'running') continue;
       if (!lastHeartbeatAt || timestamp >= Date.parse(lastHeartbeatAt)) {
         lastHeartbeatAt = event.timestamp;
@@ -218,7 +223,10 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       ? event.detail
       : ((event.kind === 'heartbeat' ? previous?.waitingFor : null) ?? null);
     stages.delete(event.stage);
-    const startedOffset = previous?.state === 'running' ? previous.startedOffset : offset;
+    // A stage inferred from a heartbeat needs the full journal on replay.
+    const startContext = event.kind === 'heartbeat' ? 0 : offset;
+    const startedOffset = previous?.state === 'running' ? previous.startedOffset : startContext;
+    stagesSinceGap?.add(event.stage);
     stages.set(event.stage, {
       ...event,
       startedAt,
@@ -528,8 +536,15 @@ function createFinishStatusReader(repoRoot, signal) {
 }
 
 function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
-  if (!run) return 'GITGUARDEX FINISH · no active run';
-  if (run.state === 'scanning') return 'GITGUARDEX FINISH · scan limited; more runs unchecked';
+  const simpleSummary = (detail, compact) => {
+    const full = `GITGUARDEX FINISH · ${detail}`;
+    const firstLine = full.split('\n', 1)[0];
+    return clipWatchLine(firstLine, width) === firstLine ? full : compact.slice(0, width);
+  };
+  if (!run) return simpleSummary('no active run', 'idle');
+  if (run.state === 'scanning') {
+    return simpleSummary('scan limited; more runs unchecked', 'scanning');
+  }
   const historyNote =
     (run.historyLimited ? 'older history unchecked · ' : '') +
     (run.scanLimited ? 'more runs unchecked · ' : '');
@@ -542,7 +557,7 @@ function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
   if (run.state === 'unknown') {
     const history = run.historyLimited ? `${detailSeparator}older history unchecked` : '';
     const scanNote = run.scanLimited ? ' · more runs unchecked' : '';
-    return `GITGUARDEX FINISH · unknown stage${history}${scanNote}`;
+    return simpleSummary(`unknown stage${history}${scanNote}`, 'unknown');
   }
   const heading = `GITGUARDEX FINISH ${run.index}/${run.total} · ${run.label}`;
   const heartbeatAge =

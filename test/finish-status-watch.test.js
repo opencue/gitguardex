@@ -423,6 +423,21 @@ test('a late completion does not overwrite a newer running update for the same s
   assert.equal(run.waitingFor, 'current review');
 });
 
+test('a late guard failure still stops a run with an open writer', async (t) => {
+  const { root, now, emit } = fixture(t);
+  const stale = {
+    kind: 'guard-failure',
+    state: 'failed',
+    timestamp: new Date(now - 1).toISOString()
+  };
+  const read = createFinishStatusReader(root);
+  emit({});
+  emit({ ...stale, index: 0 });
+  assert.equal((await read(now))?.state, 'running');
+  emit(stale);
+  assert.equal(await read(now), null);
+});
+
 test('a late completion does not displace a newer completed stage', async (t) => {
   const { root, now, emit } = fixture(t);
   const at = (offset) => new Date(now + offset).toISOString();
@@ -677,6 +692,27 @@ test('watch extends bounded history to replay an observed failure when it fits',
   fs.appendFileSync(file, ' '.repeat(2 * 1024 * 1024) + '\n');
   assert.equal(await read(now + 2000), null);
   assert.equal(await read(now + 60_001), null);
+});
+
+test('watch replays heartbeat-only stage context after a journal grows', async (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  emit({ stage: 'prepare', state: 'complete' });
+  emit({ kind: 'heartbeat', timestamp: new Date(now - 1).toISOString() });
+  emit({ kind: 'heartbeat' });
+  emit({
+    stage: 'preflight',
+    kind: 'preflight-test-summary',
+    state: 'failed',
+    detail: 'Failed tests'
+  });
+  fs.appendFileSync(file, ' '.repeat(1900 * 1024) + '\n');
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.lastHeartbeatAgeMs, 0);
+
+  fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
+  const replayed = await read(now + 1000);
+  assert.equal(replayed?.failureDetail, 'Failed tests');
+  assert.equal(replayed.lastHeartbeatAgeMs, 1000);
 });
 
 test('watch retries an observed failure replay after a transient read error', async (t) => {
@@ -1123,6 +1159,22 @@ test('watch requires a new preflight start after an oversized failure record', a
   assert.equal((await read(now))?.stage, 'preflight');
 });
 
+test('watch requires a new review update after an oversized completion record', async (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({ detail: 'last known update' });
+  emit({ state: 'complete', detail: 'x'.repeat(1024 * 1024) });
+  emit({ kind: 'heartbeat', detail: 'delayed heartbeat' });
+  const read = createFinishStatusReader(root);
+  const limited = await read(now);
+  assert.equal(limited?.waitingFor, 'last known update');
+  assert.equal(limited.lastHeartbeatAgeMs, null);
+  assert.equal(limited.historyLimited, true);
+
+  emit({});
+  emit({ kind: 'heartbeat', detail: 'new heartbeat' });
+  assert.equal((await read(now))?.waitingFor, 'new heartbeat');
+});
+
 test('watch suppresses a guard failure even with limited history and an open writer', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'x'.repeat(1024 * 1024) });
@@ -1372,6 +1424,17 @@ test('native Windows watch explains the WSL requirement instead of waiting forev
 test('interactive watch clips wide characters before they can wrap', () => {
   assert.equal(clipWatchLine('abc漢字', 6), 'abc漢…');
   assert.equal(clipWatchLine('漢字', 4), '漢字');
+});
+
+test('interactive watch keeps idle, scanning, and unknown distinct in narrow summaries', () => {
+  const statuses = [null, { state: 'scanning' }, { state: 'unknown', historyLimited: true }];
+  for (const width of [1, 8, 24]) {
+    const summaries = statuses.map((run) => renderFinishStatus(run, '\n  ', width));
+    assert.deepEqual(summaries.map((summary) => clipWatchLine(summary, width)), summaries);
+    assert.equal(new Set(summaries).size, statuses.length);
+    if (width === 24) assert.deepEqual(summaries, ['idle', 'scanning', 'unknown']);
+  }
+  assert.match(renderFinishStatus(statuses[2]), /unknown stage.*older history unchecked/);
 });
 
 test('interactive watch keeps heartbeat age and failure visible in narrow summaries', () => {
