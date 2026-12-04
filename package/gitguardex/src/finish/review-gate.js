@@ -11,6 +11,7 @@ const { run } = require('../core/runtime');
 const { TOOL_NAME } = require('../context');
 const pr = require('../pull-request/index');
 const prReview = require('../review/pull-request');
+const { bugHunterStatusLine } = require('../review/bug-hunter');
 const { readPublishedImprovements, DISMISS_PREFIX } = require('../pull-request/value-history');
 const reviewFix = require('../review/fix');
 const { reviewReceipt } = require('./review-receipt');
@@ -579,7 +580,9 @@ function enforceReviewGate(
       (verdict.bugHunterIncomplete ||
         (previousBugHunter.size && review.bugHunter?.status !== 'clean'))
     ) {
-      const message = `BugHunter did not complete (${review.bugHunter?.status ?? 'missing'}). Rerun with a complete BugHunter verdict.`;
+      const status = review.bugHunter?.status === 'unavailable' ? bugHunterStatusLine(review.bugHunter) : '';
+      const message = (status || `BugHunter did not complete (${review.bugHunter?.status ?? 'missing'}).`) +
+        ' Rerun with a complete BugHunter verdict.';
       reportProgress(progress, 'fail', 'review', message);
       throw new Error(`review gate: ${message} Refusing to merge.`);
     }
@@ -668,11 +671,12 @@ function enforceReviewGate(
   }
 
   if (!verdict.clean) {
+    const incomplete = verdict.bugHunterIncomplete ? bugHunterStatusLine(review.bugHunter) : '';
     reportProgress(
       progress,
       'fail',
       'review',
-      `${verdict.blocking.length} blocking finding(s) remain`
+      `${verdict.blocking.length} blocking finding(s) remain${incomplete ? ` · ${incomplete}` : ''}`
     );
     if (!autofixAttempted) {
       reportProgress(
@@ -694,6 +698,7 @@ function enforceReviewGate(
       .map(({ id, reviewId }) => `  ${DISMISS_PREFIX}${reviewId} ${id} ${pushedHeadSha} ${reviewedBaseSha} <reason>`);
     throw new Error(
       `review gate: ${verdict.blocking.length} blocking finding(s). Refusing to merge.\n${detail}\n` +
+        (incomplete ? `${incomplete}\n` : '') +
         (maxFixRounds > 0
           ? 'Auto-fix did not clear them. Fix the remaining findings and rerun the gate.'
           : 'Fix the findings or rerun with --gate-autofix to let the agent repair them.') +
