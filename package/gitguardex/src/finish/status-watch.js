@@ -24,20 +24,8 @@ async function ownsJournal({ pid, file }, signal) {
   if (process.platform === 'linux') {
     // The writer holds the journal open for its lifetime.
     const descriptors = `/proc/${pid}/fd`;
-    let entries;
-    try {
-      entries = fs.readdirSync(descriptors);
-    } catch (error) {
-      if (error.code === 'ENOENT') {
-        // A missing procfs entry can also mean procfs is unavailable.
-        try {
-          process.kill(pid, 0);
-        } catch (probeError) {
-          if (probeError.code === 'ESRCH') return false;
-        }
-      }
-      throw error;
-    }
+    // Missing descriptors after a successful PID check leave ownership unverified.
+    const entries = fs.readdirSync(descriptors);
     let probeError;
     for (const fd of entries) {
       try {
@@ -113,7 +101,6 @@ function clipWatchLine(line, width) {
 }
 
 function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
-  let latest;
   let failure;
   let failed;
   // A tail alone cannot establish that a preflight heartbeat belongs to a live attempt.
@@ -136,7 +123,6 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
         failure = null;
         preflightFailed = true;
         stages.delete('preflight');
-        if (latest?.stage === 'preflight') latest = null;
         if (age > FAILURE_MAX_AGE_MS) continue;
         const failureDetail = displayText(event.detail, 680);
         if (!failureDetail) continue;
@@ -171,7 +157,6 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       if (event.stage === 'preflight' && event.kind !== 'guard-failure') {
         preflightFailed = true;
         stages.delete('preflight');
-        if (latest?.stage === 'preflight') latest = null;
       } else {
         failed = true;
       }
@@ -182,7 +167,9 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     if (event.kind === 'heartbeat') {
       if (event.stage === 'preflight' && preflightFailed) continue;
       if (previous && previous.state !== 'running') continue;
-      lastHeartbeatAt = event.timestamp;
+      if (!lastHeartbeatAt || timestamp >= Date.parse(lastHeartbeatAt)) {
+        lastHeartbeatAt = event.timestamp;
+      }
     }
     if (event.stage === 'preflight') {
       failure = null;
@@ -200,9 +187,10 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       displayText(event.detail, 180) ||
       (event.kind === 'heartbeat' ? previous?.waitingFor : null) ||
       null;
-    if (!latest || timestamp >= Date.parse(latest.timestamp)) latest = event;
+    const updatedAt =
+      previous && timestamp < Date.parse(previous.updatedAt) ? previous.updatedAt : event.timestamp;
     stages.delete(event.stage);
-    stages.set(event.stage, { ...event, startedAt, waitingFor });
+    stages.set(event.stage, { ...event, startedAt, updatedAt, waitingFor });
   }
   if (failure) {
     if (snapshot) {
@@ -225,11 +213,19 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     index: event.index,
     total: event.total,
     label: displayText(event.label, 80),
-    updatedAt: latest?.timestamp ?? event.timestamp,
+    updatedAt: recentStages.reduce(
+      (latest, stage) =>
+        Date.parse(stage.updatedAt) > Date.parse(latest) ? stage.updatedAt : latest,
+      event.updatedAt
+    ),
     stageStartedAt: event.state === 'running' ? event.startedAt : null,
     lastHeartbeatAt: lastHeartbeatAt ?? null,
     waitingFor: event.state === 'running' ? event.waitingFor : null
   };
+}
+
+function journalVersion({ dev, ino, size, mtimeMs, ctimeMs }) {
+  return `${dev}:${ino}:${size}:${mtimeMs}:${ctimeMs}`;
 }
 
 function createFinishStatusReader(repoRoot, signal) {
@@ -288,11 +284,7 @@ function createFinishStatusReader(repoRoot, signal) {
       if (
         age >= -5_000 &&
         age <= FAILURE_MAX_AGE_MS &&
-        candidate.stat.dev === stat.dev &&
-        candidate.stat.ino === stat.ino &&
-        candidate.stat.size === stat.size &&
-        candidate.stat.mtimeMs === stat.mtimeMs &&
-        candidate.stat.ctimeMs === stat.ctimeMs
+        journalVersion(candidate.stat) === journalVersion(stat)
       ) {
         failures.set(candidate.file, previous);
       }
@@ -348,7 +340,7 @@ function createFinishStatusReader(repoRoot, signal) {
         let view = tail;
         let historyLimited = tail?.limited ?? false;
         if (cached || (tail.truncated && tail.run !== FINISHED)) {
-          const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+          const version = journalVersion(stat);
           const current = cached && now >= cached.readAt && now < cached.validUntil;
           let snapshot = cached;
           if (!current || cached.version !== version) {
@@ -368,6 +360,14 @@ function createFinishStatusReader(repoRoot, signal) {
               snapshot = null;
               view ??= readTail();
               if (!view) continue;
+              // A partial read of the same journal cannot disprove the retained failure.
+              if (
+                view.run !== FINISHED &&
+                failures.has(file) &&
+                journalVersion(view.stat) === version
+              ) {
+                continue;
+              }
             }
           }
           if (snapshot) histories.set(file, snapshot);

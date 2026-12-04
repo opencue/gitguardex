@@ -251,11 +251,15 @@ test('watch reports denied descriptor details as incomplete', {
 test('watch shows another live stage when a preflight failure has no visible summary', async (t) => {
   const { root, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight', state: 'failed' };
-  emit({});
+  const completedAt = new Date(now - 100).toISOString();
+  emit({ timestamp: new Date(now - 200).toISOString() });
+  emit({ stage: 'prepare', state: 'complete', timestamp: completedAt });
   emit({ ...preflight, state: 'running' });
   emit(preflight);
   const read = createFinishStatusReader(root);
-  assert.equal((await read(now))?.stage, 'review');
+  const run = await read(now);
+  assert.equal(run?.stage, 'review');
+  assert.equal(run.updatedAt, completedAt);
   emit({ ...preflight, kind: 'preflight-test-summary', detail: 'Failed tests' });
   assert.equal((await read(now))?.state, 'failed');
   assert.equal((await read(now + 60_001))?.stage, 'review');
@@ -381,6 +385,23 @@ test('watch rotates through thousands of exited journals within its PID probe bu
   assert.ok(probes <= 40);
 });
 
+test(
+  'watch stays within the PID probe budget when Linux writers exit during a probe',
+  { skip: process.platform !== 'linux' },
+  async (t) => {
+    const { root, file, now } = fixture(t);
+    for (let offset = 0; offset < 40; offset++) {
+      const exited = fixture(t, 2147483647, now + offset);
+      exited.emit({});
+      fs.renameSync(exited.file, path.join(path.dirname(file), path.basename(exited.file)));
+    }
+    // The PID responds, but its descriptors disappear before the ownership check.
+    const kill = t.mock.method(process, 'kill', () => true);
+    assert.equal((await createFinishStatusReader(root)(now))?.state, 'scanning');
+    assert.ok(kill.mock.callCount() <= 40);
+  }
+);
+
 test('watch reads a changed cached journal tail when the remaining budget cannot fit its history', async (t) => {
   const { root, file, now, emit } = fixture(t);
   const longRecord = ' '.repeat(2 * 1024 * 1024) + '\n';
@@ -488,14 +509,18 @@ test('watch keeps an observed preflight failure through rotation until expiry', 
     state: 'failed',
     detail: 'Failed tests'
   });
+  fs.appendFileSync(file, ' '.repeat(1920 * 1024) + '\n');
   fs.utimesSync(file, (now - 1000) / 1000, (now - 1000) / 1000);
   const read = createFinishStatusReader(root);
   assert.equal((await read(now))?.state, 'failed');
 
+  const finishedFiles = [];
   for (let offset = 1; offset <= 90; offset += 1) {
     const runId = `finish-${(now + offset).toString(36)}-2147483647-aabb1122`;
+    const finishedFile = path.join(path.dirname(file), `${runId}.jsonl`);
+    finishedFiles.push(finishedFile);
     fs.writeFileSync(
-      path.join(path.dirname(file), `${runId}.jsonl`),
+      finishedFile,
       JSON.stringify({
         runId,
         schemaVersion: 1,
@@ -506,7 +531,19 @@ test('watch keeps an observed preflight failure through rotation until expiry', 
     );
   }
   assert.equal((await read(now + 1000))?.failureDetail, 'Failed tests');
-  assert.equal((await read(now + 60_001))?.state, 'scanning');
+
+  // Let a newer journal consume enough of the budget to allow only the failure's tail.
+  const competing = fixture(t, 2147483647, now + 91);
+  competing.emit({});
+  fs.appendFileSync(competing.file, ' '.repeat(2 * 1024 * 1024) + '\n');
+  const newest = path.join(path.dirname(file), path.basename(competing.file));
+  fs.renameSync(competing.file, newest);
+  fs.utimesSync(newest, (now + 2000) / 1000, (now + 2000) / 1000);
+  for (const finishedFile of finishedFiles) fs.unlinkSync(finishedFile);
+  const limited = await read(now + 2000);
+  assert.equal(limited?.scanLimited, true);
+  assert.equal(limited.failureDetail, 'Failed tests');
+  assert.equal((await read(now + 60_001))?.failureDetail, undefined);
 });
 
 test('watch retries a budget-limited history ahead of a continuously changing journal', async (t) => {
@@ -585,6 +622,18 @@ test('watch retains the freshest verified writer when discovery rotates past it'
   const read = createFinishStatusReader(root);
   assert.equal((await read(now + 100))?.waitingFor, 'freshest writer');
   assert.equal((await read(now + 101))?.waitingFor, 'freshest writer');
+});
+
+test('watch keeps the newest heartbeat timestamp when an older heartbeat arrives', async (t) => {
+  const { root, now, emit } = fixture(t);
+  const heartbeat = new Date(now + 100).toISOString();
+  const read = createFinishStatusReader(root);
+  emit({ kind: 'heartbeat', timestamp: heartbeat });
+  assert.equal((await read(now + 100))?.lastHeartbeatAt, heartbeat);
+  emit({ kind: 'heartbeat' });
+  const run = await read(now + 200);
+  assert.equal(run?.lastHeartbeatAt, heartbeat);
+  assert.equal(run.lastHeartbeatAgeMs, 100);
 });
 
 test('watch keeps a stale heartbeat while the writer still owns the journal', async (t) => {
