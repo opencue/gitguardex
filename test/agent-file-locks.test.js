@@ -1042,7 +1042,8 @@ raise SystemExit(main())
       return;
     }
 
-    const releaseAfterCommit = change === 'legacy release after publication';
+    const removeAfterRelease = change === 'legacy release and removal after publication';
+    const releaseAfterCommit = change === 'legacy release after publication' || removeAfterRelease;
     const afterCommit = change === 'after destination publication' || releaseAfterCommit;
     const worker = cp.spawnSync(
       'python3',
@@ -1054,7 +1055,8 @@ import json, os, runpy, signal, subprocess, sys
 script, source, phase, *files = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', *files]
 destination = Path.cwd()
-after_commit = phase in ('after destination publication', 'legacy release after publication')
+after_commit = phase in ('after destination publication', 'legacy release after publication',
+                         'legacy release and removal after publication')
 registry = (destination if after_commit else Path(source)) / '.omx/state/agent-file-locks.json'
 replace = Path.replace
 read_text = Path.read_text
@@ -1158,7 +1160,10 @@ runpy.run_path(script, run_name='__main__')
     if (change === 'remove before publication' || change === 'remove during primary cleanup') {
       assert.equal(worker.status, 2, worker.error?.message || worker.stderr);
       assert.equal(fs.existsSync(sibling), false);
-      assert.equal(locksAt(repo, ['validate', '--branch', branch, file, clean]).status, 0);
+      assert.equal(
+        locksAt(repo, ['validate', '--branch', branch, file, clean]).status,
+        change === 'remove before publication' ? 0 : 1
+      );
       return;
     }
     assert.equal(worker.signal, 'SIGKILL', worker.stderr);
@@ -1179,7 +1184,7 @@ runpy.run_path(script, run_name='__main__')
     if (change === 'remove after source cleanup' || change === 'remove after primary cleanup') {
       const remove = runHumanCmd('git', ['worktree', 'remove', '--force', sibling], main);
       assert.equal(remove.status, 0, remove.stderr);
-      assert.equal(locksAt(repo, ['validate', '--branch', branch, file, clean]).status, 0);
+      assert.equal(locksAt(main, ['claim', '--branch', 'agent/c', file, clean]).status, 0);
       return;
     }
     if (change === 'during source cleanup') {
@@ -1199,8 +1204,13 @@ runpy.run_path(script, run_name='__main__')
       const release = journalUnawareLocksAt(sibling, ['release', '--branch', 'agent/b']);
       assert.equal(release.status, 0, release.stderr);
       assert.match(release.stdout, /Released 2 file/);
-      assert.deepEqual(listedLocks(sibling, '--branch', branch), []);
-      assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
+      if (removeAfterRelease) {
+        const remove = runHumanCmd('git', ['worktree', 'remove', '--force', sibling], main);
+        assert.equal(remove.status, 0, remove.stderr);
+      } else {
+        assert.deepEqual(listedLocks(sibling, '--branch', branch), []);
+        assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
+      }
       assert.equal(locksAt(main, ['claim', '--branch', 'agent/c', file, clean]).status, 0);
       return;
     }
@@ -1314,6 +1324,10 @@ runpy.run_path(script, run_name='__main__')
     ],
     ['legacy release after publication', 'recovery does not undo a legacy destination release'],
     [
+      'legacy release and removal after publication',
+      'recovery preserves a legacy destination release after worktree removal'
+    ],
+    [
       'before destination publication',
       'a removed destination before claim publication restores the source'
     ],
@@ -1322,15 +1336,15 @@ runpy.run_path(script, run_name='__main__')
     ['remove before publication', 'destination removal during committed recovery preserves the source claim'],
     [
       'remove after source cleanup',
-      'destination removal after linked source cleanup restores its claim'
+      'destination removal after linked source cleanup leaves the files claimable'
     ],
     [
       'remove after primary cleanup',
-      'destination removal after primary fence cleanup restores the source claim'
+      'destination removal after primary fence cleanup leaves the files claimable'
     ],
     [
       'remove during primary cleanup',
-      'destination removal during primary fence retirement restores source claims'
+      'destination removal during primary fence retirement retires source claims'
     ],
     [
       'legacy claim after primary cleanup',

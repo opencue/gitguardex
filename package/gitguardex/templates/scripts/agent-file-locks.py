@@ -778,23 +778,16 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
 
     publish = committed and not pending.get('validation_pending', False)
     destination = None
-    restore_cleared = False
-    occupied: set[str] = set()
+    # Older committed journals give no evidence that publication was still pending.
+    publication_started = pending.get('publication_started', True)
     if publish and 'destination' in pending:
         destination = next((target for target in targets if target[2] == pending['destination']), None)
-        publish = destination is not None
-        restore_cleared = not publish
-        if restore_cleared:
-            # Once the primary fence was retired, a legacy helper could have
-            # legitimately granted a claim. Never overwrite or revoke it.
-            for root in list_worktree_roots(repo_root, git_dir=journal.parent):
-                occupied.update(path for path, entry in load_state(root)['locks'].items()
-                                if path in paths and entry != barrier)
+        publish = destination is not None or publication_started
 
     def check_target(root, identity, registration):
         resolved = (shared_claim_root(repo_root, journal.parent) if registration is None else
                     claim_recovery_root(repo_root, journal.parent, registration))
-        if resolved is None and publish and registration == pending.get('destination'):
+        if resolved is None and destination is not None and registration == destination[2]:
             raise FileNotFoundError(root)  # Retry recovery with the recipient absent.
         if resolved != root or worktree_directory_id(root) != identity:
             if publish and registration is not None:
@@ -805,23 +798,23 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         check_target(root, identity, registration)
         locks = load_state(root)['locks']
         affected = {path for path in scope if locks.get(path) == barrier}
-        if restore_cleared:
-            affected.update(path for path in scope if path in before and path not in after
-                            and path not in locks and path not in occupied)
         if affected:
             # Preserve legacy releases and approvals on a published destination.
             replacement = after if publish else before
             for path in affected:
                 locks.pop(path, None)
-                if path in replacement and not (restore_cleared and path in occupied):
+                if path in replacement:
                     locks[path] = replacement[path]
             if registration is None:
                 for other, other_id, other_registration, *_ in targets[:-1]:
                     check_target(other, other_id, other_registration)
+            if not publication_started and destination is not None and registration == destination[2]:
+                # After publication starts, a missing recipient may already have
+                # released its claim through a journal-unaware helper.
+                write_json(journal.with_suffix('.cleanup'), {**pending, 'publication_started': True})
+                pending['publication_started'] = True
+                publication_started = True
             write_state(root, {'locks': locks})
-            check_target(root, identity, registration)
-    if restore_cleared:
-        for root, identity, registration, *_ in targets:
             check_target(root, identity, registration)
     if destination is not None:
         root, identity, registration, _, _, claimed = destination
@@ -1288,7 +1281,8 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             metadata = read_claim_input(read_metadata, 'source metadata')
             check_releases()
             registration = fences[repo_root][0]
-            intent = {**rollback, 'fences': list(fences.values()), 'destination': registration}
+            intent = {**rollback, 'fences': list(fences.values()), 'destination': registration,
+                      'publication_started': False}
             write_json(journal, {**intent, 'validation_pending': True})
             # Detect changes to Git's inputs after an earlier source was checked,
             # without starting more Git subprocesses in the sweep.
