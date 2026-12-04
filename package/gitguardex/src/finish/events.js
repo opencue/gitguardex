@@ -132,58 +132,66 @@ function watchReadSize(size, limit, budget) {
   return length;
 }
 
-function readEventTail(repoRoot, runId, budget) {
+function readWatchWindow(repoRoot, runId, summarize, budget, limit, previous) {
   return withEventFile(repoRoot, runId, (fd, stat) => {
-    const truncated = stat.size > MAX_READ_BYTES;
-    // Include the byte before the tail so a newline there preserves the first full entry.
-    const length = watchReadSize(stat.size, MAX_READ_BYTES, budget);
-    if (length === null) return null;
-    const bytes = Buffer.alloc(length);
-    const offset = stat.size - bytes.length;
-    const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
-    const lines = bytes.toString('utf8', 0, count).split('\n');
-    lines.pop(); // The writer may still be appending the last record.
-    if (truncated) lines.shift();
-    const boundary = truncated ? bytes.subarray(0, count).indexOf(10) : -1;
-    const firstRecordOffset = offset + (boundary < 0 && truncated ? count : boundary + 1);
-    return { events: watchEvents(lines, runId), truncated, firstRecordOffset };
-  });
-}
-
-function* watchEvents(lines, runId) {
-  for (const line of lines) {
-    try {
-      const event = JSON.parse(line);
-      if (event?.runId === runId && event.schemaVersion === 1) yield event;
-    } catch {
-      // Ignore malformed records in the watch view.
-    }
-  }
-}
-
-function readEventHistory(repoRoot, runId, summarize, budget) {
-  return withEventFile(repoRoot, runId, (fd, { size }) => {
-    const length = watchReadSize(size, MAX_WATCH_HISTORY_BYTES, budget);
+    const { size } = stat;
+    const sameJournal =
+      previous &&
+      stat.dev === previous.stat.dev &&
+      stat.ino === previous.stat.ino &&
+      size >= previous.stat.size;
+    const appended = sameJournal ? size - previous.stat.size : 0;
+    // Include a longer append in history only if replay and verification both fit.
+    const readLimit =
+      limit === MAX_WATCH_HISTORY_BYTES &&
+      appended > limit &&
+      appended + previous.record.length + 2 <= budget.remaining
+        ? appended
+        : limit;
+    const length = watchReadSize(size, readLimit, budget);
     if (length === null) return null;
     const bytes = Buffer.alloc(length);
     const offset = size - bytes.length;
     const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
     const window = bytes.subarray(0, count);
-    let limited = offset > 0;
-    function* events() {
-      // Include the byte before the window to recognize a complete first record.
-      let start = 0;
-      if (limited) {
-        const boundary = window.indexOf(10);
-        if (boundary < 0) return;
-        start = boundary + 1;
+    const truncated = offset > 0;
+    // Include the byte before the window so a newline there preserves the first full entry.
+    const boundary = truncated ? window.indexOf(10) : -1;
+    const first = truncated && boundary < 0 ? count : boundary + 1;
+    let limited = truncated;
+    let previousFailure;
+    // Replay must cover the append, and the original failure must still be a complete record.
+    if (
+      sameJournal &&
+      offset + first <= previous.stat.size &&
+      previous.record.offset + previous.record.length <= offset + first
+    ) {
+      const { record } = previous;
+      const start = Math.max(0, record.offset - 1);
+      const recordLength = record.offset + record.length - start;
+      if (watchReadSize(recordLength, recordLength, budget) === null) return null;
+      const recordBytes = Buffer.alloc(recordLength);
+      const recordCount = fs.readSync(fd, recordBytes, 0, recordLength, start);
+      if (
+        recordCount === recordLength &&
+        (start === record.offset || recordBytes[0] === 10) &&
+        createHash('sha256').update(recordBytes.subarray(record.offset - start)).digest('hex') ===
+          record.digest
+      ) {
+        previousFailure = previous.run;
       }
+    }
+    function* events() {
+      let start = first;
       for (let end = window.indexOf(10, start); end >= 0; end = window.indexOf(10, start)) {
         if (end - start <= MAX_HISTORY_RECORD_BYTES) {
           try {
-            yield* watchEvents([window.subarray(start, end).toString('utf8')], runId);
+            const event = JSON.parse(window.subarray(start, end).toString('utf8'));
+            if (event?.runId === runId && event.schemaVersion === 1) {
+              yield { event, offset: offset + start, bytes: window.subarray(start, end + 1) };
+            }
           } catch {
-            // Keep reading if a record cannot be decoded.
+            // Ignore malformed records in the watch view.
           }
         } else {
           limited = true;
@@ -191,9 +199,17 @@ function readEventHistory(repoRoot, runId, summarize, budget) {
         start = end + 1;
       }
     }
-    const run = summarize(events(), { truncated: offset > 0 });
-    return { run, limited };
+    const run = summarize(events(), { truncated, previousFailure });
+    return { run, limited, truncated, stat };
   });
+}
+
+function readEventTail(repoRoot, runId, summarize, budget, previous) {
+  return readWatchWindow(repoRoot, runId, summarize, budget, MAX_READ_BYTES, previous);
+}
+
+function readEventHistory(repoRoot, runId, summarize, budget, previous) {
+  return readWatchWindow(repoRoot, runId, summarize, budget, MAX_WATCH_HISTORY_BYTES, previous);
 }
 
 // Bounded observation cursor: only stage fingerprints, never merge authority.

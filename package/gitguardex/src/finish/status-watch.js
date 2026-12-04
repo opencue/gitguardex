@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { resolveRepoRoot } = require('../git');
@@ -13,6 +14,7 @@ const RECENT_READ_BUDGET = 40;
 const WATCH_READ_BUDGET = 4 * 1024 * 1024;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 const FINISHED = Symbol('finished');
+const FAILURE_RECORD = Symbol('failureRecord');
 
 async function ownsJournal({ pid, file }, signal) {
   try {
@@ -23,19 +25,31 @@ async function ownsJournal({ pid, file }, signal) {
   if (process.platform === 'linux') {
     // The writer holds the journal open for its lifetime.
     const descriptors = `/proc/${pid}/fd`;
-    return fs.readdirSync(descriptors).some((fd) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(descriptors);
+    } catch (error) {
+      if (error.code === 'ENOENT') return false; // The process exited.
+      throw error;
+    }
+    let probeError;
+    for (const fd of entries) {
       try {
-        if (fs.readlinkSync(path.join(descriptors, fd)) !== file) return false;
+        if (fs.readlinkSync(path.join(descriptors, fd)) !== file) continue;
         const info = fs.readFileSync(`/proc/${pid}/fdinfo/${fd}`, 'utf8');
         const flags = Number.parseInt(info.match(/^flags:\s+([0-7]+)/m)?.[1], 8);
-        return (
+        if (
           (flags & fs.constants.O_APPEND) !== 0 &&
           (flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR)) !== 0
-        );
-      } catch {
-        return false; // The descriptor may have closed during the scan.
+        ) {
+          return true;
+        }
+      } catch (error) {
+        if (error.code !== 'ENOENT') probeError ??= error;
       }
-    });
+    }
+    if (probeError) throw probeError;
+    return false;
   }
   // macOS lacks /proc; a live PID alone cannot establish ownership.
   return new Promise((resolve, reject) =>
@@ -100,7 +114,7 @@ function summarizeRun(events, now, snapshot, { truncated = false, previousFailur
   let preflightFailed = truncated;
   let lastHeartbeatAt = previousFailure?.lastHeartbeatAt;
   const stages = new Map();
-  for (const event of events) {
+  for (const { event, offset, bytes } of events) {
     if (typeof event.timestamp !== 'string') continue;
     const timestamp = Date.parse(event.timestamp);
     if (!Number.isFinite(timestamp)) continue;
@@ -130,7 +144,12 @@ function summarizeRun(events, now, snapshot, { truncated = false, previousFailur
           updatedAt: event.timestamp,
           stageStartedAt: null,
           waitingFor: null,
-          failureDetail
+          failureDetail,
+          [FAILURE_RECORD]: {
+            offset,
+            length: bytes.length,
+            digest: createHash('sha256').update(bytes).digest('hex')
+          }
         };
       }
       continue;
@@ -183,7 +202,13 @@ function summarizeRun(events, now, snapshot, { truncated = false, previousFailur
     stages.delete(event.stage);
     stages.set(event.stage, { ...event, startedAt, waitingFor });
   }
-  if (failure) return { ...failure, lastHeartbeatAt: lastHeartbeatAt ?? null };
+  if (failure) {
+    if (snapshot) {
+      const expiry = Date.parse(failure.updatedAt) + FAILURE_MAX_AGE_MS + 1;
+      snapshot.validUntil = Math.min(snapshot.validUntil, expiry);
+    }
+    return { ...failure, lastHeartbeatAt: lastHeartbeatAt ?? null };
+  }
   if (failed) return null;
   const recentStages = [...stages.values()].reverse();
   const event =
@@ -241,12 +266,12 @@ function createFinishStatusReader(repoRoot, signal) {
           try {
             const stat = fs.lstatSync(file);
             if (stat.isFile()) candidates.push({ root, id, startedAt, pid, file, stat });
-          } catch {
-            // A writer can rotate its journal during discovery.
+          } catch (error) {
+            if (error.code !== 'ENOENT') scanLimited = true;
           }
         }
-      } catch {
-        continue;
+      } catch (error) {
+        if (error.code !== 'ENOENT') scanLimited = true;
       }
     }
     candidates.sort((a, b) => b.startedAt - a.startedAt || a.file.localeCompare(b.file));
@@ -291,7 +316,7 @@ function createFinishStatusReader(repoRoot, signal) {
       recentCursor %= otherRecent.length;
       recent.push(otherRecent[recentCursor++]);
     }
-    scanLimited = selected.size < candidates.length;
+    scanLimited ||= selected.size < candidates.length;
     // Give journals that ran out of budget a turn ahead of fresh reads.
     const scanOrder = [...selected, ...recent].sort(
       (a, b) => Number(deferredReads.has(b.file)) - Number(deferredReads.has(a.file))
@@ -302,38 +327,26 @@ function createFinishStatusReader(repoRoot, signal) {
       const checkActive = selected.has(candidate);
       try {
         const cached = previousHistories.get(file);
-        const tail = cached ? null : readEventTail(root, id, budget);
+        const previous = previousFailures.get(file);
+        const age = now - Date.parse(previous?.run.updatedAt);
+        const carry = age >= -5_000 && age <= FAILURE_MAX_AGE_MS ? previous : undefined;
+        const readTail = () =>
+          readEventTail(
+            root,
+            id,
+            (events, options) => summarizeRun(events, now, undefined, options),
+            budget,
+            carry
+          );
+        const tail = cached ? null : readTail();
         if (!cached && !tail) {
           deferredReads.add(file);
           scanLimited = true;
           continue;
         }
-        const previous = previousFailures.get(file);
-        const tailFailure = (view) => {
-          if (!view.truncated || !previous) return undefined;
-          if (failures.has(file)) return previous.run;
-          const age = now - Date.parse(previous.run.updatedAt);
-          // A changed file is usable only if the tail replays all newly appended records.
-          if (
-            age >= -5_000 &&
-            age <= FAILURE_MAX_AGE_MS &&
-            stat.dev === previous.stat.dev &&
-            stat.ino === previous.stat.ino &&
-            stat.size > previous.stat.size &&
-            view.firstRecordOffset <= previous.stat.size
-          ) {
-            return previous.run;
-          }
-          return undefined;
-        };
-        let run = tail
-          ? summarizeRun(tail.events, now, undefined, {
-              truncated: tail.truncated,
-              previousFailure: tailFailure(tail)
-            })
-          : cached.run;
-        let historyLimited = false;
-        if (cached || (tail.truncated && run !== FINISHED)) {
+        let view = tail;
+        let historyLimited = tail?.limited ?? false;
+        if (cached || (tail.truncated && tail.run !== FINISHED)) {
           const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
           const current = cached && now >= cached.readAt && now < cached.validUntil;
           let snapshot = cached;
@@ -343,7 +356,8 @@ function createFinishStatusReader(repoRoot, signal) {
               root,
               id,
               (history, options) => summarizeRun(history, now, snapshot, options),
-              budget
+              budget,
+              carry
             );
             if (result) {
               Object.assign(snapshot, result);
@@ -351,25 +365,20 @@ function createFinishStatusReader(repoRoot, signal) {
               deferredReads.add(file);
               scanLimited = true;
               snapshot = null;
-              if (!tail) {
-                const fallback = readEventTail(root, id, budget);
-                if (!fallback) continue;
-                run = summarizeRun(fallback.events, now, undefined, {
-                  truncated: fallback.truncated,
-                  previousFailure: tailFailure(fallback)
-                });
-              }
+              view ??= readTail();
+              if (!view) continue;
             }
           }
           if (snapshot) histories.set(file, snapshot);
-          run = snapshot ? snapshot.run : run;
+          view = snapshot ?? view;
           historyLimited = snapshot ? snapshot.limited : true;
         }
+        let { run } = view;
         failures.delete(file);
         if (run === FINISHED) continue;
         if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
-          failures.set(file, { stat, run });
+          failures.set(file, { stat: view.stat, run, record: run[FAILURE_RECORD] });
         } else if ((run || historyLimited) && checkActive) {
           probes.push({ id, file, run, owned: ownsJournal(candidate, signal) });
         }
@@ -407,6 +416,7 @@ function createFinishStatusReader(repoRoot, signal) {
     const run = active ?? recentFailure;
     if (!run) return scanLimited ? { state: 'scanning', scanLimited } : null;
     const { stageStartedAt, ...status } = run;
+    delete status[FAILURE_RECORD];
     return {
       ...status,
       ...(scanLimited ? { scanLimited } : {}),

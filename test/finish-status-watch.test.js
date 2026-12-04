@@ -164,6 +164,51 @@ test(
   }
 );
 
+test('watch reports an incomplete scan when the event directory cannot be listed', async (t) => {
+  const { root, file, now } = fixture(t);
+  const readdirSync = fs.readdirSync;
+  t.mock.method(fs, 'readdirSync', (directory, ...args) => {
+    if (directory === path.dirname(file)) {
+      throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+    }
+    return readdirSync(directory, ...args);
+  });
+  assert.deepEqual(await createFinishStatusReader(root)(now), {
+    state: 'scanning',
+    scanLimited: true
+  });
+});
+
+test('watch reports denied descriptor details as incomplete', {
+  skip: process.platform !== 'linux'
+}, async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({});
+  const descriptors = `/proc/${process.pid}/fd`;
+  const readlinkSync = fs.readlinkSync;
+  const readFileSync = fs.readFileSync;
+  const denied = Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+  let fd;
+  let denyLink = true;
+  t.mock.method(fs, 'readlinkSync', (target, ...args) => {
+    const link = readlinkSync(target, ...args);
+    if (path.dirname(target) === descriptors && link === file) {
+      fd = path.basename(target);
+      if (denyLink) throw denied;
+    }
+    return link;
+  });
+  t.mock.method(fs, 'readFileSync', (target, ...args) => {
+    if (target === `/proc/${process.pid}/fdinfo/${fd}`) throw denied;
+    return readFileSync(target, ...args);
+  });
+  const read = createFinishStatusReader(root);
+  const incomplete = { state: 'scanning', scanLimited: true };
+  assert.deepEqual(await read(now), incomplete);
+  denyLink = false;
+  assert.deepEqual(await read(now), incomplete);
+});
+
 test('watch shows another live stage when a preflight failure has no visible summary', async (t) => {
   const { root, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight', state: 'failed' };
@@ -325,7 +370,9 @@ test('watch keeps a cached preflight failure when only the changed journal tail 
   emit({ ...preflight, kind: 'preflight-test-summary', state: 'failed', detail: 'Failed tests' });
   fs.appendFileSync(file, ' '.repeat(1920 * 1024) + '\n');
   const read = createFinishStatusReader(root);
+  const readAfterRewrite = createFinishStatusReader(root);
   assert.equal((await read(now))?.state, 'failed');
+  assert.equal((await readAfterRewrite(now))?.state, 'failed');
 
   emit({ ...preflight, kind: 'heartbeat' });
   const exited = fixture(t, 2147483647, now + 1);
@@ -338,8 +385,41 @@ test('watch keeps a cached preflight failure when only the changed journal tail 
   assert.equal(run?.state, 'failed');
   assert.equal(run.failureDetail, 'Failed tests');
   assert.equal(run.historyLimited, true);
+
+  const journal = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, journal.replace('Failed tests', ' '.repeat('Failed tests'.length)));
+  emit({ ...preflight, kind: 'heartbeat' });
+  const rewritten = await readAfterRewrite(now);
+  assert.deepEqual(rewritten, {
+    state: 'unknown',
+    runId: path.basename(file, '.jsonl'),
+    historyLimited: true,
+    scanLimited: true
+  });
+
   emit({ ...preflight, state: 'skipped' });
   assert.equal((await read(now))?.state, 'skipped');
+});
+
+test('watch keeps a failure that rolls out of bounded history until its expiry', async (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  emit({
+    stage: 'preflight',
+    kind: 'preflight-test-summary',
+    state: 'failed',
+    detail: 'Failed tests'
+  });
+  fs.appendFileSync(file, ' '.repeat(1920 * 1024) + '\n');
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.failureDetail, 'Failed tests');
+  fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
+  emit({ stage: 'preflight', kind: 'heartbeat' });
+  const rolledOver = await read(now + 1000);
+  assert.equal(rolledOver?.failureDetail, 'Failed tests');
+  assert.equal(rolledOver.historyLimited, true);
+  fs.appendFileSync(file, ' '.repeat(2 * 1024 * 1024) + '\n');
+  assert.equal((await read(now + 2000))?.failureDetail, 'Failed tests');
+  assert.equal(await read(now + 60_001), null);
 });
 
 test('watch keeps an observed preflight failure through rotation until expiry', async (t) => {
