@@ -309,6 +309,14 @@ test('heavy shell guard respects command and argument boundaries', { skip: proce
     ['yarn workspace api run test:unit', 2],
     ['yarn workspace api exec tsc', 2],
     ['yarn workspace build lint', 0],
+    ['yarn workspaces run test --ci', 2],
+    ['yarn workspaces foreach -A -p run build', 2],
+    ['yarn workspaces foreach -R --from api -j 2 run test:unit', 2],
+    ['yarn workspaces foreach -A -n run build', 0],
+    ['yarn workspaces foreach -A --dry-run run build', 0],
+    ['yarn workspaces foreach -A run lint', 0],
+    ['yarn workspaces info --json', 0],
+    ['gx run-heavy -- yarn workspaces foreach -A -p run build', 0],
   ];
   const failures = [];
   for (const [command, expected] of cases) {

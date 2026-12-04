@@ -1686,6 +1686,14 @@ def heavy_shell_segment(words: list[str], depth: int, functions: dict[str, str] 
             options, args = leading_heavy_options(args[2:], value_options)
             if options & HELP_VERSION_OPTIONS or not args:
                 return False
+        if name == "yarn" and args[:2] == ["workspaces", "foreach"]:
+            options, args = leading_heavy_options(
+                args[2:], {"--from", "--include", "--exclude", "--jobs"}, "j",
+            )
+            if options & (HELP_VERSION_OPTIONS | {"-n", "--dry-run"}) or not args:
+                return False
+        elif name == "yarn" and args[:2] == ["workspaces", "run"]:
+            args = args[1:]
         if name == "pnpm" and args[0] == "recursive":
             options, args = leading_heavy_options(args[1:], value_options)
             if options & HELP_VERSION_OPTIONS or not args:
