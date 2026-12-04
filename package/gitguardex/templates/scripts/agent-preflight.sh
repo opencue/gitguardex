@@ -173,10 +173,12 @@ summarize_failed_tests() {
           }
           hasSubtestMarker = true;
         }
-        const previous = results.at(-1);
         // A new sibling cannot own results confirmed by the previous nested plan.
-        if (results.length > streamStart && previous.depth > depth && previous.scope?.hasSubtestPlan) {
-          previous.closedAt = Math.min(previous.closedAt ?? Infinity, depth);
+        for (let i = results.length - 1; i >= streamStart && results[i].depth > depth; i--) {
+          const previous = results[i];
+          if (previous.scope?.hasSubtestPlan) {
+            previous.closedAt = Math.min(previous.closedAt ?? Infinity, depth);
+          }
         }
         clearChildren(depth);
         continue;
@@ -189,7 +191,7 @@ summarize_failed_tests() {
         scope.size = Number(nestedPlan[2]);
         scope.hasSubtestPlan = hasSubtestMarker;
         // Deeper results at the end have no enclosing result before the plan.
-        while (results.length > streamStart && results.at(-1).depth > depth) results.pop();
+        while (results.length > streamStart && isChild(results.at(-1), depth)) results.pop();
         // A trailing plan can invalidate already buffered results and their children.
         for (let i = results.length - 1; i >= streamStart && results[i].depth >= depth; i--) {
           const result = results[i];
@@ -197,7 +199,7 @@ summarize_failed_tests() {
           if (result.scope !== scope) break;
           if (result.testNumber >= 1 && result.testNumber <= scope.size) continue;
           let start = i;
-          while (start > streamStart && results[start - 1].depth > depth) start--;
+          while (start > streamStart && isChild(results[start - 1], depth)) start--;
           results.splice(start, i - start + 1);
           scope.numbers.delete(result.testNumber);
           i = start;
@@ -244,6 +246,10 @@ summarize_failed_tests() {
               seen.add(slot);
               results.copyWithin(kept, start, i + 1);
               kept += i - start + 1;
+            } else {
+              for (let child = start; child < i; child++) {
+                if (!isChild(results[child], depth)) results[kept++] = results[child];
+              }
             }
             start = i + 1;
           }
@@ -299,7 +305,13 @@ summarize_failed_tests() {
           parentDepth < depth && scope.size !== undefined && scope.numbers.size >= scope.size
         )) continue;
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
-        const testNumber = number ? Number(number) : scope.numbers.size + 1;
+        let testNumber = number ? Number(number) : scope.numbers.size + 1;
+        if (!number && scope.size === undefined) {
+          // A number beyond a trailing plan must not occupy an implicit slot.
+          testNumber = scope.nextImplicitNumber ?? 1;
+          while (scope.numbers.has(testNumber)) testNumber++;
+          scope.nextImplicitNumber = testNumber + 1;
+        }
         if (scope.numbers.has(testNumber) ||
             (scope.size !== undefined && (testNumber < 1 || testNumber > scope.size))) {
           while (results.length > streamStart && isChild(results.at(-1), depth)) results.pop();

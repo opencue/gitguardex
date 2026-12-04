@@ -193,6 +193,24 @@ process.exitCode = 1;
       ['child failure']
     ],
     [
+      'TAP version 13\n# Subtest: outer\n    # Subtest: interrupted suite\n' +
+        '        not ok 1 - first failure\n        not ok 2 - second failure\n        1..2\n' +
+        '    # Subtest: next suite\n    1..1',
+      ['first failure', 'second failure']
+    ],
+    ...[1, 3].map((number) => [
+      'TAP version 13\nok 1 - first suite\n# Subtest: interrupted suite\n' +
+        '    not ok 1 - first failure\n    not ok 2 - second failure\n    1..2\n' +
+        '# Subtest: rejected suite\n    not ok 1 - stray child\n' +
+        `not ok ${number} - rejected suite\n1..2`,
+      ['first failure', 'second failure']
+    ]),
+    [
+      'TAP version 13\n# Subtest: parent\n    not ok 2 - stray child\n' +
+        '    not ok - implicit failure\n    1..1\n1..1',
+      ['implicit failure']
+    ],
+    [
       '# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1\n' +
         '# Subtest: skipped sibling\nok 1 - skipped sibling # SKIP',
       ['child failure']
