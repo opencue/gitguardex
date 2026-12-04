@@ -1,6 +1,5 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { createHash } = require('node:crypto');
 const { execFile } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { resolveRepoRoot } = require('../git');
@@ -14,7 +13,7 @@ const RECENT_READ_BUDGET = 40;
 const WATCH_READ_BUDGET = 4 * 1024 * 1024;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 const FINISHED = Symbol('finished');
-const FAILURE_RECORD = Symbol('failureRecord');
+const FAILURE_OFFSET = Symbol('failureOffset');
 
 async function ownsJournal({ pid, file }, signal) {
   try {
@@ -29,7 +28,14 @@ async function ownsJournal({ pid, file }, signal) {
     try {
       entries = fs.readdirSync(descriptors);
     } catch (error) {
-      if (error.code === 'ENOENT') return false; // The process exited.
+      if (error.code === 'ENOENT') {
+        // A missing procfs entry can also mean procfs is unavailable.
+        try {
+          process.kill(pid, 0);
+        } catch (probeError) {
+          if (probeError.code === 'ESRCH') return false;
+        }
+      }
       throw error;
     }
     let probeError;
@@ -106,15 +112,15 @@ function clipWatchLine(line, width) {
   return text;
 }
 
-function summarizeRun(events, now, snapshot, { truncated = false, previousFailure } = {}) {
+function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
   let latest;
-  let failure = previousFailure;
+  let failure;
   let failed;
   // A tail alone cannot establish that a preflight heartbeat belongs to a live attempt.
   let preflightFailed = truncated;
-  let lastHeartbeatAt = previousFailure?.lastHeartbeatAt;
+  let lastHeartbeatAt;
   const stages = new Map();
-  for (const { event, offset, bytes } of events) {
+  for (const { event, offset } of events) {
     if (typeof event.timestamp !== 'string') continue;
     const timestamp = Date.parse(event.timestamp);
     if (!Number.isFinite(timestamp)) continue;
@@ -145,11 +151,7 @@ function summarizeRun(events, now, snapshot, { truncated = false, previousFailur
           stageStartedAt: null,
           waitingFor: null,
           failureDetail,
-          [FAILURE_RECORD]: {
-            offset,
-            length: bytes.length,
-            digest: createHash('sha256').update(bytes).digest('hex')
-          }
+          [FAILURE_OFFSET]: offset
         };
       }
       continue;
@@ -335,8 +337,7 @@ function createFinishStatusReader(repoRoot, signal) {
             root,
             id,
             (events, options) => summarizeRun(events, now, undefined, options),
-            budget,
-            carry
+            budget
           );
         const tail = cached ? null : readTail();
         if (!cached && !tail) {
@@ -378,13 +379,13 @@ function createFinishStatusReader(repoRoot, signal) {
         if (run === FINISHED) continue;
         if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
-          failures.set(file, { stat: view.stat, run, record: run[FAILURE_RECORD] });
+          failures.set(file, { stat: view.stat, run, offset: run[FAILURE_OFFSET] });
         } else if ((run || historyLimited) && checkActive) {
           probes.push({ id, file, run, owned: ownsJournal(candidate, signal) });
         }
       } catch {
         failures.delete(file);
-        // Finish journals can rotate or disappear independently of each other.
+        scanLimited = true;
       }
     }
     // Start the whole batch before waiting, then keep selection in scan order.
@@ -416,7 +417,7 @@ function createFinishStatusReader(repoRoot, signal) {
     const run = active ?? recentFailure;
     if (!run) return scanLimited ? { state: 'scanning', scanLimited } : null;
     const { stageStartedAt, ...status } = run;
-    delete status[FAILURE_RECORD];
+    delete status[FAILURE_OFFSET];
     return {
       ...status,
       ...(scanLimited ? { scanLimited } : {}),
