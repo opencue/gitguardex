@@ -177,6 +177,8 @@ summarize_failed_tests() {
         clearChildren(depth);
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
         scope.size = Number(nestedPlan[2]);
+        // Deeper results at the end have no enclosing result before the plan.
+        while (results.length > streamStart && results.at(-1).depth > depth) results.pop();
         // A trailing plan can invalidate already buffered results and their children.
         for (let i = results.length - 1; i >= streamStart && results[i].depth >= depth; i--) {
           const result = results[i];
@@ -284,7 +286,10 @@ summarize_failed_tests() {
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
         const testNumber = number ? Number(number) : scope.numbers.size + 1;
         if (scope.numbers.has(testNumber) ||
-            (scope.size !== undefined && (testNumber < 1 || testNumber > scope.size))) continue;
+            (scope.size !== undefined && (testNumber < 1 || testNumber > scope.size))) {
+          while (results.length > streamStart && results.at(-1).depth > depth) results.pop();
+          continue;
+        }
         scope.numbers.add(testNumber);
         nestedResults.set(depth, scope);
         lastResult.scope = scope;
