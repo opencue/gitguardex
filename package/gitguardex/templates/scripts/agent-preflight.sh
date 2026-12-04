@@ -93,10 +93,12 @@ summarize_failed_tests() {
     let lastResult = null;
     let diagnosticIndent = null;
     let hasSubtestMarker = false;
-    const hasCompletedSubtest = () => hasSubtestMarker && results.slice(streamStart).some(
-      (result, index, stream) => result.depth > 0 && stream[index + 1]?.depth === 0
-    );
     const nestedResults = new Map();
+    // A nested plan can validate a child even when the reporter never emits its parent result.
+    const hasSubtestEvidence = () => hasSubtestMarker && results.slice(streamStart).some(
+      ({ depth, scope }, index, stream) => depth > 0 && (stream[index + 1]?.depth === 0 ||
+        (scope?.size !== undefined && nestedResults.get(depth) === scope))
+    );
     const clearChildren = (depth) => {
       for (const nestedDepth of nestedResults.keys()) {
         if (nestedDepth > depth) nestedResults.delete(nestedDepth);
@@ -106,7 +108,7 @@ summarize_failed_tests() {
       const text = stripVTControlCharacters(line).trimEnd();
       if (/^TAP version (?:13|14)$/.test(text)) {
         // An explicit header takes precedence over unmarked output before it.
-        if (!hasTapMarker && !bailedOut && !(sequentialResults && hasCompletedSubtest())) {
+        if (!hasTapMarker && !bailedOut && !(sequentialResults && hasSubtestEvidence())) {
           results.length = streamStart;
         }
         hasTapMarker = true;
@@ -332,12 +334,9 @@ summarize_failed_tests() {
       lastResult.duplicate = duplicate;
       results.push(lastResult);
     }
-    // A nested plan can validate a child even when the reporter never emits its parent result.
-    const hasSubtestEvidence = hasCompletedSubtest() || (hasSubtestMarker && results.slice(streamStart).some(
-      ({ depth, scope }) => scope?.size !== undefined && nestedResults.get(depth) === scope
-    ));
-    if ((completedPlan !== null && !hasSubtestEvidence) ||
-        (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !hasSubtestEvidence)))) {
+    const subtestEvidence = hasSubtestEvidence();
+    if ((completedPlan !== null && !subtestEvidence) ||
+        (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !subtestEvidence)))) {
       results.length = streamStart;
     }
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
