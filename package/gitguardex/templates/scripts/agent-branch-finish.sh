@@ -296,23 +296,12 @@ def tracked_entries(root=b".", env=None):
         index_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "index")[:-1]
         index_paths[root] = index_path
         stamps[index_path] = stamp(os.lstat(index_path))
-        # Tags and replacement refs can influence the check and then be restored.
+        # A check can temporarily modify any ref in the private repository.
         git_dir = os.path.dirname(head_path)
         config_paths.append(os.path.join(git_dir, b"config"))
-        refs_dir = os.path.join(git_dir, b"refs")
-        stamps[refs_dir] = stamp(os.lstat(refs_dir))
-        replace_dir = os.path.normpath(os.path.join(git_dir, os.fsencode(os.path.dirname(replace_base))))
-        ref_paths = [os.path.join(refs_dir, b"tags"), os.path.join(git_dir, b"packed-refs")]
-        if os.path.commonpath((refs_dir, replace_dir)) == refs_dir:
-            ref_paths.append(replace_dir)
-        for ref_path in ref_paths:
+        for ref_path in (os.path.join(git_dir, b"refs"), os.path.join(git_dir, b"packed-refs")):
             if os.path.lexists(ref_path):
                 stamp_ref_tree(ref_path)
-        if root == b".":
-            base_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path",
-                               "refs/guardex/preflight-base")[:-1]
-            if os.path.lexists(base_path):
-                stamps[base_path] = stamp(os.lstat(base_path))
     if sys.argv[2] == "receipt" and git_at(root, env, "ls-files", "-z", "--others"):
         sys.exit(1)
     index = git_at(root, env, "ls-files", "-v", "--stage", "-z")
@@ -330,7 +319,7 @@ def tracked_entries(root=b".", env=None):
         value = result.stdout
         fingerprint.update(len(value).to_bytes(8, "big") + value)
     # Git-local files can change what checks see without changing tracked files or refs.
-    metadata_names = ["shallow", "info/grafts", "info/attributes"]
+    metadata_names = ["shallow", "info/grafts", "info/attributes", "info/exclude"]
     if snapshot:
         metadata_names.append("objects/info/alternates")
     for metadata in metadata_names:
@@ -643,7 +632,7 @@ checkout_preflight_tree() (
   object_dir="$(git -C "$worktree" rev-parse --path-format=absolute --git-path objects && printf '.')" || return 1
   object_dir="${object_dir%$'\n.'}"
   object_format="$(git -C "$worktree" rev-parse --show-object-format)" || return 1
-  for metadata in shallow info/grafts info/attributes; do
+  for metadata in shallow info/grafts info/attributes info/exclude; do
     metadata_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path "$metadata" && printf '.')" || return 1
     metadata_file="${metadata_file%$'\n.'}"
     if [[ -f "$metadata_file" ]]; then

@@ -90,7 +90,8 @@ test('preflight snapshot detects restored index and Git metadata', (t) => {
     'after="$(preflight_tracked_fingerprint . snapshot)"',
     '[[ "${before%% *}" == "${after%% *}" ]]',
     '[[ "$before" != "$after" ]] || { echo "restored index passed snapshot guard" >&2; exit 1; }',
-    'for metadata in shallow info/grafts; do',
+    'rm -f -- .git/info/exclude',
+    'for metadata in shallow info/grafts info/exclude; do',
     '  mkdir -p .git/info',
     '  before="$(preflight_tracked_fingerprint . snapshot)"',
     '  printf "temporary\n" > ".git/$metadata"',
@@ -100,6 +101,21 @@ test('preflight snapshot detects restored index and Git metadata', (t) => {
     '  [[ "$before" != "$after" ]] || { echo "$metadata passed snapshot guard" >&2; exit 1; }',
     'done'
   ].join('\n'), 'snapshot-index-test', snapshot], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('preflight snapshot preserves repository-local ignore rules', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-snapshot-exclude-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const result = cp.spawnSync('bash', ['-ec', [
+    extractPreflightFunctions(),
+    'mkdir live snapshot',
+    'git -C live init -qb agent/exclude-fixture',
+    'git -C live -c user.name=test -c user.email=test@example.test -c commit.gpgsign=false commit -qm fixture --allow-empty',
+    'printf "/generated\\n" > live/.git/info/exclude',
+    'checkout_preflight_tree "$PWD/live" "$PWD/snapshot" "$(git rev-parse --local-env-vars)" "$(git -C live rev-parse HEAD)"',
+    'git -C snapshot check-ignore -q -- generated'
+  ].join('\n'), 'snapshot-exclude'], { cwd: root, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
 });
 
