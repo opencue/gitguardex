@@ -88,6 +88,7 @@ summarize_failed_tests() {
     let topLevelResults = 0;
     let numberedResults = 0;
     let sequentialResults = true;
+    let lastResult = null;
     let diagnosticIndent = null;
     let hasSubtestMarker = false;
     const nestedResults = new Map();
@@ -108,6 +109,7 @@ summarize_failed_tests() {
         topLevelResults = 0;
         numberedResults = 0;
         sequentialResults = true;
+        lastResult = null;
         diagnosticIndent = null;
         hasSubtestMarker = false;
         nestedResults.clear();
@@ -121,7 +123,7 @@ summarize_failed_tests() {
         if (!text || text.startsWith(diagnosticIndent)) {
           const failureType = text.slice(diagnosticIndent.length)
             .match(/^failureType:[ \t]+(["\x27]?)(subtestsFailed|cancelledByParent)\1(?:[ \t]+#.*)?$/)?.[2];
-          if (failureType) results.at(-1).failureType = failureType;
+          if (failureType) lastResult.failureType = failureType;
           continue;
         }
         diagnosticIndent = null;
@@ -138,6 +140,7 @@ summarize_failed_tests() {
         topLevelResults = 0;
         numberedResults = 0;
         sequentialResults = true;
+        lastResult = null;
         hasSubtestMarker = false;
         nestedResults.clear();
         continue;
@@ -193,15 +196,18 @@ summarize_failed_tests() {
         topLevelResults = 0;
         numberedResults = 0;
         sequentialResults = true;
+        lastResult = null;
         continue;
       }
       const diagnostic = text.match(/^([ \t]+)---$/);
-      if (diagnostic && results.length > streamStart && diagnostic[1].length > results.at(-1).depth) {
+      if (diagnostic && lastResult && diagnostic[1].length > lastResult.depth) {
         diagnosticIndent = diagnostic[1];
         continue;
       }
       if (!match) continue;
       const [, indent, status, description = ""] = match;
+      // Rejected results still own their diagnostic blocks.
+      lastResult = { depth: indent.length };
       clearChildren(indent.length);
       if (plannedResults !== null && topLevelResults >= plannedResults) {
         // A new stream can report subtest children before its first top-level result.
@@ -248,11 +254,9 @@ summarize_failed_tests() {
           }
         }
       }
-      results.push({
-        depth: indent.length,
-        name: failedName,
-        duplicate,
-      });
+      lastResult.name = failedName;
+      lastResult.duplicate = duplicate;
+      results.push(lastResult);
     }
     // Without a header or plan, require explicit sequence numbers or a completed subtest.
     const hasCompletedSubtest = hasSubtestMarker && topLevelResults === 1 && results[streamStart]?.depth > 0;
