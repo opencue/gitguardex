@@ -326,7 +326,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     const gitDir = path.join(path.dirname(repo), 'separate-git');
     const init = runHumanCmd('git', ['init', '--separate-git-dir', gitDir], repo);
     assert.equal(init.status, 0, init.stderr);
-    const claim = locksAt(repo, ['claim', '--branch', branch, file], {
+    const claim = locksAt(repo, ['claim', '--branch', branch, '--agent', 'original', file], {
       CODEX_THREAD_ID: 'closing',
       CLAUDE_CODE_SESSION_ID: ''
     });
@@ -346,7 +346,11 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
       CLAUDE_CODE_SESSION_ID: ''
     });
     assert.equal(competing.status, 2, competing.stderr);
-    assert.match(competing.stderr, /not a linked worktree|needs a primary registry/);
+    const refreshed = locksAt(repo, ['claim', '--branch', branch, '--agent', 'original', file], {
+      CODEX_THREAD_ID: 'new-session',
+      CLAUDE_CODE_SESSION_ID: ''
+    });
+    assert.equal(refreshed.status, 0, refreshed.stderr);
     assert.deepEqual(listedLocks(repo), [file]);
   });
 

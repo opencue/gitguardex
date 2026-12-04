@@ -1088,12 +1088,23 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
     any_stale = False
     reusable: list[tuple[str, dict[str, Any]]] = []
     pending = None
+    can_transfer_local = None
     for file_path in dict.fromkeys(files):
         foreign = []
         for entry in all_locks.get(file_path, []):
             root = Path(entry['_worktree'])
             compatible = owner_matches(entry, args.branch, claim_agent)
             if (candidate := prepared.get((root, file_path))) and candidate[0] == entry:
+                if compatible and root == repo_root:
+                    if can_transfer_local is None:
+                        try:
+                            anchor = shared_claim_root(repo_root, journal.parent)
+                            claim_worktree_registration(root, anchor, journal.parent)
+                            can_transfer_local = True
+                        except (LockError, OSError):
+                            can_transfer_local = False
+                    if not can_transfer_local:
+                        continue  # Refresh the compatible entry without transferring it.
                 if pending is None:
                     pending = session_pending_handoffs(repo_root)
                 if entry not in pending.get(file_path, []):
