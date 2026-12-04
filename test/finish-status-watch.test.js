@@ -483,7 +483,7 @@ test('watch reads a changed cached journal tail when the remaining budget cannot
   assert.equal(run.scanLimited, true);
 });
 
-test('watch keeps observed terminal markers when a changed journal only fits a tail read', async (t) => {
+test('watch keeps observed terminal markers across truncated reads of a growing journal', async (t) => {
   for (const terminal of [{ state: 'finished' }, { kind: 'guard-failure', state: 'failed' }]) {
     const { root, file, now, emit } = fixture(t);
     emit(terminal);
@@ -499,6 +499,10 @@ test('watch keeps observed terminal markers when a changed journal only fits a t
     fs.renameSync(exited.file, path.join(path.dirname(file), path.basename(exited.file)));
 
     assert.deepEqual(await read(now), { state: 'scanning', scanLimited: true });
+    assert.equal(await read(now), null);
+
+    fs.appendFileSync(file, ' '.repeat(2 * 1024 * 1024) + '\n');
+    emit({});
     assert.equal(await read(now), null);
   }
 });

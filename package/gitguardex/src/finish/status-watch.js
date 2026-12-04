@@ -410,17 +410,6 @@ function createFinishStatusReader(repoRoot, signal) {
               snapshot = null;
               view ??= readTail();
               if (!view) continue;
-              const terminal = terminals.get(file);
-              // A tail can omit a terminal marker from the same growing journal.
-              if (
-                view.truncated &&
-                terminal &&
-                view.stat.dev === terminal.dev &&
-                view.stat.ino === terminal.ino &&
-                view.stat.size >= terminal.size
-              ) {
-                continue;
-              }
               // A partial read of the same journal cannot disprove the retained failure.
               if (
                 view.run !== FINISHED &&
@@ -440,6 +429,17 @@ function createFinishStatusReader(repoRoot, signal) {
         if (run === FINISHED || run === TERMINAL_FAILURE) {
           terminals.set(file, view.stat);
           replays.delete(file);
+          continue;
+        }
+        const terminal = terminals.get(file);
+        // A truncated read can omit a terminal marker from the same growing journal.
+        if (
+          view.truncated &&
+          terminal &&
+          view.stat.dev === terminal.dev &&
+          view.stat.ino === terminal.ino &&
+          view.stat.size >= terminal.size
+        ) {
           continue;
         }
         terminals.delete(file);
