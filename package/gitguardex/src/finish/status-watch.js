@@ -14,6 +14,7 @@ const WATCH_READ_BUDGET = 4 * 1024 * 1024;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 const FINISHED = Symbol('finished');
 const TERMINAL_FAILURE = Symbol('terminalFailure');
+const STOPPED_PREFLIGHT = Symbol('stoppedPreflight');
 const FAILURE_OFFSET = Symbol('failureOffset');
 
 async function ownsJournal({ pid, file, stat }, signal) {
@@ -115,6 +116,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
   let failedOffset;
   // A tail alone cannot establish that a preflight heartbeat belongs to a live attempt.
   let preflightFailed = truncated;
+  let preflightStoppedAt = -Infinity;
   let lastHeartbeatAt;
   let heartbeatContextOffset;
   const stages = new Map();
@@ -128,7 +130,10 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     if (typeof event.timestamp !== 'string') continue;
     const timestamp = Date.parse(event.timestamp);
     if (!Number.isFinite(timestamp)) continue;
-    if (event.state === 'finished') return { state: FINISHED, offset: failedOffset ?? offset };
+    if (event.state === 'finished') return { state: FINISHED, offset };
+    const previous = stages.get(event.stage);
+    if (previous && timestamp < Date.parse(previous.updatedAt)) continue;
+    if (event.stage === 'preflight' && timestamp < preflightStoppedAt) continue;
     if (event.kind === 'preflight-test-summary') {
       const age = now - timestamp;
       if (event.stage === 'preflight' && event.state === 'failed') {
@@ -139,6 +144,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
         if (age < -5_000) continue;
         failure = null;
         preflightFailed = true;
+        preflightStoppedAt = timestamp;
         stages.delete('preflight');
         if (age > FAILURE_MAX_AGE_MS) continue;
         const failureDetail = displayText(event.detail, 680);
@@ -173,6 +179,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     if (event.state === 'failed' || event.kind === 'guard-failure') {
       if (event.stage === 'preflight' && event.kind !== 'guard-failure') {
         preflightFailed = true;
+        preflightStoppedAt = timestamp;
         stages.delete('preflight');
       } else {
         failedOffset = offset;
@@ -180,8 +187,6 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       continue;
     }
     if (!VISIBLE_STATES.has(event.state)) continue;
-    const previous = stages.get(event.stage);
-    if (previous && timestamp < Date.parse(previous.updatedAt)) continue;
     if (event.kind === 'heartbeat') {
       if (event.stage === 'preflight' && preflightFailed) continue;
       if (truncated && !previous) continue;
@@ -238,7 +243,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     recentStages
       .filter((item) => item.state === 'running')
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0] || recentStages[0];
-  if (!event) return null;
+  if (!event) return preflightStoppedAt === -Infinity ? null : { state: STOPPED_PREFLIGHT };
   return {
     runId: event.runId,
     stage: event.stage,
@@ -454,6 +459,7 @@ function createFinishStatusReader(repoRoot, signal) {
           if (matches !== false) continue;
         }
         terminals.delete(file);
+        if (run?.state === STOPPED_PREFLIGHT) continue;
         if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
           failures.set(file, { stat: view.stat, run, ...run[FAILURE_OFFSET] });

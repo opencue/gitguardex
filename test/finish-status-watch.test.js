@@ -154,27 +154,43 @@ test('watch replays a changed failure after rotation skips its journal', async (
 });
 
 test('watch resumes when a failed preflight is retried or skipped', async (t) => {
-  const { root, now, emit } = fixture(t);
+  const { root, now, emit: append } = fixture(t);
+  let time = now;
+  const emit = (event) => append({ timestamp: new Date(time).toISOString(), ...event });
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
   const read = createFinishStatusReader(root);
   for (const state of ['running', 'complete', 'skipped']) {
+    time += 1_000;
     emit({ ...preflight, state: 'failed', kind: 'preflight-test-summary', detail: 'Failed tests' });
     emit({ ...preflight, state: 'running', kind: 'heartbeat' });
-    assert.equal((await read(now))?.failureDetail, 'Failed tests');
+    assert.equal((await read(time))?.failureDetail, 'Failed tests');
     emit({ ...preflight, state: 'failed' });
-    assert.equal((await read(now))?.state, 'failed');
+    assert.equal((await read(time))?.state, 'failed');
     emit({ ...preflight, state: 'running', kind: 'heartbeat' });
-    assert.equal((await read(now))?.state, 'failed');
-    const heartbeat = new Date(now + 100).toISOString();
+    assert.equal((await read(time))?.state, 'failed');
+    time += 100;
+    emit({});
+    const heartbeat = new Date(time).toISOString();
     emit({ kind: 'heartbeat', timestamp: heartbeat });
-    assert.equal((await read(now + 100))?.lastHeartbeatAt, heartbeat);
+    assert.equal((await read(time))?.lastHeartbeatAt, heartbeat);
     emit({ state: 'complete' });
     emit({ ...preflight, state });
-    assert.equal((await read(now))?.state, state);
+    assert.equal((await read(time))?.state, state);
   }
   emit({ detail: 'waiting for review' });
-  assert.equal((await read(now))?.waitingFor, 'waiting for review');
-  assert.equal((await read(now + 60_001))?.waitingFor, 'waiting for review');
+  assert.equal((await read(time))?.waitingFor, 'waiting for review');
+  assert.equal((await read(time + 60_001))?.waitingFor, 'waiting for review');
+});
+
+test('watch rejects stale plain and summarized preflight failures after a retry', async (t) => {
+  const { root, now, emit } = fixture(t);
+  const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
+  emit({ ...preflight, detail: 'new attempt', timestamp: new Date(now + 10).toISOString() });
+  emit({ ...preflight, state: 'failed' });
+  emit({ ...preflight, state: 'failed', kind: 'preflight-test-summary', detail: 'old attempt' });
+  const run = await createFinishStatusReader(root)(now + 10);
+  assert.equal(run.state, 'running');
+  assert.equal(run.waitingFor, 'new attempt');
 });
 
 test('watch requires write access and append mode on the same descriptor', async (t) => {
@@ -359,16 +375,18 @@ test('watch stops preflight after a failed summary with blank detail', async (t)
   const { root, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
   const read = createFinishStatusReader(root);
-  for (const detail of ['', ' \t ']) {
-    emit(preflight);
-    assert.equal((await read(now))?.stage, 'preflight');
+  for (const [i, detail] of ['', ' \t '].entries()) {
+    const time = now + i * 2;
+    const at = (delta) => new Date(time + delta).toISOString();
+    emit({ ...preflight, timestamp: at(0) });
+    assert.equal((await read(time))?.stage, 'preflight');
     const summary = { ...preflight, kind: 'preflight-test-summary', state: 'failed' };
-    emit({ ...summary, detail: 'Failed tests' });
-    assert.equal((await read(now))?.failureDetail, 'Failed tests');
-    emit({ ...summary, detail, timestamp: new Date(now + 1).toISOString() });
-    assert.equal(await read(now + 1), null);
-    emit({ ...preflight, kind: 'heartbeat' });
-    assert.equal(await read(now + 1), null);
+    emit({ ...summary, detail: 'Failed tests', timestamp: at(0) });
+    assert.equal((await read(time))?.failureDetail, 'Failed tests');
+    emit({ ...summary, detail, timestamp: at(1) });
+    assert.equal(await read(time + 1), null);
+    emit({ ...preflight, kind: 'heartbeat', timestamp: at(1) });
+    assert.equal(await read(time + 1), null);
   }
 });
 
