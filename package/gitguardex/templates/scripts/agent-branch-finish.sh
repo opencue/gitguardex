@@ -330,7 +330,10 @@ def tracked_entries(root=b".", env=None):
         value = result.stdout
         fingerprint.update(len(value).to_bytes(8, "big") + value)
     # Git-local files can change what checks see without changing tracked files or refs.
-    for metadata in ("shallow", "info/grafts", "info/attributes"):
+    metadata_names = ["shallow", "info/grafts", "info/attributes"]
+    if snapshot:
+        metadata_names.append("objects/info/alternates")
+    for metadata in metadata_names:
         metadata_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", metadata)[:-1]
         try:
             with open(metadata_path, "rb") as file:
@@ -344,6 +347,9 @@ def tracked_entries(root=b".", env=None):
         if metadata == "info/attributes":
             attributes_paths[root] = metadata_path
             attributes_fingerprint.update(len(contents).to_bytes(8, "big") + contents)
+        elif metadata == "objects/info/alternates":
+            # Private alternates differ from the live checkout by construction.
+            snapshot_stamp.update(len(contents).to_bytes(8, "big") + contents)
         else:
             fingerprint.update(len(contents).to_bytes(8, "big") + contents)
     if re.search(rb"(?:^|\0)[A-Z] 160000 ", index):
@@ -1103,8 +1109,8 @@ run_preflight() (
           echo "[agent-branch-finish] Pre-flight unchanged; reusing cached successful result." >&2
           return 0
         fi
-        # Retire the rejected pass before the fresh check can fail.
-        if ! rm -f -- "$cache_receipt_path"; then
+        # Without the lock, a concurrent run may have replaced the rejected pass.
+        if [[ -n "$lock_fd" && "$lock_status" -eq 0 ]] && ! rm -f -- "$cache_receipt_path"; then
           finish_progress failed preflight "could not invalidate the preflight receipt"
           echo "[agent-branch-finish] Could not invalidate the preflight receipt; refusing push." >&2
           return 1
