@@ -1190,6 +1190,13 @@ NODE_VALUE_OPTIONS = {
     "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
     "--test-shard", "--test-skip-pattern", "--test-timeout", "--title",
 }
+BUN_TEST_VALUE_OPTIONS = {
+    "--changed", "--conditions", "--config",
+    "--coverage-dir", "--coverage-reporter", "--cwd", "--env-file", "--import",
+    "--max-concurrency", "--parallel-delay", "--path-ignore-patterns",
+    "--preload", "--reporter", "--reporter-outfile", "--require", "--rerun-each",
+    "--retry", "--seed", "--shard", "--test-name-pattern", "--timeout",
+}
 HELP_VERSION_OPTIONS = {"--help", "--version"}
 
 
@@ -1201,6 +1208,16 @@ def heavy_shell_word(raw: str) -> str:
         return "" if value == "\\\n" else value
 
     return HEAVY_SHELL_ESCAPES.sub(remove_continuation, raw)
+
+
+def heavy_heredoc_delimiter(raw: str) -> str:
+    def unquote(part: re.Match[str]) -> str:
+        value = part[0]
+        if value.startswith('"'):
+            return re.sub(r'\\([$`"\\])', r'\1', value[1:-1])
+        return value[1:-1] if value.startswith("'") else value[1:]
+
+    return HEAVY_SHELL_ESCAPES.sub(unquote, raw)
 
 
 def skip_heavy_heredoc(command: str, position: int, delimiter: str, strip_tabs: bool, quoted: bool) -> int:
@@ -1229,12 +1246,23 @@ def unqueued_heavy_command(command: str, depth: int = 0) -> bool:
     heredocs: list[tuple[str, bool, bool]] = []
     redirect = ""
     descriptor_end = -1
+    array_depth = 0
     position = 0
     while position < len(command):
         token = HEAVY_SHELL_TOKEN.match(command, position)
         position = token.end()
         if token.lastgroup == "invalid":
             return False
+        if array_depth:
+            # Array elements are data, but inner parentheses can contain commands.
+            if token[0] == "(":
+                array_depth += 1
+            elif token[0] == ")":
+                array_depth -= 1
+                if array_depth == 0:
+                    continue
+            elif array_depth == 1:
+                continue
         if token.lastgroup in {"separator", "newline"}:
             segments.append(segment)
             segment = []
@@ -1253,12 +1281,16 @@ def unqueued_heavy_command(command: str, depth: int = 0) -> bool:
             raw = heavy_shell_word(token[0])
             if redirect:
                 if redirect in {"<<", "<<-"}:
-                    delimiter, = shlex.split(raw)
+                    delimiter = heavy_heredoc_delimiter(raw)
                     heredocs.append((delimiter, redirect == "<<-", raw != delimiter))
                 redirect = ""
             elif segment or raw not in HEAVY_SHELL_PREFIXES:
                 segment.append(raw)
                 descriptor_end = position if re.fullmatch(r"[0-9]+", raw) else -1
+                if (not array_depth and command[position:position + 1] == "("
+                        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\+?=", raw)):
+                    array_depth = 1
+                    position += 1
     segments.append(segment)
     return any(heavy_shell_segment(shlex.split(" ".join(words)), depth) for words in segments)
 
@@ -1310,6 +1342,19 @@ def heavy_shell_source(args: list[str]) -> str:
     return ""
 
 
+def bun_test_help(args: list[str]) -> bool:
+    remaining = iter(args)
+    for arg in remaining:
+        if arg == "--":
+            break
+        if arg == "--help":
+            return True
+        if arg in BUN_TEST_VALUE_OPTIONS or re.fullmatch(r"-[a-zA-Z]*[crt]", arg):
+            if next(remaining, None) == "--":
+                break
+    return False
+
+
 def heavy_shell_segment(words: list[str], depth: int) -> bool:
     while words:
         head, *args = words
@@ -1342,7 +1387,7 @@ def heavy_shell_segment(words: list[str], depth: int) -> bool:
         return unqueued_heavy_command(heavy_shell_source(args), depth + 1)
     if name == "node":
         options, operands = leading_heavy_options(args, NODE_VALUE_OPTIONS, stop_at="--run")
-        if options & HELP_VERSION_OPTIONS:
+        if options & (HELP_VERSION_OPTIONS | {"-h", "-v"}):
             return False
         if "--test" in options:
             return True
@@ -1365,6 +1410,8 @@ def heavy_shell_segment(words: list[str], depth: int) -> bool:
             if options & HELP_VERSION_OPTIONS or not args:
                 return False
         action = args[0]
+        if name == "bun" and action == "test" and bun_test_help(args[1:]):
+            return False
         if action in {"run", "run-script", "exec", "dlx"}:
             options, args = leading_heavy_options(args[1:], value_options)
             if options & HELP_VERSION_OPTIONS or not args:
@@ -1374,6 +1421,14 @@ def heavy_shell_segment(words: list[str], depth: int) -> bool:
             return heavy_shell_segment(args, depth)
         return bool(HEAVY_JS_SCRIPTS.match(args[0]) or heavy_shell_segment(args, depth))
     if has_help_or_version:
+        return False
+    if name in {"tsc", "vite", "vitest"} and "-h" in before_separator:
+        return False
+    # In TypeScript build mode, -v is verbose rather than version.
+    if (name == "tsc" and "-v" in before_separator
+            and not any(arg.lower() in {"-b", "--build"} for arg in before_separator)):
+        return False
+    if name in {"vite", "vitest"} and args == ["-v"]:
         return False
     if name in HEAVY_JS_TOOLS:
         return True

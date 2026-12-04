@@ -119,6 +119,21 @@ else:
             os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
         impl["CGROUP"] = root
         args = args[1:]
+    elif args[0] == "strict-scope-member":
+        os.environ["GUARDEX_HEAVY_REQUIRE_SCOPE"] = "1"
+        os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
+        impl["CGROUP"] = root
+        slice_name, limit, member = args[1:4]
+        scope = ns["user_manager_group"]() / "app.slice" / slice_name / "worker.scope"
+        group = scope / member
+        group.mkdir(parents=True)
+        (scope / "memory.max").write_text(limit)
+        if group != scope:
+            (group / "memory.max").write_text(str(gib))
+        impl["read"] = lambda path: (
+            f"0::/{group.relative_to(root)}\\n" if path == "/proc/self/cgroup" else ns["read"](path)
+        )
+        args = args[4:]
     sys.exit(ns["main"](args if args[0] == "--run-timeout" else ["--", *args]))
 `;
 
@@ -350,6 +365,19 @@ test('strict scope does not launch a job if containment is unavailable', { skip:
   assert.match(failedScope.stderr, /MemoryMax=6442450944\b/);
   assert.match(failedScope.stderr, /MemorySwapMax=1073741824\b/);
   assert.match(failedScope.stderr, /OOMPolicy=kill\b/);
+});
+
+test('strict nested jobs inherit the heavy scope hard limit', { skip: !linux }, (t) => {
+  const { execute } = sandbox(t);
+  for (const [slice, limit, member, status] of [
+    ['app-gxheavy.slice', '1073741824', '', 42],
+    ['app-gxheavy.slice', '1073741824', 'one/two', 42],
+    ['app-gxheavy.slice', 'max', 'other/child', 75],
+    ['unrelated.slice', '1073741824', 'child', 75],
+  ]) {
+    const result = execute('strict-scope-member', slice, limit, member, 'sh', '-c', 'exit 42');
+    assert.equal(result.status, status, result.stderr);
+  }
 });
 
 test('scoped jobs keep a Node heap ceiling equal to MemoryHigh', { skip: !linux }, () => {

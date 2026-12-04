@@ -121,10 +121,14 @@ def require_scope():
 
 def in_heavy_scope():
     group = current_group()
-    return (group is not None and group.name.endswith(".scope")
-            and group.parent.name in ("app-gxheavy.slice", "session-gxheavy.slice")
-            and group.parent.parent.parent == user_manager_group()
-            and number(group / "memory.max") is not None)
+    if group is None:
+        return False
+    manager = user_manager_group()
+    return any(scope.name.endswith(".scope")
+               and scope.parent.name in ("app-gxheavy.slice", "session-gxheavy.slice")
+               and scope.parent.parent.parent == manager
+               and number(scope / "memory.max") is not None
+               for scope in (group, *group.parents))
 
 
 def scope_unavailable():
