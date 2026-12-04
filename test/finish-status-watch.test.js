@@ -84,6 +84,19 @@ test('watch ignores a replaced journal even when its writer PID is still alive',
   assert.equal(createFinishStatusReader(root)(now), null);
 });
 
+test('watch resumes after a successful preflight retry', (t) => {
+  const { root, now, emit } = fixture(t);
+  const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
+  emit({ ...preflight, state: 'failed', kind: 'preflight-test-summary', detail: 'Failed tests' });
+  emit({ ...preflight, state: 'failed' });
+  const read = createFinishStatusReader(root);
+  assert.equal(read(now)?.state, 'failed');
+  emit({ ...preflight, state: 'complete' });
+  emit({ detail: 'waiting for review' });
+  assert.equal(read(now)?.waitingFor, 'waiting for review');
+  assert.equal(read(now + 60_001)?.waitingFor, 'waiting for review');
+});
+
 test('watch requires write access and append mode on the same descriptor', (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({}, false);
@@ -221,10 +234,16 @@ test('watch keeps stage timing when older events fall outside the journal tail',
   fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
   emit({ detail: 'round 2 via Codex', timestamp: new Date(now + 16_000).toISOString() });
 
-  const run = createFinishStatusReader(root)(now + 17_000);
+  const read = createFinishStatusReader(root);
+  const run = read(now + 17_000);
   assert.equal(run.stageElapsedMs, 17_000);
   assert.equal(run.lastHeartbeatAgeMs, 2000);
   assert.equal(run.waitingFor, 'round 2 via Codex');
+  const refreshed = read(now + 18_000);
+  assert.equal(refreshed.stageElapsedMs, 18_000);
+  assert.equal(refreshed.lastHeartbeatAgeMs, 3000);
+  emit({ detail: 'round 3 via Codex', timestamp: new Date(now + 18_000).toISOString() });
+  assert.equal(read(now + 18_000)?.waitingFor, 'round 3 via Codex');
 });
 
 test('watch recovers a live update behind an oversized incomplete append', (t) => {
@@ -302,8 +321,18 @@ test('watch keeps a recent failure outside the tail after its writer exits', (t)
   fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
   emit({ ...failure, detail: 'local preflight failed' });
 
+  const readSync = fs.readSync;
+  const positions = [];
+  t.mock.method(fs, 'readSync', (...args) => {
+    positions.push(args[4]);
+    return readSync(...args);
+  });
   const read = createFinishStatusReader(root);
   assert.equal(read(now)?.failureDetail, detail);
+  assert.ok(positions.includes(0));
+  positions.length = 0;
+  assert.equal(read(now + 1000)?.failureDetail, detail);
+  assert.ok(positions.every((position) => position > 0));
   assert.equal(read(now + 60_001), null);
 });
 
@@ -431,6 +460,14 @@ test('watch reports elapsed time, last heartbeat, and exact wait reason from the
     renderFinishStatus(active),
     /elapsed 00:17 · heartbeat 00:02 ago · round 1 via Codex/
   );
+  const [summary, detail] = renderFinishStatus(
+    { ...active, label: 'Long stage label '.repeat(5) },
+    '\n  ',
+    79
+  ).split('\n');
+  assert.equal(clipWatchLine(summary, 79), summary);
+  assert.match(summary, /elapsed 00:17 · heartbeat 00:02 ago$/);
+  assert.equal(detail.trim(), 'round 1 via Codex');
   fs.appendFileSync(file, 'true}\n');
   emit({ detail: 'round 2 via Codex', timestamp: new Date(now + 16_000).toISOString() });
   emit({ state: '\x1b[2J', timestamp: new Date(now + 16_500).toISOString() });

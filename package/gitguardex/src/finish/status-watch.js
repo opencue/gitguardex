@@ -75,10 +75,11 @@ function clipWatchLine(line, width) {
   return text;
 }
 
-function summarizeRun(events, now, includeActive) {
+function summarizeRun(events, now, snapshot) {
   let latest = null;
   let failure = null;
   let failed = false;
+  let preflightFailed = false;
   let lastHeartbeatAt = null;
   const stages = new Map();
   for (const event of events) {
@@ -89,13 +90,13 @@ function summarizeRun(events, now, includeActive) {
     if (event.kind === 'preflight-test-summary') {
       const age = now - timestamp;
       const failureDetail = displayText(event.detail, 680);
-      if (
-        event.stage === 'preflight' &&
-        event.state === 'failed' &&
-        age >= -5_000 &&
-        age <= FAILURE_MAX_AGE_MS &&
-        failureDetail
-      ) {
+      if (event.stage === 'preflight' && event.state === 'failed' && failureDetail) {
+        if (snapshot && age <= FAILURE_MAX_AGE_MS) {
+          const nextChange =
+            age < -5_000 ? timestamp - 5_000 : timestamp + FAILURE_MAX_AGE_MS + 1;
+          snapshot.validUntil = Math.min(snapshot.validUntil, nextChange);
+        }
+        if (age < -5_000 || age > FAILURE_MAX_AGE_MS) continue;
         failure = {
           runId: event.runId,
           stage: 'preflight',
@@ -104,11 +105,8 @@ function summarizeRun(events, now, includeActive) {
           total: 8,
           label: 'Local preflight',
           updatedAt: event.timestamp,
-          stageElapsedMs: null,
+          stageStartedAt: null,
           lastHeartbeatAt,
-          lastHeartbeatAgeMs: lastHeartbeatAt
-            ? Math.max(0, now - Date.parse(lastHeartbeatAt))
-            : null,
           waitingFor: null,
           failureDetail
         };
@@ -117,7 +115,12 @@ function summarizeRun(events, now, includeActive) {
     }
     if (failed) continue;
     if (event.state === 'failed' || event.kind === 'guard-failure') {
-      failed = true;
+      if (event.stage === 'preflight' && event.kind !== 'guard-failure') {
+        preflightFailed = true;
+        stages.delete('preflight');
+      } else {
+        failed = true;
+      }
       continue;
     }
     if (
@@ -136,7 +139,10 @@ function summarizeRun(events, now, includeActive) {
       if (previous && previous.state !== 'running') continue;
       lastHeartbeatAt = event.timestamp;
     }
-    if (event.stage === 'preflight' && event.state === 'complete') failure = null;
+    if (event.stage === 'preflight' && event.state === 'complete') {
+      failure = null;
+      preflightFailed = false;
+    }
     const elapsed =
       event.kind === 'heartbeat' && Number.isFinite(event.elapsedMs)
         ? Math.max(0, event.elapsedMs)
@@ -153,7 +159,7 @@ function summarizeRun(events, now, includeActive) {
     stages.delete(event.stage);
     stages.set(event.stage, { ...event, startedAt, waitingFor });
   }
-  if (failed || failure || !includeActive || !latest) return failure;
+  if (failed || preflightFailed || failure || !latest) return failure;
   const event =
     [...stages.values()]
       .reverse()
@@ -167,9 +173,8 @@ function summarizeRun(events, now, includeActive) {
     total: event.total,
     label: displayText(event.label, 80),
     updatedAt: latest.timestamp,
-    stageElapsedMs: event.state === 'running' ? Math.max(0, now - event.startedAt) : null,
+    stageStartedAt: event.state === 'running' ? event.startedAt : null,
     lastHeartbeatAt,
-    lastHeartbeatAgeMs: lastHeartbeatAt ? Math.max(0, now - Date.parse(lastHeartbeatAt)) : null,
     waitingFor: event.state === 'running' ? event.waitingFor : null
   };
 }
@@ -178,7 +183,10 @@ function createFinishStatusReader(repoRoot) {
   const roots = [...new Set([repoRoot, primaryCheckout(repoRoot)])];
   let cursor = 0;
   let activeFiles = new Set();
+  let histories = new Map();
   return (now = Date.now()) => {
+    const previousHistories = histories;
+    histories = new Map();
     const candidates = [];
     let active = null;
     let activeFile;
@@ -219,24 +227,35 @@ function createFinishStatusReader(repoRoot) {
       const checkActive = selected.has(candidate);
       try {
         // Recent failures are eligible independently of the rotating PID budget.
-        const recent = now - fs.lstatSync(file).mtimeMs <= FAILURE_MAX_AGE_MS + 5_000;
+        const stat = fs.lstatSync(file);
+        const recent = now - stat.mtimeMs <= FAILURE_MAX_AGE_MS + 5_000;
         if (!checkActive && !recent) continue;
         const { events, truncated } = readEventTail(root, id);
-        let run = summarizeRun(events, now, checkActive);
+        let run = summarizeRun(events, now);
         let ownsFile;
         if (
           truncated &&
           run !== FINISHED &&
           (recent || (checkActive && (ownsFile = ownsJournal(candidate))))
         ) {
-          // A failure, heartbeat, or its preceding stage state can fall outside the tail.
-          run = readEventHistory(root, id, (history) => summarizeRun(history, now, checkActive));
+          // Keep the summary until the file changes or a failure crosses its display window.
+          const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+          const cached = previousHistories.get(file);
+          const snapshot =
+            cached?.version === version && now >= cached.readAt && now < cached.validUntil
+              ? cached
+              : { version, readAt: now, validUntil: Infinity };
+          if (snapshot !== cached) {
+            snapshot.run = readEventHistory(root, id, (history) => summarizeRun(history, now, snapshot));
+          }
+          histories.set(file, snapshot);
+          run = snapshot.run;
         }
         if (run === FINISHED) continue;
         if (run?.state === 'failed') {
           if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
             recentFailure = run;
-        } else if (run && (ownsFile ?? ownsJournal(candidate))) {
+        } else if (run && checkActive && (ownsFile ?? ownsJournal(candidate))) {
           // Reserve one retained slot for the displayed writer and half the probes for discovery.
           if (activeFiles.size < PID_PROBE_BUDGET / 2 - 2) activeFiles.add(file);
           if (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) {
@@ -249,24 +268,36 @@ function createFinishStatusReader(repoRoot) {
       }
     }
     if (activeFile) activeFiles.add(activeFile);
-    return active ?? recentFailure;
+    const run = active ?? recentFailure;
+    if (!run) return null;
+    const { stageStartedAt, ...status } = run;
+    return {
+      ...status,
+      stageElapsedMs: stageStartedAt === null ? null : Math.max(0, now - stageStartedAt),
+      lastHeartbeatAgeMs: run.lastHeartbeatAt
+        ? Math.max(0, now - Date.parse(run.lastHeartbeatAt))
+        : null
+    };
   };
 }
 
-function renderFinishStatus(run, detailSeparator = ' · ') {
+function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
   if (!run) return 'GITGUARDEX FINISH · no active run';
   const heading = `GITGUARDEX FINISH ${run.index}/${run.total} · ${run.label}`;
   const heartbeat =
     run.lastHeartbeatAgeMs === null
       ? 'not yet reported'
       : `${formatElapsed(run.lastHeartbeatAgeMs)} ago`;
+  // UTF-8 byte length is a conservative cell estimate for the timing suffix.
+  const summary = (suffix) =>
+    clipWatchLine(heading, Math.max(1, width - Buffer.byteLength(suffix) - 1)) + suffix;
   if (run.failureDetail) {
     const lastHeartbeat = run.lastHeartbeatAgeMs === null ? '' : ` · heartbeat ${heartbeat}`;
-    return `${heading} failed${lastHeartbeat}${detailSeparator}${run.failureDetail}`;
+    return `${summary(` failed${lastHeartbeat}`)}${detailSeparator}${run.failureDetail}`;
   }
   const elapsed = run.stageElapsedMs === null ? '—' : formatElapsed(run.stageElapsedMs);
   const detail = run.state === 'running' ? run.waitingFor || 'wait reason not reported' : run.state;
-  return `${heading} · elapsed ${elapsed} · heartbeat ${heartbeat}${detailSeparator}${detail}`;
+  return `${summary(` · elapsed ${elapsed} · heartbeat ${heartbeat}`)}${detailSeparator}${detail}`;
 }
 
 async function watchFinishStatus({ target, json }) {
@@ -294,8 +325,8 @@ async function watchFinishStatus({ target, json }) {
       const run = read();
       let output;
       if (interactive) {
-        const [summary, detail = ''] = renderFinishStatus(run, '\n  ').split('\n');
         const width = Math.max(1, (stdout.columns || 80) - 1);
+        const [summary, detail = ''] = renderFinishStatus(run, '\n  ', width).split('\n');
         const clip = (line) => clipWatchLine(line, width);
         output = `${drawn ? '\x1b[1A' : ''}\r\x1b[2K${clip(summary)}\n\r\x1b[2K${clip(detail)}`;
         drawn = true;
