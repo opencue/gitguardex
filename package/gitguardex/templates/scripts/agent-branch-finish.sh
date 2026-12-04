@@ -290,6 +290,8 @@ if snapshot:
 def tracked_entries(root=b".", env=None):
     replace_base = os.environ.get("GIT_REPLACE_REF_BASE", "refs/replace/")
     if snapshot:
+        if git_at(root, env, "rev-parse", "--show-toplevel")[:-1] != os.path.realpath(root):
+            sys.exit(1)
         # A check may temporarily switch revisions without touching tracked bytes.
         head_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "HEAD")[:-1]
         stamps[head_path] = stamp(os.lstat(head_path))
@@ -691,6 +693,8 @@ checkout_preflight_tree() (
     clear_preflight_git_context "$git_context"
     export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
     GIT_DEFAULT_REF_FORMAT=files git -C "$snapshot" init -q --template= --object-format="$object_format" || return 1
+    # Override inherited core.worktree without redirecting Git in submodules.
+    git -C "$snapshot" config --local core.worktree .. || return 1
     while (( ${#metadata_files[@]} )); do
       metadata_file="$snapshot/.git/${metadata_files[1]}"
       mkdir -p -- "${metadata_file%/*}" &&
@@ -774,25 +778,44 @@ make_executable_preflight_snapshot_root() {
 # a probe and cached acceptance. The check must be independent of snapshot paths
 # and must leave tracked files and their nested parent directories untouched.
 # The checkout root may receive outputs, but untracked files prevent receipts.
-preflight_root_stamp() {
+preflight_probe_stamp() {
   python3 -I -c '
-import os, sys
-root = os.lstat(sys.argv[1])
-print(root.st_dev, root.st_ino, root.st_mode, root.st_mtime_ns, root.st_ctime_ns)
-' "$1"
+import hashlib, os, stat, sys
+
+digest = hashlib.sha256()
+def stamp(path):
+    info = os.lstat(path)
+    digest.update(repr((path, info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                        info.st_mtime_ns, info.st_ctime_ns)).encode("ascii") + b"\0")
+    return stat.S_ISDIR(info.st_mode)
+
+def stamp_outputs(path):
+    if stamp(path):
+        for name in sorted(os.listdir(path)):
+            stamp_outputs(os.path.join(path, name))
+
+os.chdir(sys.argv[1])
+stamp(b".")
+if sys.argv[2] == "with-outputs":
+    for name in sorted(os.listdir(b".")):
+        if name != b".git":
+            stamp_outputs(name)
+print(digest.hexdigest())
+' "$1" "$2"
 }
 
 preflight_input_key() {
   local worktree="$1"
   local script_path="$2"
   local git_context="${3:-}"
+  local probe_scope="${4:-}"
   local input_key=""
   local empty_input_key=""
   local cache_marker='# guardex-preflight-cache-key-v2'
   local root_before="" root_after="" probe_status=0
 
   if [[ -n "$git_context" ]]; then
-    root_before="$(preflight_root_stamp "$worktree")" || return 1
+    root_before="$(preflight_probe_stamp "$worktree" "$probe_scope")" || return 1
   fi
 
   # Hash stdout directly so shell command substitution never trims the key.
@@ -809,7 +832,7 @@ preflight_input_key() {
   )" || probe_status=$?
   # The check may write outputs at the root, but every key probe is read-only.
   if [[ -n "$root_before" ]]; then
-    root_after="$(preflight_root_stamp "$worktree")" || return 1
+    root_after="$(preflight_probe_stamp "$worktree" "$probe_scope")" || return 1
     if [[ "$root_before" != "$root_after" ]]; then
       finish_progress failed preflight "preflight snapshot changed"
       echo "[agent-branch-finish] Pre-flight snapshot changed during the key probe; refusing push." >&2
@@ -828,7 +851,7 @@ preflight_cache_context() {
   preflight_worktree_clean "$worktree" "$untracked" || return 1
   script_sha="$(git -C "$worktree" hash-object --no-filters "$script_path" 2>/dev/null)" || return 1
   context="$(
-    printf 'guardex-preflight-cache-v26\n%s\n%s\n%s\n%s\n%s\n' \
+    printf 'guardex-preflight-cache-v27\n%s\n%s\n%s\n%s\n%s\n' \
       "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
       | git -C "$worktree" hash-object --stdin 2>/dev/null
   )" || return 1
@@ -1175,7 +1198,11 @@ run_preflight() (
       fi
       if [[ -n "$cache_input_key" ]]; then
         # Attestation is per run, even without a writable receipt cache.
-        if ! used_key_path="$(mktemp "${snapshot_root:-/tmp}/guardex-preflight-key.XXXXXX" 2>/dev/null)"; then
+        local attestation_dir="${snapshot_root:-${TMPDIR:-/tmp}}"
+        [[ "$attestation_dir" == /* ]] || attestation_dir="$PWD/$attestation_dir"
+        if ! used_key_path="$(mktemp "$attestation_dir/guardex-preflight-key.XXXXXX" 2>/dev/null)" &&
+          ! { [[ -z "$snapshot_root" && "$attestation_dir" != /tmp ]] &&
+            used_key_path="$(mktemp /tmp/guardex-preflight-key.XXXXXX 2>/dev/null)"; }; then
           finish_progress failed preflight "could not prepare preflight attestation"
           echo "[agent-branch-finish] Could not prepare pre-flight attestation; refusing push." >&2
           return 1
@@ -1217,7 +1244,7 @@ run_preflight() (
     local final_cache_context=""
     if [[ -n "$cache_input_key" ]]; then
       require_unmodified_preflight_snapshot "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" || return 1
-      final_input_key="$(preflight_input_key "$preflight_cwd" "$execution_script" "$snapshot_git_context")" || return 1
+      final_input_key="$(preflight_input_key "$preflight_cwd" "$execution_script" "$snapshot_git_context" with-outputs)" || return 1
     fi
     if [[ -n "$used_key_path" && -f "$used_key_path" && ! -L "$used_key_path" && -s "$used_key_path" ]]; then
       used_input_key="$(git -C "$worktree" hash-object --stdin < "$used_key_path" 2>/dev/null || true)"

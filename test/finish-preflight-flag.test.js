@@ -313,8 +313,15 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '#!/usr/bin/env bash',
       '# guardex-preflight-cache-key-v2',
       stableInputMarker,
+      'if [[ -n "${PREFLIGHT_VERIFY_GIT_WORKTREE:-}" ]]; then',
+      '  [[ "$(git -C scripts rev-parse --show-toplevel)" == "$PWD" ]] || exit 79',
+      'fi',
       'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then',
       '  if [[ "${PREFLIGHT_PATCH_SNAPSHOT:-}" == probe ]]; then printf corrected > tracked-input; fi',
+      '  if [[ "${PREFLIGHT_OUTPUT_MODE:-}" == mutate && -f output/nested/value ]]; then',
+      '    printf edited > output/nested/value',
+      '    printf before > output/nested/value',
+      '  fi',
       '  if [[ -n "${PREFLIGHT_ROOT_PROBE:-}" && -f "$PREFLIGHT_ROOT_PROBE" ]]; then',
       '    case "$(cat "$PREFLIGHT_ROOT_PROBE")" in',
       '      confirm) echo transient > "$PREFLIGHT_ROOT_PROBE" ;;',
@@ -338,6 +345,13 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       'fi',
       '[[ ! -v GUARDEX_FINISH_PREFLIGHT_ONLY ]] || exit 77',
       '[[ "${GUARDEX_FINISH_RUN_ID:-}" == "${PREFLIGHT_EXPECTED_RUN_ID:-}" && "${GUARDEX_FINISH_EVENT_FILE:-}" == "${PREFLIGHT_EXPECTED_EVENT_FILE:-}" ]] || exit 78',
+      'if [[ -n "${PREFLIGHT_OUTPUT_MODE:-}" ]]; then',
+      '  mkdir -p output/nested && printf before > output/nested/value || exit 1',
+      'fi',
+      'if [[ -n "${PREFLIGHT_ATTESTATION_DIR:-}" ]]; then',
+      '  [[ "${GUARDEX_PREFLIGHT_USED_KEY_FILE:-}" == /*/guardex-preflight-key.* &&',
+      '    "$(cd -- "${GUARDEX_PREFLIGHT_USED_KEY_FILE%/*}" && pwd -P)" == "$PREFLIGHT_ATTESTATION_DIR" ]] || exit 1',
+      'fi',
       'status="${PREFLIGHT_EXIT:-0}"',
       'if [[ -n "${PREFLIGHT_INPUT:-}" ]]; then',
       '  if [[ -n "${PREFLIGHT_PROBE_RACE:-}" && -f "$PREFLIGHT_PROBE_RACE" ]]; then',
@@ -482,6 +496,34 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     }
   });
 
+  await t.test('inherited core.worktree cannot redirect private preflight Git commands', () => {
+    const configPath = path.join(root, 'worktree-config');
+    git('config', '--file', configPath, 'core.worktree', repoDir);
+    for (const scope of ['GLOBAL', 'SYSTEM']) {
+      const extra = {
+        [`GIT_CONFIG_${scope}`]: configPath,
+        GIT_CONFIG_NOSYSTEM: '0',
+        PREFLIGHT_VERIFY_GIT_WORKTREE: '1'
+      };
+      const first = run(extra);
+      assert.equal(first.status, 0, first.stderr);
+      const second = run(extra);
+      assert.equal(second.status, 0, second.stderr);
+      assert.match(second.stderr, /reusing cached successful result/i);
+    }
+  });
+
+  await t.test('the final key probe cannot rewrite nested check outputs', () => {
+    const changed = run({ PREFLIGHT_OUTPUT_MODE: 'mutate' });
+    assert.equal(changed.status, 1, changed.stderr);
+    assert.match(changed.stderr, /snapshot changed during the key probe/i);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const readOnly = run({ PREFLIGHT_OUTPUT_MODE: 'read-only' });
+      assert.equal(readOnly.status, 0, readOnly.stderr);
+      assert.doesNotMatch(readOnly.stderr, /reusing cached successful result/i);
+    }
+  });
+
   await t.test('a key probe cannot add root-level inputs on a cache hit or miss', () => {
     const arm = path.join(root, 'root-probe');
     const extra = { PREFLIGHT_ROOT_PROBE: arm };
@@ -547,27 +589,39 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     fs.readFileSync(preflightPath, 'utf8').replace(`${stableInputMarker}\n`, ''),
     { mode: 0o755 }
   );
-  await t.test('an external key-only script does not wait on a receipt lock', () => {
+  await t.test('an external key-only script attests in TMPDIR without a receipt lock', () => {
     fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
     fs.writeFileSync(ignoredInput, '0\n');
     const external = mutablePreflight.GUARDEX_FINISH_PREFLIGHT_SCRIPT;
     const original = fs.readFileSync(external, 'utf8');
     fs.writeFileSync(external, original.replace('# guardex-preflight-cache-key-v2\n', '# guardex-preflight-cache-key-v2\r\n'));
+    const attestationDir = path.join(root, 'attestation');
+    fs.mkdirSync(attestationDir);
     const result = cp.spawnSync('bash', ['-c', [
       extractPreflightFunctions(),
+      'cd "$1" || exit 1',
       'finish_progress() { :; }',
       'PREFLIGHT_ENABLED=1 PREFLIGHT_REQUIRED=0 PREFLIGHT_CACHE_ENABLED=1',
       'SOURCE_BRANCH=agent/overlap start_ref=main PREFLIGHT_SCRIPT_RAW="$2"',
       'preflight_lock() { printf "unexpected receipt lock\\n" >&2; return 200; }',
-      'preflight_input_key() { echo "key probe" >&2; }',
+      'mktemp() { [[ "$1" != /tmp/guardex-preflight-key.* ]] && command mktemp "$@"; }',
       'run_preflight "$1"'
     ].join('\n'), 'external-key', repoDir, mutablePreflight.GUARDEX_FINISH_PREFLIGHT_SCRIPT],
-    { env: { ...env, PREFLIGHT_INPUT: ignoredInput }, encoding: 'utf8', timeout: 5000 });
+    {
+      env: {
+        ...env,
+        PREFLIGHT_INPUT: ignoredInput,
+        PREFLIGHT_ATTESTATION_DIR: fs.realpathSync(attestationDir),
+        TMPDIR: '../attestation'
+      },
+      encoding: 'utf8',
+      timeout: 5000
+    });
     fs.writeFileSync(external, original);
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stderr, /key probe/);
     assert.doesNotMatch(result.stderr, /unexpected receipt lock|waiting for concurrent preflight/i);
     assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\n');
+    assert.deepEqual(fs.readdirSync(attestationDir), []);
   });
   await t.test('a temporary directory inside the worktree still allows receipt reuse', () => {
     const tmpDir = path.join(repoDir, 'preflight-tmp');
