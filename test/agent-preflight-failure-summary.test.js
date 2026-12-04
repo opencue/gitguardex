@@ -276,6 +276,12 @@ process.exitCode = 1;
       ['parent']
     ],
     [
+      'TAP version 13\n# Subtest: parent\n    ok 1 - planned child\n' +
+        '    # Subtest: orphan\n        not ok 1 - orphaned descendant\n        1..1\n    1..1\n' +
+        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
+      ['parent']
+    ],
+    [
       'TAP version 13\n# Subtest: parent\n    1..2\n    ok 1 - first child\n' +
         '        not ok 1 - child of duplicate\n    not ok 1 - duplicate\n' +
         '    not ok 2 - second child\n      ---\n      failureType: subtestsFailed\n      ...\n' +

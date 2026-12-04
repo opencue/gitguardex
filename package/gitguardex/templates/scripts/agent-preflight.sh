@@ -197,10 +197,6 @@ summarize_failed_tests() {
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
         scope.size = Number(nestedPlan[2]);
         scope.hasSubtestPlan = hasSubtestMarker;
-        // Deeper results without an enclosing result need their own validated plan.
-        for (let i = results.length - 1; i >= streamStart && isChild(results[i], depth); i--) {
-          if (!results[i].scope?.hasSubtestPlan) results.splice(i, 1);
-        }
         // A trailing plan can invalidate already buffered results and their children.
         for (let i = results.length - 1; i >= streamStart && results[i].depth >= depth; i--) {
           const result = results[i];
@@ -212,6 +208,12 @@ summarize_failed_tests() {
           results.splice(start, i - start + 1);
           scope.numbers.delete(result.testNumber);
           i = start;
+        }
+        // An unfinished subtest needs its own validated plan and a free slot.
+        for (let i = results.length - 1; i >= streamStart && isChild(results[i], depth); i--) {
+          if (scope.numbers.size >= scope.size || !results[i].scope?.hasSubtestPlan) {
+            results.splice(i, 1);
+          }
         }
         nestedResults.set(depth, scope);
         continue;
