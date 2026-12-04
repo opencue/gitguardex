@@ -14,11 +14,11 @@ const Module = require('node:module');
 // was inert). This is a text-ordering invariant, checked statically so it can't
 // regress without a full finish run.
 const script = fs.readFileSync(
-  path.resolve(__dirname, '..', 'templates', 'scripts', 'agent-branch-finish.sh'),
+  path.resolve(__dirname, '../package/gitguardex/templates/scripts/agent-branch-finish.sh'),
   'utf8',
 );
 const finishIndex = fs.readFileSync(
-  path.resolve(__dirname, '..', 'src', 'finish', 'index.js'),
+  path.resolve(__dirname, '../package/gitguardex/src/finish/index.js'),
   'utf8',
 );
 
@@ -108,7 +108,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     cp.spawnSync(
       'bash',
       [
-        path.resolve(__dirname, '../templates/scripts/agent-branch-finish.sh'),
+        path.resolve(__dirname, '../package/gitguardex/templates/scripts/agent-branch-finish.sh'),
         '--branch',
         'agent/overlap',
         '--base',
@@ -343,7 +343,7 @@ test('a mandatory relative preflight executes the trusted base script and its re
       encoding: 'utf8',
       env: {
         ...process.env,
-        CLI_ENTRY: path.resolve(__dirname, '../bin/multiagent-safety.js'),
+        CLI_ENTRY: path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js'),
         GUARDEX_NODE_BIN: process.execPath,
         GUARDEX_HEAVY_QUEUE: '0',
       },
@@ -578,7 +578,7 @@ test('runPreflight() reports human-readable message when spawnSync times out (ET
     JSON.stringify({ name: 'mypkg', scripts: { typecheck: 'tsc --noEmit' } }),
   );
 
-  const preflightPath = require.resolve('../src/finish/preflight');
+  const preflightPath = require.resolve('../package/gitguardex/src/finish/preflight');
   const cpPath = require.resolve('child_process');
   // Capture the real child_process BEFORE installing the mock to avoid infinite recursion.
   const realCp = require(cpPath);
