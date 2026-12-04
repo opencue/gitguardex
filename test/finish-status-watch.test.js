@@ -195,6 +195,7 @@ test('watch rotates through thousands of exited journals within its PID probe bu
   emit({ detail: 'older live run' });
   const dir = path.dirname(file);
   const exitedAt = (now - 90_000) / 1000;
+  fs.utimesSync(file, exitedAt - 1, exitedAt - 1);
   for (let offset = 0; offset < 2048; offset += 1) {
     const runId = `finish-${(now + offset + 1).toString(36)}-2147483647-aabb1122`;
     const deadFile = path.join(dir, `${runId}.jsonl`);
@@ -218,18 +219,48 @@ test('watch rotates through thousands of exited journals within its PID probe bu
     return kill(...args);
   });
   const read = createFinishStatusReader(root);
-  assert.equal((await read(now))?.waitingFor, 'older live run');
-  assert.ok(probes <= 40);
-  assert.equal((await read(now)).waitingFor, 'older live run');
+  const refreshAt = now + 90_000;
+  let run;
+  for (let refresh = 0; refresh < 64; refresh += 1) {
+    probes = 0;
+    run = await read(refreshAt);
+    assert.ok(probes <= 40, `refresh ${refresh} made ${probes} PID probes`);
+    if (refresh === 0) assert.deepEqual(run, { state: 'scanning', scanLimited: true });
+    if (run?.waitingFor === 'older live run') break;
+  }
+  assert.equal(run?.waitingFor, 'older live run');
+  assert.equal((await read(refreshAt)).waitingFor, 'older live run');
 
   const newer = fixture(t, process.pid, now + 2049);
   newer.emit({ detail: 'newer live run', timestamp: new Date(now + 100).toISOString() });
   fs.renameSync(newer.file, path.join(dir, path.basename(newer.file)));
-  assert.equal((await read(now + 100))?.waitingFor, 'newer live run');
+  assert.equal((await read(refreshAt))?.waitingFor, 'newer live run');
   fs.unlinkSync(path.join(dir, path.basename(newer.file)));
   probes = 0;
-  assert.equal((await read(now + 101))?.waitingFor, 'older live run');
+  assert.equal((await read(refreshAt))?.waitingFor, 'older live run');
   assert.ok(probes <= 40);
+});
+
+test('watch reads a changed cached journal tail when the remaining budget cannot fit its history', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  const longRecord = ' '.repeat(2 * 1024 * 1024) + '\n';
+  fs.writeFileSync(file, longRecord, { mode: 0o600 });
+  emit({});
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.stage, 'review');
+
+  emit({ stage: 'ci', kind: 'heartbeat', detail: 'waiting for checks' });
+  const exited = fixture(t, 2147483647, now + 1);
+  exited.emit({});
+  fs.appendFileSync(exited.file, longRecord);
+  fs.utimesSync(exited.file, (now + 10_000) / 1000, (now + 10_000) / 1000);
+  fs.renameSync(exited.file, path.join(path.dirname(file), path.basename(exited.file)));
+
+  const run = await read(now);
+  assert.equal(run?.waitingFor, 'waiting for checks');
+  assert.equal(run.lastHeartbeatAgeMs, 0);
+  assert.equal(run.historyLimited, true);
+  assert.equal(run.scanLimited, true);
 });
 
 test('one refresh bounds the aggregate journal bytes even if many journals are recent', async (t) => {
@@ -422,6 +453,10 @@ test('watch marks the stage unknown when no complete event fits in the history w
   assert.equal(run?.state, 'unknown');
   assert.equal(run.historyLimited, true);
   assert.match(renderFinishStatus(run), /unknown stage.*older history unchecked/);
+  assert.match(
+    renderFinishStatus({ ...run, scanLimited: true }),
+    /unknown stage.*older history unchecked.*more runs unchecked/
+  );
 });
 
 test('watch keeps a valid running label after a malformed update', async (t) => {

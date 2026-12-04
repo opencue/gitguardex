@@ -266,7 +266,7 @@ function createFinishStatusReader(repoRoot, signal) {
       recentCursor %= otherRecent.length;
       recent.push(otherRecent[recentCursor++]);
     }
-    scanLimited = recent.length < otherRecent.length;
+    scanLimited = selected.size < candidates.length;
     for (const candidate of [...selected, ...recent]) {
       const { root, id, file, stat } = candidate;
       const checkActive = selected.has(candidate);
@@ -296,7 +296,11 @@ function createFinishStatusReader(repoRoot, signal) {
             } else {
               scanLimited = true;
               snapshot = null;
-              if (!tail) continue;
+              if (!tail) {
+                const fallback = readEventTail(root, id, budget);
+                if (!fallback) continue;
+                run = summarizeRun(fallback.events, now);
+              }
             }
           }
           if (snapshot) histories.set(file, snapshot);
@@ -352,7 +356,8 @@ function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
     (run.historyLimited ? 'older history unchecked · ' : '') +
     (run.scanLimited ? 'more runs unchecked · ' : '');
   if (run.state === 'unknown') {
-    return `GITGUARDEX FINISH · unknown stage${detailSeparator}older history unchecked`;
+    const scanNote = run.scanLimited ? ' · more runs unchecked' : '';
+    return `GITGUARDEX FINISH · unknown stage${detailSeparator}older history unchecked${scanNote}`;
   }
   const heading = `GITGUARDEX FINISH ${run.index}/${run.total} · ${run.label}`;
   const heartbeatAge =
