@@ -319,9 +319,16 @@ def tracked_entries(root=b".", env=None):
     fingerprint.update(len(root).to_bytes(4, "big") + root + len(index).to_bytes(8, "big") + index)
     refs = git_at(root, env, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags", replace_base + "*")
     fingerprint.update(len(refs).to_bytes(8, "big") + refs)
-    for setting in ("core.filemode", "core.useReplaceRefs"):
+    for setting in ("core.filemode", "core.symlinks", "core.useReplaceRefs"):
         fingerprint.update(git_at(root, env, "config", "--type=bool", "--default=true", "--get", setting))
     fingerprint.update(git_at(root, env, "config", "--null", "--default=auto", "--get", "core.abbrev"))
+    for setting in ("core.autocrlf", "core.eol"):
+        result = subprocess.run(["git", "-C", root, "config", "--null", "--get", setting],
+                                env=env, stdout=subprocess.PIPE)
+        if result.returncode != 1:
+            result.check_returncode()
+        value = result.stdout
+        fingerprint.update(len(value).to_bytes(8, "big") + value)
     # Git-local files can change what checks see without changing tracked files or refs.
     for metadata in ("shallow", "info/grafts", "info/attributes"):
         metadata_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", metadata)[:-1]
@@ -409,15 +416,24 @@ for flag, mode, oid, stage, name, root in tracked_entries():
         directory = os.lstat(parent)
         if not stat.S_ISDIR(directory.st_mode):
             sys.exit(1)
+        source_parent = os.path.join(source_root, parent) if source_root else parent
+        source_mode = os.lstat(source_parent).st_mode if source_root else directory.st_mode
+        if not stat.S_ISDIR(source_mode):
+            sys.exit(1)
+        directory_mode = source_mode | directory_owner_access
+        # Root-level outputs may rely on write access granted through the source group.
+        if parent == b".":
+            if os.access(source_parent, os.W_OK):
+                directory_mode |= stat.S_IWUSR
+            else:
+                directory_mode &= ~stat.S_IWUSR
         if source_root:
-            source_mode = os.lstat(os.path.join(source_root, parent)).st_mode
-            if not stat.S_ISDIR(source_mode):
-                sys.exit(1)
-            os.chmod(parent, stat.S_IMODE(source_mode) | directory_owner_access, follow_symlinks=False)
+            os.chmod(parent, stat.S_IMODE(directory_mode), follow_symlinks=False)
             directory = os.lstat(parent)
+            directory_mode = directory.st_mode
         # A renamed directory can leave all of its descendants' stamps intact.
         stamps[parent] = stamp(directory)
-        fingerprint.update((directory.st_mode | directory_owner_access).to_bytes(4, "big"))
+        fingerprint.update(directory_mode.to_bytes(4, "big"))
         parent = os.path.dirname(parent) or b"."
     info = os.lstat(name)
     restored_path = None
