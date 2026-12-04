@@ -1097,6 +1097,15 @@ def publish(src, dest):
     if phase == 'edit at journal rename' and src.name == 'agent-file-locks.pending.json' and dest.suffix == '.cleanup':
         (Path(source) / files[0]).write_text('edited at journal rename\\n')
         return replace(src, dest)
+    if (phase in ('edit at cleanup write', 'interrupt at cleanup write')
+            and src.suffix == '.tmp' and dest.suffix == '.cleanup'):
+        state = json.loads(src.read_text())
+        if not (state.get('publication_completed') or state.get('validation_pending')):
+            (Path(source) / files[0]).write_text('edited at cleanup write\\n')
+            result = replace(src, dest)
+            if phase == 'interrupt at cleanup write':
+                os.kill(os.getpid(), signal.SIGKILL)
+            return result
     if dest.name == 'agent-file-locks.pending.json':
         journal_writes += 1
         if journal_writes == 2:
@@ -1112,7 +1121,8 @@ def publish(src, dest):
                            cwd=Path(source).parent, check=True)
         return result
     if phase in ('edit at intent publication', 'before destination publication',
-                 'edit at journal rename', 'remove before publication', 'remove after primary cleanup',
+                 'edit at journal rename', 'edit at cleanup write', 'interrupt at cleanup write',
+                 'remove before publication', 'remove after primary cleanup',
                  'legacy claim after primary cleanup'):
         return replace(src, dest)
     if dest != registry:
@@ -1175,8 +1185,13 @@ runpy.run_path(script, run_name='__main__')
       assert.deepEqual(listedLocks(sibling, '--branch', branch), []);
       return;
     }
-    if (change === 'edit at intent publication' || change === 'edit at journal rename') {
-      assert.equal(worker.status, 1, worker.error?.message || worker.stderr);
+    if (change.startsWith('edit at ') || change === 'interrupt at cleanup write') {
+      if (change === 'interrupt at cleanup write') {
+        assert.equal(worker.signal, 'SIGKILL', worker.stderr);
+        assert.equal(locksAt(sibling, ['claim', '--branch', 'agent/b', file]).status, 1);
+      } else {
+        assert.equal(worker.status, 1, worker.error?.message || worker.stderr);
+      }
       assert.deepEqual(listedLocks(sibling, '--branch', branch), [file]);
       assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
       return;
@@ -1365,6 +1380,8 @@ runpy.run_path(script, run_name='__main__')
     ],
     ['edit at intent publication', 'an edit at intent publication preserves the source claim'],
     ['edit at journal rename', 'an edit at journal rename preserves the source claim'],
+    ['edit at cleanup write', 'an edit at cleanup write preserves the source claim'],
+    ['interrupt at cleanup write', 'recovery preserves an edited source after a cleanup write'],
     ['remove before publication', 'destination removal during committed recovery preserves the source claim'],
     [
       'remove at destination publication',
@@ -1400,9 +1417,9 @@ runpy.run_path(script, run_name='__main__')
     );
   }
 
-  test('a linked checkout can transfer a released claim into the primary registry', () => {
+  test('a linked checkout can transfer a tracked state file into the primary registry', () => {
     const main = initRepo({ branch: 'main' });
-    const file = writeFile(main, 'clean.txt');
+    const file = writeFile(main, '.omx/state/clean.txt');
     seedCommit(main);
     const source = path.join(main, 'source-worktree');
     assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/a', source], main).status, 0);
@@ -2642,6 +2659,22 @@ with open(sys.argv[1]) as lock:
 
     const v = locksAt(subWt, ['validate', '--branch', 'agent/sub/lane', 'sub-file.txt']);
     assert.equal(v.status, 0, `validate must see the claim it just wrote: ${v.stderr}`);
+
+    const branch = 'agent/sub/lane';
+    const file = 'package.json';
+    const original = locksAt(
+      subWt,
+      ['claim', '--branch', branch, '--agent', 'original', file],
+      { CODEX_THREAD_ID: 'closing', CLAUDE_CODE_SESSION_ID: '' }
+    );
+    assert.equal(original.status, 0, original.stderr);
+    fireSessionHook(subWt, 'codex', {
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
+    });
+    const competitor = locksAt(subWt, ['claim', '--branch', branch, '--agent', 'competitor', file]);
+    assert.equal(competitor.status, 0, competitor.stderr);
   });
 
   test('release from ANY worktree frees a sibling claim, and the conflict names the command', () => {

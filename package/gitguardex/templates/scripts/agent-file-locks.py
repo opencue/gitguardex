@@ -553,6 +553,10 @@ def list_worktree_roots(repo_root: Path, *, git_dir: Path | None = None) -> list
     for field in out.split('\0'):
         if field.startswith('worktree '):
             roots.append(Path(field.removeprefix('worktree ')).resolve())
+    if roots and (roots[0] / 'config').is_file() and (roots[0] / 'HEAD').is_file():
+        checkout = primary_claim_checkout(roots[0])
+        if checkout is not None and checkout not in roots:
+            roots.append(checkout)
     if repo_root not in roots:
         roots.append(repo_root)
     return roots
@@ -682,12 +686,28 @@ def worktree_git_dir(root: Path) -> Path:
         raise LockError(f'timed out discovering the Git directory for {root}') from exc
 
 
+def primary_claim_checkout(git_dir: Path) -> Path | None:
+    # A submodule in a linked worktree can list its common Git directory
+    # first. Keep that legacy fence anchor and discover the real checkout.
+    try:
+        worktree = run_git(['config', '--file', str(git_dir / 'config'), '--get', 'core.worktree'],
+                           cwd=git_dir, timeout=5, path_output=True)
+        root = (git_dir / worktree).resolve()
+        if (root / '.git').is_file() and worktree_git_dir(root) == git_dir:
+            return root
+    except (LockError, OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
 def claim_recovery_root(repo_root: Path, common: Path, registration: dict[str, Any]) -> Path | None:
     relative = Path(registration['git_dir'])
     if relative == Path('.'):
         root = repo_root
         if not (root / '.git').exists() or worktree_git_dir(root) != common:
             root = list_worktree_roots(repo_root, git_dir=common)[0]
+            if root == common:
+                root = primary_claim_checkout(common) or root
         git_dir = common
     elif len(relative.parts) == 2 and relative.parent == Path('worktrees') and relative.name != '..':
         git_dir = common / relative
@@ -735,13 +755,16 @@ def claim_worktree_registration(root: Path, anchor: Path, common: Path) -> dict[
     if root == anchor:
         return None
     git_dir = worktree_git_dir(root)
+    if anchor == common and git_dir == common and primary_claim_checkout(common) == root:
+        return {'git_dir': '.'}
     if git_dir.parent != common / 'worktrees':
         raise LockError(f'{root} is not a linked worktree of this repository')
     return {'git_dir': str(git_dir.relative_to(common)), 'id': list(worktree_directory_id(git_dir))}
 
 
 def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any],
-                         committed: bool, allow_pending: bool, require_destination: bool) -> set[str]:
+                         committed: bool, allow_pending: bool, require_destination: bool,
+                         sources_validated: bool) -> set[str]:
     transfer_id = pending['barrier_id']
     if not re.fullmatch(r'[a-f0-9]{32}', transfer_id):
         raise ValueError('invalid claim barrier ID')
@@ -753,8 +776,8 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
     anchor = shared_claim_root(repo_root, journal.parent)
     targets = []
     blocked: set[str] = set()
-    # The anchor is last. Never retire its fence until every linked registry
-    # is consistent and available (or its Git registration was removed).
+    # The journal lists the anchor last. Check every linked registration
+    # before replacing its fence.
     fences = pending['fences']
     if (not isinstance(fences, list) or not fences
             or any(not isinstance(item, list) or len(item) != 4 for item in fences)
@@ -783,6 +806,25 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
     if publish and 'destination' in pending:
         destination = next((target for target in targets if target[2] == pending['destination']), None)
         publish = destination is not None or publication_completed
+    if (publish and pending.get('validate_before_publication')
+            and not publication_completed and destination is not None):
+        root, _, _, scope, _, _ = destination
+        current = load_state(root)['locks']
+        if any(current.get(path) == barrier for path in scope):
+            publish = sources_validated
+            if publish:
+                # The destination registry is the first durable publication.
+                # A crash while it is still fenced must restore every source.
+                targets.remove(destination)
+                targets.insert(0, destination)
+    if (committed and not publish and pending.get('validate_before_publication')
+            and not pending.get('validation_pending')):
+        # Restoring the destination also removes its fence. Record rollback
+        # before doing so, so a restart cannot mistake it for publication.
+        write_json(journal.with_suffix('.cleanup'), {**pending, 'validation_pending': True})
+        pending['validation_pending'] = True
+    if not publish:
+        destination = None
 
     def check_target(root, identity, registration):
         resolved = (shared_claim_root(repo_root, journal.parent) if registration is None else
@@ -806,8 +848,9 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
                 if path in replacement:
                     locks[path] = replacement[path]
             if registration is None:
-                for other, other_id, other_registration, *_ in targets[:-1]:
-                    check_target(other, other_id, other_registration)
+                for other, other_id, other_registration, *_ in targets:
+                    if other_registration is not None:
+                        check_target(other, other_id, other_registration)
             write_state(root, {'locks': locks})
         if not publication_completed and destination is not None and registration == destination[2]:
             # A committed destination's fences are gone after the atomic write,
@@ -833,7 +876,7 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
 
 
 def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False,
-                  require_destination: bool = False) -> set[str]:
+                  require_destination: bool = False, sources_validated: bool = False) -> set[str]:
     cleanup = journal.with_suffix('.cleanup')
     committed = False
     paths = None
@@ -873,7 +916,7 @@ def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False
             while True:
                 try:
                     return recover_fenced_claim(repo_root, journal, pending, committed, allow_pending,
-                                                require_destination)
+                                                require_destination, sources_validated)
                 except ClaimWorktreeMoved:
                     # Resume committed cleanup using the current Git backlinks.
                     continue
@@ -1271,12 +1314,17 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                 write_state(root, {'locks': {**before, **dict.fromkeys(scope, barrier)}})
             check_releases()
             # Recheck source metadata across the batch while the journal is pending.
+            registry_parents = {lock_file_path(root).parent for root in releases}
+
+            def metadata_stamp(path: Path):
+                return session_file_stamp(path, directory_times=path not in registry_parents)
+
             def read_metadata():
                 metadata = set()
                 for root, candidates in releases.items():
                     inputs = prepared[(root, candidates[0][0])][1]
                     for path in claim_metadata_paths(root, journal.parent, candidates, inputs.config):
-                        metadata.add((path, session_file_stamp(path)))
+                        metadata.add((path, metadata_stamp(path)))
                     for file_path, _ in candidates:
                         metadata.update(prepared[(root, file_path)][1].metadata_stamps.items())
                 return metadata
@@ -1300,7 +1348,7 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                             changed.append((file_path, entry))
 
             def metadata_changed() -> bool:
-                return (any(session_file_stamp(path) != stamp for path, stamp in metadata)
+                return (any(metadata_stamp(path) != stamp for path, stamp in metadata)
                         or any(list(session_file_stamp(root / file_path) or ()) != entry['session_release']['file']
                                for root, candidates in releases.items() for file_path, entry in candidates)
                         or any(worktree_directory_id(root) != identity
@@ -1315,21 +1363,21 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
 
             validate_sources()
             cleanup = journal.with_suffix('.cleanup')
-            # Keep rollback recoverable until a second check confirms the
-            # sources were still clean at the rename.
+            # Keep rollback recoverable through the cleanup journal write
+            # and the subsequent source check.
             journal.replace(cleanup)
             try:
+                write_json(cleanup, {**intent, 'validate_before_publication': True})
                 validate_sources()
-                write_json(cleanup, intent)
             except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired):
                 recover_claim(repo_root, journal)
                 raise
             try:
-                recover_claim(repo_root, journal, require_destination=True)
+                recover_claim(repo_root, journal, require_destination=True, sources_validated=True)
             except LockError as exc:
                 if not isinstance(exc.__cause__, OSError):
                     raise
-                recover_claim(repo_root, journal, require_destination=True)
+                recover_claim(repo_root, journal, require_destination=True, sources_validated=True)
         else:
             write_state(repo_root, state)
     except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired) as exc:
@@ -1701,12 +1749,13 @@ def session_file_is_clean(root: Path, file_path: str, head: str) -> bool:
     return True
 
 
-def session_file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
+def session_file_stamp(path: Path, *, directory_times: bool = True) -> tuple[int, int, int, int, int] | None:
     try:
         info = path.lstat()
     except (FileNotFoundError, NotADirectoryError):
         return None
-    return info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+    times = (info.st_mtime_ns, info.st_ctime_ns) if directory_times or not stat.S_ISDIR(info.st_mode) else (0, 0)
+    return info.st_mode, info.st_dev, info.st_ino, *times
 
 
 def session_file_content(path: Path) -> bytes | None:
@@ -1891,7 +1940,8 @@ def session_release_inputs(root: Path, file_path: str) -> SessionReleaseInputs |
         for parent in Path(file_path).parents:
             if parent != Path('.'):
                 path = root / parent
-                metadata_stamps[path] = session_file_stamp(path)
+                # Writing a fence changes the registry directory's timestamps.
+                metadata_stamps[path] = session_file_stamp(path, directory_times=path != lock_file_path(root).parent)
         return SessionReleaseInputs(config, attrs, metadata_stamps)
     except (LockError, OSError, subprocess.TimeoutExpired):
         return None
