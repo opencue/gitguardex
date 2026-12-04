@@ -385,6 +385,8 @@ function createFinishStatusReader(repoRoot, signal) {
     for (const candidate of scanOrder) {
       const { root, id, file, stat } = candidate;
       deferredReads.delete(file);
+      const verified = terminals.get(file);
+      if (verified && journalVersion(verified.stat) === journalVersion(stat)) continue;
       const checkActive = selected.has(candidate);
       // A fallback tail can show the failure while omitting its earlier heartbeat.
       const previous = replays.get(file) ?? previousFailures.get(file);
@@ -465,6 +467,7 @@ function createFinishStatusReader(repoRoot, signal) {
           view.offset >= terminal.offset
         ) {
           const matches = matchesWatchRecord(root, id, terminal.record, view.stat, budget);
+          if (matches === true) terminal.stat = view.stat;
           if (matches === null) {
             deferredReads.add(file);
             scanLimited = true;

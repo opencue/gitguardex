@@ -593,6 +593,35 @@ test('watch revalidates terminal markers outside truncated reads of a growing jo
   }
 });
 
+test('watch reuses verified terminal markers until their journal changes', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({ state: 'finished' });
+  let reads = 0;
+  const openSync = fs.openSync;
+  t.mock.method(fs, 'openSync', (target, ...args) => {
+    if (target === file) reads += 1;
+    return openSync(target, ...args);
+  });
+  const read = createFinishStatusReader(root);
+  assert.equal(await read(now), null);
+  assert.ok(reads > 0);
+  reads = 0;
+  assert.equal(await read(now + 1000), null);
+  assert.equal(reads, 0);
+
+  fs.appendFileSync(file, ' '.repeat(2 * 1024 * 1024) + '\n');
+  emit({ detail: 'ignored after terminal' });
+  assert.equal(await read(now + 1500), null);
+  reads = 0;
+  assert.equal(await read(now + 1600), null);
+  assert.equal(reads, 0);
+
+  fs.truncateSync(file, 0);
+  emit({ detail: 'running after terminal rewrite' });
+  assert.equal((await read(now + 2000))?.waitingFor, 'running after terminal rewrite');
+  assert.ok(reads > 0);
+});
+
 test('watch rechecks a terminal marker inside the reread window', async (t) => {
   for (const terminal of [{ state: 'finished' }, { kind: 'guard-failure', state: 'failed' }]) {
     const { root, file, now, emit } = fixture(t);
@@ -1430,7 +1459,10 @@ test('interactive watch keeps idle, scanning, and unknown distinct in narrow sum
   const statuses = [null, { state: 'scanning' }, { state: 'unknown', historyLimited: true }];
   for (const width of [1, 8, 24]) {
     const summaries = statuses.map((run) => renderFinishStatus(run, '\n  ', width));
-    assert.deepEqual(summaries.map((summary) => clipWatchLine(summary, width)), summaries);
+    assert.deepEqual(
+      summaries.map((summary) => clipWatchLine(summary, width)),
+      summaries
+    );
     assert.equal(new Set(summaries).size, statuses.length);
     if (width === 24) assert.deepEqual(summaries, ['idle', 'scanning', 'unknown']);
   }
