@@ -74,6 +74,26 @@ test('--no-preflight is honored: PREFLIGHT_ENABLED normalized after the parse lo
   );
 });
 
+test('preflight snapshot detects a rewritten and restored index', (t) => {
+  const snapshot = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-snapshot-index-'));
+  t.after(() => fs.rmSync(snapshot, { recursive: true, force: true }));
+  const result = cp.spawnSync('bash', ['-ec', [
+    extractPreflightFunctions(),
+    'cd "$1"',
+    'git init -q',
+    'printf original > input',
+    'git add input',
+    'before="$(preflight_tracked_fingerprint . snapshot)"',
+    'git update-index --chmod=+x input',
+    '[[ "$(git ls-files --stage input)" == "100755 "* ]]',
+    'git update-index --chmod=-x input',
+    'after="$(preflight_tracked_fingerprint . snapshot)"',
+    '[[ "${before%% *}" == "${after%% *}" ]]',
+    '[[ "$before" != "$after" ]] || { echo "restored index passed snapshot guard" >&2; exit 1; }'
+  ].join('\n'), 'snapshot-index-test', snapshot], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('preflight snapshot preserves directory modes and filtered checkout bytes', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-snapshot-inputs-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

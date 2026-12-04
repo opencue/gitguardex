@@ -252,6 +252,7 @@ os.chdir(sys.argv[1])
 fingerprint = hashlib.sha256()
 snapshot_stamp = hashlib.sha256()
 stamps = {}
+index_paths = {}
 clean_filters = {}
 
 def git_at(directory, env, *args):
@@ -288,6 +289,9 @@ def tracked_entries(root=b".", env=None):
         # A check may temporarily switch revisions without touching tracked bytes.
         head_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "HEAD")[:-1]
         stamps[head_path] = stamp(os.lstat(head_path))
+        index_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "index")[:-1]
+        index_paths[root] = index_path
+        stamps[index_path] = stamp(os.lstat(index_path))
         if root == b".":
             base_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path",
                                "refs/guardex/preflight-base")[:-1]
@@ -470,9 +474,13 @@ for root, filters in clean_filters.items():
             attributes.write(b'"' + quoted_pattern + b'" filter=' + driver.encode() + b"\n")
             entries.append(mode + b" " + oid + b"\t" + path + b"\0")
     # Discard checkout stat data for replaced files while keeping their index entries.
+    index_path = index_paths[root]
+    if stamps[index_path] != stamp(os.lstat(index_path)):
+        sys.exit(1)
     subprocess.run(["git", "-C", root, "update-index", "-z", "--index-info"],
                    input=b"".join(entries), check=True,
                    env=dict(child_env, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1"))
+    stamps[index_path] = stamp(os.lstat(index_path))
 
 # Recheck early entries after reading later files.
 for name, original in stamps.items():
@@ -636,6 +644,7 @@ preflight_input_key() {
     (close_preflight_lock && grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path" &&
       cd "$worktree" && unset_internal_preflight_progress &&
       clear_preflight_git_context "$git_context" &&
+      { [[ -z "$git_context" ]] || export GIT_OPTIONAL_LOCKS=0; } &&
       unset GUARDEX_PREFLIGHT_USED_KEY_FILE &&
       GUARDEX_PREFLIGHT_TARGET_WORKTREE="$worktree" "$script_path" --guardex-preflight-cache-key 2>/dev/null) |
       (clear_preflight_git_context "$git_context" && git -C "$worktree" hash-object --stdin 2>/dev/null)
@@ -653,7 +662,7 @@ preflight_cache_context() {
   preflight_worktree_clean "$worktree" "$untracked" || return 1
   script_sha="$(git -C "$worktree" hash-object --no-filters "$script_path" 2>/dev/null)" || return 1
   context="$(
-    printf 'guardex-preflight-cache-v23\n%s\n%s\n%s\n%s\n%s\n' \
+    printf 'guardex-preflight-cache-v24\n%s\n%s\n%s\n%s\n%s\n' \
       "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
       | git -C "$worktree" hash-object --stdin 2>/dev/null
   )" || return 1
@@ -1002,6 +1011,8 @@ run_preflight() (
     else
       cd "$preflight_cwd" || exit 1
       clear_preflight_git_context "$snapshot_git_context"
+      # Read-only Git commands such as status must leave the pinned index untouched.
+      if [[ -n "$snapshot" ]]; then export GIT_OPTIONAL_LOCKS=0; fi
       # Opted-in checks and their key probe see the same progress environment.
       if [[ "${PREFLIGHT_CACHE_ENABLED:-1}" -eq 1 && ( "$cache_opt_in" -eq 1 || "$stable_inputs" -eq 1 ) ]]; then
         unset_internal_preflight_progress
