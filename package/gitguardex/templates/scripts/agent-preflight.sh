@@ -235,7 +235,7 @@ summarize_failed_tests() {
           const seen = new Set();
           let start = streamStart;
           let kept = streamStart;
-          // Keep the children only when their enclosing result fits the plan.
+          // Keep children of enclosing results that fit the plan.
           for (let i = streamStart; i < results.length; i++) {
             const { depth, testNumber } = results[i];
             if (depth > 0) continue;
@@ -246,6 +246,10 @@ summarize_failed_tests() {
               kept += i - start + 1;
             }
             start = i + 1;
+          }
+          // A validated nested plan can also confirm the last subtest before its parent result arrives.
+          for (let i = start; seen.size < planSize && i < results.length; i++) {
+            if (results[i].scope?.hasSubtestPlan) results[kept++] = results[i];
           }
           results.length = kept;
         }

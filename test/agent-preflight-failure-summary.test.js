@@ -178,8 +178,14 @@ process.exitCode = 1;
     ],
     ['not ok 1 - incomplete stream\n1..2', ['incomplete stream']],
     ['not ok - incomplete unnumbered stream\n1..2', ['incomplete unnumbered stream']],
+    ['# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1', ['child failure']],
     [
-      '# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1',
+      'TAP version 13\n# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1\n1..1',
+      ['child failure']
+    ],
+    [
+      '# Subtest: passing suite\nok 1 - passing suite\n# Subtest: interrupted suite\n' +
+        '    not ok 1 - child failure\n    1..1\n1..2',
       ['child failure']
     ],
     [
@@ -215,10 +221,7 @@ process.exitCode = 1;
       'TAP version 13\n    1..1\n    ok 1 - planned child\n        not ok 1 - postamble\nnot ok 1 - parent',
       ['parent']
     ],
-    [
-      '1..2\nok 1 - first test\nnot ok 1 - duplicate\nnot ok 2 - second test',
-      ['second test']
-    ],
+    ['1..2\nok 1 - first test\nnot ok 1 - duplicate\nnot ok 2 - second test', ['second test']],
     [
       '1..2\nok 1 - first test\n# Subtest: duplicate\n    not ok 1 - stray child\n' +
         'not ok 1 - duplicate\n# Subtest: out of range\n    not ok 1 - stray child\n' +
@@ -269,6 +272,9 @@ process.exitCode = 1;
   }
 
   for (const output of [
+    'TAP version 13\n# Subtest: stray suite\n    not ok 1 - stray output\n1..1',
+    'TAP version 13\nok 1 - planned test\n# Subtest: stray suite\n' +
+      '    not ok 1 - stray output\n    1..1\n1..1',
     'TAP version 13\n    not ok 1 - stray output\n1..1\nok 1 - the only planned test',
     '    not ok 1 - stray output\n    1..1',
     '    not ok 1 - stray output\n    1..1\n# Subtest: next suite',
