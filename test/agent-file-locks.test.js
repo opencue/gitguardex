@@ -21,6 +21,11 @@ const {
   defineSpawnSuite
 } = require('./helpers/install-test-helpers');
 
+const LOCK_PY = path.resolve(
+  __dirname,
+  '../package/gitguardex/templates/scripts/agent-file-locks.py'
+);
+
 function writeFile(repoDir, rel, content = 'x\n') {
   const abs = path.join(repoDir, rel);
   fs.mkdirSync(path.dirname(abs), { recursive: true });
@@ -35,13 +40,17 @@ function makeRepo() {
 }
 
 function fireSessionHook(cwd, client, event, env = {}) {
-  const result = cp.spawnSync(process.execPath, [cliPath, 'locks', 'session-end', client], {
+  // These assertions need completion, not the CLI launcher's detach deadline.
+  const result = cp.spawnSync('python3', [LOCK_PY, 'session-end', client], {
     cwd,
     env: { ...process.env, GUARDEX_ON: '1', GUARDEX_SHARED_STATE: '', ...env },
     encoding: 'utf8',
-    input: JSON.stringify({ cwd, ...event })
+    input: JSON.stringify({ cwd, ...event }),
+    timeout: 30_000
   });
+  assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
+  return result.stderr;
 }
 
 defineSpawnSuite('agent-file-locks agent identity', () => {
@@ -293,10 +302,6 @@ defineSpawnSuite('agent-file-locks adaptive direct coordination', () => {
   });
 });
 
-const LOCK_PY = path.resolve(
-  __dirname,
-  '../package/gitguardex/templates/scripts/agent-file-locks.py'
-);
 // Drive the python tool directly with an explicit cwd so a LINKED worktree
 // resolves to itself (git rev-parse --show-toplevel), exercising the real
 // cross-worktree path rather than whatever the CLI collapses cwd to.
@@ -304,7 +309,7 @@ function locksAt(cwd, args, env = {}, timeout) {
   return cp.spawnSync('python3', [LOCK_PY, ...args], {
     cwd,
     encoding: 'utf8',
-    env: { ...process.env, ...env },
+    env: { ...process.env, CODEX_THREAD_ID: '', CLAUDE_CODE_SESSION_ID: '', ...env },
     timeout
   });
 }
@@ -693,7 +698,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
     fs.copyFileSync(path.join(repo, '.git', 'index'), alternateIndex);
     fs.writeFileSync(path.join(repo, '.git', 'index'), 'broken index');
 
-    fireSessionHook(
+    const cleanupStderr = fireSessionHook(
       linked,
       'codex',
       {
@@ -706,13 +711,7 @@ defineSpawnSuite('agent-file-locks cross-worktree (G2)', () => {
 
     assert.deepEqual(listedLocks(linked, '--branch', 'agent/a'), ['corrupt.txt']);
     assert.deepEqual(listedLocks(linked, '--branch', 'agent/b'), ['dirty.txt']);
-    assert.match(
-      fs.readFileSync(
-        path.join(repo, '.git', 'worktrees', 'next-worktree', 'guardex-session-end.log'),
-        'utf8'
-      ),
-      /corrupt\.txt.*index/
-    );
+    assert.match(cleanupStderr, /corrupt\.txt.*index/);
   });
 
   test('session end cannot release a nested worktree claim through the enclosing repository', () => {
