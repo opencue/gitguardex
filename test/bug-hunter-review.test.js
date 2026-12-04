@@ -41,6 +41,13 @@ test('BugHunter is opt-in and treats the bounded diff as data', () => {
   assert.ok(bugHunterPrompt(DIFF).endsWith(`PR diff:\n${DIFF}`));
 });
 
+test('BugHunter looks for related edge cases before returning findings', () => {
+  const [instructions] = bugHunterPrompt(DIFF).split('\nPR diff:\n');
+  assert.match(instructions, /Review every changed behavior.*do not stop at the first defect/);
+  assert.match(instructions, /success, error, cleanup and retry paths/);
+  assert.match(instructions, /Group symptoms.*same root cause.*each affected case/);
+});
+
 test('BugHunter keeps anchored findings and discards any proposed edits', () => {
   assert.deepEqual(
     bugHunterResult({ findings: [{ ...FINDING, suggestion: 'do not include this' }] }, DIFF, false),
