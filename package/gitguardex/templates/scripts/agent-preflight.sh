@@ -85,6 +85,7 @@ summarize_failed_tests() {
     let hasTapMarker = false;
     let bailedOut = false;
     let plannedResults = null;
+    let needsTrailingPlan = false;
     let topLevelResults = 0;
     let numberedResults = 0;
     let sequentialResults = true;
@@ -105,6 +106,7 @@ summarize_failed_tests() {
         hasTapMarker = true;
         bailedOut = false;
         plannedResults = null;
+        needsTrailingPlan = false;
         streamStart = results.length;
         topLevelResults = 0;
         numberedResults = 0;
@@ -130,13 +132,15 @@ summarize_failed_tests() {
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
         // A bailout can precede both the enclosing subtest result and the plan.
-        if (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || topLevelResults === 0)) {
+        if (needsTrailingPlan ||
+            (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || topLevelResults === 0))) {
           results.length = streamStart;
         }
         bailedOut = true;
         streamStart = results.length;
         hasTapMarker = false;
         plannedResults = null;
+        needsTrailingPlan = false;
         topLevelResults = 0;
         numberedResults = 0;
         sequentialResults = true;
@@ -157,6 +161,7 @@ summarize_failed_tests() {
             sequentialResults = true;
           }
           hasSubtestMarker = true;
+          needsTrailingPlan = false;
         }
         clearChildren(subtest[1].length);
         continue;
@@ -189,11 +194,13 @@ summarize_failed_tests() {
           sequentialResults = true;
         }
         const planSize = Number(plan[1]);
-        // Without a header, only a complete sequence confirms a trailing plan.
-        const trailingPlan = topLevelResults > 0 &&
-          (hasTapMarker || (topLevelResults === planSize && sequentialResults));
-        if (planSize === 0 || (!hasTapMarker && !trailingPlan)) results.length = streamStart;
+        // A numbered sequence or subtest can identify a stream with a bad plan count.
+        const trailingPlan = (hasSubtestMarker && results.length > streamStart) ||
+          (topLevelResults > 0 && (hasTapMarker ||
+            (sequentialResults && (topLevelResults === planSize || numberedResults > 0))));
+        if (!trailingPlan && (planSize === 0 || !hasTapMarker)) results.length = streamStart;
         hasTapMarker = true;
+        needsTrailingPlan = false;
         // A trailing or empty plan ends this stream. The next one may omit its header.
         if (trailingPlan || planSize === 0) {
           streamStart = results.length;
@@ -219,9 +226,22 @@ summarize_failed_tests() {
       // Rejected results still own their diagnostic blocks.
       lastResult = { depth: indent.length };
       clearChildren(indent.length);
-      if (plannedResults !== null && topLevelResults >= plannedResults) continue;
+      if (plannedResults !== null && topLevelResults >= plannedResults) {
+        if (indent || (number && Number(number) !== 1)) continue;
+        // A new top-level sequence needs a trailing plan to distinguish it from teardown output.
+        streamStart = results.length;
+        hasTapMarker = false;
+        plannedResults = null;
+        needsTrailingPlan = true;
+        topLevelResults = 0;
+        numberedResults = 0;
+        sequentialResults = true;
+      }
       if (indent) {
         const depth = indent.length;
+        if (Array.from(nestedResults).some(([parentDepth, scope]) =>
+          parentDepth < depth && scope.size !== undefined && scope.count >= scope.size
+        )) continue;
         const scope = nestedResults.get(depth) ?? { count: 0 };
         const testNumber = number ? Number(number) : scope.count + 1;
         if (scope.size !== undefined &&
@@ -261,7 +281,8 @@ summarize_failed_tests() {
     }
     // Without a header or plan, require explicit sequence numbers or a completed subtest.
     const hasCompletedSubtest = hasSubtestMarker && topLevelResults === 1 && results[streamStart]?.depth > 0;
-    if (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !hasCompletedSubtest))) {
+    if (needsTrailingPlan ||
+        (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !hasCompletedSubtest)))) {
       results.length = streamStart;
     }
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.

@@ -161,6 +161,33 @@ process.exitCode = 1;
     'unnumbered failure in a headerless stream'
   ]);
 
+  for (const [output, failedTests] of [
+    [
+      '1..1\nok 1 - first stream\nnot ok 1 - second stream\nok 2 - sibling\n1..2',
+      ['second stream']
+    ],
+    ['not ok 1 - incomplete stream\n1..2', ['incomplete stream']],
+    [
+      '# Subtest: incomplete suite\n    not ok 1 - child failure\nnot ok 1 - incomplete suite\n1..2',
+      ['child failure', 'incomplete suite']
+    ],
+    [
+      'TAP version 13\n    1..1\n    ok 1 - planned child\n        not ok 1 - postamble\nnot ok 1 - parent',
+      ['parent']
+    ]
+  ]) {
+    fs.writeFileSync(eventFile, '');
+    fs.writeFileSync(
+      path.join(cwd, 'fixture.cjs'),
+      `console.log(${JSON.stringify(output)}); process.exitCode = 1;`
+    );
+    const report = run();
+    assert.ifError(report.error);
+    assert.equal(report.status, 1, report.stderr);
+    assert.match(report.stderr, /\[agent-preflight\] Failed tests:/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(eventFile, 'utf8')).failedTests, failedTests);
+  }
+
   for (const output of [
     '    not ok 1 - indented application output',
     '    not ok 1 - indented application output\nok application started',
