@@ -182,6 +182,21 @@ process.exitCode = 1;
     ],
     ['not ok 1 - incomplete stream\n1..2', ['incomplete stream']],
     [
+      'not ok 1 - first failure\nnot ok 1 - duplicate\nnot ok 3 - out of range\n' +
+        'not ok - second failure\n1..2',
+      ['first failure', 'second failure']
+    ],
+    [
+      '1..1\nok 1 - completed stream\nnot ok 1 - new failure\n' +
+        'not ok 3 - out of range\nok 2 - sibling\n1..2',
+      ['new failure']
+    ],
+    [
+      'TAP version 13\nnot ok 1 - line\u2028separator\nok 2 - passing sibling\n' +
+        'not ok 3 - paragraph\u2029separator\n1..3',
+      ['line separator', 'paragraph separator']
+    ],
+    [
       'not ok 1 - startup log\n1..1\nnot ok 1 - actual failure',
       ['actual failure']
     ],
@@ -206,11 +221,22 @@ process.exitCode = 1;
       ['child failure']
     ],
     [
+      '# Subtest: interrupted suite\n    not ok 1 - child failure\n# Subtest: next suite\n1..1',
+      ['child failure']
+    ],
+    [
       'TAP version 13\n# Subtest: outer\n    # Subtest: interrupted suite\n' +
         '        not ok 1 - first failure\n        not ok 2 - second failure\n        1..2\n' +
         '    # Subtest: next suite\n    1..1',
       ['first failure', 'second failure']
     ],
+    ...[1, 2].map((size) => [
+      'TAP version 13\n# Subtest: outer\n    # Subtest: interrupted suite\n' +
+        '        not ok 1 - interrupted failure\n    # Subtest: sibling\n' +
+        '    not ok 1 - sibling failure\n' +
+        `    1..${size}\nnot ok 1 - outer\n  ---\n  failureType: subtestsFailed\n  ...\n1..1`,
+      size === 2 ? ['interrupted failure', 'sibling failure'] : ['sibling failure']
+    ]),
     [
       'TAP version 13\n# Subtest: outer\n    # Subtest: interrupted suite\n' +
         '        not ok 1 - child failure\n        1..1\n    1..1\n' +
@@ -283,6 +309,18 @@ process.exitCode = 1;
       'TAP version 13\n    not ok 1 - application output\n' +
         'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...',
       ['parent']
+    ],
+    ...['', '1..1'].map((plan) => [
+      'TAP version 13\n# Subtest: parent\n        not ok 1 - deep application output\n' +
+        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n' + plan,
+      ['parent']
+    ]),
+    [
+      'TAP version 13\n# Subtest: parent\n    # Subtest: inner\n' +
+        '        not ok 1 - real inner failure\n        1..1\n    not ok 1 - inner\n' +
+        '      ---\n      failureType: subtestsFailed\n      ...\n    1..1\n' +
+        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
+      ['real inner failure']
     ],
     [
       'TAP version 13\n1..1\n    not ok 1 - application output\n    1..1\n' +

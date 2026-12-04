@@ -95,6 +95,8 @@ summarize_failed_tests() {
     let diagnosticIndent = null;
     let diagnosticFieldIndent = null;
     let hasSubtestMarker = false;
+    // Node TAP indents direct subtest output four spaces past its marker.
+    const subtestIndent = 4;
     const pendingSubtests = new Set();
     const closeSubtests = (depth) => {
       for (const markerDepth of pendingSubtests) {
@@ -216,11 +218,13 @@ summarize_failed_tests() {
       const nestedPlan = text.match(/^([ \t]+)1\.\.(\d+)(?:[ \t]+#.*)?$/);
       if (nestedPlan) {
         const depth = nestedPlan[1].length;
+        const markerDepth = Math.max(-1, ...Array.from(pendingSubtests).filter((marker) => marker < depth));
+        if (markerDepth >= 0 && depth !== markerDepth + subtestIndent) continue;
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
         if (scope.size !== undefined) continue;
         clearChildren(depth);
         scope.size = Number(nestedPlan[2]);
-        scope.hasSubtestPlan = Array.from(pendingSubtests).some((markerDepth) => markerDepth < depth);
+        scope.hasSubtestPlan = markerDepth >= 0;
         // A trailing plan can invalidate already buffered results and their children.
         for (let i = results.length - 1; i >= streamStart && results[i].depth >= depth; i--) {
           const result = results[i];
@@ -246,7 +250,8 @@ summarize_failed_tests() {
             result.markerDepth >= depth || result.scope?.size !== undefined ||
             parent.failureType === "subtestsFailed"
           );
-          if (!attached && (scope.numbers.size >= scope.size || !result.scope?.hasSubtestPlan)) {
+          const interrupted = result.markerDepth === depth || result.scope?.hasSubtestPlan;
+          if (!attached && (scope.numbers.size >= scope.size || !interrupted)) {
             results.splice(i, 1);
           }
         }
@@ -254,7 +259,7 @@ summarize_failed_tests() {
         continue;
       }
       const plan = text.match(/^1\.\.(\d+)(?:[ \t]+#.*)?$/);
-      const match = text.match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/);
+      const match = text.match(/^([ \t]*)(not ok|ok)(?:[ \t]+(.*))?$/s);
       const number = match?.[3]?.match(/^\d+(?:[ \t]+|$)/)?.[0] ?? "";
       if (bailedOut) {
         // A plan or a result starting a new sequence can begin a headerless stream.
@@ -270,18 +275,16 @@ summarize_failed_tests() {
         if (plannedResults !== null) {
           streamStart = results.length;
           topLevelResults = 0;
-          sequentialResults = true;
         }
         const planSize = Number(plan[1]);
-        // After a complete plan, unmarked output needs a matching count.
-        const matchesHeaderlessPlan = sequentialResults && (topLevelResults === planSize ||
-          (completedPlan === null && topLevelResults < planSize));
-        // A skip-all plan cannot validate earlier result-shaped logs.
-        const trailingPlan = planSize > 0 && ((hasSubtestMarker && results.length > streamStart &&
+        const hasStreamEvidence = (hasSubtestMarker &&
           (hasTapMarker || topLevelResults <= planSize || hasSubtestEvidence())) ||
-          (topLevelResults > 0 && (hasTapMarker || matchesHeaderlessPlan)));
-        if (trailingPlan) {
+          (topLevelResults > 0 && hasTapMarker);
+        let trailingPlan = false;
+        // A skip-all plan cannot validate earlier result-shaped logs.
+        if (planSize > 0 && results.length > streamStart) {
           const seen = new Set();
+          let sequentialSlots = true;
           let start = streamStart;
           let kept = streamStart;
           // A valid parent slot does not validate indented logs.
@@ -297,15 +300,22 @@ summarize_failed_tests() {
               }
             }
             if (validSlot) {
+              if (slot !== seen.size + 1) sequentialSlots = false;
               seen.add(slot);
               results[kept++] = results[i];
             }
             start = i + 1;
           }
-          // A validated nested plan can also confirm the last subtest before its parent result arrives.
+          // A nested plan or sibling marker can confirm a subtest whose parent result is missing.
           for (let i = start; seen.size < planSize && i < results.length; i++) {
-            if (results[i].scope?.hasSubtestPlan) results[kept++] = results[i];
+            const result = results[i];
+            if (result.scope?.hasSubtestPlan || (result.markerDepth === 0 && result.closedAt === 0)) {
+              results[kept++] = result;
+            }
           }
+          // After a complete plan, unmarked output needs a full sequence of valid slots.
+          trailingPlan = hasStreamEvidence || (sequentialSlots && seen.size > 0 &&
+            (seen.size === planSize || completedPlan === null));
           results.length = kept;
         }
         if (!trailingPlan) results.length = streamStart;
@@ -343,6 +353,7 @@ summarize_failed_tests() {
       clearChildren(depth);
       closeSubtests(depth);
       lastResult.markerDepth = Math.max(-1, ...pendingSubtests);
+      if (lastResult.markerDepth >= 0 && depth !== lastResult.markerDepth + subtestIndent) continue;
       if (plannedResults !== null && topLevelResults >= plannedResults) {
         if (indent || (number && Number(number) !== 1)) continue;
         // A new top-level sequence needs a matching trailing plan or bailout.
@@ -399,7 +410,7 @@ summarize_failed_tests() {
       if (expected) {
         while (results.length > streamStart && isChild(results.at(-1), depth)) results.pop();
       }
-      const printableName = name.replace(/\\([\\#])/g, "$1").replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
+      const printableName = name.replace(/\\([\\#])/g, "$1").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim();
       const failedName = status === "not ok" && !expected
         ? printableName || (number ? "TAP test #" + number.trim() : "Unnamed TAP test")
         : "";
