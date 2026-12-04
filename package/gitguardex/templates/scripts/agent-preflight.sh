@@ -168,6 +168,7 @@ summarize_failed_tests() {
         hasSubtestMarker = false;
         pendingSubtests.clear();
         nestedResults.clear();
+        plannedNumbers.clear();
         continue;
       }
       if (diagnosticIndent !== null) {
@@ -183,7 +184,7 @@ summarize_failed_tests() {
               const failureType = field[2]
                 .match(/^(["\x27]?)failureType\1[ \t]*:[ \t]+(["\x27]?)(subtestsFailed|cancelledByParent)\2(?:[ \t]+#.*)?$/)?.[3];
               if (failureType) lastResult.failureType = failureType;
-              if (failureType === "subtestsFailed" && hasTapMarker && plannedResults === null &&
+              if (failureType === "subtestsFailed" && plannedResults === null &&
                   lastResult.depth === 0 && lastResult === results.at(-1)) {
                 discardUnownedTail(results.length - 1);
               }
@@ -410,8 +411,9 @@ summarize_failed_tests() {
         lastResult.testNumber = testNumber;
       } else {
         const testNumber = number ? Number(number) : topLevelResults + 1;
-        if (plannedResults !== null) {
-          if (testNumber < 1 || testNumber > plannedResults || plannedNumbers.has(testNumber)) {
+        if (plannedResults !== null || (hasTapMarker && number)) {
+          if ((plannedResults !== null && (testNumber < 1 || testNumber > plannedResults)) ||
+              plannedNumbers.has(testNumber)) {
             while (results.length > streamStart && isChild(results.at(-1), depth)) results.pop();
             continue;
           }
@@ -420,7 +422,15 @@ summarize_failed_tests() {
         if (status === "ok" || plannedResults !== null) discardUnownedTail();
         lastResult.testNumber = number ? testNumber : null;
         topLevelResults += 1;
-        if (topLevelResults === plannedResults) hasSubtestMarker = false;
+        if (topLevelResults === plannedResults) {
+          // A complete plan excludes closed subtests with no enclosing result.
+          let kept = streamStart;
+          for (let i = streamStart; i < results.length; i++) {
+            if (results[i].depth === 0 || isChild(results[i], 0)) results[kept++] = results[i];
+          }
+          results.length = kept;
+          hasSubtestMarker = false;
+        }
         if (number) numberedResults += 1;
         if (testNumber !== topLevelResults) sequentialResults = false;
       }

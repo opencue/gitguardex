@@ -349,6 +349,11 @@ process.exitCode = 1;
         'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...',
       ['parent']
     ],
+    [
+      'ok 1 - first test\n    not ok 1 - unowned log\n' +
+        'not ok 2 - parent\n  ---\n  failureType: subtestsFailed\n  ...',
+      ['parent']
+    ],
     ...['', '1..1'].map((plan) => [
       'TAP version 13\n# Subtest: parent\n        not ok 1 - deep application output\n' +
         'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n' + plan,
@@ -375,6 +380,15 @@ process.exitCode = 1;
       ['parent']
     ],
     ['1..2\nok 1 - first test\nnot ok 1 - duplicate\nnot ok 2 - second test', ['second test']],
+    [
+      'TAP version 13\n1..1\n# Subtest: interrupted\n    not ok 1 - orphan\n' +
+        '# Subtest: sibling\nnot ok 1 - sibling',
+      ['sibling']
+    ],
+    [
+      'TAP version 13\nok 1 - first test\nnot ok 1 - duplicate\nnot ok 2 - second test',
+      ['second test']
+    ],
     [
       '1..2\nok 1 - first test\n# Subtest: duplicate\n    not ok 1 - stray child\n' +
         'not ok 1 - duplicate\n# Subtest: out of range\n    not ok 1 - stray child\n' +
