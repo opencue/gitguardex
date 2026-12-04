@@ -1167,16 +1167,20 @@ def extract_shell_command(tool_input: dict) -> str:
 
 HEAVY_JS_TOOLS = {"jest", "vitest", "tsc", "tsgo", "vue-tsc", "nx", "turbo"}
 HEAVY_JS_SCRIPTS = re.compile(r"^(?:build|test|typecheck|type-check|dev)(?:[:.-]|$)")
-HEAVY_NODE_ENTRY = re.compile(r"(?:^|/)(?:build-[^/]+|jest|vitest|tsc)\.(?:[cm]?js)$")
+HEAVY_NODE_ENTRY = re.compile(r"(?:^|/)(?:(jest|vitest|tsc)\.[cm]?js|bin/(tsc)|build-[^/]+\.[cm]?js)$")
 # Keep shell syntax distinct from words until shlex removes quotes and escapes.
+HEAVY_SHELL_WORD_PART = re.compile(
+    r"""(?:\\[\s\S]|'[^']*'|\$(?!\()|[^ \t\r\n|&;()<>'"`\\$])+"""
+)
 HEAVY_SHELL_TOKEN = re.compile(
     r"(?P<comment>#[^\n]*)|(?P<continuation>\\\n)|(?P<newline>\n)|"
-    r"(?P<redirect><<<|<<-?|<>|<&|&>>?|>>|>&|>\||[<>])|(?P<separator>[|&;()])|"
-    r"""(?P<word>(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\r\n|&;()<>'"\\])+)|"""
-    r"[ \t\r]+|(?P<invalid>.)"
+    r"(?P<redirect><<<|<<-?|<>|<&|&>>?|>>|>&|>\||[<>])|(?P<separator>;;&|;;|;&|[|&;()])|"
+    r"[ \t\r]+"
 )
 HEAVY_SHELL_PREFIXES = {"!", "{", "if", "elif", "then", "else", "while", "until", "do"}
 HEAVY_SHELL_ESCAPES = re.compile(r"""'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]""")
+HEAVY_BACKTICKS = re.compile(r"`((?:\\[\s\S]|[^`\\])*)`")
+HEAVY_EXPANSION_WORD = "__gx_expansion__"
 PACKAGE_VALUE_OPTIONS = {
     "--cache", "--config", "--cwd", "--dir", "--filter", "--globalconfig",
     "--include", "--location", "--loglevel", "--omit", "--package", "--prefix",
@@ -1220,79 +1224,225 @@ def heavy_heredoc_delimiter(raw: str) -> str:
     return HEAVY_SHELL_ESCAPES.sub(unquote, raw)
 
 
-def skip_heavy_heredoc(command: str, position: int, delimiter: str, strip_tabs: bool, quoted: bool) -> int:
+def heavy_heredoc(command: str, position: int, delimiter: str, strip_tabs: bool, quoted: bool) -> tuple[str, int]:
+    lines = []
     continued = ""
     while position < len(command):
         end = command.find("\n", position)
         if end == -1:
-            return len(command)
+            end = len(command)
         line = continued + command[position:end]
-        position = end + 1
-        if not quoted and re.search(r"(?<!\\)(?:\\\\)*\\$", line):
+        position = min(end + 1, len(command))
+        if not quoted and end < len(command) and re.search(r"(?<!\\)(?:\\\\)*\\$", line):
             continued = line[:-1]
             continue
         if (line.lstrip("\t") if strip_tabs else line) == delimiter:
-            return position
+            break
+        if not quoted:
+            lines.append(line)
         continued = ""
-    return position
+    return "\n".join(lines), position
+
+
+def heavy_shell_expansion(command: str, position: int, depth: int) -> tuple[bool, int]:
+    if command.startswith("$((", position):
+        return heavy_shell_arithmetic(command, position + 3, depth)
+    if command[position] == "`":
+        match = HEAVY_BACKTICKS.match(command, position)
+        if not match:
+            raise ValueError("unclosed backtick substitution")
+        source = re.sub(r"\\([$`\\\n])", lambda escape: escape[1].strip("\n"), match[1])
+        return unqueued_heavy_command(source, depth + 1), match.end()
+    return scan_heavy_shell(command, position + 2, depth + 1, stop_at_paren=True)
+
+
+def heavy_shell_arithmetic(command: str, position: int, depth: int) -> tuple[bool, int]:
+    nesting = 0
+    heavy = False
+    while position < len(command):
+        char = command[position]
+        if command.startswith("$(", position) or char == "`":
+            found, position = heavy_shell_expansion(command, position, depth)
+            heavy |= found
+            continue
+        if char == "(":
+            nesting += 1
+        elif char == ")":
+            if not nesting and command.startswith("))", position):
+                return heavy, position + 2
+            nesting -= 1
+        position += 2 if char == "\\" else 1
+    raise ValueError("unclosed arithmetic expression")
+
+
+def heavy_expansion_text(
+    command: str, position: int, depth: int, *, double_quoted: bool,
+) -> tuple[str, bool, int]:
+    """Scan expansions in a double-quoted word or an expanding heredoc."""
+    parts = []
+    heavy = False
+    start = position
+    while position < len(command):
+        char = command[position]
+        if double_quoted and char == '"':
+            parts.append(command[start:position])
+            return "".join(parts), heavy, position + 1
+        if char == "\\":
+            position += 2
+            continue
+        if command.startswith("$(", position) or char == "`":
+            if double_quoted:
+                parts.extend((command[start:position], HEAVY_EXPANSION_WORD))
+            found, position = heavy_shell_expansion(command, position, depth)
+            heavy |= found
+            start = position
+            continue
+        position += 1
+    if double_quoted:
+        raise ValueError("unclosed double quote")
+    return "", heavy, position
+
+
+def read_heavy_shell_word(command: str, position: int, depth: int) -> tuple[str, bool, int]:
+    parts = []
+    heavy = False
+    while position < len(command):
+        part = HEAVY_SHELL_WORD_PART.match(command, position)
+        if part:
+            parts.append(part[0])
+            position = part.end()
+        elif command[position] == '"':
+            content, found, position = heavy_expansion_text(command, position + 1, depth, double_quoted=True)
+            parts.append(f'"{content}"')
+            heavy |= found
+        elif command[position] == "`" or command.startswith(("$(", "<(", ">("), position):
+            found, position = heavy_shell_expansion(command, position, depth)
+            parts.append(HEAVY_EXPANSION_WORD)
+            heavy |= found
+        else:
+            break
+    if not parts:
+        raise ValueError("invalid shell word")
+    return heavy_shell_word("".join(parts)), heavy, position
 
 
 def unqueued_heavy_command(command: str, depth: int = 0) -> bool:
     """Recognize common literal foreground build/test/dev commands, not arbitrary shell code."""
     if not command or depth > 3:
         return False
+    try:
+        return scan_heavy_shell(command, 0, depth)[0]
+    except (ValueError, RecursionError):
+        return False
+
+
+def scan_heavy_shell(
+    command: str, position: int, depth: int, *, stop_at_paren: bool = False,
+) -> tuple[bool, int]:
     segments: list[list[str]] = []
     segment: list[str] = []
     heredocs: list[tuple[str, bool, bool]] = []
     redirect = ""
     descriptor_end = -1
     array_depth = 0
-    position = 0
+    group_depth = 0
+    cases: list[str] = []
+    pattern_depth = 0
+    pattern_start = False
+    heavy = False
     while position < len(command):
-        token = HEAVY_SHELL_TOKEN.match(command, position)
+        in_pattern = bool(cases and cases[-1] == "pattern")
+        if command.startswith("((", position) and not in_pattern and segment in ([], ["for"]):
+            found, position = heavy_shell_arithmetic(command, position + 2, depth)
+            heavy |= found
+            continue
+        token = None if command.startswith(("<(", ">("), position) else HEAVY_SHELL_TOKEN.match(command, position)
+        if token is None:
+            start = position
+            raw, found, position = read_heavy_shell_word(command, position, depth)
+            if redirect in {"<<", "<<-"}:
+                # The delimiter itself is subject to quote removal only.
+                raw = heavy_shell_word(command[start:position])
+                delimiter = heavy_heredoc_delimiter(raw)
+                heredocs.append((delimiter, redirect == "<<-", raw != delimiter))
+                redirect = ""
+                continue
+            heavy |= found
+            if redirect:
+                redirect = ""
+            elif array_depth:
+                continue
+            elif cases and cases[-1] == "subject":
+                cases[-1] = "in"
+            elif cases and cases[-1] == "in" and raw == "in":
+                cases[-1] = "pattern"
+                pattern_start = True
+            elif cases and raw == "esac" and (pattern_start if in_pattern else not segment):
+                cases.pop()
+                pattern_start = False
+            elif in_pattern:
+                pattern_start = False
+            elif not segment and raw == "case":
+                cases.append("subject")
+            elif segment or raw not in HEAVY_SHELL_PREFIXES:
+                segment.append(raw)
+                descriptor_end = position if re.fullmatch(r"[0-9]+", raw) else -1
+                if command.startswith("(", position) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\+?=", raw):
+                    array_depth = 1
+                    position += 1
+            continue
         position = token.end()
-        if token.lastgroup == "invalid":
-            return False
         if array_depth:
-            # Array elements are data, but inner parentheses can contain commands.
             if token[0] == "(":
                 array_depth += 1
             elif token[0] == ")":
                 array_depth -= 1
-                if array_depth == 0:
-                    continue
-            elif array_depth == 1:
-                continue
+            continue
+        if in_pattern:
+            if token[0] == "(":
+                if not pattern_start:
+                    pattern_depth += 1
+                pattern_start = False
+            elif token[0] == ")":
+                if pattern_depth:
+                    pattern_depth -= 1
+                else:
+                    cases[-1] = "body"
+                    pattern_start = False
+            continue
         if token.lastgroup in {"separator", "newline"}:
             segments.append(segment)
             segment = []
             descriptor_end = -1
             redirect = ""
+            if token[0] == "(":
+                group_depth += 1
+            elif token[0] == ")":
+                if stop_at_paren and not group_depth:
+                    break
+                group_depth -= 1
+            elif token[0] in {";;", ";&", ";;&"} and cases and cases[-1] == "body":
+                cases[-1] = "pattern"
+                pattern_start = True
             if token.lastgroup == "newline":
                 for delimiter, strip_tabs, quoted in heredocs:
-                    position = skip_heavy_heredoc(command, position, delimiter, strip_tabs, quoted)
+                    body, position = heavy_heredoc(command, position, delimiter, strip_tabs, quoted)
+                    if body:
+                        _, found, _ = heavy_expansion_text(body, 0, depth, double_quoted=False)
+                        heavy |= found
                 heredocs.clear()
         elif token.lastgroup == "redirect":
             if token.start() == descriptor_end and token[0][0] != "&":
                 segment.pop()
             redirect = token[0]
             descriptor_end = -1
-        elif token.lastgroup == "word":
-            raw = heavy_shell_word(token[0])
-            if redirect:
-                if redirect in {"<<", "<<-"}:
-                    delimiter = heavy_heredoc_delimiter(raw)
-                    heredocs.append((delimiter, redirect == "<<-", raw != delimiter))
-                redirect = ""
-            elif segment or raw not in HEAVY_SHELL_PREFIXES:
-                segment.append(raw)
-                descriptor_end = position if re.fullmatch(r"[0-9]+", raw) else -1
-                if (not array_depth and command[position:position + 1] == "("
-                        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\+?=", raw)):
-                    array_depth = 1
-                    position += 1
+    else:
+        if stop_at_paren:
+            raise ValueError("unclosed command substitution")
     segments.append(segment)
-    return any(heavy_shell_segment(shlex.split(" ".join(words)), depth) for words in segments)
+    return heavy or (depth <= 3 and any(
+        heavy_shell_segment(shlex.split(" ".join(words)), depth) for words in segments
+    )), position
 
 
 def leading_heavy_options(
@@ -1393,8 +1543,13 @@ def heavy_shell_segment(words: list[str], depth: int) -> bool:
             return True
         if "--run" in options:
             return bool(operands and HEAVY_JS_SCRIPTS.match(operands[0]))
-        return bool(operands and not options & {"-e", "-p", "--eval", "--print"}
-                    and HEAVY_NODE_ENTRY.search(operands[0]))
+        if not operands or options & {"-e", "-p", "--eval", "--print"}:
+            return False
+        entry = HEAVY_NODE_ENTRY.search(operands[0])
+        if not entry:
+            return False
+        cli = entry[1] or entry[2]
+        return heavy_shell_segment([cli, *operands[1:]], depth) if cli else True
     before_separator = args[:args.index("--")] if "--" in args else args
     has_help_or_version = bool(HELP_VERSION_OPTIONS.intersection(before_separator))
     if name in {"npm", "npx", "pnpm", "yarn", "bun", "bunx"}:
@@ -1411,7 +1566,13 @@ def heavy_shell_segment(words: list[str], depth: int) -> bool:
             options, args = leading_heavy_options(args[2:], value_options)
             if options & HELP_VERSION_OPTIONS or not args:
                 return False
+        if name == "pnpm" and args[0] == "recursive":
+            options, args = leading_heavy_options(args[1:], value_options)
+            if options & HELP_VERSION_OPTIONS or not args:
+                return False
         action = args[0]
+        if name == "npm" and action == "x":
+            action = "exec"
         if name == "npm" and action in {"t", "tst"}:
             return True
         if name == "bun" and action == "test" and bun_test_help(args[1:]):
