@@ -942,12 +942,13 @@ test('watch gives the oldest deferred read a turn despite newer writes', async (
 });
 
 test('watch keeps a deferred history retry when rotation skips its journal', async (t) => {
-  const { root, file, now, emit } = fixture(t);
+  const startedAt = Date.now();
+  const { root, file, now, emit } = fixture(t, process.pid, startedAt);
   const longRecord = ' '.repeat(2 * 1024 * 1024 - 1024) + '\n';
   emit({ detail: 'older live stage' });
   fs.appendFileSync(file, longRecord);
   const dir = path.dirname(file);
-  const competing = fixture(t, 2147483647, now + 39);
+  const competing = fixture(t, 2147483647, startedAt + 39);
   competing.emit({});
   fs.appendFileSync(competing.file, longRecord);
   const newest = path.join(dir, path.basename(competing.file));
@@ -959,7 +960,7 @@ test('watch keeps a deferred history retry when rotation skips its journal', asy
     if (offset === 0) continue;
     const journal = path.join(
       dir,
-      `finish-${(now + offset).toString(36)}-2147483647-aabb1122.jsonl`
+      `finish-${(startedAt + offset).toString(36)}-2147483647-aabb1122.jsonl`
     );
     const recent = offset >= 36;
     fs.writeFileSync(journal, recent || (offset >= 1 && offset <= 4) ? filler : '', {
@@ -1334,7 +1335,7 @@ test('watch keeps a live update after a complete record that cannot be decoded',
   assert.equal((await createFinishStatusReader(root)(now))?.waitingFor, 'waiting for CI');
 });
 
-test('watch skips history on each refresh when the tail records a successful finish', async (t) => {
+test('watch reads only the tail of a successful finish and reuses the result', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'x'.repeat(256 * 1024) });
   emit({ state: 'finished' });
@@ -1347,8 +1348,8 @@ test('watch skips history on each refresh when the tail records a successful fin
   const read = createFinishStatusReader(root);
   assert.equal(await read(now), null);
   assert.equal(await read(now + 1000), null);
-  assert.equal(positions.length, 2);
-  assert.ok(positions.every((position) => position > 0));
+  assert.equal(positions.length, 1);
+  assert.ok(positions[0] > 0);
 });
 
 test('watch keeps a recent failure outside the tail after its writer exits', async (t) => {
@@ -1664,8 +1665,7 @@ test('interactive watch keeps the summary after reflow to one row and restores t
   assert.equal(result.status, 130);
   assert.equal(
     fs.readFileSync(outputPath, 'utf8'),
-    '\x1b[?1049h\x1b[2J\x1b[HGITGUARDEX FINISH · no active run\n\r' +
-      '\x1b[2J\x1b[HGITGUARDEX…\x1b[?1049l'
+    '\x1b[?1049h\x1b[2J\x1b[HGITGUARDEX FINISH · no active run\n\r' + '\x1b[2J\x1b[Hidle\x1b[?1049l'
   );
 });
 
