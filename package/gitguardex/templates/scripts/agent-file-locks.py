@@ -789,21 +789,24 @@ def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False
             restore.append((root, identity, state))
         if blocked_paths:
             return blocked_paths
-        # Finish the source registries before unblocking the destination.
-        for root, identity, state in restore:
-            if worktree_directory_id(root) != identity:
-                raise LockError('cannot recover the interrupted claim: a worktree moved')
-            current = load_state(root)
-            if paths is not None:
-                # Only replace surviving barriers: an old helper could have
-                # changed even the same path before or after it was protected.
-                affected = (paths if barrier is None else
-                            {path for path in paths if current['locks'].get(path) == barrier})
-                locks = {path: entry for path, entry in current['locks'].items() if path not in affected}
-                locks.update((path, entry) for path, entry in state['locks'].items() if path in affected)
-                state = {'locks': locks}
-            if current != state:
-                write_state(root, state)
+        # Publish or restore claims before removing barriers that have no
+        # replacement, so a journal-unaware helper cannot see an unlocked gap.
+        for remove_barriers in ((False, True) if barrier is not None else (True,)):
+            for root, identity, state in restore:
+                if worktree_directory_id(root) != identity:
+                    raise LockError('cannot recover the interrupted claim: a worktree moved')
+                current = load_state(root)
+                if paths is not None:
+                    # Preserve changes a journal-unaware helper made outside a barrier.
+                    affected = (paths if barrier is None else {
+                        path for path in paths if current['locks'].get(path) == barrier
+                        and (remove_barriers or path in state['locks'])
+                    })
+                    locks = {path: entry for path, entry in current['locks'].items() if path not in affected}
+                    locks.update((path, entry) for path, entry in state['locks'].items() if path in affected)
+                    state = {'locks': locks}
+                if current != state:
+                    write_state(root, state)
         if any(worktree_directory_id(root) != identity for root, identity, _ in restore):
             raise LockError('cannot recover the interrupted claim: a worktree moved')
         journal.unlink()
@@ -951,7 +954,7 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             if (candidate := prepared.get((root, file_path))) and candidate[0] == entry:
                 if pending is None:
                     pending = session_pending_handoffs(repo_root)
-                if (str(root), file_path) not in pending:
+                if entry not in pending.get(file_path, []):
                     reusable.append((file_path, entry))
                     continue
             if not compatible:
@@ -1378,6 +1381,9 @@ def cmd_allow_delete(args: argparse.Namespace, repo_root: Path, pending: set[str
         entry.pop('session_release', None)
         if entry.get('session_owner') != session_owner:
             entry.pop('session_owner', None)
+        elif session_owner:
+            # A close hook that predates this approval must skip the renewed claim.
+            entry['claimed_at'] = now_iso()
 
     if missing or foreign:
         if missing:
@@ -1724,8 +1730,8 @@ def prepare_claim_releases(
     return prepared
 
 
-def session_pending_handoffs(repo_root: Path) -> set[tuple[str, str]]:
-    pending = set()
+def session_pending_handoffs(repo_root: Path) -> dict[str, list[dict[str, Any]]]:
+    pending: dict[str, list[dict[str, Any]]] = {}
     try:
         requests = list(handoff_dir(repo_root).iterdir())
     except FileNotFoundError:
@@ -1734,7 +1740,7 @@ def session_pending_handoffs(repo_root: Path) -> set[tuple[str, str]]:
         if path.suffix == '.json':
             request = read_handoff(path)
             if not request.get('commit'):
-                pending.add((request['owner'].get('_worktree'), request['file']))
+                pending.setdefault(request['file'], []).append(request['owner'])
     return pending
 
 
@@ -1764,7 +1770,7 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
             state = load_state(root)
             locks = state['locks']
             if (locks.get(file_path) != claim
-                    or (str(root), file_path) in session_pending_handoffs(repo_root)
+                    or {**claim, '_worktree': str(root)} in session_pending_handoffs(repo_root).get(file_path, [])
                     or session_file_stamp(index) != index_before):
                 return
             # Publishing an intent, not deleting a claim, lets the next
@@ -1804,7 +1810,7 @@ def cmd_session_end(client: str, repo_root: Path, cutoff: float) -> int:
         for root in list_worktree_roots(repo_root):
             for file_path, entry in load_state(root)['locks'].items():
                 if (entry.get('session_owner') == owner and not entry.get('handoff_id')
-                        and (str(root), file_path) not in pending):
+                        and {**entry, '_worktree': str(root)} not in pending.get(file_path, [])):
                     claimed_at = parse_iso_epoch(str(entry.get('claimed_at', '')))
                     if claimed_at is not None and claimed_at < cutoff:
                         candidates.append((root, file_path, entry))
@@ -1974,7 +1980,7 @@ def cmd_status(args: argparse.Namespace, repo_root: Path) -> int:
             if entry.get('session_release'):
                 if pending is None:
                     pending = session_pending_handoffs(repo_root)
-                if ((str(root), file_path) not in pending
+                if ({**entry, '_worktree': str(root)} not in pending.get(file_path, [])
                         and session_clean_inputs(root, file_path, entry) is not None):
                     continue
             claimed_at = str(entry.get('claimed_at', ''))
