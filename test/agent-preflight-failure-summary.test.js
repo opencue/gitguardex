@@ -409,6 +409,21 @@ process.exitCode = 1;
       ['first test']
     ],
     [
+      'TAP version 13\nok 9 - outside the plan\nok - first test\nnot ok 2 - second test\n1..2',
+      ['second test']
+    ],
+    [
+      'TAP version 13\n# Subtest: parent\n  # Subtest: misplaced\n' +
+        '      not ok 1 - indented output\n    not ok 1 - real child\n    1..1\nnot ok 1 - parent\n1..1',
+      ['real child', 'parent']
+    ],
+    ...[false, true].map((leading) => [
+      'TAP version 13\n' + (leading ? '1..2\n' : '') + 'ok 1 - first\n' +
+        '# Subtest: abandoned\n    not ok 1 - stray child\nnot ok 2 - actual failure' +
+        (leading ? '' : '\n1..2'),
+      ['actual failure']
+    ]),
+    [
       '1..2\nok 1 - first test\n# Subtest: duplicate\n    not ok 1 - stray child\n' +
         'not ok 1 - duplicate\n# Subtest: out of range\n    not ok 1 - stray child\n' +
         'not ok 3 - out of range\nnot ok 2 - second test',
@@ -501,6 +516,7 @@ process.exitCode = 1;
     '    not ok 1 - indented application output\nok application started',
     '    not ok 1 - indented application output\nnot ok 1 - result log\n# Subtest: empty marker',
     '# Subtest: unrelated name\nnot ok 1 - application output',
+    'not ok 9 - application output\n# Subtest: unrelated name\nBail out! stopped',
     '1..1\n# Subtest: only planned test\nok 1 - only planned test\n    not ok 1 - log output\nok application started',
     '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     'ok 1 - only planned test\n1..1\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',

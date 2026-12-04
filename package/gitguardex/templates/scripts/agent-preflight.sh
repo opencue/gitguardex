@@ -117,6 +117,12 @@ summarize_failed_tests() {
     };
     const isChild = (result, depth) =>
       result.depth > depth && (result.closedAt ?? Infinity) > depth;
+    const closeChildResults = (depth) => {
+      for (let i = results.length - 1; i >= streamStart && isChild(results[i], depth); i--) {
+        const result = results[i];
+        if (result.markerDepth >= depth || hasSubtestPlanEvidence(result)) result.closedAt = depth;
+      }
+    };
     const discardNestedOrphans = (depth, scope) => {
       // Check the whole scope: an orphan can precede a later direct sibling.
       let parent;
@@ -192,7 +198,11 @@ summarize_failed_tests() {
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
         // A bailout can precede both the enclosing subtest result and the plan.
-        if (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || topLevelResults === 0)) {
+        const hasInterruptedChild = results.slice(streamStart).some(
+          (result) => result.markerDepth >= 0 && isChild(result, 0)
+        );
+        if (!hasTapMarker && !hasSubtestEvidence() && !hasInterruptedChild &&
+            (!sequentialResults || topLevelResults === 0)) {
           results.length = streamStart;
         }
         discardUnownedTail();
@@ -213,6 +223,7 @@ summarize_failed_tests() {
       const subtest = text.match(/^([ \t]*)# Subtest: (.+)$/s);
       if (subtest) {
         const depth = subtest[1].length;
+        if (depth && !pendingSubtests.has(depth - subtestIndent)) continue;
         closeSubtests(depth);
         pendingSubtests.set(depth, subtest[2].trim());
         if (!subtest[1]) {
@@ -229,12 +240,7 @@ summarize_failed_tests() {
           hasSubtestMarker = true;
         }
         // A new sibling cannot own results from a previous marked subtest, even without its plan.
-        for (let i = results.length - 1; i >= streamStart && results[i].depth > depth; i--) {
-          const previous = results[i];
-          if (previous.markerDepth >= depth || hasSubtestPlanEvidence(previous)) {
-            previous.closedAt = Math.min(previous.closedAt ?? Infinity, depth);
-          }
-        }
+        closeChildResults(depth);
         clearChildren(depth);
         continue;
       }
@@ -366,9 +372,12 @@ summarize_failed_tests() {
       // Rejected results still own their diagnostic blocks.
       const depth = indent.length;
       const markerDepth = Math.max(-1, ...Array.from(pendingSubtests.keys()).filter((marker) => marker < depth));
-      const subtestName = depth === 0 ? pendingSubtests.get(0) : undefined;
+      const subtestName = pendingSubtests.get(depth);
+      const name = description.slice(number.length).replace(/^-(?:[ \t]+|$)/, "");
+      const markerName = name.replace(/[ \t]+#[ \t]*(?:TODO|SKIP)(?:[ \t].*)?$/i, "").trim();
       lastResult = { depth, markerDepth };
       if (markerDepth >= 0 && depth !== markerDepth + subtestIndent) continue;
+      if (subtestName !== undefined && markerName !== subtestName) closeChildResults(depth);
       clearChildren(depth);
       closeSubtests(depth);
       if (plannedResults !== null && topLevelResults >= plannedResults) {
@@ -415,7 +424,7 @@ summarize_failed_tests() {
             while (results.length > streamStart && isChild(results.at(-1), depth)) results.pop();
             continue;
           }
-          plannedNumbers.add(testNumber);
+          if (plannedResults !== null || number || sequentialResults) plannedNumbers.add(testNumber);
         }
         discardUnownedTail();
         lastResult.testNumber = number ? testNumber : null;
@@ -432,8 +441,7 @@ summarize_failed_tests() {
         if (number) numberedResults += 1;
         if (testNumber !== topLevelResults) sequentialResults = false;
       }
-      const name = description.slice(number.length).replace(/^-(?:[ \t]+|$)/, "");
-      lastResult.matchesSubtest = name.trim() === subtestName;
+      lastResult.matchesSubtest = markerName === subtestName;
       const expected = /(?:^|[ \t])#[ \t]*(?:TODO|SKIP)(?:[ \t]|$)/i.test(name);
       // The result for an enclosing TAP subtest follows its children.
       if (expected) {
