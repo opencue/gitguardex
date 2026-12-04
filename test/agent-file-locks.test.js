@@ -1081,6 +1081,21 @@ def publish(src, dest):
         (Path(source) / files[0]).write_text('edited at registry publication\\n')
     replace(src, dest)
     os.kill(os.getpid(), signal.SIGKILL)
+if phase == 'source moves during recovery':
+    main = runpy.run_path(script)['main']
+    resolve = main.__globals__['claim_recovery_root']
+    moved = Path(source).with_name('moved-source')
+    source_checks = 0
+    def move_source(repo_root, common, registration):
+        global source_checks
+        if registration['git_dir'] == 'worktrees/source-worktree':
+            source_checks += 1
+            if source_checks == 2:
+                subprocess.run(['git', 'worktree', 'move', source, str(moved)],
+                               cwd=Path(source).parent, check=True)
+        return resolve(repo_root, common, registration)
+    main.__globals__['claim_recovery_root'] = move_source
+    raise SystemExit(main())
 Path.replace = publish
 Path.read_text = read
 Path.unlink = retire
@@ -1098,6 +1113,14 @@ runpy.run_path(script, run_name='__main__')
         timeout: 5000
       }
     );
+    if (change === 'source moves during recovery') {
+      assert.equal(worker.status, 0, worker.error?.message || worker.stderr);
+      assert.equal(fs.existsSync(path.join(main, 'moved-source')), true);
+      assert.equal(fs.existsSync(path.join(main, '.git/agent-file-locks.pending.cleanup')), false);
+      assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', file, clean]).status, 0);
+      assert.deepEqual(listedLocks(sibling, '--branch', branch), []);
+      return;
+    }
     if (change === 'edit at intent publication' || change === 'edit at journal rename') {
       assert.equal(worker.status, 1, worker.error?.message || worker.stderr);
       assert.deepEqual(listedLocks(sibling, '--branch', branch), [file]);
@@ -1254,6 +1277,10 @@ runpy.run_path(script, run_name='__main__')
     () => checkInterruptedAcquisition('after destination publication')
   );
   for (const [phase, description] of [
+    [
+      'source moves during recovery',
+      'a linked source move during committed recovery completes the claim'
+    ],
     ['legacy release after publication', 'recovery does not undo a legacy destination release'],
     [
       'before destination publication',

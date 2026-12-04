@@ -97,6 +97,10 @@ class ClaimWorktreeUnavailable(LockError):
     pass
 
 
+class ClaimSourceMoved(LockError):
+    pass
+
+
 @dataclass
 class ClaimConflict(Exception):
     conflicts: list[tuple[str, dict[str, Any]]]
@@ -785,6 +789,8 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         if resolved is None and publish and registration == pending.get('destination'):
             raise FileNotFoundError(root)  # Retry recovery with the recipient absent.
         if resolved != root or worktree_directory_id(root) != identity:
+            if publish and registration is not None and registration != pending.get('destination'):
+                raise ClaimSourceMoved()
             raise LockError('cannot recover the interrupted claim: a worktree moved')
 
     for root, identity, registration, scope, before, after in targets:
@@ -858,8 +864,13 @@ def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False
         if original is None:
             if 'fences' not in pending:
                 raise ValueError('invalid claim journal')
-            return recover_fenced_claim(repo_root, journal, pending, committed, allow_pending,
-                                        require_destination)
+            while True:
+                try:
+                    return recover_fenced_claim(repo_root, journal, pending, committed, allow_pending,
+                                                require_destination)
+                except ClaimSourceMoved:
+                    # Resume committed cleanup using the source's current Git backlink.
+                    continue
         if 'destination_branch' in pending:
             destination, *sources = original
             if not committed:
