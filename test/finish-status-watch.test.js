@@ -902,7 +902,7 @@ test('watch retries a failure replay that fits only in a fresh read budget', asy
   assert.equal((await read(now + 2000))?.failureDetail, 'Failed tests');
 });
 
-test('watch keeps deferred heartbeat context when the tail shows a failure', async (t) => {
+test('watch defers a repeated failure until its heartbeat context can be replayed', async (t) => {
   const { root, file, now, emit } = fixture(t, 2147483647);
   const failure = {
     stage: 'preflight',
@@ -927,9 +927,11 @@ test('watch keeps deferred heartbeat context when the tail shows a failure', asy
   fs.utimesSync(newest, (now + 1000) / 1000, (now + 1000) / 1000);
 
   const deferred = await read(now + 1000);
-  assert.equal(deferred?.failureDetail, failure.detail);
-  assert.equal(deferred.scanLimited, true);
-  assert.equal((await read(now + 2000))?.lastHeartbeatAgeMs, 2000);
+  // The repeated record alone cannot prove the changed journal still failed.
+  assert.deepEqual(deferred, { state: 'scanning', scanLimited: true });
+  const replayed = await read(now + 2000);
+  assert.equal(replayed?.failureDetail, failure.detail);
+  assert.equal(replayed.lastHeartbeatAgeMs, 2000);
 });
 
 test('watch replays a rewritten preflight retry beyond the normal history window', async (t) => {
