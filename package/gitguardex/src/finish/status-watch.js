@@ -200,6 +200,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     stages.delete(event.stage);
     stages.set(event.stage, { ...event, startedAt, updatedAt, waitingFor });
   }
+  if (failed) return TERMINAL_FAILURE;
   if (failure) {
     if (snapshot) {
       const expiry = Date.parse(failure.updatedAt) + FAILURE_MAX_AGE_MS + 1;
@@ -207,7 +208,6 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     }
     return { ...failure, lastHeartbeatAt: lastHeartbeatAt ?? null };
   }
-  if (failed) return TERMINAL_FAILURE;
   const recentStages = [...stages.values()].reverse();
   const event =
     recentStages
@@ -328,12 +328,16 @@ function createFinishStatusReader(repoRoot, signal) {
     }
     scanLimited ||= selected.size < candidates.length;
     // Retry in FIFO order, independent of how often the journals are written.
-    const pending = new Map([...deferredReads].map((file, index) => [file, index]));
+    const listedFiles = new Set(candidates.map(({ file }) => file));
+    const pending = new Map(
+      [...deferredReads].filter((file) => listedFiles.has(file)).map((file, index) => [file, index])
+    );
     const rank = ({ file }) => pending.get(file) ?? pending.size;
     const scanOrder = [...selected, ...recent].sort((a, b) => rank(a) - rank(b));
-    deferredReads = new Set();
+    deferredReads = new Set(pending.keys());
     for (const candidate of scanOrder) {
       const { root, id, file, stat } = candidate;
+      deferredReads.delete(file);
       const checkActive = selected.has(candidate);
       try {
         const cached = previousHistories.get(file);

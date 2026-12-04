@@ -628,6 +628,40 @@ test('watch gives the oldest deferred read a turn despite newer writes', async (
   }
 });
 
+test('watch keeps a deferred history retry when rotation skips its journal', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  const longRecord = ' '.repeat(2 * 1024 * 1024 - 1024) + '\n';
+  emit({ detail: 'older live stage' });
+  fs.appendFileSync(file, longRecord);
+  const dir = path.dirname(file);
+  const competing = fixture(t, 2147483647, now + 39);
+  competing.emit({});
+  fs.appendFileSync(competing.file, longRecord);
+  const newest = path.join(dir, path.basename(competing.file));
+  fs.renameSync(competing.file, newest);
+  // The competing history and seven filler tails leave too little budget for the live tail.
+  // Three fillers stay among the newest writes, and four rotate alongside the live journal.
+  const filler = Buffer.alloc(256 * 1024);
+  for (let offset = -60; offset <= 38; offset++) {
+    if (offset === 0) continue;
+    const journal = path.join(dir, `finish-${(now + offset).toString(36)}-2147483647-aabb1122.jsonl`);
+    const recent = offset >= 36;
+    fs.writeFileSync(journal, recent || (offset >= 1 && offset <= 4) ? filler : '', { mode: 0o600 });
+    const mtime = (now - (recent ? 1000 : 2000)) / 1000;
+    fs.utimesSync(journal, mtime, mtime);
+  }
+  fs.utimesSync(file, (now - 3000) / 1000, (now - 3000) / 1000);
+  const read = createFinishStatusReader(root);
+  // The live journal is selected on refreshes one and four.
+  for (let tick = 1; tick <= 4; tick++) {
+    fs.appendFileSync(newest, '\n');
+    const at = now + tick * 1000;
+    fs.utimesSync(newest, at / 1000, at / 1000);
+    const run = await read(at + 90_000);
+    assert.equal(run?.waitingFor, tick === 4 ? 'older live stage' : undefined);
+  }
+});
+
 test('one refresh bounds the aggregate journal bytes even if many journals are recent', async (t) => {
   const { root, file, now, emit } = fixture(t);
   const longRecord = ' '.repeat(2 * 1024 * 1024) + '\n';
@@ -839,6 +873,12 @@ test('watch requires a new preflight start after an oversized failure record', a
 test('watch suppresses a guard failure even with limited history and an open writer', async (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'x'.repeat(1024 * 1024) });
+  emit({
+    kind: 'preflight-test-summary',
+    state: 'failed',
+    stage: 'preflight',
+    detail: 'Failed tests'
+  });
   emit({ kind: 'guard-failure', state: 'failed' });
 
   assert.equal(await createFinishStatusReader(root)(now), null);
