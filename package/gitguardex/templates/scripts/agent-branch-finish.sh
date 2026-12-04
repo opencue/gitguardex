@@ -258,6 +258,8 @@ index_paths = {}
 config_paths = []
 attributes_paths = {}
 clean_filters = {}
+tracked_files = set()
+snapshot_links = {}
 
 def git_at(directory, env, *args):
     return subprocess.check_output(["git", "-C", directory, *args], env=env)
@@ -496,9 +498,10 @@ for flag, mode, oid, stage, name, root in tracked_entries():
     elif mode == b"120000" and stat.S_ISLNK(info.st_mode):
         target = os.readlink(name)
         if snapshot:
-            root = os.getcwdb()
-            if os.path.isabs(target) or os.path.commonpath((root, os.path.realpath(name))) != root:
+            if os.path.isabs(target):
                 sys.exit(1)
+            snapshot_links[name] = target
+            tracked_files.add(name)
         content.update(target)
     elif mode in (b"100644", b"100755", b"120000") and stat.S_ISREG(info.st_mode):
         if mode == b"120000" and git_at(
@@ -511,6 +514,8 @@ for flag, mode, oid, stage, name, root in tracked_entries():
                 sys.exit(1)
             for block in iter(lambda: file.read(65536), b""):
                 content.update(block)
+        if snapshot:
+            tracked_files.add(name)
     else:
         sys.exit(1)
     stamps[name] = stamp(info)
@@ -523,6 +528,18 @@ for flag, mode, oid, stage, name, root in tracked_entries():
     fingerprint.update(content.digest())
     if restored_path is not None:
         clean_filters.setdefault(root, []).append((restored_path, mode, oid, content.hexdigest()))
+
+# Every hop must stay within the fingerprinted tree, including forward references.
+for name, target in snapshot_links.items():
+    parent = os.path.dirname(name) or b"."
+    components = target.split(b"/")
+    for component in components[:-1]:
+        parent = os.path.normpath(os.path.join(parent, component))
+        if parent not in stamps or not stat.S_ISDIR(stamps[parent][2]):
+            sys.exit(1)
+    referent = os.path.normpath(os.path.join(parent, components[-1]))
+    if referent not in tracked_files or not os.path.isfile(name):
+        sys.exit(1)
 
 # Recognize the verified checkout bytes without importing source filter commands.
 # Return the pinned blob in the snapshot's checkout encoding for Git to clean.

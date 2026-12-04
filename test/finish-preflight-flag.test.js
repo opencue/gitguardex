@@ -104,6 +104,39 @@ test('preflight snapshot detects restored index and Git metadata', (t) => {
   assert.equal(result.status, 0, result.stderr);
 });
 
+test('preflight snapshot symlinks must resolve to pinned tracked files', (t) => {
+  const snapshot = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-snapshot-links-'));
+  t.after(() => fs.rmSync(snapshot, { recursive: true, force: true }));
+  const git = (...args) => cp.execFileSync('git', args, { cwd: snapshot, stdio: 'ignore' });
+  git('init', '-q');
+  fs.mkdirSync(path.join(snapshot, 'payload'));
+  fs.writeFileSync(path.join(snapshot, 'payload/input'), 'tracked\n');
+  fs.symlinkSync('payload/input', path.join(snapshot, 'linked-input'));
+  fs.symlinkSync('../linked-input', path.join(snapshot, 'payload/link'));
+  git('add', 'payload', 'linked-input');
+  fs.symlinkSync('linked-input', path.join(snapshot, 'untracked-link'));
+
+  const link = path.join(snapshot, 'alias');
+  for (const [target, expected] of [
+    ['payload/link', 0],
+    ['generated', 1],
+    ['.git/HEAD', 1],
+    ['.git/../linked-input', 1],
+    ['untracked-link', 1],
+    ['payload', 1],
+    ['alias', 1],
+  ]) {
+    fs.symlinkSync(target, link);
+    git('add', 'alias');
+    const result = cp.spawnSync('bash', ['-ec', [
+      extractPreflightFunctions(),
+      'preflight_tracked_fingerprint . snapshot',
+    ].join('\n')], { cwd: snapshot, stdio: 'ignore' });
+    assert.equal(result.status, expected, `snapshot alias to ${target}`);
+    fs.unlinkSync(link);
+  }
+});
+
 test('preflight snapshot preserves and fingerprints configured Git rule files', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-snapshot-exclude-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
