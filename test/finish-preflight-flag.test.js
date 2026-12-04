@@ -168,6 +168,32 @@ test('preflight snapshot preserves and fingerprints configured Git rule files', 
   assert.equal(result.status, 0, result.stderr);
 });
 
+test('preflight fingerprints changes to the default Git ignore and attributes files', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-default-git-rules-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const result = cp.spawnSync('bash', ['-ec', [
+    extractPreflightFunctions(),
+    'mkdir -p live snapshot "$XDG_CONFIG_HOME/git"',
+    'git -C live init -q',
+    'git -C live -c user.name=test -c user.email=test@example.test -c commit.gpgsign=false commit --allow-empty -qm fixture',
+    'checkout_preflight_tree "$PWD/live" "$PWD/snapshot" "$(git rev-parse --local-env-vars)" "$(git -C live rev-parse HEAD)"',
+    'baseline="$(preflight_tracked_fingerprint live)"',
+    'for rule in ignore attributes; do',
+    '  rules="$XDG_CONFIG_HOME/git/$rule"',
+    '  printf "generated fixture\\n" > "$rules"',
+    '  [[ "$(preflight_tracked_fingerprint live)" != "$baseline" ]] || { echo "ignored $rule change" >&2; exit 1; }',
+    '  live="$(preflight_tracked_fingerprint live)"',
+    '  private="$(preflight_tracked_fingerprint snapshot snapshot)"',
+    '  [[ "$live" == "${private%% *}" ]]',
+    '  rm -- "$rules"',
+    'done',
+  ].join('\n')], {
+    cwd: root, encoding: 'utf8',
+    env: { ...process.env, XDG_CONFIG_HOME: path.join(root, 'xdg'), GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+  });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('preflight snapshot preserves directory modes and filtered checkout bytes', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-snapshot-inputs-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -204,6 +230,7 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
     'live_fingerprint="$(preflight_tracked_fingerprint "$1")"',
     'snapshot_fingerprint="$(preflight_tracked_fingerprint "$2" snapshot "$1")"',
     '[[ "${snapshot_fingerprint%% *}" == "$live_fingerprint" ]]',
+    '[[ "$(git -C "$2" check-attr filter -- payload/input)" == "payload/input: filter: fixture" ]]',
     'checked_fingerprint="$(preflight_tracked_fingerprint "$2" snapshot)"',
     '[[ "${checked_fingerprint#* }" == "${snapshot_fingerprint#* }" ]]',
     'original_head="$(git -C "$2" symbolic-ref HEAD)"',
@@ -339,6 +366,7 @@ test('live key-only preflight keeps the checkout clean with an in-tree TMPDIR', 
     '[[ -z "$(git status --porcelain --untracked-files=all)" ]] || exit 1',
     'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then',
     '  echo probe >> "$PROBES"',
+    '  [[ "${MUTATE:-0}" != 1 ]] || touch untracked-input',
     '  echo key',
     'else',
     '  [[ -f "$GUARDEX_PREFLIGHT_USED_KEY_FILE" ]] || exit 1',
@@ -348,7 +376,7 @@ test('live key-only preflight keeps the checkout clean with an in-tree TMPDIR', 
     '  echo key > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"',
     'fi'
   ].join('\n'), { mode: 0o755 });
-  for (const tmpdir of ['temp', '../alias', '../external']) {
+  for (const [tmpdir, mutate] of [['temp', '0'], ['../alias', '0'], ['../external', '0'], ['../external', '1']]) {
     fs.writeFileSync(probes, '');
     const result = cp.spawnSync('bash', ['-ec', [
       extractPreflightFunctions(),
@@ -361,11 +389,18 @@ test('live key-only preflight keeps the checkout clean with an in-tree TMPDIR', 
       env: {
         ...process.env,
         TMPDIR: tmpdir,
+        MUTATE: mutate,
         PROBES: probes,
         EXTERNAL_DIR: fs.realpathSync(path.join(root, 'external'))
       },
       encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
     });
+    if (mutate === '1') {
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /changed during the key probe/i);
+      assert.equal(fs.readFileSync(probes, 'utf8'), 'probe\n');
+      continue;
+    }
     assert.equal(result.status, 0, `${tmpdir}: ${result.stderr}`);
     assert.equal(fs.readFileSync(probes, 'utf8'), 'probe\nprobe\n', tmpdir);
     assert.deepEqual(fs.readdirSync(path.resolve(worktree, tmpdir)), [], tmpdir);
@@ -1174,6 +1209,40 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   });
 });
 
+test('a cached preflight rechecks its key after the final repository scan', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-preflight-scan-race-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'live'));
+  fs.writeFileSync(path.join(root, 'live', '.gitignore'), '.omx/\n');
+  fs.writeFileSync(path.join(root, 'live', 'check.sh'), [
+    '#!/usr/bin/env bash',
+    '# guardex-preflight-cache-key-v2',
+    '# guardex-preflight-cache-stable-inputs-v2',
+    'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then cat "$KEY_INPUT";',
+    'else cat "$KEY_INPUT" > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"; fi',
+  ].join('\n'), { mode: 0o755 });
+  const result = cp.spawnSync('bash', ['-ec', [
+    extractPreflightFunctions(),
+    'finish_progress() { :; }',
+    'export KEY_INPUT="$PWD/input"',
+    'printf "old key\\n" > "$KEY_INPUT"',
+    'git -C live init -qb agent/race',
+    'git -C live add .gitignore check.sh',
+    'git -C live -c user.name=test -c user.email=test@example.test -c commit.gpgsign=false commit -qm fixture',
+    'PREFLIGHT_ENABLED=1 PREFLIGHT_REQUIRED=0 PREFLIGHT_CACHE_ENABLED=1 PREFLIGHT_SCRIPT_RAW=check.sh start_ref=HEAD',
+    'run_preflight "$PWD/live"',
+    'eval "$(declare -f preflight_cache_context | sed \'1s/preflight_cache_context/original_context/\')"',
+    'preflight_cache_context() {',
+    '  original_context "$@" || return',
+    '  if [[ -f scanned ]]; then printf "new key\\n" > "$KEY_INPUT"; else touch scanned; fi',
+    '}',
+    'run_preflight "$PWD/live"',
+  ].join('\n')], { cwd: root, encoding: 'utf8' });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /pre-flight inputs changed/i);
+  assert.doesNotMatch(result.stderr, /reusing cached successful result/i);
+});
+
 test('a checkout path containing a newline reuses success only while both commits are unchanged', () => {
   const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-preflight-cache\n-'));
   const counterPath = path.join(
@@ -1343,6 +1412,16 @@ test('a checkout path containing a newline reuses success only while both commit
     assert.equal(unpinned.status, 1, unpinned.stderr);
     assert.match(unpinned.stderr, /could not prepare a stable-input private checkout/i);
     assert.equal(fs.readFileSync(counterPath, 'utf8'), '9\n');
+
+    const stagedRemoval = runTwice(command.replace(
+      'run_preflight "$1"\nrun_preflight "$1"',
+      'git -C "$1" rm --cached -- scripts/agent-preflight.sh\n' +
+      'printf "#!/bin/sh\\necho ran-live >&2\\n" > "$1/scripts/agent-preflight.sh"\n' +
+      'preflight_revision() { return 1; }\nrun_preflight "$1"'
+    ));
+    assert.equal(stagedRemoval.status, 1, stagedRemoval.stderr);
+    assert.doesNotMatch(stagedRemoval.stderr, /ran-live/);
+    assert.match(stagedRemoval.stderr, /could not prepare a stable-input private checkout/i);
 
     fs.writeFileSync(preflightPath, [
       '#!/usr/bin/env bash',
