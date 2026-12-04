@@ -86,7 +86,6 @@ summarize_failed_tests() {
     let bailedOut = false;
     let plannedResults = null;
     let completedPlan = null;
-    let ambiguousPlanResult = null;
     let topLevelResults = 0;
     const plannedNumbers = new Set();
     let numberedResults = 0;
@@ -116,6 +115,26 @@ summarize_failed_tests() {
     };
     const isChild = (result, depth) =>
       result.depth > depth && (result.closedAt ?? Infinity) > depth;
+    const discardNestedOrphans = (depth, scope) => {
+      // Check the whole scope: an orphan can precede a later direct sibling.
+      let parent;
+      for (let i = results.length - 1; i >= streamStart && results[i].depth >= depth; i--) {
+        const result = results[i];
+        if (result.depth === depth) {
+          if (result.scope !== scope) break;
+          parent = result;
+          continue;
+        }
+        const attached = parent && isChild(result, depth) && (
+          result.markerDepth >= depth || result.scope?.size !== undefined ||
+          parent.failureType === "subtestsFailed"
+        );
+        const interrupted = result.markerDepth === depth || result.scope?.hasSubtestPlan;
+        if (!attached && (scope.numbers.size >= scope.size || !interrupted)) {
+          results.splice(i, 1);
+        }
+      }
+    };
     const discardUnownedTail = (end = results.length) => {
       // Unowned indented results need a subtest marker.
       for (let i = end - 1; i >= streamStart && results[i].depth > 0; i--) {
@@ -237,24 +256,7 @@ summarize_failed_tests() {
           scope.numbers.delete(result.testNumber);
           i = start;
         }
-        // Check the whole scope: an orphan can precede a later direct sibling.
-        let parent;
-        for (let i = results.length - 1; i >= streamStart && results[i].depth >= depth; i--) {
-          const result = results[i];
-          if (result.depth === depth) {
-            if (result.scope !== scope) break;
-            parent = result;
-            continue;
-          }
-          const attached = parent && isChild(result, depth) && (
-            result.markerDepth >= depth || result.scope?.size !== undefined ||
-            parent.failureType === "subtestsFailed"
-          );
-          const interrupted = result.markerDepth === depth || result.scope?.hasSubtestPlan;
-          if (!attached && (scope.numbers.size >= scope.size || !interrupted)) {
-            results.splice(i, 1);
-          }
-        }
+        discardNestedOrphans(depth, scope);
         nestedResults.set(depth, scope);
         continue;
       }
@@ -284,6 +286,7 @@ summarize_failed_tests() {
         // A skip-all plan cannot validate earlier result-shaped logs.
         if (planSize > 0 && results.length > streamStart) {
           const seen = new Set();
+          const orphans = new Set();
           let sequentialSlots = true;
           let start = streamStart;
           let kept = streamStart;
@@ -295,7 +298,11 @@ summarize_failed_tests() {
             const validSlot = slot >= 1 && slot <= planSize && !seen.has(slot);
             for (let child = start; child < i; child++) {
               const result = results[child];
-              if (!isChild(result, depth) || (validSlot && result.markerDepth >= depth)) {
+              if (!isChild(result, depth)) {
+                // A rejected result leaves the interrupted suite without a slot of its own.
+                if (!validSlot) orphans.add(result);
+                results[kept++] = result;
+              } else if (validSlot && result.markerDepth >= depth) {
                 results[kept++] = result;
               }
             }
@@ -317,10 +324,15 @@ summarize_failed_tests() {
           trailingPlan = hasStreamEvidence || (sequentialSlots && seen.size > 0 &&
             (seen.size === planSize || completedPlan === null));
           results.length = kept;
+          if (seen.size === planSize && orphans.size) {
+            kept = streamStart;
+            for (let i = streamStart; i < results.length; i++) {
+              if (!orphans.has(results[i])) results[kept++] = results[i];
+            }
+            results.length = kept;
+          }
         }
         if (!trailingPlan) results.length = streamStart;
-        ambiguousPlanResult = trailingPlan && planSize === 1 && topLevelResults === 1 &&
-          !hasTapMarker && !hasSubtestMarker ? results[streamStart] : null;
         hasTapMarker = true;
         completedPlan = trailingPlan || planSize === 0 ? "trailing" : null;
         // A trailing or empty plan ends this stream. The next one may omit its header.
@@ -348,12 +360,12 @@ summarize_failed_tests() {
       if (!match) continue;
       const [, indent, status, description = ""] = match;
       // Rejected results still own their diagnostic blocks.
-      lastResult = { depth: indent.length };
       const depth = indent.length;
+      const markerDepth = Math.max(-1, ...Array.from(pendingSubtests).filter((marker) => marker < depth));
+      lastResult = { depth, markerDepth };
+      if (markerDepth >= 0 && depth !== markerDepth + subtestIndent) continue;
       clearChildren(depth);
       closeSubtests(depth);
-      lastResult.markerDepth = Math.max(-1, ...pendingSubtests);
-      if (lastResult.markerDepth >= 0 && depth !== lastResult.markerDepth + subtestIndent) continue;
       if (plannedResults !== null && topLevelResults >= plannedResults) {
         if (indent || (number && Number(number) !== 1)) continue;
         // A new top-level sequence needs a matching trailing plan or bailout.
@@ -423,16 +435,13 @@ summarize_failed_tests() {
       lastResult.name = failedName;
       lastResult.failedChildren = failedChildren;
       results.push(lastResult);
+      const scope = lastResult.scope;
+      if (scope?.hasSubtestPlan && scope.numbers.size === scope.size) {
+        discardNestedOrphans(depth, scope);
+      }
     }
     const subtestEvidence = hasSubtestEvidence();
-    // A lone numbered failure after an ambiguous 1..1 can be the planned test.
-    if (completedPlan === "trailing" && ambiguousPlanResult && !subtestEvidence &&
-        results[streamStart - 1] === ambiguousPlanResult &&
-        topLevelResults === 1 && numberedResults === 1 && sequentialResults &&
-        results.slice(streamStart).some(({ depth, name }) => depth === 0 && name)) {
-      streamStart -= 1;
-      results.splice(streamStart, 1);
-    } else if ((completedPlan !== null && !subtestEvidence) ||
+    if ((completedPlan !== null && !subtestEvidence) ||
         (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !subtestEvidence)))) {
       results.length = streamStart;
     }
