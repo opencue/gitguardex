@@ -1024,6 +1024,21 @@ raise SystemExit(main())
       }).status,
       0
     );
+    if (change === 'independent source checkout') {
+      const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+      const before = fs.readFileSync(registry, 'utf8');
+      const siblingClose = cp.spawnSync('python3', [LOCK_PY, 'session-end', 'codex'], {
+        cwd: main,
+        encoding: 'utf8',
+        input: JSON.stringify({
+          hook_event_name: 'SessionEnd',
+          session_id: 'closing',
+          reason: 'other'
+        })
+      });
+      assert.equal(siblingClose.status, 0, siblingClose.stderr);
+      assert.equal(fs.readFileSync(registry, 'utf8'), before);
+    }
     const closed = cp.spawnSync('python3', [LOCK_PY, 'session-end', 'codex'], {
       cwd: repo,
       encoding: 'utf8',
@@ -1057,7 +1072,8 @@ sys.argv = [script, 'claim', '--branch', 'agent/b', *files]
 destination = Path.cwd()
 after_commit = phase in ('after destination publication', 'legacy release after publication',
                          'legacy release and removal after publication')
-registry = (destination if after_commit else Path(source)) / '.omx/state/agent-file-locks.json'
+before_publish = phase == 'remove at destination publication'
+registry = (destination if after_commit or before_publish else Path(source)) / '.omx/state/agent-file-locks.json'
 replace = Path.replace
 read_text = Path.read_text
 unlink = Path.unlink
@@ -1074,6 +1090,10 @@ def read(src, *args, **kwargs):
     return content
 def publish(src, dest):
     global journal_writes
+    if phase == 'legacy release and removal after publication' and dest.suffix == '.cleanup':
+        if json.loads(src.read_text()).get('publication_completed'):
+            replace(src, dest)
+            os.kill(os.getpid(), signal.SIGKILL)
     if phase == 'edit at journal rename' and src.name == 'agent-file-locks.pending.json' and dest.suffix == '.cleanup':
         (Path(source) / files[0]).write_text('edited at journal rename\\n')
         return replace(src, dest)
@@ -1104,8 +1124,12 @@ def publish(src, dest):
         if phase == 'remove after source cleanup':
             replace(src, dest)
         os.kill(os.getpid(), signal.SIGKILL)
-    if after_commit:
+    if after_commit or before_publish:
         if json.loads(src.read_text())['locks'].get(files[0], {}).get('branch') != 'agent/b':
+            return replace(src, dest)
+        if before_publish:
+            os.kill(os.getpid(), signal.SIGKILL)
+        if phase == 'legacy release and removal after publication':
             return replace(src, dest)
     else:
         (Path(source) / files[0]).write_text('edited at registry publication\\n')
@@ -1167,6 +1191,13 @@ runpy.run_path(script, run_name='__main__')
       return;
     }
     assert.equal(worker.signal, 'SIGKILL', worker.stderr);
+    if (change === 'remove at destination publication') {
+      const remove = runHumanCmd('git', ['worktree', 'remove', '--force', sibling], main);
+      assert.equal(remove.status, 0, remove.stderr);
+      assert.equal(locksAt(repo, ['release', '--branch', branch, clean]).status, 0);
+      assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 0);
+      return;
+    }
     if (change === 'legacy claim after primary cleanup') {
       const other = path.join(main, 'other-worktree');
       assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/c', other], main).status, 0);
@@ -1335,6 +1366,10 @@ runpy.run_path(script, run_name='__main__')
     ['edit at intent publication', 'an edit at intent publication preserves the source claim'],
     ['edit at journal rename', 'an edit at journal rename preserves the source claim'],
     ['remove before publication', 'destination removal during committed recovery preserves the source claim'],
+    [
+      'remove at destination publication',
+      'destination removal after an interrupted registry write restores the source claim'
+    ],
     [
       'remove after source cleanup',
       'destination removal after linked source cleanup leaves the files claimable'

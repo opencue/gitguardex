@@ -778,11 +778,11 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
 
     publish = committed and not pending.get('validation_pending', False)
     destination = None
-    # Older committed journals give no evidence that publication was still pending.
-    publication_started = pending.get('publication_started', True)
+    # Older journals could record an attempt before the registry was written.
+    publication_completed = pending.get('publication_completed', False)
     if publish and 'destination' in pending:
         destination = next((target for target in targets if target[2] == pending['destination']), None)
-        publish = destination is not None or publication_started
+        publish = destination is not None or publication_completed
 
     def check_target(root, identity, registration):
         resolved = (shared_claim_root(repo_root, journal.parent) if registration is None else
@@ -808,13 +808,16 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
             if registration is None:
                 for other, other_id, other_registration, *_ in targets[:-1]:
                     check_target(other, other_id, other_registration)
-            if not publication_started and destination is not None and registration == destination[2]:
-                # After publication starts, a missing recipient may already have
-                # released its claim through a journal-unaware helper.
-                write_json(journal.with_suffix('.cleanup'), {**pending, 'publication_started': True})
-                pending['publication_started'] = True
-                publication_started = True
             write_state(root, {'locks': locks})
+        if not publication_completed and destination is not None and registration == destination[2]:
+            # A committed destination's fences are gone after the atomic write,
+            # including on retry after a journal-unaware release.
+            if not affected:
+                check_target(root, identity, registration)
+            write_json(journal.with_suffix('.cleanup'), {**pending, 'publication_completed': True})
+            pending['publication_completed'] = True
+            publication_completed = True
+        if affected:
             check_target(root, identity, registration)
     if destination is not None:
         root, identity, registration, _, _, claimed = destination
@@ -1281,8 +1284,7 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
             metadata = read_claim_input(read_metadata, 'source metadata')
             check_releases()
             registration = fences[repo_root][0]
-            intent = {**rollback, 'fences': list(fences.values()), 'destination': registration,
-                      'publication_started': False}
+            intent = {**rollback, 'fences': list(fences.values()), 'destination': registration}
             write_json(journal, {**intent, 'validation_pending': True})
             # Detect changes to Git's inputs after an earlier source was checked,
             # without starting more Git subprocesses in the sweep.
@@ -1971,7 +1973,7 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
                     '--no-renames', '-z', *(['HEAD'] if head else []), '--', file_path], cwd=root, timeout=5):
             return
 
-        with cross_worktree_lock(repo_root):
+        with cross_worktree_lock(repo_root) as (journal, _):
             state = load_state(root)
             locks = state['locks']
             if (locks.get(file_path) != claim
@@ -1987,7 +1989,8 @@ def session_release_file(repo_root: Path, root: Path, file_path: str,
                 'file': list(before or ()),
             }
             candidate = {**claim, 'session_release': proof}
-            if candidate != claim and session_release_ready(root, file_path, candidate):
+            if (candidate != claim and session_release_ready(root, file_path, candidate)
+                    and common_git_dir(root) == journal.parent):
                 locks[file_path] = candidate
                 write_state(root, state)
     except (LockError, OSError, subprocess.TimeoutExpired) as exc:
