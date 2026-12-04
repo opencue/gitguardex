@@ -281,35 +281,39 @@ test(
   }
 );
 
-test('watch reports denied descriptor details as incomplete', {
-  skip: process.platform !== 'linux'
-}, async (t) => {
-  const { root, file, now, emit } = fixture(t);
-  emit({});
-  const descriptors = `/proc/${process.pid}/fd`;
-  const readlinkSync = fs.readlinkSync;
-  const readFileSync = fs.readFileSync;
-  const denied = Object.assign(new Error('Permission denied'), { code: 'EACCES' });
-  let fd;
-  let denyLink = true;
-  t.mock.method(fs, 'readlinkSync', (target, ...args) => {
-    const link = readlinkSync(target, ...args);
-    if (path.dirname(target) === descriptors && link === file) {
-      fd = path.basename(target);
-      if (denyLink) throw denied;
-    }
-    return link;
-  });
-  t.mock.method(fs, 'readFileSync', (target, ...args) => {
-    if (target === `/proc/${process.pid}/fdinfo/${fd}`) throw denied;
-    return readFileSync(target, ...args);
-  });
-  const read = createFinishStatusReader(root);
-  const incomplete = { state: 'scanning', scanLimited: true };
-  assert.deepEqual(await read(now), incomplete);
-  denyLink = false;
-  assert.deepEqual(await read(now), incomplete);
-});
+test(
+  'watch reports denied descriptor details as incomplete',
+  {
+    skip: process.platform !== 'linux'
+  },
+  async (t) => {
+    const { root, file, now, emit } = fixture(t);
+    emit({});
+    const descriptors = `/proc/${process.pid}/fd`;
+    const readlinkSync = fs.readlinkSync;
+    const readFileSync = fs.readFileSync;
+    const denied = Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+    let fd;
+    let denyLink = true;
+    t.mock.method(fs, 'readlinkSync', (target, ...args) => {
+      const link = readlinkSync(target, ...args);
+      if (path.dirname(target) === descriptors && link === file) {
+        fd = path.basename(target);
+        if (denyLink) throw denied;
+      }
+      return link;
+    });
+    t.mock.method(fs, 'readFileSync', (target, ...args) => {
+      if (target === `/proc/${process.pid}/fdinfo/${fd}`) throw denied;
+      return readFileSync(target, ...args);
+    });
+    const read = createFinishStatusReader(root);
+    const incomplete = { state: 'scanning', scanLimited: true };
+    assert.deepEqual(await read(now), incomplete);
+    denyLink = false;
+    assert.deepEqual(await read(now), incomplete);
+  }
+);
 
 test('watch shows another live stage when a preflight failure has no visible summary', async (t) => {
   const { root, now, emit } = fixture(t);
@@ -439,6 +443,9 @@ test('watch completes its scan when all recent journals are terminal', async (t)
   }
   const kill = t.mock.method(process, 'kill', () => false);
   assert.equal(await createFinishStatusReader(root)(now), null);
+  const readOld = createFinishStatusReader(root);
+  assert.equal((await readOld(now + 120_000)).state, 'scanning');
+  assert.equal(await readOld(now + 120_000), null);
   assert.equal(kill.mock.callCount(), 0);
 });
 
@@ -519,7 +526,13 @@ test('watch reads a changed cached journal tail when the remaining budget cannot
   assert.equal((await read(now))?.stage, 'review');
 
   emit({ stage: 'ci', index: 6, label: 'CI checks' });
-  emit({ stage: 'ci', index: 6, label: 'CI checks', kind: 'heartbeat', detail: 'waiting for checks' });
+  emit({
+    stage: 'ci',
+    index: 6,
+    label: 'CI checks',
+    kind: 'heartbeat',
+    detail: 'waiting for checks'
+  });
   const exited = fixture(t, 2147483647, now + 1);
   exited.emit({});
   fs.appendFileSync(exited.file, longRecord);
@@ -879,9 +892,14 @@ test('watch keeps a deferred history retry when rotation skips its journal', asy
   const filler = Buffer.alloc(256 * 1024);
   for (let offset = -60; offset <= 38; offset++) {
     if (offset === 0) continue;
-    const journal = path.join(dir, `finish-${(now + offset).toString(36)}-2147483647-aabb1122.jsonl`);
+    const journal = path.join(
+      dir,
+      `finish-${(now + offset).toString(36)}-2147483647-aabb1122.jsonl`
+    );
     const recent = offset >= 36;
-    fs.writeFileSync(journal, recent || (offset >= 1 && offset <= 4) ? filler : '', { mode: 0o600 });
+    fs.writeFileSync(journal, recent || (offset >= 1 && offset <= 4) ? filler : '', {
+      mode: 0o600
+    });
     const mtime = (now - (recent ? 1000 : 2000)) / 1000;
     fs.utimesSync(journal, mtime, mtime);
   }
@@ -1513,7 +1531,7 @@ test('watch keeps exit status 130 when a pending stdout write fails after Ctrl-C
   assert.equal(result.status, 130);
 });
 
-test('interactive watch clears reflowed frames and restores the terminal on Ctrl-C', (t) => {
+test('interactive watch keeps the summary after reflow to one row and restores the terminal', (t) => {
   const { root } = fixture(t);
   const outputPath = path.join(root, 'stdout');
   const outputFd = fs.openSync(outputPath, 'w');
@@ -1531,7 +1549,10 @@ test('interactive watch clears reflowed frames and restores the terminal on Ctrl
     const stdout = new Writable({
       write(chunk, _encoding, callback) {
         setImmediate(() => {
-          if (++frames === 1) stdout.columns = 12;
+          if (++frames === 1) {
+            stdout.columns = 12;
+            stdout.rows = 1;
+          }
           if (frames === 2) process.emit('SIGINT');
           output.write(chunk, callback);
         });
@@ -1549,8 +1570,38 @@ test('interactive watch clears reflowed frames and restores the terminal on Ctrl
   assert.equal(
     fs.readFileSync(outputPath, 'utf8'),
     '\x1b[?1049h\x1b[2J\x1b[HGITGUARDEX FINISH · no active run\n\r' +
-      '\x1b[2J\x1b[HGITGUARDEX…\n\r\x1b[?1049l'
+      '\x1b[2J\x1b[HGITGUARDEX…\x1b[?1049l'
   );
+});
+
+test('interactive watch exits on signals even if stdout stops accepting writes', (t) => {
+  const { root } = fixture(t);
+  for (const [signal, status] of [
+    ['SIGINT', 130],
+    ['SIGTERM', 143]
+  ]) {
+    const result = spawnSync(
+      process.execPath,
+      [
+        '-e',
+        `
+      const { Writable } = require('node:stream');
+      require(${JSON.stringify(require.resolve('../package/gitguardex/src/git'))}).resolveRepoRoot = () => ${JSON.stringify(root)};
+      const { watchFinishStatus } = require(${JSON.stringify(require.resolve('../package/gitguardex/src/finish/status-watch'))});
+      const stdout = new Writable({
+        write() { setImmediate(() => process.emit(${JSON.stringify(signal)})); }
+      });
+      stdout.isTTY = true;
+      Object.defineProperty(process, 'stdout', { value: stdout });
+      setInterval(() => {}, 1000); // Keep the child alive while the write is pending.
+      watchFinishStatus({ json: false });
+    `
+      ],
+      { timeout: 2000, killSignal: 'SIGKILL' }
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, status);
+  }
 });
 
 test('watch reports elapsed time, last heartbeat, and exact wait reason from the journal', async (t) => {

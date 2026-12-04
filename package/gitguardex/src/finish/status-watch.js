@@ -4,13 +4,19 @@ const { execFile } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { resolveRepoRoot } = require('../git');
 const { FINISH_RUN_ID_RE, primaryCheckout } = require('./event-location');
-const { finishEventDirectory, readEventTail, readEventHistory, matchesWatchRecord } = require('./events');
+const {
+  finishEventDirectory,
+  readEventTail,
+  readEventHistory,
+  matchesWatchRecord
+} = require('./events');
 const { formatElapsed } = require('./heartbeat');
 
 const FAILURE_MAX_AGE_MS = 60_000;
 const PID_PROBE_BUDGET = 40;
 const RECENT_READ_BUDGET = 40;
 const WATCH_READ_BUDGET = 4 * 1024 * 1024;
+const TTY_RESTORE_TIMEOUT_MS = 250;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 const FINISHED = Symbol('finished');
 const TERMINAL_FAILURE = Symbol('terminalFailure');
@@ -210,7 +216,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     );
     const waitingFor = displayText(event.detail)
       ? event.detail
-      : (event.kind === 'heartbeat' ? previous?.waitingFor : null) ?? null;
+      : ((event.kind === 'heartbeat' ? previous?.waitingFor : null) ?? null);
     stages.delete(event.stage);
     const startedOffset = previous?.state === 'running' ? previous.startedOffset : offset;
     stages.set(event.stage, {
@@ -351,7 +357,6 @@ function createFinishStatusReader(repoRoot, signal) {
       recentCursor %= otherRecent.length;
       recent.push(otherRecent[recentCursor++]);
     }
-    scanLimited ||= selected.size + recent.length < candidates.length;
     // Retry in FIFO order, independent of how often the journals are written.
     const listedFiles = new Set(candidates.map(({ file }) => file));
     for (const file of terminals.keys()) {
@@ -362,6 +367,12 @@ function createFinishStatusReader(repoRoot, signal) {
     );
     const rank = ({ file }) => pending.get(file) ?? pending.size;
     const scanOrder = [...selected, ...recent].sort((a, b) => rank(a) - rank(b));
+    const scanned = new Set(scanOrder);
+    scanLimited ||= candidates.some((candidate) => {
+      if (scanned.has(candidate)) return false;
+      const verified = terminals.get(candidate.file);
+      return !verified || journalVersion(verified.stat) !== journalVersion(candidate.stat);
+    });
     deferredReads = new Set(pending.keys());
     for (const candidate of scanOrder) {
       const { root, id, file, stat } = candidate;
@@ -583,10 +594,22 @@ async function watchFinishStatus({ target, json }) {
     controller.abort();
   };
   const onOutputError = (error) => {
-    if (error.code !== 'EPIPE' && process.exitCode !== 130) process.exitCode = 1;
+    if (error.code !== 'EPIPE' && !process.exitCode) process.exitCode = 1;
     controller.abort();
   };
-  const write = (output) => new Promise((resolve) => stdout.write(output, resolve));
+  const write = async (output, signal) => {
+    let unblock;
+    try {
+      await new Promise((resolve) => {
+        unblock = () => resolve();
+        if (signal?.aborted) return unblock();
+        signal?.addEventListener('abort', unblock, { once: true });
+        stdout.write(output, unblock);
+      });
+    } finally {
+      signal?.removeEventListener('abort', unblock);
+    }
+  };
   process.once('SIGINT', interrupt);
   if (interactive) process.once('SIGTERM', terminate);
   stdout.on('error', onOutputError);
@@ -600,12 +623,13 @@ async function watchFinishStatus({ target, json }) {
         const [summary, detail = ''] = renderFinishStatus(run, '\n  ', width).split('\n');
         const clip = (line) => clipWatchLine(line, width);
         // Reflow can move old rows above the cursor. Clear the private screen from home.
-        output = `${drawn ? '' : '\x1b[?1049h'}\x1b[2J\x1b[H${clip(summary)}\n\r${clip(detail)}`;
+        const detailRow = stdout.rows === 1 ? '' : `\n\r${clip(detail)}`;
+        output = `${drawn ? '' : '\x1b[?1049h'}\x1b[2J\x1b[H${clip(summary)}${detailRow}`;
         drawn = true;
       } else {
         output = `${json ? JSON.stringify({ finish: run }) : renderFinishStatus(run)}\n`;
       }
-      await write(output);
+      await write(output, controller.signal);
       await delay(1000, undefined, { signal: controller.signal });
     }
   } catch (error) {
@@ -613,7 +637,18 @@ async function watchFinishStatus({ target, json }) {
   } finally {
     process.removeListener('SIGINT', interrupt);
     if (interactive) process.removeListener('SIGTERM', terminate);
-    if (drawn && !stdout.destroyed) await write('\x1b[?1049l');
+    if (drawn && !stdout.destroyed) {
+      // Try to restore the alternate screen without hanging on a stalled TTY.
+      const deadline = setTimeout(
+        () => process.exit(process.exitCode || 1),
+        TTY_RESTORE_TIMEOUT_MS
+      );
+      try {
+        await write('\x1b[?1049l');
+      } finally {
+        clearTimeout(deadline);
+      }
+    }
     // A failed write's callback can run before the stream emits its error.
     await new Promise((resolve) => setImmediate(resolve));
     stdout.removeListener('error', onOutputError);
