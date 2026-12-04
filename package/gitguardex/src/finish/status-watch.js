@@ -208,10 +208,9 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       timestamp - elapsed,
       previous?.state === 'running' ? previous.startedAt : timestamp
     );
-    const waitingFor =
-      displayText(event.detail) ||
-      (event.kind === 'heartbeat' ? previous?.waitingFor : null) ||
-      null;
+    const waitingFor = displayText(event.detail)
+      ? event.detail
+      : (event.kind === 'heartbeat' ? previous?.waitingFor : null) ?? null;
     stages.delete(event.stage);
     const startedOffset = previous?.state === 'running' ? previous.startedOffset : offset;
     stages.set(event.stage, {
@@ -368,12 +367,12 @@ function createFinishStatusReader(repoRoot, signal) {
       const { root, id, file, stat } = candidate;
       deferredReads.delete(file);
       const checkActive = selected.has(candidate);
+      // A fallback tail can show the failure while omitting its earlier heartbeat.
+      const previous = replays.get(file) ?? previousFailures.get(file);
+      const age = now - Date.parse(previous?.run.updatedAt);
+      const carry = age >= -5_000 && age <= FAILURE_MAX_AGE_MS ? previous : undefined;
       try {
         const cached = previousHistories.get(file);
-        // A fallback tail can show the failure while omitting its earlier heartbeat.
-        const previous = replays.get(file) ?? previousFailures.get(file);
-        const age = now - Date.parse(previous?.run.updatedAt);
-        const carry = age >= -5_000 && age <= FAILURE_MAX_AGE_MS ? previous : undefined;
         const readTail = () =>
           readEventTail(
             root,
@@ -469,7 +468,10 @@ function createFinishStatusReader(repoRoot, signal) {
         } else scanLimited = true;
       } catch {
         failures.delete(file);
-        replays.delete(file);
+        if (carry) {
+          replays.set(file, carry);
+          deferredReads.add(file);
+        }
         scanLimited = true;
       }
     }
@@ -558,7 +560,7 @@ function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
   const elapsed = run.stageElapsedMs === null ? '—' : formatElapsed(run.stageElapsedMs);
   const detail =
     run.state === 'running'
-      ? run.waitingFor?.slice(0, 180) || 'wait reason not reported'
+      ? displayText(run.waitingFor, 180) || 'wait reason not reported'
       : run.state;
   return summary(` · elapsed ${elapsed} · heartbeat ${heartbeat}`) + details(detail);
 }

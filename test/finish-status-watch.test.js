@@ -656,9 +656,35 @@ test('watch extends bounded history to replay an observed failure when it fits',
   assert.equal(rolledOver?.failureDetail, 'Failed tests');
   assert.equal(rolledOver?.lastHeartbeatAgeMs, 1000);
   assert.equal(rolledOver.historyLimited, true);
+  const trimTo = fs.statSync(file).size;
+  fs.appendFileSync(file, '{"partial":');
+  assert.equal((await read(now + 1100))?.failureDetail, 'Failed tests');
+  fs.truncateSync(file, trimTo);
+  assert.equal((await read(now + 1200))?.failureDetail, 'Failed tests');
   fs.appendFileSync(file, ' '.repeat(2 * 1024 * 1024) + '\n');
   assert.equal(await read(now + 2000), null);
   assert.equal(await read(now + 60_001), null);
+});
+
+test('watch retries an observed failure replay after a transient read error', async (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  emit({
+    stage: 'preflight',
+    kind: 'preflight-test-summary',
+    state: 'failed',
+    detail: 'Failed tests'
+  });
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.failureDetail, 'Failed tests');
+  fs.appendFileSync(file, ' '.repeat(2200 * 1024) + '\n');
+  const openSync = fs.openSync;
+  const open = t.mock.method(fs, 'openSync', (target, ...args) => {
+    if (target === file) throw Object.assign(new Error('Transient read error'), { code: 'EIO' });
+    return openSync(target, ...args);
+  });
+  assert.deepEqual(await read(now + 1000), { state: 'scanning', scanLimited: true });
+  open.mock.restore();
+  assert.equal((await read(now + 2000))?.failureDetail, 'Failed tests');
 });
 
 test('truncated history cannot revive a completed stage from a heartbeat alone', async (t) => {
@@ -1529,7 +1555,8 @@ test('interactive watch clears reflowed frames and restores the terminal on Ctrl
 
 test('watch reports elapsed time, last heartbeat, and exact wait reason from the journal', async (t) => {
   const { root, file, now, emit } = fixture(t);
-  emit({ detail: 'round 1 via Codex' });
+  const waitReason = 'round 1 via  Codex';
+  emit({ detail: waitReason });
   emit({
     kind: 'heartbeat',
     elapsedMs: 15_000,
@@ -1540,7 +1567,7 @@ test('watch reports elapsed time, last heartbeat, and exact wait reason from the
   const active = await read(now + 17_000);
   assert.equal(active.stageElapsedMs, 17_000);
   assert.equal(active.lastHeartbeatAgeMs, 2000);
-  assert.equal(active.waitingFor, 'round 1 via Codex');
+  assert.equal(JSON.parse(JSON.stringify({ finish: active })).finish.waitingFor, waitReason);
   assert.match(
     renderFinishStatus(active),
     /elapsed 00:17 · heartbeat 00:02 ago · round 1 via Codex/

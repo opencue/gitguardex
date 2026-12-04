@@ -139,7 +139,7 @@ function readWatchWindow(repoRoot, runId, summarize, budget, limit, previous) {
       previous &&
       stat.dev === previous.stat.dev &&
       stat.ino === previous.stat.ino &&
-      size >= previous.stat.size;
+      previous.offset < size;
     // Revalidate the failure and its heartbeat; the journal can be edited in place.
     const capacity = budget?.capacity ?? Infinity;
     const fits = (bytes) => Math.min(bytes + 1, size) <= capacity;
