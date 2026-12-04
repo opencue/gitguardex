@@ -160,6 +160,7 @@ process.exitCode = 1;
   for (const output of [
     '    not ok 1 - indented application output',
     '    not ok 1 - indented application output\nok application started',
+    '1..1\n# Subtest: only planned test\nok 1 - only planned test\n    not ok 1 - log output\nok application started',
     'not ok 1 - application output',
     'ok application started\nnot ok application stopped'
   ]) {

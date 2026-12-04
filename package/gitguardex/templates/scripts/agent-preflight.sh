@@ -223,6 +223,7 @@ summarize_failed_tests() {
         const testNumber = number ? Number(number) : topLevelResults + 1;
         if (plannedResults !== null && (testNumber < 1 || testNumber > plannedResults)) continue;
         topLevelResults += 1;
+        if (topLevelResults === plannedResults) hasSubtestMarker = false;
         if (number) numberedResults += 1;
         if (testNumber !== topLevelResults) sequentialResults = false;
       }
