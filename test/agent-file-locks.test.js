@@ -915,6 +915,28 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     }
   );
 
+  function journalUnawareLocksAt(cwd, args) {
+    const releasedHelper = process.env.GUARDEX_TEST_LEGACY_LOCK_HELPER;
+    return cp.spawnSync(
+      'python3',
+      releasedHelper
+        ? [releasedHelper, ...args]
+        : [
+            '-c',
+            `
+import runpy, sys
+sys.argv = sys.argv[1:]
+main = runpy.run_path(sys.argv[0])['main']
+main.__globals__['recover_claim'] = lambda *args, **kwargs: set()
+raise SystemExit(main())
+`,
+            LOCK_PY,
+            ...args
+          ],
+      { cwd, encoding: 'utf8' }
+    );
+  }
+
   function checkInterruptedAcquisition(change) {
     const branch = 'agent/a';
     const main = initRepo({ branch: 'main' });
@@ -945,7 +967,8 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     assert.equal(closed.status, 0, closed.stderr);
     assert.deepEqual(listedLocks(repo), []);
 
-    const afterCommit = change === 'after destination publication';
+    const releaseAfterCommit = change === 'legacy release after publication';
+    const afterCommit = change === 'after destination publication' || releaseAfterCommit;
     const worker = cp.spawnSync(
       'python3',
       [
@@ -955,7 +978,7 @@ from pathlib import Path
 import json, os, runpy, signal, sys
 script, source, phase, *files = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', *files]
-after_commit = phase == 'after destination publication'
+after_commit = phase in ('after destination publication', 'legacy release after publication')
 registry = (Path.cwd() if after_commit else Path(source)) / '.omx/state/agent-file-locks.json'
 replace = Path.replace
 journal_writes = 0
@@ -1009,49 +1032,33 @@ runpy.run_path(script, run_name='__main__')
     assert.equal(worker.signal, 'SIGKILL', worker.stderr);
     if (change === 'during source cleanup') {
       const offline = path.join(main, 'offline-destination');
+      const offlineSource = path.join(main, 'offline-source');
       fs.renameSync(sibling, offline);
-      const legacy = cp.spawnSync(
-        'python3',
-        [
-          '-c',
-          `
-import runpy, sys
-script, file = sys.argv[1:]
-sys.argv = [script, 'claim', '--branch', 'agent/c', file]
-main = runpy.run_path(script)['main']
-main.__globals__['recover_claim'] = lambda *args, **kwargs: set()
-raise SystemExit(main())
-`,
-          LOCK_PY,
-          file
-        ],
-        { cwd: main, encoding: 'utf8' }
-      );
+      fs.renameSync(repo, offlineSource);
+      const legacy = journalUnawareLocksAt(main, ['claim', '--branch', 'agent/c', file]);
       assert.equal(legacy.status, 1, legacy.stderr || legacy.stdout);
+      fs.renameSync(offlineSource, repo);
       fs.renameSync(offline, sibling);
       assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', file, clean]).status, 0);
       assert.deepEqual(listedLocks(sibling, '--branch', branch), []);
       return;
     }
+    if (releaseAfterCommit) {
+      const release = journalUnawareLocksAt(sibling, ['release', '--branch', 'agent/b']);
+      assert.equal(release.status, 0, release.stderr);
+      assert.match(release.stdout, /Released 2 file/);
+      assert.deepEqual(listedLocks(sibling, '--branch', branch), []);
+      assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
+      assert.equal(locksAt(main, ['claim', '--branch', 'agent/c', file, clean]).status, 0);
+      return;
+    }
     if (afterCommit || change === 'before transfer validation') {
-      // Older clients run the operation under the same mutex but don't see
-      // the transfer journal. Bypass only journal discovery.
-      const approval = cp.spawnSync(
-        'python3',
-        [
-          '-c',
-          `
-import argparse, runpy, sys
-from pathlib import Path
-helper = runpy.run_path(sys.argv[1])
-args = argparse.Namespace(branch='agent/b', agent='', files=[sys.argv[2]])
-raise SystemExit(helper['cmd_allow_delete'](args, Path.cwd(), set()))
-`,
-          LOCK_PY,
-          file
-        ],
-        { cwd: sibling, encoding: 'utf8' }
-      );
+      const approval = journalUnawareLocksAt(sibling, [
+        'allow-delete',
+        '--branch',
+        'agent/b',
+        file
+      ]);
       assert.equal(approval.status, afterCommit ? 0 : 1, approval.stderr || approval.stdout);
       if (afterCommit) {
         assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', file, clean]).status, 0);
@@ -1149,6 +1156,7 @@ raise SystemExit(helper['cmd_allow_delete'](args, Path.cwd(), set()))
     () => checkInterruptedAcquisition('after destination publication')
   );
   for (const [phase, description] of [
+    ['legacy release after publication', 'recovery does not undo a legacy destination release'],
     [
       'before destination publication',
       'a removed destination before claim publication restores the source'
@@ -1160,8 +1168,34 @@ raise SystemExit(helper['cmd_allow_delete'](args, Path.cwd(), set()))
     ]
   ]) {
     test(description, { skip: process.platform === 'win32' }, () =>
-      checkInterruptedAcquisition(phase));
+      checkInterruptedAcquisition(phase)
+    );
   }
+
+  test('a linked checkout can transfer a released claim into the primary registry', () => {
+    const main = initRepo({ branch: 'main' });
+    const file = writeFile(main, 'clean.txt');
+    seedCommit(main);
+    const source = path.join(main, 'source-worktree');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/a', source], main).status, 0);
+    assert.equal(
+      locksAt(source, ['claim', '--branch', 'agent/a', file], {
+        CODEX_THREAD_ID: 'closing',
+        CLAUDE_CODE_SESSION_ID: ''
+      }).status,
+      0
+    );
+    fireSessionHook(source, 'codex', {
+      hook_event_name: 'SessionEnd',
+      session_id: 'closing',
+      reason: 'other'
+    });
+    assert.deepEqual(listedLocks(source), []);
+    const claim = locksAt(main, ['claim', '--branch', 'main', file]);
+    assert.equal(claim.status, 0, claim.stderr);
+    assert.deepEqual(listedLocks(main, '--branch', 'main'), [file]);
+    assert.deepEqual(listedLocks(main, '--branch', 'agent/a'), []);
+  });
 
   for (const phase of ['generation', 'destination']) {
     test(`claim transfer recovers from a transient ${phase} write failure`, () => {
@@ -1474,12 +1508,11 @@ raise SystemExit(main())
     } else {
       assert.match(result.stderr, /Cannot claim files already locked by another owner/);
     }
-    const expected =
-      change.startsWith('stalled ')
-        ? []
-        : change === 'soft reset' && !acrossWorktrees
-          ? [first, later]
-          : [first];
+    const expected = change.startsWith('stalled ')
+      ? []
+      : change === 'soft reset' && !acrossWorktrees
+        ? [first, later]
+        : [first];
     assert.deepEqual(listedLocks(next, '--branch', 'agent/a'), expected);
     assert.deepEqual(listedLocks(next, '--branch', 'agent/b'), []);
     const registry = '.omx/state/agent-file-locks.json';
