@@ -171,7 +171,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
           stageStartedAt: null,
           waitingFor: null,
           failureDetail,
-          [FAILURE_OFFSET]: offset
+          [FAILURE_OFFSET]: { offset, contextOffset: previous?.startedOffset ?? offset }
         };
       }
       continue;
@@ -241,13 +241,13 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       const expiry = Date.parse(failure.updatedAt) + FAILURE_MAX_AGE_MS + 1;
       snapshot.validUntil = Math.min(snapshot.validUntil, expiry);
     }
-    const offset = failure[FAILURE_OFFSET];
+    const { offset, contextOffset } = failure[FAILURE_OFFSET];
     return {
       ...failure,
       lastHeartbeatAt: lastHeartbeatAt ?? null,
       [FAILURE_OFFSET]: {
         offset,
-        contextOffset: Math.min(offset, heartbeatContextOffset ?? offset)
+        contextOffset: Math.min(contextOffset, heartbeatContextOffset ?? offset)
       }
     };
   }
@@ -281,6 +281,7 @@ function createFinishStatusReader(repoRoot, signal) {
   let activeFiles = new Set();
   let histories = new Map();
   const terminals = new Map();
+  const inactive = new Map();
   let failures = new Map();
   let replays = new Map();
   let deferredReads = new Set();
@@ -370,6 +371,9 @@ function createFinishStatusReader(repoRoot, signal) {
     for (const file of terminals.keys()) {
       if (!listedFiles.has(file)) terminals.delete(file);
     }
+    for (const file of inactive.keys()) {
+      if (!listedFiles.has(file)) inactive.delete(file);
+    }
     const pending = new Map(
       [...deferredReads].filter((file) => listedFiles.has(file)).map((file, index) => [file, index])
     );
@@ -379,7 +383,9 @@ function createFinishStatusReader(repoRoot, signal) {
     scanLimited ||= candidates.some((candidate) => {
       if (scanned.has(candidate)) return false;
       const verified = terminals.get(candidate.file);
-      return !verified || journalVersion(verified.stat) !== journalVersion(candidate.stat);
+      const version = journalVersion(candidate.stat);
+      if (verified && journalVersion(verified.stat) === version) return false;
+      return pending.has(candidate.file) || inactive.get(candidate.file) !== version;
     });
     deferredReads = new Set(pending.keys());
     for (const candidate of scanOrder) {
@@ -451,6 +457,8 @@ function createFinishStatusReader(repoRoot, signal) {
         }
         let { run } = view;
         failures.delete(file);
+        // A fallback tail can omit a newer stage update that invalidates a late failure.
+        if (run?.state === TERMINAL_FAILURE && deferredReads.has(file)) continue;
         if (run?.state === FINISHED || run?.state === TERMINAL_FAILURE) {
           terminals.set(file, { stat: view.stat, offset: run.offset, record: view.terminalRecord });
           replays.delete(file);
@@ -485,9 +493,10 @@ function createFinishStatusReader(repoRoot, signal) {
             file,
             run,
             historyLimited,
+            version: journalVersion(view.stat),
             owned: ownsJournal({ pid: candidate.pid, file, stat: view.stat }, signal)
           });
-        } else scanLimited = true;
+        } else if (inactive.get(file) !== journalVersion(view.stat)) scanLimited = true;
       } catch {
         failures.delete(file);
         if (carry) {
@@ -500,13 +509,18 @@ function createFinishStatusReader(repoRoot, signal) {
     // Start the whole batch before waiting, then keep selection in scan order.
     const ownership = await Promise.allSettled(probes.map(({ owned }) => owned));
     if (signal?.aborted) return null;
-    for (const [index, { id, file, run, historyLimited }] of probes.entries()) {
+    for (const [index, { id, file, run, historyLimited, version }] of probes.entries()) {
       const result = ownership[index];
+      // Remember coverage between batches, while still rotating probes for unchanged journals.
+      inactive.delete(file);
       if (result.status === 'rejected') {
         scanLimited = true;
         continue;
       }
-      if (!result.value) continue;
+      if (!result.value) {
+        if (!deferredReads.has(file)) inactive.set(file, version);
+        continue;
+      }
       // Reserve one retained slot for the displayed writer and half the probes for discovery.
       if (activeFiles.size < PID_PROBE_BUDGET / 2 - 2) activeFiles.add(file);
       if (!run) {

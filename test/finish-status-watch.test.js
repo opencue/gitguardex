@@ -513,6 +513,10 @@ test('watch rotates through thousands of exited journals within its PID probe bu
   probes = 0;
   assert.equal((await read(refreshAt))?.waitingFor, 'older live run');
   assert.ok(probes <= 40);
+
+  fs.unlinkSync(file);
+  assert.equal(await read(refreshAt), null);
+  assert.equal(await read(refreshAt), null);
 });
 
 test(
@@ -593,6 +597,26 @@ test('watch revalidates terminal markers outside truncated reads of a growing jo
   }
 });
 
+test('watch retries a deferred tail with a potentially stale terminal failure', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({ detail: 'current review' });
+  fs.appendFileSync(file, ' '.repeat(1900 * 1024) + '\n');
+  emit({ state: 'failed', timestamp: new Date(now - 1).toISOString() });
+
+  const exited = fixture(t, 2147483647, now + 1);
+  exited.emit({});
+  fs.appendFileSync(exited.file, ' '.repeat(2 * 1024 * 1024) + '\n');
+  const newest = path.join(path.dirname(file), path.basename(exited.file));
+  fs.renameSync(exited.file, newest);
+  fs.utimesSync(newest, (now + 10_000) / 1000, (now + 10_000) / 1000);
+
+  const read = createFinishStatusReader(root);
+  assert.deepEqual(await read(now), { state: 'scanning', scanLimited: true });
+  assert.equal((await read(now))?.waitingFor, 'current review');
+  emit({ state: 'failed' });
+  assert.equal(await read(now), null);
+});
+
 test('watch reuses verified terminal markers until their journal changes', async (t) => {
   const { root, file, now, emit } = fixture(t);
   emit({ state: 'finished' });
@@ -606,6 +630,7 @@ test('watch reuses verified terminal markers until their journal changes', async
   assert.equal(await read(now), null);
   assert.ok(reads > 0);
   reads = 0;
+  assert.equal(await read(now + 500), null);
   assert.equal(await read(now + 1000), null);
   assert.equal(reads, 0);
 
@@ -742,6 +767,25 @@ test('watch replays heartbeat-only stage context after a journal grows', async (
   const replayed = await read(now + 1000);
   assert.equal(replayed?.failureDetail, 'Failed tests');
   assert.equal(replayed.lastHeartbeatAgeMs, 1000);
+});
+
+test('watch replays the prior preflight update for a failure without a heartbeat', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
+  const start = new Date(now - 1).toISOString();
+  emit({ ...preflight, timestamp: start });
+  fs.appendFileSync(file, ' '.repeat(300 * 1024) + '\n');
+  emit({ ...preflight, state: 'failed', kind: 'preflight-test-summary', detail: 'Failed tests' });
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.failureDetail, 'Failed tests');
+
+  fs.appendFileSync(file, (' '.repeat(900 * 1024) + '\n').repeat(2));
+  assert.equal((await read(now + 1000))?.failureDetail, 'Failed tests');
+  const journal = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, journal.replace(start, new Date(now + 1).toISOString()));
+  const run = await read(now + 2000);
+  assert.equal(run?.state, 'running');
+  assert.equal(run.stage, 'preflight');
 });
 
 test('watch retries an observed failure replay after a transient read error', async (t) => {
@@ -1753,11 +1797,17 @@ test('watch reports elapsed time, last heartbeat, and exact wait reason from the
 });
 
 test(
-  'gx status --watch --json streams without the normal service scan and stops on Ctrl-C',
+  'gx status --watch --json finds the primary journal from a linked worktree and stops on Ctrl-C',
   { timeout: 5000, skip: process.platform === 'win32' },
   async (t) => {
     const { root, emit } = fixture(t);
-    execFileSync('git', ['init', '-q', root]);
+    execFileSync('git', ['init', '-q', root], { stdio: 'inherit' });
+    const linked = path.join(root, 'linked');
+    execFileSync(
+      'git',
+      ['-C', root, 'worktree', 'add', '-q', '--orphan', '-b', 'linked', linked],
+      { stdio: 'inherit' }
+    );
     emit({ detail: '' });
     const child = spawn(
       process.execPath,
@@ -1765,11 +1815,9 @@ test(
         path.join(__dirname, '../package/gitguardex/bin/multiagent-safety.js'),
         'status',
         '--watch',
-        '--json',
-        '--target',
-        root
+        '--json'
       ],
-      { stdio: ['ignore', 'pipe', 'pipe'] }
+      { cwd: linked, stdio: ['ignore', 'pipe', 'pipe'] }
     );
     t.after(() => child.kill());
     const reader = createInterface({ input: child.stdout });
