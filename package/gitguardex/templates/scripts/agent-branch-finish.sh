@@ -285,6 +285,7 @@ if snapshot:
     os.environ.update(child_env)
 
 def tracked_entries(root=b".", env=None):
+    replace_base = os.environ.get("GIT_REPLACE_REF_BASE", "refs/replace/")
     if snapshot:
         # A check may temporarily switch revisions without touching tracked bytes.
         head_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "HEAD")[:-1]
@@ -292,11 +293,15 @@ def tracked_entries(root=b".", env=None):
         index_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "index")[:-1]
         index_paths[root] = index_path
         stamps[index_path] = stamp(os.lstat(index_path))
-        # A tag can influence the check and be restored to the same object.
+        # Tags and replacement refs can influence the check and then be restored.
         git_dir = os.path.dirname(head_path)
         refs_dir = os.path.join(git_dir, b"refs")
         stamps[refs_dir] = stamp(os.lstat(refs_dir))
-        for ref_path in (os.path.join(refs_dir, b"tags"), os.path.join(git_dir, b"packed-refs")):
+        replace_dir = os.path.normpath(os.path.join(git_dir, os.fsencode(os.path.dirname(replace_base))))
+        ref_paths = [os.path.join(refs_dir, b"tags"), os.path.join(git_dir, b"packed-refs")]
+        if os.path.commonpath((refs_dir, replace_dir)) == refs_dir:
+            ref_paths.append(replace_dir)
+        for ref_path in ref_paths:
             if os.path.lexists(ref_path):
                 stamp_ref_tree(ref_path)
         if root == b".":
@@ -308,7 +313,6 @@ def tracked_entries(root=b".", env=None):
         sys.exit(1)
     index = git_at(root, env, "ls-files", "-v", "--stage", "-z")
     fingerprint.update(len(root).to_bytes(4, "big") + root + len(index).to_bytes(8, "big") + index)
-    replace_base = os.environ.get("GIT_REPLACE_REF_BASE", "refs/replace/")
     refs = git_at(root, env, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags", replace_base + "*")
     fingerprint.update(len(refs).to_bytes(8, "big") + refs)
     for setting in ("core.filemode", "core.useReplaceRefs"):
@@ -335,6 +339,14 @@ def tracked_entries(root=b".", env=None):
         fields, path = entry.split(b"\t", 1)
         name = os.path.normpath(os.path.join(root, path))
         flag, mode, oid, stage = fields.split()
+        if mode == b"160000":
+            try:
+                os.lstat(name)
+            except FileNotFoundError:
+                if flag != b"H" or stage != b"0":
+                    sys.exit(1)
+                fingerprint.update(b"absent\0")
+                continue
         yield flag, mode, oid, stage, name, root
         if mode == b"160000":
             # Match both the pinned commit and raw contents of initialized submodules.
@@ -551,7 +563,7 @@ require_unmodified_preflight_snapshot() {
 
 checkout_preflight_tree() (
   local worktree="$1" snapshot="$2" git_context="$3" head_commit="$4" base_commit="${5:-}"
-  local object_dir object_format shallow_file graft_file refs setting value entry fields name oid
+  local object_dir object_format shallow_file graft_file refs setting value entry fields name oid missing
   local alternate_objects=""
   local checkout_config=()
   # Keep path newlines through command substitution, then remove Git's delimiter.
@@ -610,6 +622,17 @@ checkout_preflight_tree() (
     name="${entry#*$'\t'}"
     oid="${fields#160000 }"
     oid="${oid%% *}"
+    if [[ ! -e "$worktree/$name" && ! -L "$worktree/$name" ]]; then
+      # read-tree creates an empty gitlink directory even when the source has none.
+      missing="$name"
+      rmdir -- "$snapshot/$missing" || return 1
+      while [[ "$missing" == */* ]]; do
+        missing="${missing%/*}"
+        [[ ! -e "$worktree/$missing" && ! -L "$worktree/$missing" ]] || break
+        rmdir -- "$snapshot/$missing" 2>/dev/null || break
+      done
+      continue
+    fi
     [[ -e "$worktree/$name/.git" ]] || continue
     checkout_preflight_tree "$worktree/$name" "$snapshot/$name" "$git_context" "$oid" || return 1
   done < <(git -C "$snapshot" ls-files --stage -z)
