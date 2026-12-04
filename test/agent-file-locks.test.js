@@ -955,12 +955,29 @@ from pathlib import Path
 import json, os, runpy, signal, sys
 script, source, phase, *files = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', *files]
-after_commit = phase == 'after'
+after_commit = phase == 'after destination publication'
 registry = (Path.cwd() if after_commit else Path(source)) / '.omx/state/agent-file-locks.json'
 replace = Path.replace
+journal_writes = 0
 def publish(src, dest):
+    global journal_writes
+    if dest.name == 'agent-file-locks.pending.json':
+        journal_writes += 1
+        if journal_writes == 2:
+            if phase == 'edit at intent publication':
+                (Path(source) / files[0]).write_text('edited at intent publication\\n')
+            elif phase == 'before destination publication':
+                replace(src, dest)
+                os.kill(os.getpid(), signal.SIGKILL)
+    if phase in ('edit at intent publication', 'before destination publication'):
+        return replace(src, dest)
     if dest != registry:
         return replace(src, dest)
+    if phase == 'during source cleanup':
+        if files[0] in json.loads(src.read_text())['locks']:
+            return replace(src, dest)
+        assert not (Path(source).parent / '.git/agent-file-locks.pending.json').exists()
+        os.kill(os.getpid(), signal.SIGKILL)
     if after_commit:
         if json.loads(src.read_text())['locks'].get(files[0], {}).get('branch') != 'agent/b':
             return replace(src, dest)
@@ -973,7 +990,7 @@ runpy.run_path(script, run_name='__main__')
 `,
         LOCK_PY,
         repo,
-        afterCommit ? 'after' : 'before',
+        change,
         file,
         clean
       ],
@@ -983,7 +1000,39 @@ runpy.run_path(script, run_name='__main__')
         timeout: 5000
       }
     );
+    if (change === 'edit at intent publication') {
+      assert.equal(worker.status, 1, worker.error?.message || worker.stderr);
+      assert.deepEqual(listedLocks(sibling, '--branch', branch), [file]);
+      assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
+      return;
+    }
     assert.equal(worker.signal, 'SIGKILL', worker.stderr);
+    if (change === 'during source cleanup') {
+      const offline = path.join(main, 'offline-destination');
+      fs.renameSync(sibling, offline);
+      const legacy = cp.spawnSync(
+        'python3',
+        [
+          '-c',
+          `
+import runpy, sys
+script, file = sys.argv[1:]
+sys.argv = [script, 'claim', '--branch', 'agent/c', file]
+main = runpy.run_path(script)['main']
+main.__globals__['recover_claim'] = lambda *args, **kwargs: set()
+raise SystemExit(main())
+`,
+          LOCK_PY,
+          file
+        ],
+        { cwd: main, encoding: 'utf8' }
+      );
+      assert.equal(legacy.status, 1, legacy.stderr || legacy.stdout);
+      fs.renameSync(offline, sibling);
+      assert.equal(locksAt(sibling, ['validate', '--branch', 'agent/b', file, clean]).status, 0);
+      assert.deepEqual(listedLocks(sibling, '--branch', branch), []);
+      return;
+    }
     if (afterCommit || change === 'before transfer validation') {
       // Older clients run the operation under the same mutex but don't see
       // the transfer journal. Bypass only journal discovery.
@@ -1099,8 +1148,22 @@ raise SystemExit(helper['cmd_allow_delete'](args, Path.cwd(), set()))
     },
     () => checkInterruptedAcquisition('after destination publication')
   );
+  for (const [phase, description] of [
+    [
+      'before destination publication',
+      'a removed destination before claim publication restores the source'
+    ],
+    ['edit at intent publication', 'an edit at intent publication preserves the source claim'],
+    [
+      'during source cleanup',
+      'an interrupted cleanup fences a legacy claim while the destination is offline'
+    ]
+  ]) {
+    test(description, { skip: process.platform === 'win32' }, () =>
+      checkInterruptedAcquisition(phase));
+  }
 
-  for (const phase of ['generation', 'roll-forward']) {
+  for (const phase of ['generation', 'destination']) {
     test(`claim transfer recovers from a transient ${phase} write failure`, () => {
       const repo = initRepo({ branch: 'agent/a' });
       const file = writeFile(repo, 'clean.txt');
@@ -1339,6 +1402,15 @@ def content(path):
     return original_content(path)
 if change == 'stalled read':
     main.__globals__['session_file_content'] = content
+if change == 'stalled replacement refs':
+    iterdir = Path.iterdir
+    def list_refs(path):
+        if path.name == 'replace' and journal.exists():
+            Event().wait()
+        return iterdir(path)
+    (Path(source) / '.git/refs/replace').mkdir(exist_ok=True)
+    Path.iterdir = list_refs
+if change.startswith('stalled '):
     main.__globals__['CLAIM_CONTENT_TIMEOUT'] = 0.1
 def ready(root, name, entry, *, check_clean=False):
     global checks
@@ -1393,17 +1465,17 @@ raise SystemExit(main())
     );
     assert.equal(
       result.status,
-      change === 'stalled read' ? 2 : 1,
+      change.startsWith('stalled ') ? 2 : 1,
       result.error?.message || result.stderr
     );
-    if (change === 'stalled read') {
-      assert.match(result.stderr, /timed out checking source file contents/);
+    if (change.startsWith('stalled ')) {
+      assert.match(result.stderr, /timed out checking source (file contents|release inputs)/);
       assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.json')), false);
     } else {
       assert.match(result.stderr, /Cannot claim files already locked by another owner/);
     }
     const expected =
-      change === 'stalled read'
+      change.startsWith('stalled ')
         ? []
         : change === 'soft reset' && !acrossWorktrees
           ? [first, later]
@@ -1417,7 +1489,7 @@ raise SystemExit(main())
       const laterLocks = JSON.parse(fs.readFileSync(path.join(laterRoot, registry), 'utf8')).locks;
       assert.equal(laterLocks[later].branch, 'agent/c');
     }
-    if (change === 'stalled read') {
+    if (change.startsWith('stalled ')) {
       const unrelated = locksAt(next, ['claim', '--branch', 'agent/b', 'unrelated.txt'], {}, 2000);
       assert.equal(unrelated.status, 0, unrelated.error?.message || unrelated.stderr);
     }
@@ -1428,6 +1500,9 @@ raise SystemExit(main())
   }
   test('a stalled final reclaim read rolls back the transfer and releases the mutex', () => {
     checkReclaimRace('stalled read');
+  });
+  test('stalled replacement ref enumeration rolls back the transfer and releases the mutex', () => {
+    checkReclaimRace('stalled replacement refs');
   });
   for (const command of ['ls-files', 'ls-tree']) {
     test(`an absent claim stays protected when ${command} times out`, () => {
