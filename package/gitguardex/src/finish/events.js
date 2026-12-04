@@ -178,7 +178,9 @@ function readWatchWindow(repoRoot, runId, summarize, budget, limit, previous) {
         start = end + 1;
       }
     }
-    const run = summarize(events(), { truncated });
+    const replayFailureOffset =
+      sameJournal && offset + first <= previous.contextOffset ? previous.offset : undefined;
+    const run = summarize(events(), { truncated, replayFailureOffset });
     let terminalRecord;
     if (run?.offset !== undefined) {
       const start = run.offset - offset;

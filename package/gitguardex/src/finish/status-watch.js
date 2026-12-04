@@ -117,11 +117,12 @@ function clipWatchLine(line, width) {
   return text;
 }
 
-function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
+function summarizeRun(events, now, snapshot, { truncated = false, replayFailureOffset } = {}) {
   let failure;
   let terminalFailure;
   // A tail alone cannot establish that a preflight heartbeat belongs to a live attempt.
   let preflightFailed = truncated;
+  let acceptPreflightSummaries = !truncated;
   let preflightStoppedAt = -Infinity;
   let lastHeartbeatAt;
   let heartbeatContextOffset;
@@ -147,7 +148,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     }
     if (event.kind === 'preflight-test-summary') {
       // An omitted prefix can contain a newer preflight attempt.
-      if (truncated) continue;
+      if (!acceptPreflightSummaries && offset !== replayFailureOffset) continue;
       const age = now - timestamp;
       if (event.stage === 'preflight' && event.state === 'failed') {
         if (snapshot && age <= FAILURE_MAX_AGE_MS) {
@@ -155,6 +156,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
           snapshot.validUntil = Math.min(snapshot.validUntil, nextChange);
         }
         if (age < -5_000) continue;
+        acceptPreflightSummaries = true;
         failure = null;
         preflightFailed = true;
         preflightStoppedAt = timestamp;
@@ -178,7 +180,9 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       }
       continue;
     }
-    if (terminalFailure) continue;
+    if (terminalFailure && (terminalFailure.standalone || event.kind !== 'guard-failure')) {
+      continue;
+    }
     if (
       typeof event.stage !== 'string' ||
       !event.stage.trim() ||
@@ -666,10 +670,12 @@ async function watchFinishStatus({ target, json }) {
       let output;
       if (interactive) {
         const width = Math.max(1, (stdout.columns || 80) - 1);
-        const [summary, detail = ''] = renderFinishStatus(run, '\n  ', width).split('\n');
+        const oneRow = stdout.rows === 1;
+        const separator = oneRow ? ' · ' : '\n  ';
+        const [summary, detail = ''] = renderFinishStatus(run, separator, width).split('\n');
         const clip = (line) => clipWatchLine(line, width);
         // Reflow can move old rows above the cursor. Clear the private screen from home.
-        const detailRow = stdout.rows === 1 ? '' : `\n\r${clip(detail)}`;
+        const detailRow = oneRow ? '' : `\n\r${clip(detail)}`;
         output = `${drawn ? '' : '\x1b[?1049h'}\x1b[2J\x1b[H${clip(summary)}${detailRow}`;
         drawn = true;
       } else {

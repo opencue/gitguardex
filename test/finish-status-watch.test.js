@@ -587,6 +587,8 @@ test('watch reads a changed cached journal tail when the remaining budget cannot
 test('watch revalidates terminal markers outside truncated reads of a growing journal', async (t) => {
   for (const terminal of [{ state: 'finished' }, { kind: 'guard-failure', state: 'failed' }]) {
     const { root, file, now, emit } = fixture(t);
+    if (terminal.kind === 'guard-failure') emit({ state: 'failed' });
+    const markerOffset = fs.existsSync(file) ? fs.statSync(file).size : 0;
     emit(terminal);
     const read = createFinishStatusReader(root);
     assert.equal(await read(now), null);
@@ -608,7 +610,7 @@ test('watch revalidates terminal markers outside truncated reads of a growing jo
 
     const editor = fs.openSync(file, 'r+');
     try {
-      fs.writeSync(editor, '!', 0);
+      fs.writeSync(editor, '!', markerOffset);
     } finally {
       fs.closeSync(editor);
     }
@@ -682,10 +684,10 @@ test('watch reuses verified terminal markers until their journal changes', async
   const { root, file, now, emit } = fixture(t);
   emit({ state: 'finished' });
   let reads = 0;
-  const openSync = fs.openSync;
-  t.mock.method(fs, 'openSync', (target, ...args) => {
-    if (target === file) reads += 1;
-    return openSync(target, ...args);
+  const readSync = fs.readSync;
+  t.mock.method(fs, 'readSync', (...args) => {
+    reads += 1;
+    return readSync(...args);
   });
   const read = createFinishStatusReader(root);
   assert.equal(await read(now), null);
@@ -702,9 +704,13 @@ test('watch reuses verified terminal markers until their journal changes', async
   assert.equal(await read(now + 1600), null);
   assert.equal(reads, 0);
 
-  fs.truncateSync(file, 0);
-  emit({ detail: 'running after terminal rewrite' });
-  assert.equal((await read(now + 2000))?.waitingFor, 'running after terminal rewrite');
+  const editor = fs.openSync(file, 'r+');
+  try {
+    fs.writeSync(editor, '!', 0);
+  } finally {
+    fs.closeSync(editor);
+  }
+  assert.equal((await read(now + 2000))?.waitingFor, 'ignored after terminal');
   assert.ok(reads > 0);
 });
 
@@ -782,6 +788,7 @@ test('watch reports an unknown stage when a changed failure is outside the avail
 
 test('watch extends bounded history to replay an observed failure when it fits', async (t) => {
   const { root, file, now, emit } = fixture(t, 2147483647);
+  emit({ stage: 'prepare', state: 'complete' });
   emit({});
   emit({ kind: 'heartbeat' });
   emit({
@@ -834,6 +841,7 @@ test('watch replays the prior preflight update for a failure without a heartbeat
   const { root, file, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
   const start = new Date(now - 1).toISOString();
+  emit({ stage: 'prepare', state: 'complete' });
   emit({ ...preflight, timestamp: start });
   fs.appendFileSync(file, ' '.repeat(300 * 1024) + '\n');
   emit({ ...preflight, state: 'failed', kind: 'preflight-test-summary', detail: 'Failed tests' });
@@ -1737,8 +1745,9 @@ test('watch keeps exit status 130 when a pending stdout write fails after Ctrl-C
   assert.equal(result.status, 130);
 });
 
-test('interactive watch keeps the summary after reflow to one row and restores the terminal', (t) => {
-  const { root } = fixture(t);
+test('interactive watch keeps details after reflow to one row and restores the terminal', (t) => {
+  const { root, file, emit } = fixture(t);
+  emit({ stage: 'preflight', index: 2, label: 'Local preflight', detail: 'waiting for tests' });
   const outputPath = path.join(root, 'stdout');
   const outputFd = fs.openSync(outputPath, 'w');
   t.after(() => fs.closeSync(outputFd));
@@ -1748,6 +1757,8 @@ test('interactive watch keeps the summary after reflow to one row and restores t
       '-e',
       `
     const { Writable } = require('node:stream');
+    const fs = require('node:fs');
+    const file = ${JSON.stringify(file)};
     const output = process.stdout;
     require(${JSON.stringify(require.resolve('../package/gitguardex/src/git'))}).resolveRepoRoot = () => ${JSON.stringify(root)};
     const { watchFinishStatus } = require(${JSON.stringify(require.resolve('../package/gitguardex/src/finish/status-watch'))});
@@ -1756,10 +1767,18 @@ test('interactive watch keeps the summary after reflow to one row and restores t
       write(chunk, _encoding, callback) {
         setImmediate(() => {
           if (++frames === 1) {
-            stdout.columns = 12;
+            stdout.columns = 160;
             stdout.rows = 1;
           }
-          if (frames === 2) process.emit('SIGINT');
+          if (frames === 2) {
+            const event = JSON.parse(fs.readFileSync(file, 'utf8'));
+            Object.assign(event, {
+              kind: 'preflight-test-summary', state: 'failed', detail: 'Failed tests',
+              timestamp: new Date().toISOString()
+            });
+            fs.appendFileSync(file, JSON.stringify(event) + '\\n');
+          }
+          if (frames === 3) process.emit('SIGINT');
           output.write(chunk, callback);
         });
       }
@@ -1773,10 +1792,11 @@ test('interactive watch keeps the summary after reflow to one row and restores t
   );
   assert.ifError(result.error);
   assert.equal(result.status, 130);
-  assert.equal(
-    fs.readFileSync(outputPath, 'utf8'),
-    '\x1b[?1049h\x1b[2J\x1b[HGITGUARDEX FINISH · no active run\n\r' + '\x1b[2J\x1b[Hidle\x1b[?1049l'
-  );
+  const [enter, twoRows, running, failed] = fs.readFileSync(outputPath, 'utf8').split('\x1b[2J\x1b[H');
+  assert.equal(enter, '\x1b[?1049h');
+  assert.match(twoRows, /\n\r  waiting for tests$/);
+  assert.match(running, /^GITGUARDEX FINISH[^\n]*waiting for tests$/);
+  assert.match(failed, /^GITGUARDEX FINISH[^\n]* failed[^\n]*Failed tests\x1b\[\?1049l$/);
 });
 
 test('interactive watch exits on signals even if stdout stops accepting writes', (t) => {
