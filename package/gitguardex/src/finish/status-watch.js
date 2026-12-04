@@ -536,18 +536,24 @@ function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
     run.lastHeartbeatAgeMs === null ? null : formatElapsed(run.lastHeartbeatAgeMs);
   const heartbeat = heartbeatAge === null ? 'not yet reported' : `${heartbeatAge} ago`;
   // UTF-8 byte length is a conservative cell estimate for the timing suffix.
-  const summary = (suffix) => {
+  const summary = (suffix, compactFailure) => {
     const headingWidth = width - Buffer.byteLength(suffix) - 1;
     if (headingWidth >= 1) return clipWatchLine(heading, headingWidth) + suffix;
     const timing = suffix.replace(/^ (?:· )?/, '');
-    if (Buffer.byteLength(timing) <= width || heartbeatAge === null) return timing;
+    if (Buffer.byteLength(timing) <= width) return timing;
+    if (compactFailure) {
+      if (compactFailure.length <= width) return compactFailure;
+      return width >= 'failed'.length ? 'failed' : '!';
+    }
+    if (heartbeatAge === null) return timing;
     const lastHeartbeat = `heartbeat ${heartbeat}`;
     if (lastHeartbeat.length <= width) return lastHeartbeat;
     return heartbeat.length <= width ? heartbeat : heartbeatAge;
   };
   if (run.failureDetail) {
     const lastHeartbeat = run.lastHeartbeatAgeMs === null ? '' : ` · heartbeat ${heartbeat}`;
-    return summary(` failed${lastHeartbeat}`) + details(run.failureDetail);
+    const compactFailure = heartbeatAge === null ? 'failed' : `failed ${heartbeatAge}`;
+    return summary(` failed${lastHeartbeat}`, compactFailure) + details(run.failureDetail);
   }
   const elapsed = run.stageElapsedMs === null ? '—' : formatElapsed(run.stageElapsedMs);
   const detail =
@@ -570,12 +576,17 @@ async function watchFinishStatus({ target, json }) {
     if (!stdout.isTTY && stdout.writableLength > 0) process.exit(130);
     controller.abort();
   };
+  const terminate = () => {
+    process.exitCode = 143;
+    controller.abort();
+  };
   const onOutputError = (error) => {
     if (error.code !== 'EPIPE' && process.exitCode !== 130) process.exitCode = 1;
     controller.abort();
   };
   const write = (output) => new Promise((resolve) => stdout.write(output, resolve));
   process.once('SIGINT', interrupt);
+  if (interactive) process.once('SIGTERM', terminate);
   stdout.on('error', onOutputError);
   try {
     while (!controller.signal.aborted) {
@@ -586,7 +597,8 @@ async function watchFinishStatus({ target, json }) {
         const width = Math.max(1, (stdout.columns || 80) - 1);
         const [summary, detail = ''] = renderFinishStatus(run, '\n  ', width).split('\n');
         const clip = (line) => clipWatchLine(line, width);
-        output = `${drawn ? '\x1b[1A' : ''}\r\x1b[2K${clip(summary)}\n\r\x1b[2K${clip(detail)}`;
+        // Reflow can move old rows above the cursor. Clear the private screen from home.
+        output = `${drawn ? '' : '\x1b[?1049h'}\x1b[2J\x1b[H${clip(summary)}\n\r${clip(detail)}`;
         drawn = true;
       } else {
         output = `${json ? JSON.stringify({ finish: run }) : renderFinishStatus(run)}\n`;
@@ -598,7 +610,8 @@ async function watchFinishStatus({ target, json }) {
     if (!controller.signal.aborted) throw error;
   } finally {
     process.removeListener('SIGINT', interrupt);
-    if (interactive && process.exitCode === 130 && !stdout.destroyed) await write('\n');
+    if (interactive) process.removeListener('SIGTERM', terminate);
+    if (drawn && !stdout.destroyed) await write('\x1b[?1049l');
     // A failed write's callback can run before the stream emits its error.
     await new Promise((resolve) => setImmediate(resolve));
     stdout.removeListener('error', onOutputError);

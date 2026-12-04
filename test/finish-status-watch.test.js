@@ -1330,7 +1330,7 @@ test('interactive watch clips wide characters before they can wrap', () => {
   assert.equal(clipWatchLine('漢字', 4), '漢字');
 });
 
-test('interactive watch keeps heartbeat age in narrow summaries', () => {
+test('interactive watch keeps heartbeat age and failure visible in narrow summaries', () => {
   const run = {
     index: 4,
     total: 8,
@@ -1341,12 +1341,19 @@ test('interactive watch keeps heartbeat age in narrow summaries', () => {
   };
   for (const [status, width] of [
     [run, 24],
-    [{ ...run, failureDetail: 'Failed tests' }, 12]
+    [{ ...run, state: 'failed', failureDetail: 'See test log' }, 12]
   ]) {
     const [summary] = renderFinishStatus(status, '\n  ', width).split('\n');
     assert.equal(clipWatchLine(summary, width), summary);
     assert.match(summary, /00:02/);
+    if (status.state === 'failed') assert.match(summary, /failed/);
   }
+  const [failure] = renderFinishStatus(
+    { ...run, state: 'failed', failureDetail: 'See test log' },
+    '\n  ',
+    6
+  ).split('\n');
+  assert.equal(failure, 'failed');
 });
 
 test('interactive watch prioritizes the wait reason and failure detail on narrow terminals', () => {
@@ -1480,7 +1487,7 @@ test('watch keeps exit status 130 when a pending stdout write fails after Ctrl-C
   assert.equal(result.status, 130);
 });
 
-test('interactive watch drains a pending repaint and writes a newline on Ctrl-C', (t) => {
+test('interactive watch clears reflowed frames and restores the terminal on Ctrl-C', (t) => {
   const { root } = fixture(t);
   const outputPath = path.join(root, 'stdout');
   const outputFd = fs.openSync(outputPath, 'w');
@@ -1494,10 +1501,12 @@ test('interactive watch drains a pending repaint and writes a newline on Ctrl-C'
     const output = process.stdout;
     require(${JSON.stringify(require.resolve('../package/gitguardex/src/git'))}).resolveRepoRoot = () => ${JSON.stringify(root)};
     const { watchFinishStatus } = require(${JSON.stringify(require.resolve('../package/gitguardex/src/finish/status-watch'))});
+    let frames = 0;
     const stdout = new Writable({
       write(chunk, _encoding, callback) {
         setImmediate(() => {
-          if (chunk.toString() !== '\\n') process.emit('SIGINT');
+          if (++frames === 1) stdout.columns = 12;
+          if (frames === 2) process.emit('SIGINT');
           output.write(chunk, callback);
         });
       }
@@ -1513,7 +1522,8 @@ test('interactive watch drains a pending repaint and writes a newline on Ctrl-C'
   assert.equal(result.status, 130);
   assert.equal(
     fs.readFileSync(outputPath, 'utf8'),
-    '\r\x1b[2KGITGUARDEX FINISH · no active run\n\r\x1b[2K\n'
+    '\x1b[?1049h\x1b[2J\x1b[HGITGUARDEX FINISH · no active run\n\r' +
+      '\x1b[2J\x1b[HGITGUARDEX…\n\r\x1b[?1049l'
   );
 });
 
