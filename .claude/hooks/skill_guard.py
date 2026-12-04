@@ -1387,7 +1387,7 @@ def heavy_shell_segment(words: list[str], depth: int) -> bool:
         return unqueued_heavy_command(heavy_shell_source(args), depth + 1)
     if name == "node":
         options, operands = leading_heavy_options(args, NODE_VALUE_OPTIONS, stop_at="--run")
-        if options & (HELP_VERSION_OPTIONS | {"-h", "-v"}):
+        if options & (HELP_VERSION_OPTIONS | {"-h", "-v", "-c", "--check"}):
             return False
         if "--test" in options:
             return True
@@ -1402,6 +1402,8 @@ def heavy_shell_segment(words: list[str], depth: int) -> bool:
         if name == "npm" and has_help_or_version:
             return False
         value_options = PACKAGE_VALUE_OPTIONS | {"-p"} if name == "npx" else PACKAGE_VALUE_OPTIONS
+        if name == "pnpm":
+            value_options = value_options - {"-w"}  # pnpm -w is the workspace-root flag.
         options, args = leading_heavy_options(args, value_options)
         if options & HELP_VERSION_OPTIONS or not args:
             return False
@@ -1410,6 +1412,8 @@ def heavy_shell_segment(words: list[str], depth: int) -> bool:
             if options & HELP_VERSION_OPTIONS or not args:
                 return False
         action = args[0]
+        if name == "npm" and action in {"t", "tst"}:
+            return True
         if name == "bun" and action == "test" and bun_test_help(args[1:]):
             return False
         if action in {"run", "run-script", "exec", "dlx"}:
