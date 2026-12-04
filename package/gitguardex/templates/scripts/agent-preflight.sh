@@ -94,6 +94,12 @@ summarize_failed_tests() {
     let diagnosticIndent = null;
     let diagnosticFieldIndent = null;
     let hasSubtestMarker = false;
+    const pendingSubtests = new Set();
+    const closeSubtests = (depth) => {
+      for (const markerDepth of pendingSubtests) {
+        if (markerDepth >= depth) pendingSubtests.delete(markerDepth);
+      }
+    };
     const nestedResults = new Map();
     // A nested plan can validate a child even when the reporter never emits its parent result.
     const hasSubtestEvidence = () => hasSubtestMarker && results.slice(streamStart).some(
@@ -125,6 +131,7 @@ summarize_failed_tests() {
         lastResult = null;
         diagnosticIndent = null;
         hasSubtestMarker = false;
+        pendingSubtests.clear();
         nestedResults.clear();
         continue;
       }
@@ -162,12 +169,15 @@ summarize_failed_tests() {
         sequentialResults = true;
         lastResult = null;
         hasSubtestMarker = false;
+        pendingSubtests.clear();
         nestedResults.clear();
         continue;
       }
       const subtest = text.match(/^([ \t]*)# Subtest: /);
       if (subtest) {
         const depth = subtest[1].length;
+        closeSubtests(depth);
+        pendingSubtests.add(depth);
         if (!subtest[1]) {
           if (plannedResults !== null && topLevelResults >= plannedResults) {
             streamStart = results.length;
@@ -196,7 +206,7 @@ summarize_failed_tests() {
         clearChildren(depth);
         const scope = nestedResults.get(depth) ?? { numbers: new Set() };
         scope.size = Number(nestedPlan[2]);
-        scope.hasSubtestPlan = hasSubtestMarker;
+        scope.hasSubtestPlan = Array.from(pendingSubtests).some((markerDepth) => markerDepth < depth);
         // A trailing plan can invalidate already buffered results and their children.
         for (let i = results.length - 1; i >= streamStart && results[i].depth >= depth; i--) {
           const result = results[i];
@@ -209,9 +219,20 @@ summarize_failed_tests() {
           scope.numbers.delete(result.testNumber);
           i = start;
         }
-        // An unfinished subtest needs its own validated plan and a free slot.
-        for (let i = results.length - 1; i >= streamStart && isChild(results[i], depth); i--) {
-          if (scope.numbers.size >= scope.size || !results[i].scope?.hasSubtestPlan) {
+        // Check the whole scope: an orphan can precede a later direct sibling.
+        let parent;
+        for (let i = results.length - 1; i >= streamStart && results[i].depth >= depth; i--) {
+          const result = results[i];
+          if (result.depth === depth) {
+            if (result.scope !== scope) break;
+            parent = result;
+            continue;
+          }
+          const attached = parent && isChild(result, depth) && (
+            result.markerDepth >= depth || result.scope?.size !== undefined ||
+            parent.failureType === "subtestsFailed"
+          );
+          if (!attached && (scope.numbers.size >= scope.size || !result.scope?.hasSubtestPlan)) {
             results.splice(i, 1);
           }
         }
@@ -230,6 +251,7 @@ summarize_failed_tests() {
       }
       if (plan) {
         clearChildren(0);
+        pendingSubtests.clear();
         // A stream with a leading plan already has its plan.
         if (plannedResults !== null) {
           streamStart = results.length;
@@ -301,6 +323,8 @@ summarize_failed_tests() {
       lastResult = { depth: indent.length };
       const depth = indent.length;
       clearChildren(depth);
+      closeSubtests(depth);
+      lastResult.markerDepth = Math.max(-1, ...pendingSubtests);
       if (plannedResults !== null && topLevelResults >= plannedResults) {
         if (indent || (number && Number(number) !== 1)) continue;
         // A new top-level sequence needs a matching trailing plan or bailout.
@@ -358,17 +382,14 @@ summarize_failed_tests() {
       const failedName = status === "not ok" && !expected
         ? printableName || (number ? "TAP test #" + number.trim() : "Unnamed TAP test")
         : "";
-      let duplicate = false;
+      const failedChildren = [];
       if (failedName) {
         for (let i = results.length - 1; i >= streamStart && isChild(results[i], depth); i--) {
-          if (results[i].name) {
-            duplicate = true;
-            break;
-          }
+          if (results[i].name) failedChildren.push(results[i]);
         }
       }
       lastResult.name = failedName;
-      lastResult.duplicate = duplicate;
+      lastResult.failedChildren = failedChildren;
       results.push(lastResult);
     }
     const subtestEvidence = hasSubtestEvidence();
@@ -377,8 +398,9 @@ summarize_failed_tests() {
       results.length = streamStart;
     }
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
-    const names = results.filter(({ name, duplicate, failureType }) => (
-      name && !(duplicate && failureType === "subtestsFailed")
+    const retained = new Set(results);
+    const names = results.filter(({ name, failedChildren, failureType }) => (
+      name && !(failureType === "subtestsFailed" && failedChildren.some((child) => retained.has(child)))
     )).sort((a, b) => (
       Number(a.failureType === "cancelledByParent") - Number(b.failureType === "cancelledByParent")
     )).map(result => result.name);

@@ -276,6 +276,19 @@ process.exitCode = 1;
       ['parent']
     ],
     [
+      'TAP version 13\n# Subtest: parent\n    ok 1 - first child\n' +
+        '        not ok 1 - indented log\n    ok 2 - second child\n    1..2\n' +
+        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
+      ['parent']
+    ],
+    [
+      'TAP version 13\n# Subtest: parent\n    ok 1 - first child\n' +
+        '    # Subtest: abandoned\n        not ok 1 - orphan\n        1..1\n' +
+        '    # Subtest: sibling\n    ok 2 - second child\n    1..2\n' +
+        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
+      ['parent']
+    ],
+    [
       'TAP version 13\n# Subtest: parent\n    ok 1 - planned child\n' +
         '    # Subtest: orphan\n        not ok 1 - orphaned descendant\n        1..1\n    1..1\n' +
         'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
@@ -302,6 +315,8 @@ process.exitCode = 1;
   }
 
   for (const output of [
+    'TAP version 13\n# Subtest: completed\n    ok 1 - child\n    1..1\n' +
+      'ok 1 - completed\n    not ok 1 - stray output\n    1..1\n1..2',
     'TAP version 13\n# Subtest: stray suite\n    not ok 1 - stray output\n1..1',
     'TAP version 13\nok 1 - planned test\n# Subtest: stray suite\n' +
       '    not ok 1 - stray output\n    1..1\n1..1',
