@@ -353,7 +353,7 @@ if [[ "$1" == "list" ]]; then
   echo '{"dependencies":{"oh-my-codex":{},"@fission-ai/openspec":{}}}'
   exit 0
 fi
-if [[ "$1" == "i" && "$2" == "-g" && "$3" == "@imdeadpool/guardex@latest" ]]; then
+if [[ "$1" == "i" && "$2" == "-g" && "$3" == "gitguardex@latest" ]]; then
   echo "updated" > "${markerPath}"
   exit 0
 fi
@@ -379,11 +379,11 @@ exit 1
 test('self-update verifies on-disk version after @latest install and retries with pinned version when stale', () => {
   const repoDir = initRepo();
   const fakeGlobalRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-fake-global-root-'));
-  const installedPkgDir = path.join(fakeGlobalRoot, '@imdeadpool', 'guardex');
+  const installedPkgDir = path.join(fakeGlobalRoot, 'gitguardex');
   fs.mkdirSync(installedPkgDir, { recursive: true });
   fs.writeFileSync(
     path.join(installedPkgDir, 'package.json'),
-    JSON.stringify({ name: '@imdeadpool/guardex', version: cliVersion }),
+    JSON.stringify({ name: 'gitguardex', version: cliVersion }),
     'utf8',
   );
   const markerLatest = path.join(repoDir, '.npm-at-latest-called');
@@ -401,15 +401,15 @@ if [[ "$1" == "root" && "$2" == "-g" ]]; then
   echo "${fakeGlobalRoot}"
   exit 0
 fi
-if [[ "$1" == "i" && "$2" == "-g" && "$3" == "@imdeadpool/guardex@latest" ]]; then
+if [[ "$1" == "i" && "$2" == "-g" && "$3" == "gitguardex@latest" ]]; then
   touch "${markerLatest}"
   # Simulate the npm quirk: report success without rewriting the on-disk package.json.
   exit 0
 fi
-if [[ "$1" == "i" && "$2" == "-g" && "$3" == "@imdeadpool/guardex@9.9.9" ]]; then
+if [[ "$1" == "i" && "$2" == "-g" && "$3" == "gitguardex@9.9.9" ]]; then
   touch "${markerPinned}"
   # Pinned retry actually advances the on-disk version.
-  printf '%s' '{"name":"@imdeadpool/guardex","version":"9.9.9"}' > "${installedPkgDir}/package.json"
+  printf '%s' '{"name":"gitguardex","version":"9.9.9"}' > "${installedPkgDir}/package.json"
   exit 0
 fi
 echo "unexpected npm args: $*" >&2
@@ -435,14 +435,14 @@ exit 1
 test('self-update restarts into the installed CLI after a successful on-disk upgrade', () => {
   const repoDir = initRepo();
   const fakeGlobalRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-fake-global-root-'));
-  const installedPkgDir = path.join(fakeGlobalRoot, '@imdeadpool', 'guardex');
+  const installedPkgDir = path.join(fakeGlobalRoot, 'gitguardex');
   const installedBinDir = path.join(installedPkgDir, 'bin');
   const reexecMarker = path.join(repoDir, '.self-update-reexec-called');
   fs.mkdirSync(installedBinDir, { recursive: true });
   fs.writeFileSync(
     path.join(installedPkgDir, 'package.json'),
     JSON.stringify({
-      name: '@imdeadpool/guardex',
+      name: 'gitguardex',
       version: '9.9.9',
       bin: { gx: 'bin/multiagent-safety.js' },
     }),
@@ -470,7 +470,7 @@ if [[ "$1" == "root" && "$2" == "-g" ]]; then
   echo "${fakeGlobalRoot}"
   exit 0
 fi
-if [[ "$1" == "i" && "$2" == "-g" && "$3" == "@imdeadpool/guardex@latest" ]]; then
+if [[ "$1" == "i" && "$2" == "-g" && "$3" == "gitguardex@latest" ]]; then
   exit 0
 fi
 echo "unexpected npm args: $*" >&2
@@ -591,7 +591,7 @@ test('status --json returns cli, services, and repo summary', () => {
   assert.equal(result.status, 0, result.stderr || result.stdout);
 
   const parsed = JSON.parse(result.stdout);
-  assert.equal(parsed.cli.name, '@imdeadpool/guardex');
+  assert.equal(parsed.cli.name, 'gitguardex');
   assert.equal(typeof parsed.cli.version, 'string');
   assert.equal(Array.isArray(parsed.services), true);
   const claudeService = parsed.services.find((service) => service.name === 'oh-my-claudecode');

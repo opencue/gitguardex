@@ -95,8 +95,8 @@ const jsonLd = {
   image: OG_IMAGE,
   license: 'https://opensource.org/licenses/MIT',
   softwareHelp: 'https://github.com/recodeee/gitguardex#readme',
-  installUrl: 'https://www.npmjs.com/package/@imdeadpool/guardex',
-  downloadUrl: 'https://www.npmjs.com/package/@imdeadpool/guardex',
+  installUrl: 'https://www.npmjs.com/package/gitguardex',
+  downloadUrl: 'https://www.npmjs.com/package/gitguardex',
   author: {
     '@type': 'Organization',
     name: 'recodee',

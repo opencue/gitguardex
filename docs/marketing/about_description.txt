@@ -1,1 +1,1 @@
-Guardian T-Rex for your multi-agent repo. Isolated worktrees, file locks, and PR-only merges stop parallel Codex & Claude agents from overwriting each other's work. Auto-wires Oh My Codex, Oh My Claude, OpenSpec, and Caveman.
+Run Codex and Claude in parallel. Each agent gets its own Git worktree. File locks prevent edit conflicts; changes land through pull requests. Install: npm install -g gitguardex

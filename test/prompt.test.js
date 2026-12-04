@@ -67,7 +67,7 @@ test('prompt outputs AI setup instructions', () => {
   const repoDir = initRepo();
   const result = runNode(['prompt'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stdout, /npm i -g @imdeadpool\/guardex/);
+  assert.match(result.stdout, /npm i -g gitguardex/);
   assert.match(result.stdout, /GitGuardex \(gx\) setup checklist/);
   assert.match(result.stdout, /gx setup/);
   assert.match(result.stdout, /gx doctor/);
@@ -96,7 +96,7 @@ test('prompt --exec outputs command-only checklist', () => {
   const repoDir = initRepo();
   const result = runNode(['prompt', '--exec'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stdout, /^npm i -g @imdeadpool\/guardex/m);
+  assert.match(result.stdout, /^npm i -g gitguardex$/m);
   assert.match(result.stdout, /^gh --version/m);
   assert.match(result.stdout, /^gx setup$/m);
   assert.match(result.stdout, /^gx doctor$/m);
@@ -126,7 +126,7 @@ test('prompt --exec --part outputs only selected command-capable slices', () => 
   const repoDir = initRepo();
   const result = runNode(['prompt', '--exec', '--part', 'install', '--part', 'task-loop'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stdout, /^npm i -g @imdeadpool\/guardex/m);
+  assert.match(result.stdout, /^npm i -g gitguardex$/m);
   assert.match(result.stdout, /^gh --version$/m);
   assert.match(result.stdout, /^gx branch start "<task>" "<agent>"$/m);
   assert.match(result.stdout, /^gx locks claim --branch "<agent-branch>" <file\.\.\.>$/m);
@@ -244,7 +244,7 @@ test('prompt --exec is never compressed (shell-ready output stays runnable)', ()
     GUARDEX_COMPRESS_CMD: 'tr a-z A-Z',
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stdout, /^npm i -g @imdeadpool\/guardex/m);
+  assert.match(result.stdout, /^npm i -g gitguardex$/m);
   assert.doesNotMatch(result.stdout, /NPM I -G @IMDEADPOOL/);
 });
 
@@ -263,7 +263,7 @@ test('deprecated copy-commands alias still works and warns', () => {
   const repoDir = initRepo();
   const result = runNode(['copy-commands'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stdout, /^npm i -g @imdeadpool\/guardex/m);
+  assert.match(result.stdout, /^npm i -g gitguardex$/m);
   assert.match(result.stderr, /'copy-commands' is deprecated/);
   assert.match(result.stderr, /gx prompt --exec/);
 });
