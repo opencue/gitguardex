@@ -108,7 +108,7 @@ summarize_failed_tests() {
       result.scope?.hasSubtestPlan || result.validatedBySubtestPlan;
     const hasSubtestEvidence = () => hasSubtestMarker && results.slice(streamStart).some(
       (result, index, stream) => result.matchesSubtest || (result.markerDepth >= 0 &&
-        (stream[index + 1]?.depth === 0 || hasSubtestPlanEvidence(result)))
+        ((result.closedAt === undefined && stream[index + 1]?.depth === 0) || hasSubtestPlanEvidence(result)))
     );
     const clearChildren = (depth) => {
       for (const nestedDepth of nestedResults.keys()) {

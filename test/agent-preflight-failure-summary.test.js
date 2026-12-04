@@ -516,6 +516,7 @@ process.exitCode = 1;
     '    not ok 1 - indented application output\nok application started',
     '    not ok 1 - indented application output\nnot ok 1 - result log\n# Subtest: empty marker',
     '# Subtest: unrelated name\nnot ok 1 - application output',
+    '# Subtest: abandoned\n    not ok 1 - stray child\nok 1 - sibling',
     'not ok 9 - application output\n# Subtest: unrelated name\nBail out! stopped',
     '1..1\n# Subtest: only planned test\nok 1 - only planned test\n    not ok 1 - log output\nok application started',
     '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
