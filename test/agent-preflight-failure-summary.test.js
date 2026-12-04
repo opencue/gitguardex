@@ -76,6 +76,7 @@ console.log('Bail out! after the completed plan');
 console.log('1..0');
 console.log('not ok 1 - failure before the trailing plan');
 console.log('ok 2 - passing sibling before the trailing plan');
+console.log('1..2');
 for (let i = 0; i < 5; i++) console.log('runner teardown output');
 process.exitCode = 1;
 `
@@ -189,6 +190,16 @@ process.exitCode = 1;
     [
       'TAP version 13\n    1..1\n    ok 1 - planned child\n        not ok 1 - postamble\nnot ok 1 - parent',
       ['parent']
+    ],
+    [
+      '1..2\nok 1 - first test\nnot ok 1 - duplicate\nnot ok 2 - second test',
+      ['second test']
+    ],
+    [
+      'TAP version 13\n# Subtest: parent\n    ok 1 - planned child\n' +
+        '        not ok 1 - stray descendant\n    not ok 2 - stray child\n    1..1\n' +
+        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
+      ['parent']
     ]
   ]) {
     fs.writeFileSync(eventFile, '');
@@ -204,6 +215,8 @@ process.exitCode = 1;
   }
 
   for (const output of [
+    'ok 1 - first test\nnot ok 2 - stray output\n1..1',
+    '1..0 # SKIP no tests\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     '    not ok 1 - indented application output',
     '    not ok 1 - indented application output\nok application started',
     '1..1\n# Subtest: only planned test\nok 1 - only planned test\n    not ok 1 - log output\nok application started',

@@ -87,6 +87,7 @@ summarize_failed_tests() {
     let plannedResults = null;
     let completedPlan = null;
     let topLevelResults = 0;
+    const plannedNumbers = new Set();
     let numberedResults = 0;
     let sequentialResults = true;
     let lastResult = null;
@@ -176,6 +177,18 @@ summarize_failed_tests() {
         clearChildren(depth);
         const scope = nestedResults.get(depth) ?? { count: 0 };
         scope.size = Number(nestedPlan[2]);
+        // A trailing plan can invalidate already buffered results and their children.
+        for (let i = results.length - 1; i >= streamStart && results[i].depth >= depth; i--) {
+          const result = results[i];
+          if (result.depth > depth) continue;
+          if (result.scope !== scope) break;
+          if (result.testNumber >= 1 && result.testNumber <= scope.size) continue;
+          let start = i;
+          while (start > streamStart && results[start - 1].depth > depth) start--;
+          results.splice(start, i - start + 1);
+          scope.count -= 1;
+          i = start;
+        }
         nestedResults.set(depth, scope);
         continue;
       }
@@ -200,13 +213,14 @@ summarize_failed_tests() {
         const planSize = Number(plan[1]);
         // After a complete plan, unmarked output needs a matching count.
         const matchesHeaderlessPlan = sequentialResults && (topLevelResults === planSize ||
-          (completedPlan === null && (numberedResults > 0 || topLevelResults < planSize)));
+          (completedPlan === null && topLevelResults < planSize));
         // A skip-all plan cannot validate earlier result-shaped logs.
-        const trailingPlan = planSize > 0 && ((hasSubtestMarker && results.length > streamStart) ||
+        const trailingPlan = planSize > 0 && ((hasSubtestMarker && results.length > streamStart &&
+          (hasTapMarker || topLevelResults <= planSize)) ||
           (topLevelResults > 0 && (hasTapMarker || matchesHeaderlessPlan)));
         if (!trailingPlan && (planSize === 0 || !hasTapMarker)) results.length = streamStart;
         hasTapMarker = true;
-        completedPlan = trailingPlan ? "trailing" : null;
+        completedPlan = trailingPlan || planSize === 0 ? "trailing" : null;
         // A trailing or empty plan ends this stream. The next one may omit its header.
         if (trailingPlan || planSize === 0) {
           streamStart = results.length;
@@ -215,6 +229,7 @@ summarize_failed_tests() {
           hasSubtestMarker = false;
         } else {
           plannedResults = planSize;
+          plannedNumbers.clear();
         }
         topLevelResults = 0;
         numberedResults = 0;
@@ -254,9 +269,14 @@ summarize_failed_tests() {
             (scope.count >= scope.size || testNumber < 1 || testNumber > scope.size)) continue;
         scope.count += 1;
         nestedResults.set(depth, scope);
+        lastResult.scope = scope;
+        lastResult.testNumber = testNumber;
       } else {
         const testNumber = number ? Number(number) : topLevelResults + 1;
-        if (plannedResults !== null && (testNumber < 1 || testNumber > plannedResults)) continue;
+        if (plannedResults !== null) {
+          if (testNumber < 1 || testNumber > plannedResults || plannedNumbers.has(testNumber)) continue;
+          plannedNumbers.add(testNumber);
+        }
         topLevelResults += 1;
         if (topLevelResults === plannedResults) hasSubtestMarker = false;
         if (number) numberedResults += 1;
