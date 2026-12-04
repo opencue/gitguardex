@@ -113,9 +113,9 @@ summarize_failed_tests() {
     };
     const isChild = (result, depth) =>
       result.depth > depth && (result.closedAt ?? Infinity) > depth;
-    const discardUnownedTail = () => {
-      // An indented result left without a parent needs its own subtest marker.
-      for (let i = results.length - 1; i >= streamStart && results[i].depth > 0; i--) {
+    const discardUnownedTail = (end = results.length) => {
+      // Unowned indented results need a subtest marker.
+      for (let i = end - 1; i >= streamStart && results[i].depth > 0; i--) {
         if (results[i].markerDepth < 0) results.splice(i, 1);
       }
     };
@@ -155,6 +155,10 @@ summarize_failed_tests() {
               const failureType = field[2]
                 .match(/^(["\x27]?)failureType\1[ \t]*:[ \t]+(["\x27]?)(subtestsFailed|cancelledByParent)\2(?:[ \t]+#.*)?$/)?.[3];
               if (failureType) lastResult.failureType = failureType;
+              if (failureType === "subtestsFailed" && hasTapMarker && plannedResults === null &&
+                  lastResult.depth === 0 && lastResult === results.at(-1)) {
+                discardUnownedTail(results.length - 1);
+              }
             }
           }
           continue;

@@ -270,6 +270,11 @@ process.exitCode = 1;
       ['parent']
     ],
     [
+      'TAP version 13\n    not ok 1 - application output\n' +
+        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...',
+      ['parent']
+    ],
+    [
       'TAP version 13\n1..1\n    not ok 1 - application output\n    1..1\n' +
         'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...',
       ['parent']
