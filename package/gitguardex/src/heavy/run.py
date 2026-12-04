@@ -92,18 +92,64 @@ def cgroup_headroom(total, available):
 def policy(total, available, active):
     # ponytail: one conservative estimate per job; add job-specific weights only
     # if measured workloads consistently need different admission thresholds.
-    max_jobs = min(MAX_SLOTS, max(1, total // (8 * GIB))) if total else 0
+    configured_slots = int(os.environ.get("GUARDEX_HEAVY_MAX_JOBS", str(MAX_SLOTS)))
+    if not 1 <= configured_slots <= MAX_SLOTS:
+        raise ValueError(f"GUARDEX_HEAVY_MAX_JOBS must be between 1 and {MAX_SLOTS}")
+    max_jobs = min(configured_slots, max(1, total // (8 * GIB))) if total else 0
     reserve = max(total // 8, min(512 * MIB, total // 4))
     job = min(2 * GIB, total // 4)
     additional = min(max_jobs - active, (available - reserve) // max(1, job) - active)
+    high = min(4 * GIB, total // 2)
+    maximum, swap = memory_limits(high)
     return {
         "maxJobs": max_jobs,
         "activeJobs": active,
         "admissibleJobs": max(0, additional),
         "reserveBytes": reserve,
         "estimatedJobBytes": job,
-        "memoryHighBytes": min(4 * GIB, total // 2),
+        "memoryHighBytes": high,
+        "memoryMaxBytes": maximum,
+        "memorySwapMaxBytes": swap,
     }
+
+
+def memory_limit(name, default, minimum):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    if not re.fullmatch(r"[0-9]+", value) or int(value) < minimum:
+        raise ValueError(f"{name} must be an integer byte count of at least {minimum}")
+    return int(value)
+
+
+def memory_limits(high):
+    return (
+        memory_limit("GUARDEX_HEAVY_MEMORY_MAX_BYTES", high * 3 // 2, 1),
+        memory_limit("GUARDEX_HEAVY_SWAP_MAX_BYTES", GIB, 0),
+    )
+
+
+def require_scope():
+    return os.environ.get("GUARDEX_HEAVY_REQUIRE_SCOPE") == "1"
+
+
+def in_heavy_scope():
+    group = current_group()
+    if group is None:
+        return False
+    manager = user_manager_group()
+    return any(scope.name.endswith(".scope")
+               and scope.parent.name in ("app-gxheavy.slice", "session-gxheavy.slice")
+               and scope.parent.parent.parent == manager
+               and number(scope / "memory.max") is not None
+               and number(scope / "memory.swap.max") is not None
+               for scope in (group, *group.parents))
+
+
+def scope_unavailable():
+    print("[gx] Heavy job not started: a hard-limited systemd user memory scope is required. "
+          "Run gx mem-doctor.", file=sys.stderr)
+    return 75
 
 
 def snapshot(active):
@@ -114,6 +160,7 @@ def snapshot(active):
     return {
         "supported": True,
         "enabled": os.environ.get("GUARDEX_HEAVY_QUEUE") != "0",
+        "scopeRequired": require_scope(),
         "hostTotalBytes": host_total,
         "hostAvailableBytes": host_available,
         "totalBytes": total,
@@ -286,7 +333,7 @@ def node_heap_options(current, high):
     return f"{current or ''} --max-old-space-size={mb}".strip()
 
 
-def run_scope(command, seconds, scope, high, slot_fd):
+def run_scope(command, seconds, scope, high, slot_fd, *, strict):
     # Scope setup and the command can fail with the same exit code. Only the
     # in-scope wrapper can attest that it has taken responsibility for the job.
     # Only the scoped child gets the heap ceiling; restore NODE_OPTIONS before an
@@ -297,19 +344,30 @@ def run_scope(command, seconds, scope, high, slot_fd):
         os.environ["NODE_OPTIONS"] = heap
     reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     try:
-        scoped = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
-                  "--description=GitGuardex heavy job", "-p", f"MemoryHigh={high}", "--",
-                  sys.executable, os.path.abspath(__file__), "scoped", str(writer),
-                  "" if seconds is None else str(seconds), str(slot_fd), *command]
-        try:
-            status, interrupted = supervise(scoped, None, (slot_fd, writer), new_session=False)
-        except (FileNotFoundError, PermissionError):
-            return None
-        if interrupted or status < 0:
-            return exit_status(status)
-        with contextlib.suppress(BlockingIOError):
-            if os.read(reader, 1):
+        scope_args = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
+                      "--description=GitGuardex heavy job", "-p", f"MemoryHigh={high}"]
+        maximum, swap = memory_limits(high)
+        hard_limits = ("-p", f"MemoryMax={maximum}", "-p", f"MemorySwapMax={swap}")
+        payload = ["--", sys.executable, os.path.abspath(__file__), "scoped", str(writer),
+                   "" if seconds is None else str(seconds), str(slot_fd), *command]
+        # Older managers may reject OOMPolicy or the hard limits.
+        attempts = [(*hard_limits, "-p", "OOMPolicy=kill"), hard_limits]
+        if not strict:
+            attempts.append(())
+        for properties in attempts:
+            try:
+                status, interrupted = supervise(
+                    [*scope_args, *properties, *payload], None, (slot_fd, writer), new_session=False,
+                )
+            except (FileNotFoundError, PermissionError):
+                return None
+            if interrupted or status < 0:
                 return exit_status(status)
+            with contextlib.suppress(BlockingIOError):
+                if os.read(reader, 1):
+                    return exit_status(status)
+            if status == 0:
+                break
         return None
     finally:
         os.close(reader)
@@ -321,11 +379,13 @@ def run_scope(command, seconds, scope, high, slot_fd):
                 os.environ["NODE_OPTIONS"] = previous_node_options
 
 
-def execute(command, seconds, scope=None, high=None, slot_fd=None):
+def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False):
     if scope:
-        status = run_scope(command, seconds, scope, high, slot_fd)
+        status = run_scope(command, seconds, scope, high, slot_fd, strict=strict)
         if status is not None:
             return status
+    if strict:
+        return scope_unavailable()
     if seconds is not None:
         # Keep the slot locked if the supervisor dies while the child is running.
         pass_fds = () if slot_fd is None else (slot_fd,)
@@ -336,8 +396,16 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None):
 
 
 def run(command, seconds=None):
-    if os.environ.get("GUARDEX_HEAVY_QUEUE") == "0" or os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1":
+    strict = require_scope()
+    if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
         return execute(command, seconds)
+    if os.environ.get("GUARDEX_HEAVY_QUEUE") == "0":
+        return scope_unavailable() if strict else execute(command, seconds)
+    if strict and os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1":
+        return scope_unavailable()
+    scope = worker_slice() if strict else None
+    if strict and not scope:
+        return scope_unavailable()
     directory = queue_dir()
     check_directory(directory, create=True)
     timeout = int(os.environ.get("GUARDEX_HEAVY_WAIT_SECONDS", "120"))
@@ -351,7 +419,7 @@ def run(command, seconds=None):
             fd, high = admission
             os.set_inheritable(fd, True)
             os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
-            return execute(command, seconds, worker_slice(), high, fd)
+            return execute(command, seconds, scope or worker_slice(), high, fd, strict=strict)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             with inspect_slots(directory) as slots:
@@ -399,6 +467,8 @@ def main(args):
         ready, seconds, slot_fd = args[1:4]
         os.write(int(ready), b"1")
         os.close(int(ready))
+        if require_scope() and not in_heavy_scope():
+            return scope_unavailable()
         return execute(args[4:], int(seconds) if seconds else None, slot_fd=int(slot_fd))
     elif len(args) >= 2 and args[0] == "--":
         return run(args[1:])
