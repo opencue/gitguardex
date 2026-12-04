@@ -268,6 +268,110 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
   assert.doesNotMatch(withoutTag.stderr, /reusing cached successful result/i);
 });
 
+test('preflight snapshot preserves effective write access for files and directories', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-snapshot-writable-'));
+  const live = path.join(root, 'live');
+  const snapshot = path.join(root, 'snapshot');
+  t.after(() => {
+    for (const dir of [live, snapshot]) {
+      for (const name of ['denied', 'allowed']) fs.chmodSync(path.join(dir, name), 0o755);
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  for (const dir of [live, snapshot]) {
+    fs.mkdirSync(dir);
+    cp.execFileSync('git', ['init', '-q', dir], { stdio: 'ignore' });
+    for (const name of ['denied', 'allowed']) {
+      fs.mkdirSync(path.join(dir, name));
+      fs.writeFileSync(path.join(dir, name, 'input'), 'tracked\n');
+    }
+    cp.execFileSync('git', ['-C', dir, 'add', '.'], { stdio: 'ignore' });
+  }
+  fs.chmodSync(path.join(live, 'allowed', 'input'), 0o444);
+  fs.chmodSync(path.join(live, 'allowed'), 0o555);
+
+  // Model access through a different owner or group without requiring chown.
+  const functions = extractPreflightFunctions().replace('\nsource_root =', [
+    '',
+    'access = os.access',
+    'def fixture_access(path, mode):',
+    '    if mode == os.W_OK:',
+    '        relative = os.path.relpath(path, os.fsencode(os.environ["LIVE"]))',
+    '        directory = relative.split(b"/", 1)[0]',
+    '        if directory in (b"denied", b"allowed"):',
+    '            return directory == b"allowed"',
+    '        if os.getcwd() == os.environ["SNAPSHOT"] and directory == b"..":',
+    '            return bool(os.stat(path).st_mode & stat.S_IWUSR)',
+    '    return access(path, mode)',
+    'os.access = fixture_access',
+    'source_root ='
+  ].join('\n'));
+  const result = cp.spawnSync('bash', ['-ec', [
+    functions,
+    'live_fingerprint="$(preflight_tracked_fingerprint "$LIVE")"',
+    'snapshot_fingerprint="$(preflight_tracked_fingerprint "$1" snapshot "$LIVE")"',
+    '[[ "${snapshot_fingerprint%% *}" == "$live_fingerprint" ]]',
+    '[[ "$(preflight_tracked_fingerprint "$1" snapshot)" == "$snapshot_fingerprint" ]]'
+  ].join('\n'), 'snapshot-write-access', snapshot], {
+    env: { ...process.env, LIVE: fs.realpathSync(live), SNAPSHOT: fs.realpathSync(snapshot) },
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
+  });
+  assert.equal(result.status, 0, result.stderr);
+  for (const suffix of ['', '/input']) {
+    assert.equal(fs.statSync(path.join(snapshot, `denied${suffix}`)).mode & 0o200, 0, `denied${suffix}`);
+    assert.equal(fs.statSync(path.join(snapshot, `allowed${suffix}`)).mode & 0o200, 0o200, `allowed${suffix}`);
+  }
+});
+
+test('live key-only preflight keeps the checkout clean with an in-tree TMPDIR', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-live-attestation-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const worktree = path.join(root, 'worktree');
+  const check = path.join(root, 'check.sh');
+  const probes = path.join(root, 'probes');
+  cp.execFileSync('git', ['init', '-q', worktree], { stdio: 'ignore' });
+  fs.mkdirSync(path.join(worktree, 'temp'));
+  fs.mkdirSync(path.join(root, 'external'));
+  fs.symlinkSync(path.join(worktree, 'temp'), path.join(root, 'alias'));
+  fs.writeFileSync(check, [
+    '#!/usr/bin/env bash',
+    '# guardex-preflight-cache-key-v2',
+    '[[ -z "$(git status --porcelain --untracked-files=all)" ]] || exit 1',
+    'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then',
+    '  echo probe >> "$PROBES"',
+    '  echo key',
+    'else',
+    '  [[ -f "$GUARDEX_PREFLIGHT_USED_KEY_FILE" ]] || exit 1',
+    '  if [[ "$TMPDIR" == ../external ]]; then',
+    '    [[ "$GUARDEX_PREFLIGHT_USED_KEY_FILE" == "$EXTERNAL_DIR/"* ]] || exit 1',
+    '  fi',
+    '  echo key > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"',
+    'fi'
+  ].join('\n'), { mode: 0o755 });
+  for (const tmpdir of ['temp', '../alias', '../external']) {
+    fs.writeFileSync(probes, '');
+    const result = cp.spawnSync('bash', ['-ec', [
+      extractPreflightFunctions(),
+      'finish_progress() { :; }',
+      'preflight_revision() { printf "head\\nbase\\n"; }',
+      'PREFLIGHT_ENABLED=1 PREFLIGHT_REQUIRED=0 PREFLIGHT_CACHE_ENABLED=1 PREFLIGHT_SCRIPT_RAW="$2"',
+      'run_preflight "$1"'
+    ].join('\n'), 'live-attestation', worktree, check], {
+      cwd: worktree,
+      env: {
+        ...process.env,
+        TMPDIR: tmpdir,
+        PROBES: probes,
+        EXTERNAL_DIR: fs.realpathSync(path.join(root, 'external'))
+      },
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
+    });
+    assert.equal(result.status, 0, `${tmpdir}: ${result.stderr}`);
+    assert.equal(fs.readFileSync(probes, 'utf8'), 'probe\nprobe\n', tmpdir);
+    assert.deepEqual(fs.readdirSync(path.resolve(worktree, tmpdir)), [], tmpdir);
+  }
+});
+
 test('deepening a shallow checkout invalidates the preflight receipt without changing HEAD', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-preflight-shallow-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -417,9 +417,14 @@ def stamp_ref_tree(path):
         for entry in sorted(os.listdir(path)):
             stamp_ref_tree(os.path.join(path, entry))
 
+def owner_write_mode(path, mode):
+    # Preserve effective write access when the private copy changes ownership.
+    if os.access(path, os.W_OK):
+        return mode | stat.S_IWUSR
+    return mode & ~stat.S_IWUSR
+
 def regular_file_permissions(path, mode):
-    # Preserve the caller's access when the private copy changes file ownership.
-    permissions = (mode & 0o777) | stat.S_IRUSR
+    permissions = owner_write_mode(path, (mode & 0o777) | stat.S_IRUSR)
     if os.access(path, os.X_OK):
         return permissions | stat.S_IXUSR
     return permissions & ~stat.S_IXUSR
@@ -439,13 +444,7 @@ for flag, mode, oid, stage, name, root in tracked_entries():
         source_mode = os.lstat(source_parent).st_mode if source_root else directory.st_mode
         if not stat.S_ISDIR(source_mode):
             sys.exit(1)
-        directory_mode = source_mode | directory_owner_access
-        # Root-level outputs may rely on write access granted through the source group.
-        if parent == b".":
-            if os.access(source_parent, os.W_OK):
-                directory_mode |= stat.S_IWUSR
-            else:
-                directory_mode &= ~stat.S_IWUSR
+        directory_mode = owner_write_mode(source_parent, source_mode | directory_owner_access)
         if source_root:
             os.chmod(parent, stat.S_IMODE(directory_mode), follow_symlinks=False)
             directory = os.lstat(parent)
@@ -489,7 +488,7 @@ for flag, mode, oid, stage, name, root in tracked_entries():
         if stat.S_ISREG(info.st_mode):
             permissions = regular_file_permissions(source_name, source.st_mode)
         else:
-            permissions |= directory_owner_access
+            permissions = owner_write_mode(source_name, permissions | directory_owner_access)
         os.chmod(name, permissions, follow_symlinks=False)
         info = os.lstat(name)
     content = hashlib.sha256()
@@ -523,7 +522,7 @@ for flag, mode, oid, stage, name, root in tracked_entries():
     if stat.S_ISREG(fingerprint_mode):
         fingerprint_mode = stat.S_IFREG | regular_file_permissions(name, fingerprint_mode)
     elif stat.S_ISDIR(fingerprint_mode):
-        fingerprint_mode |= directory_owner_access
+        fingerprint_mode = owner_write_mode(name, fingerprint_mode | directory_owner_access)
     fingerprint.update(fingerprint_mode.to_bytes(4, "big"))
     fingerprint.update(content.digest())
     if restored_path is not None:
@@ -764,6 +763,16 @@ make_preflight_snapshot() (
   IFS=$'\n' read -r head_commit <<< "$pinned_revision"
   checkout_preflight_tree "$worktree" "$snapshot" "$git_context" "$head_commit" "${pinned_revision##*$'\n'}" || return 1
   preflight_tracked_fingerprint "$snapshot" snapshot "$worktree"
+)
+
+preflight_external_tmpdir() (
+  local tmpdir="$1"
+  [[ "$tmpdir" == /* ]] || tmpdir="$PWD/$tmpdir"
+  # Keep a trailing slash so command substitution preserves newlines in path names.
+  tmpdir="$(cd -P -- "$tmpdir" 2>/dev/null && printf '%s/' "${PWD%/}")" || return 1
+  CDPATH= cd -P -- "$2" || return 1
+  [[ "$tmpdir" != "${PWD%/}/"* ]] || return 1
+  printf '%s' "$tmpdir"
 )
 
 make_executable_preflight_snapshot_root() {
@@ -1107,16 +1116,10 @@ run_preflight() (
       cache_context="$(preflight_cache_context "$worktree" "$script_path" normal)" || cache_context=""
     fi
     if [[ -n "$cache_context" && -n "$tracked_script" ]]; then
-      local snapshot_tmpdir="${TMPDIR:-/tmp}" worktree_real
-      [[ "$snapshot_tmpdir" == /* ]] || snapshot_tmpdir="$PWD/$snapshot_tmpdir"
-      # Use a suffix so command substitution cannot trim newlines in path names.
-      snapshot_tmpdir="$(cd -P -- "$snapshot_tmpdir" 2>/dev/null && printf '%s/' "$PWD")" || snapshot_tmpdir=""
-      snapshot_tmpdir="${snapshot_tmpdir%/}"
-      worktree_real="$(cd -P -- "$worktree" && printf '%s/' "$PWD")" || worktree_real="$worktree/"
-      worktree_real="${worktree_real%/}"
+      local snapshot_tmpdir
       # Use Git metadata when TMPDIR is inside the worktree or cannot run scripts.
-      if [[ -z "$snapshot_tmpdir" || "$snapshot_tmpdir" == "$worktree_real" || "$snapshot_tmpdir" == "${worktree_real%/}/"* ]] ||
-        ! snapshot_root="$(make_executable_preflight_snapshot_root "$snapshot_tmpdir")"; then
+      if ! snapshot_tmpdir="$(preflight_external_tmpdir "${TMPDIR:-/tmp}" "$worktree")" ||
+        ! snapshot_root="$(make_executable_preflight_snapshot_root "${snapshot_tmpdir%/}")"; then
         snapshot_tmpdir="$(git -C "$worktree" rev-parse --absolute-git-dir && printf .)" || snapshot_tmpdir=""
         snapshot_tmpdir="${snapshot_tmpdir%$'\n.'}"
         if [[ -n "$snapshot_tmpdir" ]]; then
@@ -1215,11 +1218,16 @@ run_preflight() (
       fi
       if [[ -n "$cache_input_key" ]]; then
         # Attestation is per run, even without a writable receipt cache.
-        local attestation_dir="${snapshot_root:-${TMPDIR:-/tmp}}"
-        [[ "$attestation_dir" == /* ]] || attestation_dir="$PWD/$attestation_dir"
-        if ! used_key_path="$(mktemp "$attestation_dir/guardex-preflight-key.XXXXXX" 2>/dev/null)" &&
-          ! { [[ -z "$snapshot_root" && "$attestation_dir" != /tmp ]] &&
-            used_key_path="$(mktemp /tmp/guardex-preflight-key.XXXXXX 2>/dev/null)"; }; then
+        if [[ -n "$snapshot_root" ]]; then
+          used_key_path="$(mktemp "$snapshot_root/guardex-preflight-key.XXXXXX" 2>/dev/null)" || used_key_path=""
+        else
+          local tmpdir attestation_dir
+          for tmpdir in "${TMPDIR:-/tmp}" /tmp; do
+            attestation_dir="$(preflight_external_tmpdir "$tmpdir" "$worktree")" || continue
+            used_key_path="$(mktemp "${attestation_dir}guardex-preflight-key.XXXXXX" 2>/dev/null)" && break
+          done
+        fi
+        if [[ -z "$used_key_path" ]]; then
           finish_progress failed preflight "could not prepare preflight attestation"
           echo "[agent-branch-finish] Could not prepare pre-flight attestation; refusing push." >&2
           return 1
