@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
 
-const cliPath = path.resolve(__dirname, '..', '..', 'bin', 'multiagent-safety.js');
+const cliPath = path.resolve(__dirname, '..', '..', 'package/gitguardex/bin', 'multiagent-safety.js');
 const cliVersion = JSON.parse(
   fs.readFileSync(path.resolve(__dirname, '..', '..', 'package/gitguardex/package.json'), 'utf8'),
 ).version;

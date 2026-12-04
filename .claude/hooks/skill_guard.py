@@ -47,7 +47,7 @@ DEFAULT_ADAPTIVE_SESSION_LEASE_SECONDS = 900.0
 # agent-managed branches to an explicit GUARDEX_AGENT_BRANCH_PREFIXES allowlist
 # (comma- or space-separated). The defaults below cover the common agentic-CLI
 # namespaces and seed that allowlist in lockdown mode:
-#   - "agent/"   — Guardex / Codex / generic agent branches
+#   - "agent/"   — GitGuardex / Codex / generic agent branches
 #   - "claude/"  — Claude Code session branches (e.g. claude/improve-X-Segmk)
 #   - "codex/"   — Codex Cloud session branches
 #   - "cursor/"  — Cursor background-agent branches
@@ -1152,8 +1152,6 @@ def ensure_protected_branch_edit_allowed(
         "Open an isolated agent worktree (single command, dirty tree migrates with you):\n"
         '  gx branch start "<task>" "<agent-name>"\n'
         "Then `cd` into the printed WORKTREE_PATH and retry the edit.\n"
-        "Equivalent legacy form:\n"
-        '  bash scripts/agent-branch-start.sh "<task>" "<agent-name>"\n'
         "Override (must be exported in the harness env, not as a command prefix):\n"
         f"  export {PROTECTED_BRANCH_EDIT_OVERRIDE_ENV}=1"
     )
@@ -1539,8 +1537,6 @@ def ensure_non_agent_shell_command_allowed(
         "Open an isolated agent worktree (single command, dirty tree migrates with you):\n"
         '  gx branch start "<task>" "<agent-name>"\n'
         "Then `cd` into the printed WORKTREE_PATH and retry from there.\n"
-        "Equivalent legacy form:\n"
-        '  bash scripts/agent-branch-start.sh "<task>" "<agent-name>"\n'
         f"Command preview: {preview}\n"
         "Override (must be exported in the harness env, not as a command prefix):\n"
         f"  export {SHELL_GUARD_OVERRIDE_ENV}=1"
@@ -1558,7 +1554,7 @@ def ensure_main_rs_lock(file_path: str, session_id: str) -> str | None:
         return (
             f"BLOCKED: main.rs edits are not allowed on protected branch '{branch}'.\n"
             "Use agent branch/worktree first:\n"
-            '  bash scripts/agent-branch-start.sh "<task>" "<agent-name>"'
+            '  gx branch start "<task>" "<agent-name>"'
         )
 
     required_agent = DEFAULT_MAIN_RS_INTEGRATOR_AGENT

@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
 
-const cliPath = path.resolve(__dirname, '..', 'bin', 'multiagent-safety.js');
+const cliPath = path.resolve(__dirname, '..', 'package/gitguardex/bin', 'multiagent-safety.js');
 const defaultGuardexHomeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-merge-home-'));
 
 function withGuardexHome(extraEnv = {}) {

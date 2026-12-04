@@ -10,8 +10,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { shouldSweepOrphans } = require('../src/finish/index');
-const { parseFinishArgs } = require('../src/cli/args');
+const { shouldSweepOrphans } = require('../package/gitguardex/src/finish/index');
+const { parseFinishArgs } = require('../package/gitguardex/src/cli/args');
 
 const ALL = { all: true, sweepOrphans: true, dryRun: false };
 

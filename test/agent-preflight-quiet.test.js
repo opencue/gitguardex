@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const scriptPath = path.resolve(__dirname, '..', 'templates', 'scripts', 'agent-preflight.sh');
+const scriptPath = path.resolve(__dirname, '..', 'package/gitguardex/templates', 'scripts', 'agent-preflight.sh');
 
 // A minimal Node repo whose `npm test` runs the given inline node script, so the
 // preflight's run_step is exercised end-to-end.
@@ -72,7 +72,7 @@ test('a FAILING step still surfaces its output (tail) and fails the preflight', 
   }
 });
 
-test('preflight strips Guardex runtime and bypass variables from verification commands', () => {
+test('preflight strips GitGuardex runtime and bypass variables from verification commands', () => {
   const keys = [
     'ALLOW_BASH_ON_NON_AGENT_BRANCH',
     'ALLOW_CODE_EDIT_ON_PROTECTED_BRANCH',

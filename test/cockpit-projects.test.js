@@ -3,8 +3,8 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { findProjects, expandHome, defaultRoots } = require('../src/cockpit/projects-finder');
-const { applyCockpitAction } = require('../src/cockpit/control');
+const { findProjects, expandHome, defaultRoots } = require('../package/gitguardex/src/cockpit/projects-finder');
+const { applyCockpitAction } = require('../package/gitguardex/src/cockpit/control');
 
 function fakeFs(tree) {
   function lookup(p) {
@@ -159,7 +159,7 @@ test('enter on projects mode emits a project:switch intent and returns to main',
 });
 
 test('renderProjectsPanel includes the cursor, current marker, and rescan hint', () => {
-  const { renderControlFrame } = require('../src/cockpit/control');
+  const { renderControlFrame } = require('../package/gitguardex/src/cockpit/control');
   const seeded = {
     mode: 'projects',
     repoPath: '/repos/alpha',

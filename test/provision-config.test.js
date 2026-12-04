@@ -6,8 +6,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const provision = require('../src/scaffold/provision-config');
-const { prepareAgentWorktree } = require('../src/scaffold/agent-worktree-prep');
+const provision = require('../package/gitguardex/src/scaffold/provision-config');
+const { prepareAgentWorktree } = require('../package/gitguardex/src/scaffold/agent-worktree-prep');
 
 function mkTmp() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'gx-provision-'));

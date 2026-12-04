@@ -6,7 +6,7 @@ const {
   createBootstrappedRepo,
   runNode
 } = require('./helpers/install-test-helpers');
-const { createRun, writeRunFile, completeRun } = require('../src/storage/run-artifacts');
+const { createRun, writeRunFile, completeRun } = require('../package/gitguardex/src/storage/run-artifacts');
 
 test('artifact retention CLI evicts only completed disposable files and validates budgets', () => {
   const { repoDir } = createBootstrappedRepo({ committed: true });

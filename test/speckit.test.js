@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { installSpeckit, whichSpecify } = require('../src/speckit');
+const { installSpeckit, whichSpecify } = require('../package/gitguardex/src/speckit');
 
 // ---------------------------------------------------------------------------
 // Helpers

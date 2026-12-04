@@ -11,7 +11,7 @@ const {
   createPaneMenuState,
   normalizePaneMenuKey,
   renderPaneMenu,
-} = require('../src/cockpit/pane-menu');
+} = require('../package/gitguardex/src/cockpit/pane-menu');
 
 function session(overrides = {}) {
   return {

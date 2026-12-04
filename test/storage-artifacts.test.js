@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const store = require('../src/storage/run-artifacts');
+const store = require('../package/gitguardex/src/storage/run-artifacts');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-artifacts-'));

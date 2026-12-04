@@ -3,12 +3,15 @@ name: gitguardex
 description: "Repo guardrail check and repair."
 ---
 
-Use when repo safety may be broken.
+Use when working in a GitGuardex-managed repository or checking its guardrails.
 
-`gx status` -> `gx doctor` -> `gx status --strict`
-
-Bootstrap: `gx setup`
-Ops: `bash scripts/codex-agent.sh "<task>" "<agent>"`, `gx finish --all`, `gx cleanup`
+1. Run `gx status` first. Use `gx setup` only if the repo isn't set up; use
+   `gx doctor` if status reports drift, then verify with `gx status --strict`.
+2. Before editing, follow the repo's worktree policy. To isolate changes, run
+   `gx branch start "<task>" "<agent>" --base "<base>" --no-transfer`, then
+   enter the printed worktree and claim the paths with `gx locks claim`.
+3. Use `gx branch start --help` for worktree options and `gx ship --help`
+   for gated delivery options.
 
 ## Finish checklist in Codex
 

@@ -224,7 +224,7 @@ function doctor(rawArgs) {
       waitForMerge: singleRepoOptions.waitForMerge,
     });
   const prunePayload = scanResult.guardexEnabled === false
-    ? { enabled: false, ran: false, status: 'skipped', details: ['Guardex disabled for this repo.'] }
+    ? { enabled: false, ran: false, status: 'skipped', details: ['GitGuardex disabled for this repo.'] }
     : doctorModule.pruneStaleAgentWorktrees(scanResult.repoRoot, {
       baseBranch: currentBaseBranch,
       dryRun: singleRepoOptions.dryRun,
@@ -267,7 +267,7 @@ function doctor(rawArgs) {
   printOperations('Doctor/fix', fixPayload, options.dryRun);
   printScanResult(scanResult, false);
   if (scanResult.guardexEnabled === false) {
-    console.log(`[${TOOL_NAME}] Repo-local Guardex enforcement is intentionally disabled.`);
+    console.log(`[${TOOL_NAME}] Repo-local GitGuardex enforcement is intentionally disabled.`);
     setExitCodeFromScan(scanResult);
     return;
   }

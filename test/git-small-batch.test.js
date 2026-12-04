@@ -11,8 +11,8 @@ const {
   worktreeHasLocalChanges,
   mapWorktreePathsByBranch,
   listAgentWorktrees
-} = require('../src/git');
-const { startSingleAgentLane } = require('../src/agents/start');
+} = require('../package/gitguardex/src/git');
+const { startSingleAgentLane } = require('../package/gitguardex/src/agents/start');
 
 // ---------------------------------------------------------------------------
 // Helpers

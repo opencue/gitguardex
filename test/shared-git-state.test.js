@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const collect = require('../src/mcp/collect');
+const collect = require('../package/gitguardex/src/mcp/collect');
 const { cliPath, runNode, withGuardexHome } = require('./helpers/install-test-helpers');
 
 function runNodeAsync(args, cwd) {

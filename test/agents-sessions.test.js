@@ -11,7 +11,7 @@ const {
   updateAgentSession,
   listAgentSessions,
   removeAgentSession,
-} = require('../src/agents/sessions');
+} = require('../package/gitguardex/src/agents/sessions');
 
 function makeRepoRoot() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-agent-sessions-'));
@@ -208,7 +208,7 @@ test('updateAgentSession concurrent writes via child processes do not corrupt th
   // key was written).
   const writerPromises = Array.from({ length: 8 }, (_, i) => {
     const script = `
-      const { updateAgentSession } = require(${JSON.stringify(require.resolve('../src/agents/sessions'))});
+      const { updateAgentSession } = require(${JSON.stringify(require.resolve('../package/gitguardex/src/agents/sessions'))});
       updateAgentSession(${JSON.stringify(repoRoot)}, ${JSON.stringify(created.id)}, { status: 'w${i}', metadata: { writer${i}: true } });
     `;
     return new Promise((resolve, reject) => {

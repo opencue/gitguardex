@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const abide = require('../src/abide');
+const abide = require('../package/gitguardex/src/abide');
 
 function tmpRepo() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'gx-abide-'));

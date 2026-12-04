@@ -332,13 +332,13 @@ test('setup conflict message teaches targeted and global managed --force recover
 });
 
 
-test('setup and doctor skip repo bootstrap when repo .env disables Guardex', () => {
+test('setup and doctor skip repo bootstrap when repo .env disables GitGuardex', () => {
   const repoDir = initRepo();
   fs.writeFileSync(path.join(repoDir, '.env'), 'GUARDEX_ON=0\n', 'utf8');
 
   let result = runNode(['setup', '--target', repoDir, '--no-global-install'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stdout, /Guardex is disabled for this repo/);
+  assert.match(result.stdout, /GitGuardex is disabled for this repo/);
   assert.equal(fs.existsSync(path.join(repoDir, 'AGENTS.md')), false);
   assert.equal(fs.existsSync(path.join(repoDir, 'scripts', 'agent-branch-start.sh')), false);
   assert.equal(fs.existsSync(path.join(repoDir, '.githooks', 'pre-commit')), false);
@@ -352,7 +352,7 @@ test('setup and doctor skip repo bootstrap when repo .env disables Guardex', () 
 
   result = runNode(['doctor', '--target', repoDir], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stdout, /Repo-local Guardex enforcement is intentionally disabled\./);
+  assert.match(result.stdout, /Repo-local GitGuardex enforcement is intentionally disabled\./);
   assert.equal(fs.existsSync(path.join(repoDir, 'AGENTS.md')), false);
 });
 
@@ -380,7 +380,7 @@ test('setup refreshes existing managed AGENTS block by default', () => {
   const currentAgents = fs.readFileSync(path.join(repoDir, 'AGENTS.md'), 'utf8');
   assert.match(currentAgents, /Project-specific guidance before managed block\./);
   assert.match(currentAgents, /## Repo-specific notes/);
-  assert.match(currentAgents, /Guardex is enabled by default/);
+  assert.match(currentAgents, /GitGuardex is enabled by default/);
   assert.match(currentAgents, /GUARDEX_ON=0/);
   // Default refresh installs the minimal block; full contract is opt-in via --contract.
   assert.match(currentAgents, /## Multi-Agent Safety \(minimal\)/);
@@ -394,7 +394,7 @@ test('setup refreshes existing managed AGENTS block by default', () => {
 test('setup downgrades an existing full AGENTS contract unless --contract is explicit', () => {
   const repoDir = initRepo();
   const fullContract = fs.readFileSync(
-    path.join(__dirname, '..', 'templates', 'AGENTS.multiagent-safety.md'),
+    path.join(__dirname, '..', 'package/gitguardex/templates', 'AGENTS.multiagent-safety.md'),
     'utf8',
   );
   fs.writeFileSync(
@@ -530,17 +530,17 @@ test('migrate removes legacy copied assets and installs user-level skills on req
 
   fs.writeFileSync(
     path.join(repoDir, 'scripts', 'install-agent-git-hooks.sh'),
-    fs.readFileSync(path.join(repoRoot, 'templates', 'scripts', 'install-agent-git-hooks.sh'), 'utf8'),
+    fs.readFileSync(path.join(repoRoot, 'package/gitguardex/templates', 'scripts', 'install-agent-git-hooks.sh'), 'utf8'),
     'utf8',
   );
   fs.writeFileSync(
     path.join(repoDir, '.codex', 'skills', 'gitguardex', 'SKILL.md'),
-    fs.readFileSync(path.join(repoRoot, 'templates', 'codex', 'skills', 'gitguardex', 'SKILL.md'), 'utf8'),
+    fs.readFileSync(path.join(repoRoot, 'package/gitguardex/templates', 'codex', 'skills', 'gitguardex', 'SKILL.md'), 'utf8'),
     'utf8',
   );
   fs.writeFileSync(
     path.join(repoDir, '.claude', 'commands', 'gitguardex.md'),
-    fs.readFileSync(path.join(repoRoot, 'templates', 'claude', 'commands', 'gitguardex.md'), 'utf8'),
+    fs.readFileSync(path.join(repoRoot, 'package/gitguardex/templates', 'claude', 'commands', 'gitguardex.md'), 'utf8'),
     'utf8',
   );
 
@@ -880,7 +880,7 @@ test('install configures AGENTS managed policy block with GX contract wording', 
   );
   assert.match(agentsContent, /instead of standalone `git push` \/ `gh pr`/);
   assert.match(agentsContent, /### External approval boundary/);
-  assert.match(agentsContent, /Guardex cannot bypass Codex host approval prompts/);
+  assert.match(agentsContent, /GitGuardex cannot bypass Codex host approval prompts/);
   assert.match(agentsContent, /request approval for the narrow `gx branch finish \.\.\.` command/);
   assert.match(agentsContent, /### Token \/ context budget/);
 });

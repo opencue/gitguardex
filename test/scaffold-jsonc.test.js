@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { parseJsonObjectLikeFile } = require('../src/scaffold');
+const { parseJsonObjectLikeFile } = require('../package/gitguardex/src/scaffold');
 
 test('parseJsonObjectLikeFile accepts JSONC comments and trailing commas', () => {
   const parsed = parseJsonObjectLikeFile(

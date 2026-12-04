@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Claude Stop hook: when a Claude session ends inside an agent/* worktree,
-# hand the lane to the canonical Guardex finish flow so commits, PR merge wait,
+# hand the lane to the canonical GitGuardex finish flow so commits, PR merge wait,
 # and sandbox cleanup stay coupled.
 #
 # Modes:
@@ -32,7 +32,7 @@ run_guardex_cli() {
     gitguardex "$@"
     return $?
   fi
-  echo "[agent-claude-stop-finish] Guardex CLI entrypoint unavailable; rerun via gx." >&2
+  echo "[agent-claude-stop-finish] GitGuardex CLI entrypoint unavailable; rerun via gx." >&2
   return 127
 }
 

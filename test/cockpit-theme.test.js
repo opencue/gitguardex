@@ -3,11 +3,11 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 
-const { renderLaneMenu, buildLaneMenu } = require('../src/cockpit/menu');
-const { renderSidebar } = require('../src/cockpit/sidebar');
-const { colorize, getCockpitTheme, stripAnsi } = require('../src/cockpit/theme');
-const { renderWelcomePage } = require('../src/cockpit/welcome');
-const { renderControlFrame, applyCockpitAction } = require('../src/cockpit/control');
+const { renderLaneMenu, buildLaneMenu } = require('../package/gitguardex/src/cockpit/menu');
+const { renderSidebar } = require('../package/gitguardex/src/cockpit/sidebar');
+const { colorize, getCockpitTheme, stripAnsi } = require('../package/gitguardex/src/cockpit/theme');
+const { renderWelcomePage } = require('../package/gitguardex/src/cockpit/welcome');
+const { renderControlFrame, applyCockpitAction } = require('../package/gitguardex/src/cockpit/control');
 
 test('getCockpitTheme resolves supported themes and default blue alias', () => {
   assert.equal(getCockpitTheme('blue').name, 'blue');
