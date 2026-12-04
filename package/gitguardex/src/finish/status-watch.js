@@ -86,7 +86,6 @@ function summarizeRun(events, now, includeActive) {
     const timestamp = Date.parse(event.timestamp);
     if (!Number.isFinite(timestamp)) continue;
     if (event.state === 'finished') return FINISHED;
-    if (failed) continue;
     if (event.kind === 'preflight-test-summary') {
       const age = now - timestamp;
       const failureDetail = displayText(event.detail, 680);
@@ -116,6 +115,7 @@ function summarizeRun(events, now, includeActive) {
       }
       continue;
     }
+    if (failed) continue;
     if (event.state === 'failed' || event.kind === 'guard-failure') {
       failed = true;
       continue;
