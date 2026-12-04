@@ -31,7 +31,7 @@ other's work. More agents → *less* progress. GitGuardex fixes this with:
 | **Turn** | 8–12 | A heartbeat-pause. The t-rex steps in. Everything freezes. |
 | **Order** | 12–28 | Each agent peels into its own lane (worktree). Files snap shut with a lock glyph. `main` sits on a protected pedestal. |
 | **Payoff** | 28–40 | Lanes converge cleanly into single green PR-merge into `main`. Progress bar fills forward, fast. |
-| **Logo / CTA** | 40–45 | Logo + `npm i -g @imdeadpool/guardex` + tagline. |
+| **Logo / CTA** | 40–45 | Logo + `npm install -g gitguardex` + tagline. |
 
 ## 4. Visual style
 

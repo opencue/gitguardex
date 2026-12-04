@@ -17,12 +17,16 @@ const normal = {
   sha
 };
 
-test('main advances the registry by a patch without committing a version bump', () => {
+test('main advances the registry by a patch, including after a newer npm bootstrap', () => {
   assert.deepEqual(resolveRelease(normal), { version: '8.4.1', published: false });
-  assert.deepEqual(resolveRelease({ ...normal, latest: { version: '8.4.1', gitHead: otherSha } }), {
-    version: '8.4.2',
-    published: false
-  });
+  assert.deepEqual(
+    resolveRelease({
+      ...normal,
+      latest: { version: '8.4.52', gitHead: otherSha },
+      versions: ['8.4.52']
+    }),
+    { version: '8.4.53', published: false }
+  );
 });
 
 test('an explicit newer package version wins, without reusing occupied versions', () => {
