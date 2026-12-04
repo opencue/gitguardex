@@ -8,6 +8,7 @@ import shlex
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -1220,6 +1221,26 @@ BUN_TEST_VALUE_OPTIONS = {
 HELP_VERSION_OPTIONS = {"--help", "--version"}
 
 
+@dataclass
+class HeavyFunction:
+    body: str
+    heredocs: list[str] = field(default_factory=list)
+
+
+@dataclass
+class HeavyJob:
+    parent: "HeavyJob | None" = None
+    background: bool = False
+
+    def foreground(self) -> bool:
+        job = self
+        while job is not None:
+            if job.background:
+                return False
+            job = job.parent
+        return True
+
+
 def heavy_shell_word(raw: str) -> str:
     def decode_ansi_escape(match: re.Match[str]) -> str:
         escape = match[1]
@@ -1277,7 +1298,7 @@ def heavy_heredoc(command: str, position: int, delimiter: str, strip_tabs: bool,
     return "\n".join(lines), position
 
 
-def heavy_shell_expansion(command: str, position: int, depth: int, functions: dict[str, str]) -> tuple[bool, int]:
+def heavy_shell_expansion(command: str, position: int, depth: int, functions: dict[str, HeavyFunction]) -> tuple[bool, int]:
     if command.startswith("$((", position):
         return heavy_shell_arithmetic(command, position + 3, depth, functions)
     if command[position] == "`":
@@ -1289,7 +1310,7 @@ def heavy_shell_expansion(command: str, position: int, depth: int, functions: di
     return scan_heavy_shell(command, position + 2, depth + 1, stop=")", functions=functions)
 
 
-def heavy_shell_arithmetic(command: str, position: int, depth: int, functions: dict[str, str]) -> tuple[bool, int]:
+def heavy_shell_arithmetic(command: str, position: int, depth: int, functions: dict[str, HeavyFunction]) -> tuple[bool, int]:
     nesting = 0
     heavy = False
     while position < len(command):
@@ -1309,7 +1330,7 @@ def heavy_shell_arithmetic(command: str, position: int, depth: int, functions: d
 
 
 def heavy_expansion_text(
-    command: str, position: int, depth: int, functions: dict[str, str], *,
+    command: str, position: int, depth: int, functions: dict[str, HeavyFunction], *,
     double_quoted: bool, parameter: bool = False,
 ) -> tuple[str, bool, int]:
     """Scan expansions in quotes, parameter defaults, or an expanding heredoc."""
@@ -1357,7 +1378,7 @@ def heavy_expansion_text(
     return "", heavy, position
 
 
-def read_heavy_shell_word(command: str, position: int, depth: int, functions: dict[str, str]) -> tuple[str, bool, int]:
+def read_heavy_shell_word(command: str, position: int, depth: int, functions: dict[str, HeavyFunction]) -> tuple[str, bool, int]:
     parts = []
     heavy = False
     while position < len(command):
@@ -1398,16 +1419,19 @@ def unqueued_heavy_command(command: str, depth: int = 0) -> bool:
 
 def scan_heavy_shell(
     command: str, position: int, depth: int, *, stop: str = "", parse_only: bool = False,
-    functions: dict[str, str] | None = None,
+    functions: dict[str, HeavyFunction] | None = None,
 ) -> tuple[bool, int]:
     functions = {} if functions is None else functions.copy()
-    groups: list[tuple[str, bool, bool, dict[str, str] | None, dict[str, str], bool]] = []
+    groups: list[
+        tuple[str, bool, bool, dict[str, HeavyFunction] | None, dict[str, HeavyFunction], bool, HeavyJob]
+    ] = []
     functions_before_job = functions.copy()
     pipeline = False
     segment: list[str] = []
-    heredocs: list[tuple[str, bool, bool]] = []
+    job = HeavyJob()
+    heredocs: list[tuple[str, bool, bool, HeavyJob, HeavyFunction | None]] = []
     redirect = ""
-    defined: str | None = None
+    defined: HeavyFunction | None = None
     descriptor_end = -1
     array_depth = 0
     in_conditional = False
@@ -1423,10 +1447,11 @@ def scan_heavy_shell(
         return conditional_next or any(end in {"fi", "done", "esac"} for end, *_ in groups)
 
     def open_group(end: str) -> None:
-        nonlocal heavy, pending, functions, functions_before_job, pipeline
+        nonlocal heavy, pending, functions, functions_before_job, pipeline, job
         # A subshell has its own function definitions; a brace group does not.
         restore_functions = functions if end == ")" else None
-        groups.append((end, heavy, pending, restore_functions, functions_before_job, pipeline))
+        groups.append((end, heavy, pending, restore_functions, functions_before_job, pipeline, job))
+        job = HeavyJob(parent=job)
         if restore_functions is not None:
             functions = functions.copy()
         heavy = pending = False
@@ -1434,8 +1459,8 @@ def scan_heavy_shell(
         pipeline = False
 
     def close_group() -> None:
-        nonlocal heavy, pending, functions, functions_before_job, pipeline
-        _, outer_heavy, outer_pending, restore_functions, functions_before_job, pipeline = groups.pop()
+        nonlocal heavy, pending, functions, functions_before_job, pipeline, job
+        _, outer_heavy, outer_pending, restore_functions, functions_before_job, pipeline, job = groups.pop()
         pending = outer_pending or heavy or pending
         heavy = outer_heavy
         if restore_functions is not None:
@@ -1455,7 +1480,8 @@ def scan_heavy_shell(
             for name in arguments[2:]:
                 if name in functions:
                     if conditional():
-                        functions[name] = f"command {shlex.quote(name)}; " + functions[name]
+                        current = functions[name]
+                        functions[name] = HeavyFunction(f"command {shlex.quote(name)}; {current.body}", current.heredocs)
                     else:
                         del functions[name]
         return heavy_shell_segment(arguments, depth, functions)
@@ -1479,12 +1505,15 @@ def scan_heavy_shell(
                     closing = "}" if declaration["body"] == "{" else ")"
                     _, position = scan_heavy_shell(command, body_start, depth, stop=closing, parse_only=True)
                     body = command[body_start:position - 1]
+                    defined = HeavyFunction(body)
                     if conditional():
                         # The definition might not run. Consider the external
                         # command and any previous definition as well.
-                        body = f"command {shlex.quote(name)}; {functions.get(name, '')}\n{body}"
-                    functions[name] = body
-                    defined = name
+                        previous = functions.get(name)
+                        defined.body = f"command {shlex.quote(name)}; {previous.body if previous else ''}\n{body}"
+                        if previous:
+                            defined.heredocs.extend(previous.heredocs)
+                    functions[name] = defined
                     continue
             start = position
             raw, found, position = read_heavy_shell_word(command, position, depth, functions)
@@ -1492,12 +1521,12 @@ def scan_heavy_shell(
                 # The delimiter itself is subject to quote removal only.
                 raw = heavy_shell_word(command[start:position])
                 delimiter = heavy_heredoc_delimiter(raw)
-                heredocs.append((delimiter, redirect == "<<-", raw != delimiter))
+                heredocs.append((delimiter, redirect == "<<-", raw != delimiter, job, defined))
                 redirect = ""
                 continue
             if redirect and defined is not None:
                 # The shell evaluates an attached redirection when the function runs.
-                functions[defined] = f": {redirect} {command[start:position]}\n" + functions[defined]
+                defined.body = f": {redirect} {command[start:position]}\n" + defined.body
             else:
                 pending |= found
             if in_conditional:
@@ -1561,9 +1590,13 @@ def scan_heavy_shell(
             continue
         if token.lastgroup in {"separator", "newline"}:
             if token.lastgroup == "newline":
-                for delimiter, strip_tabs, quoted in heredocs:
+                for delimiter, strip_tabs, quoted, owner_job, owner_function in heredocs:
                     body, position = heavy_heredoc(command, position, delimiter, strip_tabs, quoted)
-                    if body:
+                    if not body or parse_only:
+                        continue
+                    if owner_function is not None:
+                        owner_function.heredocs.append(body)
+                    elif owner_job.foreground():
                         _, found, _ = heavy_expansion_text(body, 0, depth, functions, double_quoted=False)
                         heavy |= found
                 heredocs.clear()
@@ -1589,6 +1622,9 @@ def scan_heavy_shell(
             elif token[0] not in {"&&", "||"}:
                 if token[0] != "&":
                     heavy |= pending
+                else:
+                    job.background = True
+                job = HeavyJob(parent=job.parent)
                 if token[0] == "&" or pipeline:
                     functions = functions_before_job.copy()
                 functions_before_job = functions.copy()
@@ -1684,7 +1720,7 @@ def bun_test_help(args: list[str]) -> bool:
     return False
 
 
-def heavy_shell_segment(words: list[str], depth: int, functions: dict[str, str] | None = None) -> bool:
+def heavy_shell_segment(words: list[str], depth: int, functions: dict[str, HeavyFunction] | None = None) -> bool:
     while words:
         head, *args = words
         name = os.path.basename(head)
@@ -1692,9 +1728,12 @@ def heavy_shell_segment(words: list[str], depth: int, functions: dict[str, str] 
             words = args
             continue
         if functions is not None and head in functions:
-            return depth < 3 and scan_heavy_shell(
-                functions[head], 0, depth + 1, functions=functions,
-            )[0]
+            function = functions[head]
+            return depth < 3 and (
+                any(heavy_expansion_text(doc, 0, depth + 1, functions, double_quoted=False)[1]
+                    for doc in function.heredocs)
+                or scan_heavy_shell(function.body, 0, depth + 1, functions=functions)[0]
+            )
         functions = None  # Wrapper commands resolve external commands.
         if name == "env":
             if args[:1] == ["-"]:

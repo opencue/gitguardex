@@ -128,7 +128,7 @@ else:
         slice_name, limit, swap, member = args[1:5]
         scope = ns["user_manager_group"]() / "app.slice" / slice_name / "worker.scope"
         group = scope / member
-        group.mkdir(parents=True)
+        group.mkdir(parents=True, exist_ok=True)
         (scope / "memory.max").write_text(limit)
         if swap:
             (scope / "memory.swap.max").write_text(swap)
@@ -435,6 +435,7 @@ exec "$python" fixture.py "$runner" "$PWD" scoped-worker app-gxheavy.slice "$mem
   assert.equal(refused.status, 75, refused.stderr);
   assert.equal(refused.stdout, '');
   assert.match(refused.stderr, /not started.*memory scope/i);
+  assert.doesNotMatch(refused.stderr, /Traceback|FileExistsError/);
 });
 
 test('scoped jobs keep a Node heap ceiling equal to MemoryHigh', { skip: !linux }, () => {
