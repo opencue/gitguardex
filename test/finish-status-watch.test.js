@@ -347,6 +347,15 @@ test('watch ignores failed records with invalid stage or progress', (t) => {
   assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'still waiting for Codex');
 });
 
+test('preflight failure keeps another stage visible while the finish writer is active', (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({ stage: 'prepare', state: 'complete' });
+  emit({ stage: 'preflight', state: 'failed' });
+  const status = createFinishStatusReader(root)(now);
+  assert.equal(status?.stage, 'prepare');
+  assert.equal(status?.state, 'complete');
+});
+
 test('watch keeps a live run after a record with an invalid timestamp object', (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'waiting for Codex' });

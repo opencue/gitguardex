@@ -127,7 +127,7 @@ function summarizeRun(events, now, snapshot) {
       if (event.stage === 'preflight' && event.kind !== 'guard-failure') {
         preflightFailed = true;
         stages.delete('preflight');
-        latest = null;
+        if (latest?.stage === 'preflight') latest = null;
       } else {
         failed = true;
       }
