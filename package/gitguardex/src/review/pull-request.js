@@ -149,6 +149,8 @@ function compactReviewPrompt(
 ) {
   return [
     'As gitguardex-code-assist, review this PR diff for bugs, regressions, security issues and missing tests.',
+    'Review every changed behavior visible in the diff; do not stop at the first defect. Trace relevant success, error, cleanup and retry paths, including neighboring boundary cases.',
+    'Group symptoms of the same root cause when one fix covers them; name each affected case. Report independent defects separately.',
     'Return JSON only with a "findings" array (empty if clean). Finding format:',
     '{"findings":[{"path":"file","start_line":120,"line":123,"severity":"low|medium|high|critical",' +
       '"category":"correctness|security|performance|tests|maintainability",' +
