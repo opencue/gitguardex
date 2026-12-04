@@ -181,6 +181,11 @@ process.exitCode = 1;
       ['child failure', 'second stream']
     ],
     ['not ok 1 - incomplete stream\n1..2', ['incomplete stream']],
+    [
+      'not ok 1 - startup log\n1..1\nnot ok 1 - actual failure',
+      ['actual failure']
+    ],
+    ['not ok 1 - failure before a trailing plan\n1..1', ['failure before a trailing plan']],
     ['not ok - incomplete unnumbered stream\n1..2', ['incomplete unnumbered stream']],
     ['# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1', ['child failure']],
     [

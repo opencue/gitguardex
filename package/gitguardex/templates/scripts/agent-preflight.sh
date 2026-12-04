@@ -86,6 +86,7 @@ summarize_failed_tests() {
     let bailedOut = false;
     let plannedResults = null;
     let completedPlan = null;
+    let ambiguousPlanResult = null;
     let topLevelResults = 0;
     const plannedNumbers = new Set();
     let numberedResults = 0;
@@ -308,6 +309,8 @@ summarize_failed_tests() {
           results.length = kept;
         }
         if (!trailingPlan) results.length = streamStart;
+        ambiguousPlanResult = trailingPlan && planSize === 1 && topLevelResults === 1 &&
+          !hasTapMarker && !hasSubtestMarker ? results[streamStart] : null;
         hasTapMarker = true;
         completedPlan = trailingPlan || planSize === 0 ? "trailing" : null;
         // A trailing or empty plan ends this stream. The next one may omit its header.
@@ -411,7 +414,14 @@ summarize_failed_tests() {
       results.push(lastResult);
     }
     const subtestEvidence = hasSubtestEvidence();
-    if ((completedPlan !== null && !subtestEvidence) ||
+    // A lone numbered failure after an ambiguous 1..1 can be the planned test.
+    if (completedPlan === "trailing" && ambiguousPlanResult &&
+        results[streamStart - 1] === ambiguousPlanResult &&
+        topLevelResults === 1 && numberedResults === 1 && sequentialResults &&
+        results.slice(streamStart).some(({ depth, name }) => depth === 0 && name)) {
+      streamStart -= 1;
+      results.splice(streamStart, 1);
+    } else if ((completedPlan !== null && !subtestEvidence) ||
         (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !subtestEvidence)))) {
       results.length = streamStart;
     }
