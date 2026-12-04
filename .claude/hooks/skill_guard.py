@@ -1204,8 +1204,8 @@ PACKAGE_VALUE_OPTIONS = {
 NODE_VALUE_OPTIONS = {
     "-C", "-e", "-p", "-r", "--conditions", "--cpu-prof-dir", "--cpu-prof-interval",
     "--cpu-prof-name", "--env-file", "--env-file-if-exists", "--eval",
-    "--experimental-loader", "--heap-prof-dir", "--heap-prof-interval", "--heap-prof-name",
-    "--import", "--input-type", "--loader",
+    "--debug-port", "--experimental-loader", "--heap-prof-dir", "--heap-prof-interval",
+    "--heap-prof-name", "--import", "--input-type", "--inspect-port", "--loader",
     "--max-old-space-size", "--print", "--require", "--test-concurrency",
     "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
     "--test-shard", "--test-skip-pattern", "--test-timeout", "--title",
@@ -1550,7 +1550,8 @@ def scan_heavy_shell(
 
 
 def leading_heavy_options(
-    args: list[str], value_options: set[str], short_value_options: str | None = None, *, stop_at: str = "",
+    args: list[str], value_options: set[str], short_value_options: str | None = None,
+    *, stop_at: tuple[str, ...] = (),
 ) -> tuple[set[str], list[str]]:
     options: set[str] = set()
     index = 0
@@ -1562,7 +1563,7 @@ def leading_heavy_options(
             break
         option, equals, value = arg.partition("=")
         options.add(option)
-        if option == stop_at:
+        if option in stop_at:
             return options, [value, *args[index + 1:]] if equals else args[index + 1:]
         if short_value_options is not None and re.fullmatch(r"-[a-zA-Z]+", option):
             # A short option that takes a value consumes the rest of the bundle.
@@ -1655,7 +1656,7 @@ def heavy_shell_segment(words: list[str], depth: int, functions: dict[str, str] 
     if name in {"bash", "sh", "zsh", "dash"}:
         return unqueued_heavy_command(heavy_shell_source(args), depth + 1)
     if name == "node":
-        options, operands = leading_heavy_options(args, NODE_VALUE_OPTIONS, stop_at="--run")
+        options, operands = leading_heavy_options(args, NODE_VALUE_OPTIONS, stop_at=("--run",))
         if options & (HELP_VERSION_OPTIONS | {"-h", "-v", "-c", "--check"}):
             return False
         if "--test" in options:
@@ -1679,9 +1680,12 @@ def heavy_shell_segment(words: list[str], depth: int, functions: dict[str, str] 
         if name == "pnpm":
             # pnpm -w is the workspace-root flag.
             value_options = (value_options - {"-w"}) | {"--filter-prod"}
-        options, args = leading_heavy_options(args, value_options)
+        call_flags = ("-c", "--call")
+        options, args = leading_heavy_options(args, value_options, stop_at=call_flags if name == "npx" else ())
         if options & HELP_VERSION_OPTIONS or not args:
             return False
+        if name == "npx" and options.intersection(call_flags):
+            return unqueued_heavy_command(args[0], depth + 1)
         if name == "yarn" and args[0] == "workspace":
             options, args = leading_heavy_options(args[2:], value_options)
             if options & HELP_VERSION_OPTIONS or not args:
@@ -1701,27 +1705,40 @@ def heavy_shell_segment(words: list[str], depth: int, functions: dict[str, str] 
         action = args[0]
         if name == "npm" and action == "x":
             action = "exec"
-        if name == "npm" and action in {"t", "tst"}:
+        if name in {"npm", "pnpm"} and action in {"t", "tst"}:
+            return True
+        if name == "npm" and action in {
+            "install-test", "it", "install-ci-test", "clean-install-test", "cit", "sit",
+        }:
             return True
         if name == "bun" and action == "test" and bun_test_help(args[1:]):
             return False
+        if name == "bun" and action == "build" and has_help_or_version:
+            return False
         if action in {"run", "run-script", "exec", "dlx"}:
-            options, args = leading_heavy_options(args[1:], value_options)
+            npm_exec = name == "npm" and action == "exec"
+            options, args = leading_heavy_options(args[1:], value_options, stop_at=call_flags if npm_exec else ())
             if options & HELP_VERSION_OPTIONS or not args:
                 return False
+            if npm_exec and options.intersection(call_flags):
+                return unqueued_heavy_command(args[0], depth + 1)
             if action in {"run", "run-script"}:
                 return bool(HEAVY_JS_SCRIPTS.match(args[0]) or heavy_shell_segment(args[:1], depth))
             return heavy_shell_segment(args, depth)
         return bool(HEAVY_JS_SCRIPTS.match(args[0]) or heavy_shell_segment(args, depth))
     if has_help_or_version:
         return False
-    if name in {"tsc", "vite", "vitest"} and "-h" in before_separator:
+    if name in {"tsc", "vite", "vitest", "next"} and "-h" in before_separator:
         return False
     # In TypeScript build mode, -v is verbose rather than version.
     if (name == "tsc" and "-v" in before_separator
             and not any(arg.lower() in {"-b", "--build"} for arg in before_separator)):
         return False
     if name in {"vite", "vitest"} and args == ["-v"]:
+        return False
+    if name == "nx" and (args[:2] == ["show", "projects"] or args[:1] in (["report"], ["reset"])):
+        return False
+    if name == "turbo" and args[:1] in (["bin"], ["ls"]):
         return False
     if name in HEAVY_JS_TOOLS:
         return True
