@@ -1401,19 +1401,45 @@ def scan_heavy_shell(
     functions: dict[str, str] | None = None,
 ) -> tuple[bool, int]:
     functions = {} if functions is None else functions.copy()
-    outer_functions: list[dict[str, str]] = []
+    groups: list[tuple[str, bool, bool, dict[str, str] | None, dict[str, str], bool]] = []
+    functions_before_job = functions.copy()
+    pipeline = False
     segment: list[str] = []
     heredocs: list[tuple[str, bool, bool]] = []
     redirect = ""
     defined: str | None = None
     descriptor_end = -1
     array_depth = 0
-    brace_depth = 0
     in_conditional = False
     cases: list[str] = []
     pattern_depth = 0
     pattern_start = False
     heavy = False
+    pending = False
+    continuation = False
+    conditional_next = False
+
+    def conditional() -> bool:
+        return conditional_next or any(end in {"fi", "done", "esac"} for end, *_ in groups)
+
+    def open_group(end: str) -> None:
+        nonlocal heavy, pending, functions, functions_before_job, pipeline
+        # A subshell has its own function definitions; a brace group does not.
+        restore_functions = functions if end == ")" else None
+        groups.append((end, heavy, pending, restore_functions, functions_before_job, pipeline))
+        if restore_functions is not None:
+            functions = functions.copy()
+        heavy = pending = False
+        functions_before_job = functions.copy()
+        pipeline = False
+
+    def close_group() -> None:
+        nonlocal heavy, pending, functions, functions_before_job, pipeline
+        _, outer_heavy, outer_pending, restore_functions, functions_before_job, pipeline = groups.pop()
+        pending = outer_pending or heavy or pending
+        heavy = outer_heavy
+        if restore_functions is not None:
+            functions = restore_functions
 
     def heavy_segment(words: list[str]) -> bool:
         # Only the unquoted shell keyword preserves function lookup.
@@ -1422,17 +1448,29 @@ def scan_heavy_shell(
             for prefix in ("-p", "--", "!"):
                 if words[:1] == [prefix]:
                     words = words[1:]
-        return depth <= 3 and not parse_only and heavy_shell_segment(shlex.split(" ".join(words)), depth, functions)
+        if depth > 3 or parse_only:
+            return False
+        arguments = shlex.split(" ".join(words))
+        if words[:2] == ["unset", "-f"]:
+            for name in arguments[2:]:
+                if name in functions:
+                    if conditional():
+                        functions[name] = f"command {shlex.quote(name)}; " + functions[name]
+                    else:
+                        del functions[name]
+        return heavy_shell_segment(arguments, depth, functions)
 
     while position < len(command):
         in_pattern = bool(cases and cases[-1] == "pattern")
         if (command.startswith("((", position) and not in_pattern
                 and not in_conditional and segment in ([], ["for"])):
+            continuation = False
             found, position = heavy_shell_arithmetic(command, position + 2, depth, functions)
-            heavy |= found
+            pending |= found
             continue
         token = None if command.startswith(("<(", ">("), position) else HEAVY_SHELL_TOKEN.match(command, position)
         if token is None:
+            continuation = False
             if not (segment or redirect or array_depth or in_conditional or cases and cases[-1] != "body"):
                 declaration = HEAVY_FUNCTION_HEADER.match(command, position)
                 if declaration:
@@ -1440,7 +1478,12 @@ def scan_heavy_shell(
                     body_start = declaration.end()
                     closing = "}" if declaration["body"] == "{" else ")"
                     _, position = scan_heavy_shell(command, body_start, depth, stop=closing, parse_only=True)
-                    functions[name] = command[body_start:position - 1]
+                    body = command[body_start:position - 1]
+                    if conditional():
+                        # The definition might not run. Consider the external
+                        # command and any previous definition as well.
+                        body = f"command {shlex.quote(name)}; {functions.get(name, '')}\n{body}"
+                    functions[name] = body
                     defined = name
                     continue
             start = position
@@ -1456,7 +1499,7 @@ def scan_heavy_shell(
                 # The shell evaluates an attached redirection when the function runs.
                 functions[defined] = f": {redirect} {command[start:position]}\n" + functions[defined]
             else:
-                heavy |= found
+                pending |= found
             if in_conditional:
                 in_conditional = raw != "]]"
             elif redirect:
@@ -1471,18 +1514,23 @@ def scan_heavy_shell(
             elif cases and raw == "esac" and (pattern_start if in_pattern else not segment):
                 cases.pop()
                 pattern_start = False
+                if groups and groups[-1][0] == "esac":
+                    close_group()
             elif in_pattern:
                 pattern_start = False
             elif not segment and raw == "case":
                 cases.append("subject")
+                open_group("esac")
             elif not segment and raw == "[[":
                 in_conditional = True
-            elif not segment and raw == "{" and stop == "}":
-                brace_depth += 1
-            elif not segment and raw == "}" and stop == "}":
-                if not brace_depth:
-                    break
-                brace_depth -= 1
+            elif not segment and groups and raw == groups[-1][0]:
+                close_group()
+            elif not segment and raw == stop == "}":
+                break
+            elif not segment and raw in {"{", "if", "while", "until", "for", "select"}:
+                open_group({"{": "}", "if": "fi"}.get(raw, "done"))
+                if raw in {"for", "select"}:
+                    segment.append(raw)
             elif segment or raw not in HEAVY_SHELL_PREFIXES:
                 segment.append(raw)
                 descriptor_end = position if re.fullmatch(r"[0-9]+", raw) else -1
@@ -1512,23 +1560,6 @@ def scan_heavy_shell(
                     pattern_start = False
             continue
         if token.lastgroup in {"separator", "newline"}:
-            if token[0] != "&":
-                heavy = heavy or heavy_segment(segment)
-            segment = []
-            descriptor_end = -1
-            redirect = ""
-            defined = None
-            if token[0] == "(":
-                outer_functions.append(functions)
-                functions = functions.copy()
-            elif token[0] == ")":
-                if outer_functions:
-                    functions = outer_functions.pop()
-                elif stop == ")":
-                    break
-            elif token[0] in {";;", ";&", ";;&"} and cases and cases[-1] == "body":
-                cases[-1] = "pattern"
-                pattern_start = True
             if token.lastgroup == "newline":
                 for delimiter, strip_tabs, quoted in heredocs:
                     body, position = heavy_heredoc(command, position, delimiter, strip_tabs, quoted)
@@ -1536,7 +1567,40 @@ def scan_heavy_shell(
                         _, found, _ = heavy_expansion_text(body, 0, depth, functions, double_quoted=False)
                         heavy |= found
                 heredocs.clear()
+            if token.lastgroup == "newline" and continuation and not segment:
+                continue
+            pending |= heavy_segment(segment)
+            segment = []
+            descriptor_end = -1
+            redirect = ""
+            defined = None
+            if token[0] == "(":
+                open_group(")")
+            elif token[0] == ")":
+                if groups and groups[-1][0] == ")":
+                    close_group()
+                elif stop == ")":
+                    break
+            elif token[0] in {"|", "|&"}:
+                # Shell functions declared by pipeline stages do not normally
+                # persist in the caller's shell.
+                functions = functions_before_job.copy()
+                pipeline = True
+            elif token[0] not in {"&&", "||"}:
+                if token[0] != "&":
+                    heavy |= pending
+                if token[0] == "&" or pipeline:
+                    functions = functions_before_job.copy()
+                functions_before_job = functions.copy()
+                pipeline = False
+                pending = False
+                if token[0] in {";;", ";&", ";;&"} and cases and cases[-1] == "body":
+                    cases[-1] = "pattern"
+                    pattern_start = True
+            continuation = token[0] in {"&&", "||", "|", "|&"}
+            conditional_next = token[0] in {"&&", "||"}
         elif token.lastgroup == "redirect":
+            continuation = False
             if token.start() == descriptor_end and token[0][0] != "&":
                 segment.pop()
             redirect = token[0]
@@ -1546,7 +1610,7 @@ def scan_heavy_shell(
             raise ValueError("unclosed shell group")
     if parse_only:
         return False, position
-    return heavy or heavy_segment(segment), position
+    return heavy or pending or heavy_segment(segment), position
 
 
 def leading_heavy_options(
