@@ -122,6 +122,26 @@ test('watch requires write access and append mode on the same descriptor', async
   assert.equal((await read(now))?.runId, path.basename(file, '.jsonl'));
 });
 
+test(
+  'watch reports an incomplete scan when Linux descriptor access is denied',
+  { skip: process.platform !== 'linux' },
+  async (t) => {
+    const { root, now, emit } = fixture(t);
+    emit({});
+    const readdirSync = fs.readdirSync;
+    t.mock.method(fs, 'readdirSync', (directory, ...args) => {
+      if (directory === `/proc/${process.pid}/fd`) {
+        throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+      }
+      return readdirSync(directory, ...args);
+    });
+    assert.deepEqual(await createFinishStatusReader(root)(now), {
+      state: 'scanning',
+      scanLimited: true
+    });
+  }
+);
+
 test('watch shows another live stage when a preflight failure has no visible summary', async (t) => {
   const { root, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight', state: 'failed' };
@@ -261,6 +281,58 @@ test('watch reads a changed cached journal tail when the remaining budget cannot
   assert.equal(run.lastHeartbeatAgeMs, 0);
   assert.equal(run.historyLimited, true);
   assert.equal(run.scanLimited, true);
+});
+
+test('watch keeps a cached preflight failure when only the changed journal tail fits', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
+  emit({ ...preflight, kind: 'preflight-test-summary', state: 'failed', detail: 'Failed tests' });
+  fs.appendFileSync(file, ' '.repeat(1920 * 1024) + '\n');
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.state, 'failed');
+
+  emit({ ...preflight, kind: 'heartbeat' });
+  const exited = fixture(t, 2147483647, now + 1);
+  exited.emit({});
+  fs.appendFileSync(exited.file, ' '.repeat(2 * 1024 * 1024) + '\n');
+  fs.utimesSync(exited.file, (now + 10_000) / 1000, (now + 10_000) / 1000);
+  fs.renameSync(exited.file, path.join(path.dirname(file), path.basename(exited.file)));
+
+  const run = await read(now);
+  assert.equal(run?.state, 'failed');
+  assert.equal(run.failureDetail, 'Failed tests');
+  assert.equal(run.historyLimited, true);
+  emit({ ...preflight, state: 'skipped' });
+  assert.equal((await read(now))?.state, 'skipped');
+});
+
+test('watch keeps an observed preflight failure through rotation until expiry', async (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  emit({
+    stage: 'preflight',
+    kind: 'preflight-test-summary',
+    state: 'failed',
+    detail: 'Failed tests'
+  });
+  fs.utimesSync(file, (now - 1000) / 1000, (now - 1000) / 1000);
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.state, 'failed');
+
+  for (let offset = 1; offset <= 90; offset += 1) {
+    const runId = `finish-${(now + offset).toString(36)}-2147483647-aabb1122`;
+    fs.writeFileSync(
+      path.join(path.dirname(file), `${runId}.jsonl`),
+      JSON.stringify({
+        runId,
+        schemaVersion: 1,
+        state: 'finished',
+        timestamp: new Date(now).toISOString()
+      }) + '\n',
+      { mode: 0o600 }
+    );
+  }
+  assert.equal((await read(now + 1000))?.failureDetail, 'Failed tests');
+  assert.equal((await read(now + 60_001))?.state, 'scanning');
 });
 
 test('watch retries a budget-limited history ahead of a continuously changing journal', async (t) => {

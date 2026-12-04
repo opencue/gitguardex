@@ -14,7 +14,7 @@ const WATCH_READ_BUDGET = 4 * 1024 * 1024;
 const VISIBLE_STATES = new Set(['running', 'complete', 'skipped']);
 const FINISHED = Symbol('finished');
 
-function ownsJournal({ pid, file }, signal) {
+async function ownsJournal({ pid, file }, signal) {
   try {
     process.kill(pid, 0);
   } catch (error) {
@@ -87,12 +87,13 @@ function clipWatchLine(line, width) {
   return text;
 }
 
-function summarizeRun(events, now, snapshot) {
+function summarizeRun(events, now, snapshot, { truncated = false, previousFailure } = {}) {
   let latest;
-  let failure;
+  let failure = previousFailure;
   let failed;
-  let preflightFailed;
-  let lastHeartbeatAt;
+  // A tail alone cannot establish that a preflight heartbeat belongs to a live attempt.
+  let preflightFailed = truncated;
+  let lastHeartbeatAt = previousFailure?.lastHeartbeatAt;
   const stages = new Map();
   for (const event of events) {
     if (typeof event.timestamp !== 'string') continue;
@@ -205,14 +206,17 @@ function createFinishStatusReader(repoRoot, signal) {
   let recentCursor = 0;
   let activeFiles = new Set();
   let histories = new Map();
+  let failures = new Map();
   let deferredReads = new Set();
   return async (now = Date.now()) => {
     const previousHistories = histories;
     histories = new Map();
+    // Keep observed failures across scan batches while their journals still exist.
+    const previousFailures = failures;
+    failures = new Map();
     const candidates = [];
     let active = null;
     let activeFile;
-    let recentFailure = null;
     let unknown = null;
     let scanLimited = false;
     const budget = { remaining: WATCH_READ_BUDGET };
@@ -245,6 +249,19 @@ function createFinishStatusReader(repoRoot, signal) {
     const selected = new Set(newestWrites.slice(0, 4));
     for (const candidate of candidates) {
       if (activeFiles.has(candidate.file)) selected.add(candidate);
+      const previous = previousFailures.get(candidate.file);
+      if (!previous) continue;
+      const { stat, run } = previous;
+      const age = now - Date.parse(run.updatedAt);
+      if (
+        age >= -5_000 &&
+        age <= FAILURE_MAX_AGE_MS &&
+        candidate.stat.dev === stat.dev &&
+        candidate.stat.ino === stat.ino &&
+        candidate.stat.size >= stat.size
+      ) {
+        failures.set(candidate.file, previous);
+      }
     }
     for (
       let scanned = 0;
@@ -284,7 +301,13 @@ function createFinishStatusReader(repoRoot, signal) {
           scanLimited = true;
           continue;
         }
-        let run = tail ? summarizeRun(tail.events, now) : cached.run;
+        const previousFailure = failures.get(file)?.run;
+        let run = tail
+          ? summarizeRun(tail.events, now, undefined, {
+              truncated: tail.truncated,
+              previousFailure: tail.truncated ? previousFailure : undefined
+            })
+          : cached.run;
         let historyLimited = false;
         if (cached || (tail.truncated && run !== FINISHED)) {
           const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
@@ -307,7 +330,10 @@ function createFinishStatusReader(repoRoot, signal) {
               if (!tail) {
                 const fallback = readEventTail(root, id, budget);
                 if (!fallback) continue;
-                run = summarizeRun(fallback.events, now);
+                run = summarizeRun(fallback.events, now, undefined, {
+                  truncated: fallback.truncated,
+                  previousFailure: fallback.truncated ? previousFailure : undefined
+                });
               }
             }
           }
@@ -315,15 +341,16 @@ function createFinishStatusReader(repoRoot, signal) {
           run = snapshot ? snapshot.run : run;
           historyLimited = snapshot ? snapshot.limited : true;
         }
+        failures.delete(file);
         if (run === FINISHED) continue;
         if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
-          if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
-            recentFailure = run;
+          failures.set(file, { stat, run });
         } else if ((run || historyLimited) && checkActive) {
           probes.push({ id, file, run, owned: ownsJournal(candidate, signal) });
         }
       } catch {
+        failures.delete(file);
         // Finish journals can rotate or disappear independently of each other.
       }
     }
@@ -331,7 +358,12 @@ function createFinishStatusReader(repoRoot, signal) {
     const ownership = await Promise.allSettled(probes.map(({ owned }) => owned));
     if (signal?.aborted) return null;
     for (const [index, { id, file, run }] of probes.entries()) {
-      if (ownership[index].status !== 'fulfilled' || !ownership[index].value) continue;
+      const result = ownership[index];
+      if (result.status === 'rejected') {
+        scanLimited = true;
+        continue;
+      }
+      if (!result.value) continue;
       // Reserve one retained slot for the displayed writer and half the probes for discovery.
       if (activeFiles.size < PID_PROBE_BUDGET / 2 - 2) activeFiles.add(file);
       if (!run) {
@@ -343,6 +375,11 @@ function createFinishStatusReader(repoRoot, signal) {
     }
     if (activeFile) activeFiles.add(activeFile);
     if (!active && unknown) return { ...unknown, ...(scanLimited ? { scanLimited } : {}) };
+    let recentFailure = null;
+    for (const { run } of failures.values()) {
+      if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
+        recentFailure = run;
+    }
     const run = active ?? recentFailure;
     if (!run) return scanLimited ? { state: 'scanning', scanLimited } : null;
     const { stageStartedAt, ...status } = run;
