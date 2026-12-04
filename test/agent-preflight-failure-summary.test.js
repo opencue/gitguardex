@@ -163,6 +163,10 @@ process.exitCode = 1;
 
   for (const [output, failedTests] of [
     [
+      '1..1\nok 1 - first stream\nnot ok - second stream\nBail out! before its plan',
+      ['second stream']
+    ],
+    [
       '1..1\nok 1 - first stream\nnot ok 1 - second stream\nok 2 - sibling\n1..2',
       ['second stream']
     ],
@@ -199,6 +203,8 @@ process.exitCode = 1;
     '1..1\n# Subtest: only planned test\nok 1 - only planned test\n    not ok 1 - log output\nok application started',
     '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     'ok 1 - only planned test\n1..1\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
+    '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\n1..2',
+    'not ok 1 - startup log\n1..0 # SKIP no tests',
     'not ok 1 - application output',
     'ok application started\nnot ok application stopped'
   ]) {

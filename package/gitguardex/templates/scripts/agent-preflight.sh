@@ -132,8 +132,7 @@ summarize_failed_tests() {
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
         // A bailout can precede both the enclosing subtest result and the plan.
-        if ((completedPlan === "leading" && numberedResults === 0) ||
-            (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || topLevelResults === 0))) {
+        if (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || topLevelResults === 0)) {
           results.length = streamStart;
         }
         bailedOut = true;
@@ -194,10 +193,11 @@ summarize_failed_tests() {
           sequentialResults = true;
         }
         const planSize = Number(plan[1]);
-        // A numbered sequence or subtest can identify a stream with a bad plan count.
+        // After a complete plan, unmarked output needs a matching count.
+        // An unmarked skip-all plan cannot validate earlier result-shaped logs.
         const trailingPlan = (hasSubtestMarker && results.length > streamStart) ||
-          (topLevelResults > 0 && (hasTapMarker ||
-            (sequentialResults && (topLevelResults === planSize || numberedResults > 0))));
+          (topLevelResults > 0 && (hasTapMarker || (planSize > 0 && sequentialResults &&
+            (topLevelResults === planSize || (completedPlan === null && numberedResults > 0)))));
         if (!trailingPlan && (planSize === 0 || !hasTapMarker)) results.length = streamStart;
         hasTapMarker = true;
         completedPlan = trailingPlan ? "trailing" : null;
@@ -228,7 +228,7 @@ summarize_failed_tests() {
       clearChildren(indent.length);
       if (plannedResults !== null && topLevelResults >= plannedResults) {
         if (indent || (number && Number(number) !== 1)) continue;
-        // A new top-level sequence needs a trailing plan or numbered results before a bailout.
+        // A new top-level sequence needs a matching trailing plan or bailout.
         streamStart = results.length;
         hasTapMarker = false;
         plannedResults = null;
