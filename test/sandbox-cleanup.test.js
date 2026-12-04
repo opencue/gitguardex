@@ -11,7 +11,7 @@ const {
   defineSpawnSuite,
 } = require('./helpers/install-test-helpers');
 
-const { cleanupProtectedBaseSandbox } = require('../src/sandbox');
+const { cleanupProtectedBaseSandbox } = require('../package/gitguardex/src/sandbox');
 
 // Make `repoDir` a repo with one commit and an agent branch checked out into a
 // sibling worktree directory. Returns { branch, worktreePath }.

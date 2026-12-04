@@ -19,10 +19,21 @@ tooling, integration tests, and CI at the root.
 4. Group CLI implementation modules by worktree, pull requests and review.
    Retain existing behavior and explicit dependencies.
 5. Run focused tests, lint, coverage, frontend verification, pack and installed
-   CLI smoke before the ordinary Guardex review and CI gates.
+   CLI smoke before the ordinary GitGuardex review and CI gates.
 
 Separate npm packages and separate release pipelines for individual CLI
 capabilities are out of scope.
+
+## Retire the root compatibility aliases
+
+- Add a layout test for the absence of the root `bin`, `src`, `skills`, and
+  `templates` aliases. Keep `CLAUDE.md` linked to `AGENTS.md`.
+- Use the real `package/gitguardex/` paths in tests and repo tooling. Retarget
+  executable aliases under `scripts/` directly to the package templates; keep
+  the script and hook parity checks in place.
+- Document which directories own the CLI, frontend and repository tooling.
+  Verify the layout, real script execution, workspace pack and installed
+  command. Do not change npm package names, binaries or the frontend deploy.
 
 ## Frontend mirror rollout prerequisite
 

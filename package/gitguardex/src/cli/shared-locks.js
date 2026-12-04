@@ -88,7 +88,7 @@ function rollbackShared(repoRoot, records, restore) {
   if (failures.length) {
     process.stderr.write(
       `[${TOOL_NAME}] Warning: shared Git rollback was incomplete: ${failures.join('; ')}\n` +
-      `  Run \`gx locks status\` to inspect the current lock state.\n`
+        `  Run \`gx locks status\` to inspect the current lock state.\n`
     );
   }
 }

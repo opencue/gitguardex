@@ -5,7 +5,7 @@ const {
   parseVersionString,
   compareParsedVersions,
   isNewerVersion,
-} = require('../src/core/versions');
+} = require('../package/gitguardex/src/core/versions');
 
 test('parseVersionString normalizes valid semver strings including prereleases', () => {
   assert.equal(parseVersionString(' v1.2.3-alpha.10 '), '1.2.3-alpha.10');

@@ -133,7 +133,7 @@ function runInstallInternal(options) {
         {
           status: 'skipped',
           file: '.env',
-          note: `Guardex disabled by ${describeGuardexRepoToggle(guardexToggle)}`,
+          note: `GitGuardex disabled by ${describeGuardexRepoToggle(guardexToggle)}`,
         },
       ],
       hookResult: { status: 'skipped', key: 'core.hooksPath', value: '(unchanged)' },
@@ -201,7 +201,7 @@ function runFixInternal(options) {
         {
           status: 'skipped',
           file: '.env',
-          note: `Guardex disabled by ${describeGuardexRepoToggle(guardexToggle)}`,
+          note: `GitGuardex disabled by ${describeGuardexRepoToggle(guardexToggle)}`,
         },
       ],
       hookResult: { status: 'skipped', key: 'core.hooksPath', value: '(unchanged)' },
@@ -446,7 +446,7 @@ function printScanResult(scan, json = false) {
   if (scan.guardexEnabled === false) {
     console.log(
       colorizeDoctorOutput(
-        `[${TOOL_NAME}] Guardex is disabled for this repo (${describeGuardexRepoToggle(scan.guardexToggle)}).`,
+        `[${TOOL_NAME}] GitGuardex is disabled for this repo (${describeGuardexRepoToggle(scan.guardexToggle)}).`,
         'disabled',
       ),
     );

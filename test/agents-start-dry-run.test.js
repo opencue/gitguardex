@@ -11,7 +11,7 @@ const {
 } = require('./helpers/install-test-helpers');
 const { EventEmitter } = require('node:events');
 
-const { startInteractiveAgentPanel } = require('../src/agents/start');
+const { startInteractiveAgentPanel } = require('../package/gitguardex/src/agents/start');
 
 test('gx agents start dry-run prints the planned codex branch, worktree, and launch without side effects', () => {
   const repoDir = initRepo();

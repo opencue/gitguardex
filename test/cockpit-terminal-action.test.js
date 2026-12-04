@@ -7,7 +7,7 @@ const {
   COCKPIT_INTENT_ALIASES,
   dispatchCockpitIntent,
   dispatchPaneAction,
-} = require('../src/cockpit/pane-actions');
+} = require('../package/gitguardex/src/cockpit/pane-actions');
 
 function fakeBackend() {
   const calls = [];

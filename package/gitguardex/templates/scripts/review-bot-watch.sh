@@ -53,7 +53,7 @@ run_guardex_cli() {
     gitguardex "$@"
     return $?
   fi
-  echo "[review-bot-watch] Guardex CLI entrypoint unavailable; rerun via gx." >&2
+  echo "[review-bot-watch] GitGuardex CLI entrypoint unavailable; rerun via gx." >&2
   return 127
 }
 

@@ -6,8 +6,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const codexModule = require('../src/cli/commands/codex');
-const abide = require('../src/abide');
+const codexModule = require('../package/gitguardex/src/cli/commands/codex');
+const abide = require('../package/gitguardex/src/abide');
 
 function makeRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-codex-'));

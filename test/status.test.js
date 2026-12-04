@@ -61,7 +61,7 @@ const {
   defineSpawnSuite,
 } = require('./helpers/install-test-helpers');
 
-const toolchainSourcePath = path.resolve(__dirname, '..', 'src', 'toolchain', 'index.js');
+const toolchainSourcePath = path.resolve(__dirname, '..', 'package/gitguardex/src', 'toolchain', 'index.js');
 
 defineSpawnSuite('status and update integration suite', () => {
 
@@ -99,7 +99,7 @@ test('status reports whether abide enforces the repo rules, in text and JSON', (
   assert.match(unwired.stdout, /\[gitguardex\] abide: not wired \(\S+ claude install\)/);
 
   fs.mkdirSync(path.join(repoDir, '.claude'), { recursive: true });
-  fs.writeFileSync(path.join(repoDir, '.claude', 'settings.json'), JSON.stringify(require('../src/abide').abideSettingsTemplate()));
+  fs.writeFileSync(path.join(repoDir, '.claude', 'settings.json'), JSON.stringify(require('../package/gitguardex/src/abide').abideSettingsTemplate()));
   fs.mkdirSync(path.join(repoDir, '.abide'), { recursive: true });
   fs.writeFileSync(path.join(repoDir, '.abide', 'rubric.json'), JSON.stringify({ sources: [], rules: [{ id: 'r1', check: { type: 'model' } }, { id: 'r2', check: { type: 'lint' } }] }));
   const wired = runNodeWithEnv(['status', '--target', repoDir, '--json'], repoDir, {
@@ -637,7 +637,7 @@ exit 1
   assert.match(result.stdout, /oh-my-claudecode: inactive/);
   assert.match(
     result.stdout,
-    /Guardex needs oh-my-claudecode as a dependency: https:\/\/github\.com\/Yeachan-Heo\/oh-my-claudecode/,
+    /GitGuardex needs oh-my-claudecode as a dependency: https:\/\/github\.com\/Yeachan-Heo\/oh-my-claudecode/,
   );
 });
 

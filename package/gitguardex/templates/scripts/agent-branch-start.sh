@@ -43,13 +43,13 @@ run_guardex_cli() {
     gitguardex "$@"
     return $?
   fi
-  echo "[agent-branch-start] Guardex CLI entrypoint unavailable; rerun via gx." >&2
+  echo "[agent-branch-start] GitGuardex CLI entrypoint unavailable; rerun via gx." >&2
   return 127
 }
 
 print_usage() {
   cat <<'USAGE'
-Usage: agent-branch-start [task] [agent] [base] [options]
+Usage: gx branch start [task] [agent] [base] [options]
 
 Start an isolated agent/* branch + worktree for a task.
 
@@ -187,7 +187,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -*)
       echo "[agent-branch-start] Unknown option: $1" >&2
-      echo "Usage: $0 [task] [agent] [base] [--worktree-root <path>] [--reuse-existing|--new] [--print-name-only]" >&2
+      print_usage >&2
       exit 1
       ;;
     *)
@@ -205,7 +205,7 @@ export GUARDEX_PROVISION_MODE="$PROVISION_MODE"
 
 if [[ "${#POSITIONAL_ARGS[@]}" -gt 3 ]]; then
   echo "[agent-branch-start] Too many positional arguments." >&2
-  echo "Usage: $0 [task] [agent] [base] [--worktree-root <path>] [--reuse-existing|--new]" >&2
+  print_usage >&2
   exit 1
 fi
 
@@ -508,7 +508,7 @@ print_reused_agent_worktree() {
     if [[ -n "$stored_base" ]]; then
       BASE_BRANCH="$stored_base"
     else
-      echo "[agent-branch-start] Warning: reused branch '${branch_name}' has no Guardex base metadata; pass --base <branch> to repair it." >&2
+      echo "[agent-branch-start] Warning: reused branch '${branch_name}' has no GitGuardex base metadata; pass --base <branch> to repair it." >&2
     fi
   fi
 
@@ -862,11 +862,11 @@ if declare -F guardex_repo_is_enabled >/dev/null 2>&1 && ! guardex_repo_is_enabl
   toggle_source="$(guardex_repo_toggle_source "$repo_root" || true)"
   toggle_raw="$(guardex_repo_toggle_raw "$repo_root" || true)"
   if [[ -n "$toggle_source" && -n "$toggle_raw" ]]; then
-    echo "[agent-branch-start] Guardex is disabled for this repo (${toggle_source}: GUARDEX_ON=${toggle_raw})." >&2
+    echo "[agent-branch-start] GitGuardex is disabled for this repo (${toggle_source}: GUARDEX_ON=${toggle_raw})." >&2
   else
-    echo "[agent-branch-start] Guardex is disabled for this repo." >&2
+    echo "[agent-branch-start] GitGuardex is disabled for this repo." >&2
   fi
-  echo "[agent-branch-start] Skip Guardex worktree/OpenSpec flow or re-enable with GUARDEX_ON=1." >&2
+  echo "[agent-branch-start] Skip GitGuardex worktree/OpenSpec flow or re-enable with GUARDEX_ON=1." >&2
   exit 1
 fi
 

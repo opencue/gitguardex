@@ -8,7 +8,7 @@ const {
   tokenizeCommand,
   isExecutableOnPath,
   describeCompressor,
-} = require('../src/output');
+} = require('../package/gitguardex/src/output');
 
 // A large lowercase block so the `tr a-z A-Z` stub visibly transforms it and it
 // clears the COMPRESS_MIN_CHARS threshold.

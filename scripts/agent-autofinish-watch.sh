@@ -1,1 +1,1 @@
-../templates/scripts/agent-autofinish-watch.sh
+../package/gitguardex/templates/scripts/agent-autofinish-watch.sh

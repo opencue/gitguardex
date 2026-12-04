@@ -8,7 +8,7 @@ const {
 } = require('./helpers/install-test-helpers');
 const cp = require('node:child_process');
 const { runReviewFix, commandForFix, fixPrompt } = require('../package/gitguardex/src/review/fix');
-const { runReviewGate } = require('../src/finish/review-gate');
+const { runReviewGate } = require('../package/gitguardex/src/finish/review-gate');
 const { codexReviewEffort } = require('../package/gitguardex/src/review/provider-binary');
 
 const FINDING = {

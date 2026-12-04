@@ -7,8 +7,8 @@ const path = require('node:path');
 const { test } = require('node:test');
 
 const root = path.join(__dirname, '..');
-const cli = path.join(root, 'bin/multiagent-safety.js');
-const runner = path.join(root, 'src/heavy/run.py');
+const cli = path.join(root, 'package/gitguardex/bin/multiagent-safety.js');
+const runner = path.join(root, 'package/gitguardex/src/heavy/run.py');
 const linux = process.platform === 'linux' && spawnSync('python3', ['--version']).status === 0;
 
 function run(args, env = process.env) {
@@ -16,7 +16,7 @@ function run(args, env = process.env) {
 }
 
 test('install probes RAM; mem-doctor and command help are available without a repository', () => {
-  const install = run(['-e', "require('./src/heavy').installReport()"]);
+  const install = run(['-e', "require('./package/gitguardex/src/heavy').installReport()"]);
   assert.equal(install.status, 0, install.stderr);
   assert.match(install.stdout, /Detected .* GiB RAM/);
   const doctor = run([cli, 'mem-doctor', '--json']);
@@ -284,7 +284,7 @@ test('scoped jobs keep a Node heap ceiling equal to MemoryHigh', { skip: !linux 
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("run", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 print(repr(m.node_heap_options(sys.argv[2] or None, int(sys.argv[3]) if len(sys.argv) > 3 else 4 * 1024 ** 3)))
-`, path.join(__dirname, '..', 'src', 'heavy', 'run.py'), current, ...(high ? [String(high)] : [])], { encoding: 'utf8' }).stdout.trim();
+`, path.join(__dirname, '..', 'package/gitguardex/src', 'heavy', 'run.py'), current, ...(high ? [String(high)] : [])], { encoding: 'utf8' }).stdout.trim();
   assert.equal(probe(''), "'--max-old-space-size=4096'");
   assert.equal(probe('--enable-source-maps'), "'--enable-source-maps --max-old-space-size=4096'");
   assert.equal(probe('--max-old-space-size=8192'), 'None');

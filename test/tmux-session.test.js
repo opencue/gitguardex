@@ -1,8 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const tmuxCommand = require('../src/tmux/command');
-const tmuxSession = require('../src/tmux/session');
+const tmuxCommand = require('../package/gitguardex/src/tmux/command');
+const tmuxSession = require('../package/gitguardex/src/tmux/session');
 
 function withMockedTmux(callback) {
   const calls = [];

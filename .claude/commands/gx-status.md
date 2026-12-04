@@ -1,6 +1,6 @@
 # /gx-status
 
-Show the gitguardex status of the current repo: branch, guardex toggle,
+Show the GitGuardex status of the current repo: branch, enforcement toggle,
 worktree count, agent-branch list, pending findings, and protected-base
 health.
 

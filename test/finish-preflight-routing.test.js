@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { shouldSkipBranchPreflight } = require('../src/finish');
+const { shouldSkipBranchPreflight } = require('../package/gitguardex/src/finish');
 
 test('green required CI does not suppress the repository-defined preflight', () => {
   assert.equal(
