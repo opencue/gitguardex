@@ -483,6 +483,26 @@ test('watch reads a changed cached journal tail when the remaining budget cannot
   assert.equal(run.scanLimited, true);
 });
 
+test('watch keeps observed terminal markers when a changed journal only fits a tail read', async (t) => {
+  for (const terminal of [{ state: 'finished' }, { kind: 'guard-failure', state: 'failed' }]) {
+    const { root, file, now, emit } = fixture(t);
+    emit(terminal);
+    const read = createFinishStatusReader(root);
+    assert.equal(await read(now), null);
+
+    fs.appendFileSync(file, ' '.repeat(1920 * 1024) + '\n');
+    emit({});
+    const exited = fixture(t, 2147483647, now + 1);
+    exited.emit({});
+    fs.appendFileSync(exited.file, ' '.repeat(2 * 1024 * 1024) + '\n');
+    fs.utimesSync(exited.file, (now + 10_000) / 1000, (now + 10_000) / 1000);
+    fs.renameSync(exited.file, path.join(path.dirname(file), path.basename(exited.file)));
+
+    assert.deepEqual(await read(now), { state: 'scanning', scanLimited: true });
+    assert.equal(await read(now), null);
+  }
+});
+
 test('watch reports an unknown stage when a changed failure is outside the available history', async (t) => {
   const { root, file, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
@@ -955,6 +975,23 @@ test('watch marks the stage unknown when no complete event fits in the history w
     renderFinishStatus({ ...run, scanLimited: true }),
     /unknown stage.*older history unchecked.*more runs unchecked/
   );
+});
+
+test('watch verifies ownership before the first event is complete', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({}, false);
+  fs.truncateSync(file, fs.statSync(file).size - 1);
+  const read = createFinishStatusReader(root);
+  assert.equal(await read(now), null);
+
+  const writer = fs.openSync(file, 'a');
+  t.after(() => fs.closeSync(writer));
+  const run = await read(now);
+  assert.deepEqual(run, { runId: path.basename(file, '.jsonl'), state: 'unknown' });
+  assert.match(renderFinishStatus(run), /unknown stage$/);
+
+  fs.appendFileSync(writer, '\n');
+  assert.equal((await read(now))?.stage, 'review');
 });
 
 test('watch keeps a valid running label after a malformed update', async (t) => {

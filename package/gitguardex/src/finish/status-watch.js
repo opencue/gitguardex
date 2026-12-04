@@ -263,6 +263,7 @@ function createFinishStatusReader(repoRoot, signal) {
   let recentCursor = 0;
   let activeFiles = new Set();
   let histories = new Map();
+  const terminals = new Map();
   let failures = new Map();
   let replays = new Map();
   let deferredReads = new Set();
@@ -350,6 +351,9 @@ function createFinishStatusReader(repoRoot, signal) {
     scanLimited ||= selected.size < candidates.length;
     // Retry in FIFO order, independent of how often the journals are written.
     const listedFiles = new Set(candidates.map(({ file }) => file));
+    for (const file of terminals.keys()) {
+      if (!listedFiles.has(file)) terminals.delete(file);
+    }
     const pending = new Map(
       [...deferredReads].filter((file) => listedFiles.has(file)).map((file, index) => [file, index])
     );
@@ -406,6 +410,17 @@ function createFinishStatusReader(repoRoot, signal) {
               snapshot = null;
               view ??= readTail();
               if (!view) continue;
+              const terminal = terminals.get(file);
+              // A tail can omit a terminal marker from the same growing journal.
+              if (
+                view.truncated &&
+                terminal &&
+                view.stat.dev === terminal.dev &&
+                view.stat.ino === terminal.ino &&
+                view.stat.size >= terminal.size
+              ) {
+                continue;
+              }
               // A partial read of the same journal cannot disprove the retained failure.
               if (
                 view.run !== FINISHED &&
@@ -423,17 +438,20 @@ function createFinishStatusReader(repoRoot, signal) {
         let { run } = view;
         failures.delete(file);
         if (run === FINISHED || run === TERMINAL_FAILURE) {
+          terminals.set(file, view.stat);
           replays.delete(file);
           continue;
         }
+        terminals.delete(file);
         if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
           failures.set(file, { stat: view.stat, run, ...run[FAILURE_OFFSET] });
-        } else if ((run || historyLimited) && checkActive) {
+        } else if (checkActive) {
           probes.push({
             id,
             file,
             run,
+            historyLimited,
             owned: ownsJournal({ pid: candidate.pid, file, stat: view.stat }, signal)
           });
         }
@@ -446,7 +464,7 @@ function createFinishStatusReader(repoRoot, signal) {
     // Start the whole batch before waiting, then keep selection in scan order.
     const ownership = await Promise.allSettled(probes.map(({ owned }) => owned));
     if (signal?.aborted) return null;
-    for (const [index, { id, file, run }] of probes.entries()) {
+    for (const [index, { id, file, run, historyLimited }] of probes.entries()) {
       const result = ownership[index];
       if (result.status === 'rejected') {
         scanLimited = true;
@@ -456,7 +474,7 @@ function createFinishStatusReader(repoRoot, signal) {
       // Reserve one retained slot for the displayed writer and half the probes for discovery.
       if (activeFiles.size < PID_PROBE_BUDGET / 2 - 2) activeFiles.add(file);
       if (!run) {
-        unknown ??= { runId: id, state: 'unknown', historyLimited: true };
+        unknown ??= { runId: id, state: 'unknown', ...(historyLimited ? { historyLimited } : {}) };
       } else if (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) {
         active = run;
         activeFile = file;
@@ -497,8 +515,9 @@ function renderFinishStatus(run, detailSeparator = ' · ', width = Infinity) {
     return clipWatchLine(line, width) === line ? withNotes : detailSeparator + detail;
   };
   if (run.state === 'unknown') {
+    const history = run.historyLimited ? `${detailSeparator}older history unchecked` : '';
     const scanNote = run.scanLimited ? ' · more runs unchecked' : '';
-    return `GITGUARDEX FINISH · unknown stage${detailSeparator}older history unchecked${scanNote}`;
+    return `GITGUARDEX FINISH · unknown stage${history}${scanNote}`;
   }
   const heading = `GITGUARDEX FINISH ${run.index}/${run.total} · ${run.label}`;
   const heartbeatAge =
