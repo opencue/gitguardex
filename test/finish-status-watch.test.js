@@ -468,7 +468,8 @@ test('watch reads a changed cached journal tail when the remaining budget cannot
   const read = createFinishStatusReader(root);
   assert.equal((await read(now))?.stage, 'review');
 
-  emit({ stage: 'ci', kind: 'heartbeat', detail: 'waiting for checks' });
+  emit({ stage: 'ci', index: 6, label: 'CI checks' });
+  emit({ stage: 'ci', index: 6, label: 'CI checks', kind: 'heartbeat', detail: 'waiting for checks' });
   const exited = fixture(t, 2147483647, now + 1);
   exited.emit({});
   fs.appendFileSync(exited.file, longRecord);
@@ -518,6 +519,8 @@ test('watch reports an unknown stage when a changed failure is outside the avail
 
 test('watch extends bounded history to replay an observed failure when it fits', async (t) => {
   const { root, file, now, emit } = fixture(t, 2147483647);
+  emit({});
+  emit({ kind: 'heartbeat' });
   emit({
     stage: 'preflight',
     kind: 'preflight-test-summary',
@@ -531,10 +534,19 @@ test('watch extends bounded history to replay an observed failure when it fits',
   emit({ stage: 'preflight', kind: 'heartbeat' });
   const rolledOver = await read(now + 1000);
   assert.equal(rolledOver?.failureDetail, 'Failed tests');
+  assert.equal(rolledOver?.lastHeartbeatAgeMs, 1000);
   assert.equal(rolledOver.historyLimited, true);
   fs.appendFileSync(file, ' '.repeat(2 * 1024 * 1024) + '\n');
   assert.equal(await read(now + 2000), null);
   assert.equal(await read(now + 60_001), null);
+});
+
+test('truncated history cannot revive a completed stage from a heartbeat alone', async (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({ state: 'complete' });
+  fs.appendFileSync(file, ' '.repeat(2 * 1024 * 1024) + '\n');
+  emit({ kind: 'heartbeat' });
+  assert.equal((await createFinishStatusReader(root)(now))?.state, 'unknown');
 });
 
 test('watch retries a failure replay that fits only in a fresh read budget', async (t) => {
@@ -1186,12 +1198,20 @@ test('macOS watch distinguishes failed probes and cancels in-flight probes toget
   const controller = new AbortController();
   let cancelled = 0;
   let probeError;
+  let probedDevice;
+  const journal = fs.statSync(file);
   const execFile = t.mock.method(
     require('node:child_process'),
     'execFile',
     (_file, _args, { signal }, callback) => {
       if (probeError) {
         callback(probeError, '', '');
+        return;
+      }
+      if (probedDevice !== undefined) {
+        const flags = fs.constants.O_APPEND.toString(16);
+        const device = probedDevice.toString(16);
+        callback(null, `f18\naw\nG0x${flags}\nD0x${device}\ni${journal.ino}\n`, '');
         return;
       }
       signal.addEventListener(
@@ -1213,6 +1233,10 @@ test('macOS watch distinguishes failed probes and cancels in-flight probes toget
   assert.equal(cancelled, 2);
 
   const readWithoutAbort = require(modulePath).createFinishStatusReader(root);
+  probedDevice = journal.dev;
+  assert.equal((await readWithoutAbort(now))?.stage, 'review');
+  probedDevice = journal.dev + 1;
+  assert.equal(await readWithoutAbort(now), null);
   probeError = Object.assign(new Error('no matching descriptor'), { code: 1 });
   assert.equal(await readWithoutAbort(now), null);
   for (const fields of [{ code: 'ENOENT' }, { killed: true, signal: 'SIGKILL' }]) {

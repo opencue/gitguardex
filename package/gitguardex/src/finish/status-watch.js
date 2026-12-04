@@ -52,7 +52,7 @@ async function ownsJournal({ pid, file, stat }, signal) {
   return new Promise((resolve, reject) =>
     execFile(
       'lsof',
-      ['-nP', '-a', '-p', String(pid), '+fG', '-FfaG', '--', file],
+      ['-nP', '-a', '-p', String(pid), '+fG', '-FfaGDi', '--', file],
       {
         encoding: 'utf8',
         env: { ...process.env, PATH: '/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin' },
@@ -70,7 +70,14 @@ async function ownsJournal({ pid, file, stat }, signal) {
         resolve(
           stdout.split(/^f/m).some((descriptor) => {
             const flags = Number.parseInt(descriptor.match(/^G0x([0-9a-f]+)/im)?.[1], 16);
-            return /^a[wu]$/m.test(descriptor) && (flags & fs.constants.O_APPEND) !== 0;
+            const device = Number.parseInt(descriptor.match(/^D0x([0-9a-f]+)$/im)?.[1], 16);
+            return (
+              /^a[wu]$/m.test(descriptor) &&
+              (flags & fs.constants.O_APPEND) !== 0 &&
+              device === stat.dev &&
+              Number.isSafeInteger(stat.ino) &&
+              descriptor.match(/^i(\d+)$/m)?.[1] === String(stat.ino)
+            );
           })
         );
       }
@@ -109,6 +116,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
   // A tail alone cannot establish that a preflight heartbeat belongs to a live attempt.
   let preflightFailed = truncated;
   let lastHeartbeatAt;
+  let heartbeatContextOffset;
   const stages = new Map();
   for (const { event, offset } of events) {
     if (event === null) {
@@ -175,10 +183,12 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     const previous = stages.get(event.stage);
     if (event.kind === 'heartbeat') {
       if (event.stage === 'preflight' && preflightFailed) continue;
+      if (truncated && !previous) continue;
       if (previous && previous.state !== 'running') continue;
       if (previous && timestamp < Date.parse(previous.updatedAt)) continue;
       if (!lastHeartbeatAt || timestamp >= Date.parse(lastHeartbeatAt)) {
         lastHeartbeatAt = event.timestamp;
+        heartbeatContextOffset = previous?.startedOffset ?? 0;
       }
     }
     if (event.stage === 'preflight') {
@@ -200,7 +210,8 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     const updatedAt =
       previous && timestamp < Date.parse(previous.updatedAt) ? previous.updatedAt : event.timestamp;
     stages.delete(event.stage);
-    stages.set(event.stage, { ...event, startedAt, updatedAt, waitingFor });
+    const startedOffset = previous?.state === 'running' ? previous.startedOffset : offset;
+    stages.set(event.stage, { ...event, startedAt, startedOffset, updatedAt, waitingFor });
   }
   if (failed) return TERMINAL_FAILURE;
   if (failure) {
@@ -208,7 +219,15 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       const expiry = Date.parse(failure.updatedAt) + FAILURE_MAX_AGE_MS + 1;
       snapshot.validUntil = Math.min(snapshot.validUntil, expiry);
     }
-    return { ...failure, lastHeartbeatAt: lastHeartbeatAt ?? null };
+    const offset = failure[FAILURE_OFFSET];
+    return {
+      ...failure,
+      lastHeartbeatAt: lastHeartbeatAt ?? null,
+      [FAILURE_OFFSET]: {
+        offset,
+        contextOffset: Math.min(offset, heartbeatContextOffset ?? offset)
+      }
+    };
   }
   const recentStages = [...stages.values()].reverse();
   const event =
@@ -409,7 +428,7 @@ function createFinishStatusReader(repoRoot, signal) {
         }
         if (run && historyLimited) run = { ...run, historyLimited: true };
         if (run?.state === 'failed') {
-          failures.set(file, { stat: view.stat, run, offset: run[FAILURE_OFFSET] });
+          failures.set(file, { stat: view.stat, run, ...run[FAILURE_OFFSET] });
         } else if ((run || historyLimited) && checkActive) {
           probes.push({
             id,
