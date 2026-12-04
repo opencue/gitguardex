@@ -150,19 +150,24 @@ function* watchEvents(lines, runId) {
 
 function readEventHistory(repoRoot, runId, summarize, previous) {
   return withEventFile(repoRoot, runId, (fd, { dev, ino, size }) => {
-    const anchorAt = (position) => {
-      const anchor = Buffer.alloc(Math.min(64, position));
-      const count = fs.readSync(fd, anchor, 0, anchor.length, position - anchor.length);
-      if (count !== anchor.length) throw new Error('Finish event file was truncated');
-      return anchor;
+    const buffer = Buffer.alloc(Math.min(MAX_READ_BYTES, size));
+    const hashRange = (hash, start, end) => {
+      for (let offset = start; offset < end; ) {
+        const count = fs.readSync(fd, buffer, 0, Math.min(buffer.length, end - offset), offset);
+        if (!count) throw new Error('Finish event file was truncated');
+        hash.update(buffer.subarray(0, count));
+        offset += count;
+      }
     };
-    const resumed =
-      previous?.dev === dev &&
-      previous.ino === ino &&
-      size > previous.size &&
-      previous.anchor.equals(anchorAt(previous.offset));
+    let hash = createHash('sha256');
+    let resumed = false;
+    // Growth alone cannot distinguish an append from an in-place rewrite.
+    if (previous?.dev === dev && previous.ino === ino && size > previous.size) {
+      hashRange(hash, 0, previous.offset);
+      resumed = hash.copy().digest('hex') === previous.prefixHash;
+      if (!resumed) hash = createHash('sha256');
+    }
     const startOffset = resumed ? previous.offset : 0;
-    const buffer = Buffer.alloc(Math.min(MAX_READ_BYTES, size - startOffset));
     // Keep the cursor at the last newline so a partial append is read again once complete.
     let completeSize = size;
     while (completeSize > startOffset) {
@@ -218,7 +223,8 @@ function readEventHistory(repoRoot, runId, summarize, previous) {
         }
       }
     }
-    const checkpoint = { dev, ino, size, offset: completeSize, anchor: anchorAt(completeSize) };
+    hashRange(hash, startOffset, completeSize);
+    const checkpoint = { dev, ino, size, offset: completeSize, prefixHash: hash.digest('hex') };
     return summarize(events(), checkpoint, resumed);
   });
 }

@@ -92,7 +92,11 @@ function summarizeRun(events, now, snapshot) {
           const nextChange = age < -5_000 ? timestamp - 5_000 : timestamp + FAILURE_MAX_AGE_MS + 1;
           snapshot.validUntil = Math.min(snapshot.validUntil, nextChange);
         }
-        if (age < -5_000 || age > FAILURE_MAX_AGE_MS) continue;
+        if (age < -5_000) continue;
+        preflightFailed = true;
+        stages.delete('preflight');
+        if (latest?.stage === 'preflight') latest = null;
+        if (age > FAILURE_MAX_AGE_MS) continue;
         failure = {
           runId: event.runId,
           stage: 'preflight',
@@ -132,7 +136,7 @@ function summarizeRun(events, now, snapshot) {
     if (!VISIBLE_STATES.has(event.state)) continue;
     const previous = stages.get(event.stage);
     if (event.kind === 'heartbeat') {
-      if (event.stage === 'preflight' && (preflightFailed || failure)) continue;
+      if (event.stage === 'preflight' && preflightFailed) continue;
       if (previous && previous.state !== 'running') continue;
       lastHeartbeatAt = event.timestamp;
     }

@@ -137,6 +137,21 @@ test('watch shows another live stage when a preflight failure has no visible sum
   assert.equal(read(now + 60_001)?.stage, 'review');
 });
 
+test('watch keeps preflight stopped after a summary-only failure expires', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
+  emit(preflight);
+  fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
+  emit({ ...preflight, kind: 'preflight-test-summary', state: 'failed', detail: 'Failed tests' });
+  emit({ ...preflight, kind: 'heartbeat' });
+
+  const read = createFinishStatusReader(root);
+  assert.equal(read(now)?.state, 'failed');
+  assert.equal(read(now + 60_001), null);
+  emit({ ...preflight, state: 'skipped' });
+  assert.equal(read(now + 60_001)?.state, 'skipped');
+});
+
 test('watch favors the last appended running stage when timestamps tie', (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'earlier review' });
@@ -265,16 +280,16 @@ test('watch keeps stage timing when older events fall outside the journal tail',
   assert.equal(run.stageElapsedMs, 17_000);
   assert.equal(run.lastHeartbeatAgeMs, 2000);
   assert.equal(run.waitingFor, 'round 2 via Codex');
-  const refreshed = read(now + 18_000);
-  assert.equal(refreshed.stageElapsedMs, 18_000);
-  assert.equal(refreshed.lastHeartbeatAgeMs, 3000);
-  const appendOffset = fs.statSync(file).size;
   const readSync = fs.readSync;
   const positions = [];
   t.mock.method(fs, 'readSync', (...args) => {
     positions.push(args[4]);
     return readSync(...args);
   });
+  const refreshed = read(now + 18_000);
+  assert.equal(refreshed.stageElapsedMs, 18_000);
+  assert.equal(refreshed.lastHeartbeatAgeMs, 3000);
+  assert.deepEqual(positions, []);
   emit({
     kind: 'heartbeat',
     detail: 'round 3 via Codex',
@@ -286,7 +301,20 @@ test('watch keeps stage timing when older events fall outside the journal tail',
   const appended = read(now + 19_000);
   assert.equal(appended?.waitingFor, 'round 3 via Codex');
   assert.equal(appended?.stageElapsedMs, 19_000);
-  assert.ok(positions.length > 0 && positions.every((position) => position >= appendOffset - 64));
+});
+
+test('watch replays a growing journal after an earlier record is rewritten', (t) => {
+  const { root, file, now, emit } = fixture(t);
+  emit({ stage: 'prepare', detail: 'stale prepare state' });
+  fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
+  emit({ state: 'complete' });
+
+  const read = createFinishStatusReader(root);
+  assert.equal(read(now)?.stage, 'prepare');
+  const journal = fs.readFileSync(file, 'utf8').replace('"stage":"prepare"', '"stage":"cleanup"');
+  fs.writeFileSync(file, journal);
+  emit({ stage: 'merge', state: 'complete' });
+  assert.equal(read(now)?.stage, 'cleanup');
 });
 
 test('watch recovers a live update behind an oversized incomplete append', (t) => {
