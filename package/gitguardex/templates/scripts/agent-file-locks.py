@@ -771,17 +771,11 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
     publish = committed and not pending.get('validation_pending', False)
     destination = None
     restore_cleared = False
-    occupied = set()
+    restored: dict[str, dict[Path, dict[str, Any]]] = {}
     if publish and 'destination' in pending:
         destination = next((target for target in targets if target[2] == pending['destination']), None)
         publish = destination is not None
         restore_cleared = not publish
-        if restore_cleared:
-            # A legacy helper may have claimed a cleared path in any worktree
-            # after an interruption following primary fence retirement.
-            for root in list_worktree_roots(repo_root, git_dir=journal.parent):
-                occupied.update(path for path, entry in load_state(root)['locks'].items()
-                                if path in paths and entry != barrier)
 
     def check_target(root, identity, registration):
         resolved = (shared_claim_root(repo_root, journal.parent) if registration is None else
@@ -798,9 +792,11 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         locks = load_state(root)['locks']
         affected = {path for path in scope if locks.get(path) == barrier}
         if restore_cleared:
-            affected.update(path for path in scope
-                            if path in before and path not in after and path not in locks
-                            and path not in occupied)
+            for path in scope:
+                if path in before and path not in after:
+                    restored.setdefault(path, {})[root] = before[path]
+                    if locks.get(path) != before[path]:
+                        affected.add(path)
         if affected:
             # Preserve legacy releases and approvals on a published destination.
             replacement = after if publish else before
@@ -812,6 +808,30 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
                 for other, other_id, other_registration, *_ in targets[:-1]:
                     check_target(other, other_id, other_registration)
             write_state(root, {'locks': locks})
+            check_target(root, identity, registration)
+    if restored:
+        # A legacy helper can claim a cleared path after the primary fence is
+        # retired. Restore the source before removing conflicting late claims
+        # so another interruption cannot leave the path unclaimed again.
+        for root in list_worktree_roots(repo_root, git_dir=journal.parent):
+            try:
+                identity = worktree_directory_id(root)
+            except FileNotFoundError:
+                continue
+            locks = load_state(root)['locks']
+            conflicts = {
+                path for path in restored.keys() & locks.keys()
+                if root not in restored[path]
+                and any(not owner_matches(locks[path], entry['branch'], entry['agent'])
+                        for entry in restored[path].values())
+            }
+            if conflicts:
+                registration = claim_worktree_registration(root, anchor, journal.parent)
+                check_target(root, identity, registration)
+                write_state(root, {'locks': {path: entry for path, entry in locks.items()
+                                             if path not in conflicts}})
+                check_target(root, identity, registration)
+        for root, identity, registration, *_ in targets:
             check_target(root, identity, registration)
     if destination is not None:
         root, identity, registration, _, _, claimed = destination

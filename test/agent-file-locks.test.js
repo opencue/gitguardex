@@ -1138,11 +1138,12 @@ runpy.run_path(script, run_name='__main__')
       const other = path.join(main, 'other-worktree');
       assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/c', other], main).status, 0);
       assert.equal(runHumanCmd('git', ['worktree', 'remove', '--force', sibling], main).status, 0);
-      const legacy = journalUnawareLocksAt(other, ['claim', '--branch', 'agent/c', file]);
+      const unrelated = writeFile(other, 'unrelated.txt');
+      const legacy = journalUnawareLocksAt(other, ['claim', '--branch', 'agent/c', file, unrelated]);
       assert.equal(legacy.status, 0, legacy.stderr);
-      assert.equal(locksAt(repo, ['validate', '--branch', branch, clean]).status, 0);
-      assert.equal(locksAt(other, ['validate', '--branch', 'agent/c', file]).status, 0);
-      assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 1);
+      const validation = locksAt(repo, ['validate', '--branch', branch, file, clean]);
+      assert.equal(validation.status, 0, validation.stderr);
+      assert.deepEqual(listedLocks(other, '--branch', 'agent/c'), [unrelated]);
       return;
     }
     if (change === 'remove after source cleanup' || change === 'remove after primary cleanup') {
@@ -1303,7 +1304,7 @@ runpy.run_path(script, run_name='__main__')
     ],
     [
       'legacy claim after primary cleanup',
-      'recovery preserves a legacy claim made after primary fence retirement'
+      'recovery restores the source despite a legacy claim after primary fence retirement'
     ],
     [
       'independent source checkout',
