@@ -1170,10 +1170,13 @@ HEAVY_JS_SCRIPTS = re.compile(r"^(?:build|test|typecheck|type-check|dev)(?:[:.-]
 HEAVY_NODE_ENTRY = re.compile(r"(?:^|/)(?:build-[^/]+|jest|vitest|tsc)\.(?:[cm]?js)$")
 # Keep shell syntax distinct from words until shlex removes quotes and escapes.
 HEAVY_SHELL_TOKEN = re.compile(
-    r"(?P<comment>#[^\n]*)|(?P<separator>[|&;()\n]+)|"
-    r"""(?P<word>(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\r\n|&;()'"\\])+)|"""
+    r"(?P<comment>#[^\n]*)|(?P<continuation>\\\n)|(?P<newline>\n)|"
+    r"(?P<redirect><<<|<<-?|<>|<&|&>>?|>>|>&|>\||[<>])|(?P<separator>[|&;()])|"
+    r"""(?P<word>(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\r\n|&;()<>'"\\])+)|"""
     r"[ \t\r]+|(?P<invalid>.)"
 )
+HEAVY_SHELL_PREFIXES = {"!", "{", "if", "elif", "then", "else", "while", "until", "do"}
+HEAVY_SHELL_ESCAPES = re.compile(r"""'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]""")
 PACKAGE_VALUE_OPTIONS = {
     "--cache", "--config", "--cwd", "--dir", "--filter", "--globalconfig",
     "--include", "--location", "--loglevel", "--omit", "--package", "--prefix",
@@ -1183,11 +1186,38 @@ PACKAGE_VALUE_OPTIONS = {
 NODE_VALUE_OPTIONS = {
     "-C", "-e", "-p", "-r", "--conditions", "--env-file", "--env-file-if-exists",
     "--eval", "--experimental-loader", "--import", "--input-type", "--loader",
-    "--max-old-space-size", "--print", "--require", "--run", "--test-concurrency",
+    "--max-old-space-size", "--print", "--require", "--test-concurrency",
     "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
     "--test-shard", "--test-skip-pattern", "--test-timeout", "--title",
 }
 HELP_VERSION_OPTIONS = {"--help", "--version"}
+
+
+def heavy_shell_word(raw: str) -> str:
+    def remove_continuation(part: re.Match[str]) -> str:
+        value = part[0]
+        if value.startswith('"'):
+            return re.sub(r"\\[\s\S]", lambda escape: "" if escape[0] == "\\\n" else escape[0], value)
+        return "" if value == "\\\n" else value
+
+    return HEAVY_SHELL_ESCAPES.sub(remove_continuation, raw)
+
+
+def skip_heavy_heredoc(command: str, position: int, delimiter: str, strip_tabs: bool, quoted: bool) -> int:
+    continued = ""
+    while position < len(command):
+        end = command.find("\n", position)
+        if end == -1:
+            return len(command)
+        line = continued + command[position:end]
+        position = end + 1
+        if not quoted and re.search(r"(?<!\\)(?:\\\\)*\\$", line):
+            continued = line[:-1]
+            continue
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+            return position
+        continued = ""
+    return position
 
 
 def unqueued_heavy_command(command: str, depth: int = 0) -> bool:
@@ -1196,20 +1226,45 @@ def unqueued_heavy_command(command: str, depth: int = 0) -> bool:
         return False
     segments: list[list[str]] = []
     segment: list[str] = []
-    for token in HEAVY_SHELL_TOKEN.finditer(command):
+    heredocs: list[tuple[str, bool, bool]] = []
+    redirect = ""
+    descriptor_end = -1
+    position = 0
+    while position < len(command):
+        token = HEAVY_SHELL_TOKEN.match(command, position)
+        position = token.end()
         if token.lastgroup == "invalid":
             return False
-        if token.lastgroup == "separator":
+        if token.lastgroup in {"separator", "newline"}:
             segments.append(segment)
             segment = []
+            descriptor_end = -1
+            redirect = ""
+            if token.lastgroup == "newline":
+                for delimiter, strip_tabs, quoted in heredocs:
+                    position = skip_heavy_heredoc(command, position, delimiter, strip_tabs, quoted)
+                heredocs.clear()
+        elif token.lastgroup == "redirect":
+            if token.start() == descriptor_end and token[0][0] != "&":
+                segment.pop()
+            redirect = token[0]
+            descriptor_end = -1
         elif token.lastgroup == "word":
-            segment.append(token[0])
+            raw = heavy_shell_word(token[0])
+            if redirect:
+                if redirect in {"<<", "<<-"}:
+                    delimiter, = shlex.split(raw)
+                    heredocs.append((delimiter, redirect == "<<-", raw != delimiter))
+                redirect = ""
+            elif segment or raw not in HEAVY_SHELL_PREFIXES:
+                segment.append(raw)
+                descriptor_end = position if re.fullmatch(r"[0-9]+", raw) else -1
     segments.append(segment)
     return any(heavy_shell_segment(shlex.split(" ".join(words)), depth) for words in segments)
 
 
 def leading_heavy_options(
-    args: list[str], value_options: set[str], short_value_options: str = "",
+    args: list[str], value_options: set[str], short_value_options: str = "", *, stop_at: str = "",
 ) -> tuple[set[str], list[str]]:
     options: set[str] = set()
     index = 0
@@ -1219,8 +1274,10 @@ def leading_heavy_options(
             return options, args[index + 1:]
         if not arg.startswith("-") or arg == "-":
             break
-        option, equals, _ = arg.partition("=")
+        option, equals, value = arg.partition("=")
         options.add(option)
+        if option == stop_at:
+            return options, [value, *args[index + 1:]] if equals else args[index + 1:]
         if short_value_options and re.fullmatch(r"-[a-zA-Z]+", option):
             # A short option that takes a value consumes the rest of the bundle.
             for position, letter in enumerate(option[1:], start=1):
@@ -1284,12 +1341,14 @@ def heavy_shell_segment(words: list[str], depth: int) -> bool:
     if name in {"bash", "sh", "zsh", "dash"}:
         return unqueued_heavy_command(heavy_shell_source(args), depth + 1)
     if name == "node":
-        options, operands = leading_heavy_options(args, NODE_VALUE_OPTIONS)
+        options, operands = leading_heavy_options(args, NODE_VALUE_OPTIONS, stop_at="--run")
         if options & HELP_VERSION_OPTIONS:
             return False
         if "--test" in options:
             return True
-        return bool(operands and not options & {"-e", "-p", "--eval", "--print", "--run"}
+        if "--run" in options:
+            return bool(operands and HEAVY_JS_SCRIPTS.match(operands[0]))
+        return bool(operands and not options & {"-e", "-p", "--eval", "--print"}
                     and HEAVY_NODE_ENTRY.search(operands[0]))
     before_separator = args[:args.index("--")] if "--" in args else args
     has_help_or_version = bool(HELP_VERSION_OPTIONS.intersection(before_separator))
@@ -1301,6 +1360,10 @@ def heavy_shell_segment(words: list[str], depth: int) -> bool:
         options, args = leading_heavy_options(args, value_options)
         if options & HELP_VERSION_OPTIONS or not args:
             return False
+        if name == "yarn" and args[0] == "workspace":
+            options, args = leading_heavy_options(args[2:], value_options)
+            if options & HELP_VERSION_OPTIONS or not args:
+                return False
         action = args[0]
         if action in {"run", "run-script", "exec", "dlx"}:
             options, args = leading_heavy_options(args[1:], value_options)

@@ -184,6 +184,47 @@ test(
   }
 );
 
+test('scope startup retries without OOMPolicy and keeps every memory limit', { skip: !linux }, (t) => {
+  const { cwd, execute } = sandbox(t);
+  writeFileSync(
+    path.join(cwd, 'systemd-run'),
+    `#!/bin/sh
+printf '%s\\n' "$*" >> attempts
+for arg do
+  case "$arg" in
+    OOMPolicy=kill) echo 'Unknown assignment: OOMPolicy=kill' >&2; exit 1 ;;
+    --) break ;;
+  esac
+done
+[ ! -f deny ] || { echo 'Rejected MemoryMax' >&2; exit 1; }
+while [ "$1" != -- ]; do shift; done
+shift
+export IN_TEST_SCOPE=1
+exec "$@"
+`,
+    { mode: 0o700 }
+  );
+  const command = ['sh', '-c', 'echo "${IN_TEST_SCOPE:-unscoped}"'];
+  const result = execute('scope', ...command);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '1\n');
+
+  writeFileSync(path.join(cwd, 'deny'), '');
+  const denied = execute('strict-scope', ...command);
+  assert.equal(denied.status, 75, denied.stderr);
+  assert.equal(denied.stdout, '');
+  assert.match(denied.stderr, /Rejected MemoryMax/);
+
+  const attempts = readFileSync(path.join(cwd, 'attempts'), 'utf8').trim().split('\n');
+  assert.equal(attempts.length, 4);
+  for (const [index, attempt] of attempts.entries()) {
+    assert.match(attempt, /MemoryHigh=4294967296\b/);
+    assert.match(attempt, /MemoryMax=6442450944\b/);
+    assert.match(attempt, /MemorySwapMax=1073741824\b/);
+    assert.equal(attempt.includes('OOMPolicy=kill'), index % 2 === 0);
+  }
+});
+
 function firstOutput(stream, finished) {
   return Promise.race([
     once(stream, 'data').then(([chunk]) => String(chunk)),

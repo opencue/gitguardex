@@ -325,21 +325,26 @@ def run_scope(command, seconds, scope, high, slot_fd):
         os.environ["NODE_OPTIONS"] = heap
     reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     try:
-        scoped = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
-                  "--description=GitGuardex heavy job", "-p", f"MemoryHigh={high}",
-                  "-p", f"MemoryMax={memory_max(high)}", "-p", f"MemorySwapMax={GIB}",
-                  "-p", "OOMPolicy=kill", "--",
-                  sys.executable, os.path.abspath(__file__), "scoped", str(writer),
-                  "" if seconds is None else str(seconds), str(slot_fd), *command]
-        try:
-            status, interrupted = supervise(scoped, None, (slot_fd, writer), new_session=False)
-        except (FileNotFoundError, PermissionError):
-            return None
-        if interrupted or status < 0:
-            return exit_status(status)
-        with contextlib.suppress(BlockingIOError):
-            if os.read(reader, 1):
+        scope_args = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
+                      "--description=GitGuardex heavy job", "-p", f"MemoryHigh={high}",
+                      "-p", f"MemoryMax={memory_max(high)}", "-p", f"MemorySwapMax={GIB}"]
+        payload = ["--", sys.executable, os.path.abspath(__file__), "scoped", str(writer),
+                   "" if seconds is None else str(seconds), str(slot_fd), *command]
+        # Older managers can reject OOMPolicy even when they accept every limit.
+        for oom_policy in (("-p", "OOMPolicy=kill"), ()):
+            try:
+                status, interrupted = supervise(
+                    [*scope_args, *oom_policy, *payload], None, (slot_fd, writer), new_session=False,
+                )
+            except (FileNotFoundError, PermissionError):
+                return None
+            if interrupted or status < 0:
                 return exit_status(status)
+            with contextlib.suppress(BlockingIOError):
+                if os.read(reader, 1):
+                    return exit_status(status)
+            if status == 0:
+                break
         return None
     finally:
         os.close(reader)
