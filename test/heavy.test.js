@@ -57,6 +57,9 @@ if sys.argv[3] == "policy":
     assert ns["policy"](32*gib, 32*gib, 0)["maxJobs"] == 4
     assert ns["policy"](32*gib, 3*gib, 0)["admissibleJobs"] == 0
     assert ns["policy"](32*gib, 8*gib, 1)["admissibleJobs"] == 1
+    os.environ["GUARDEX_HEAVY_MAX_JOBS"] = "2"
+    assert ns["policy"](32*gib, 32*gib, 2)["admissibleJobs"] == 0
+    del os.environ["GUARDEX_HEAVY_MAX_JOBS"]
     impl["CGROUP"] = root
     impl["read"] = lambda path: "0::/limited/child\\n" if path == "/proc/self/cgroup" else ns["read"](path)
     (root / "limited" / "child").mkdir(parents=True)
@@ -102,9 +105,19 @@ elif sys.argv[3] == "sigpipe":
     assert status == -signal.SIGPIPE, status
 else:
     args = sys.argv[3:]
-    if args[0] == "scope":
+    if args[0] in ("scope", "strict-scope"):
         impl["worker_slice"] = lambda: Path("app-gxheavy.slice")
         os.environ["PATH"] = f"{root}:{os.environ['PATH']}"
+        if args[0] == "strict-scope":
+            os.environ["GUARDEX_HEAVY_REQUIRE_SCOPE"] = "1"
+        args = args[1:]
+    elif args[0] in ("strict", "strict-disabled", "strict-nested"):
+        os.environ["GUARDEX_HEAVY_REQUIRE_SCOPE"] = "1"
+        if args[0] == "strict-disabled":
+            os.environ["GUARDEX_HEAVY_QUEUE"] = "0"
+        if args[0] == "strict-nested":
+            os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
+        impl["CGROUP"] = root
         args = args[1:]
     sys.exit(ns["main"](args if args[0] == "--run-timeout" else ["--", *args]))
 `;
@@ -116,6 +129,8 @@ function sandbox(t) {
   writeFileSync(ram, '8');
   const env = { ...process.env, GUARDEX_HEAVY_QUEUE: '1', GUARDEX_HEAVY_WAIT_SECONDS: '0' };
   delete env.GUARDEX_HEAVY_ACTIVE;
+  delete env.GUARDEX_HEAVY_REQUIRE_SCOPE;
+  delete env.GUARDEX_HEAVY_MAX_JOBS;
   const start = (args, wait = '0') =>
     spawn('python3', ['-c', fixture, runner, cwd, ...args], {
       cwd,
@@ -277,6 +292,24 @@ test(
     assert.equal(execute('python3', '-c', 'raise SystemExit(42)').status, 42);
   }
 );
+
+test('strict scope does not launch a job if containment is unavailable', { skip: !linux }, (t) => {
+  const { cwd, execute } = sandbox(t);
+  for (const kind of ['strict', 'strict-disabled', 'strict-nested']) {
+    const result = execute(kind, 'sh', '-c', 'echo launched');
+    assert.equal(result.status, 75, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /not started.*memory scope/i);
+  }
+  writeFileSync(path.join(cwd, 'systemd-run'), '#!/bin/sh\nprintf "%s\\n" "$@" >&2\nexit 1\n', { mode: 0o700 });
+  const failedScope = execute('strict-scope', 'sh', '-c', 'echo launched');
+  assert.equal(failedScope.status, 75, failedScope.stderr);
+  assert.equal(failedScope.stdout, '');
+  assert.match(failedScope.stderr, /MemoryHigh=4294967296\b/);
+  assert.match(failedScope.stderr, /MemoryMax=6442450944\b/);
+  assert.match(failedScope.stderr, /MemorySwapMax=1073741824\b/);
+  assert.match(failedScope.stderr, /OOMPolicy=kill\b/);
+});
 
 test('scoped jobs keep a Node heap ceiling equal to MemoryHigh', { skip: !linux }, () => {
   const probe = (current, high) =>

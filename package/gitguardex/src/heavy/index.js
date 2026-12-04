@@ -63,20 +63,22 @@ function memDoctor(args) {
     `Memory pressure (10s): some ${report.pressureAvg10.some ?? 'n/a'}%, full ${report.pressureAvg10.full ?? 'n/a'}%`
   );
   console.log(
-    `systemd worker scope: ${report.scopeAvailable ? `available, MemoryHigh ${gib(report.memoryHighBytes)}/job` : 'unavailable'}`
+    `systemd worker scope: ${report.scopeAvailable ? `available, MemoryHigh ${gib(report.memoryHighBytes)}, MemoryMax ${gib(report.memoryMaxBytes)} per job` : 'unavailable'} (${report.scopeRequired ? 'required' : 'optional'})`
   );
 }
 
 function heavyInvocation(command, args, executionSeconds) {
-  if (process.platform === 'linux' && process.env.GUARDEX_HEAVY_QUEUE !== '0') {
+  const strict = process.env.GUARDEX_HEAVY_REQUIRE_SCOPE === '1';
+  if (process.platform === 'linux' && (strict || process.env.GUARDEX_HEAVY_QUEUE !== '0')) {
     const budget = executionSeconds ? ['--run-timeout', String(executionSeconds)] : [];
-    return { command: 'python3', args: [runner, ...budget, '--', command, ...args], queued: true };
+    return { command: 'python3', args: [runner, ...budget, '--', command, ...args], queued: true, strict };
   }
   return { command, args };
 }
 
 function needsPythonFallback(result, invocation) {
   return (
+    !invocation.strict &&
     invocation.command === 'python3' &&
     invocation.args[0] === runner &&
     result.error?.code === 'ENOENT' &&

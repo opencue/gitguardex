@@ -48,6 +48,7 @@ function invokeHook(cwd, payload, env = {}) {
     'GUARDEX_PROTECTED_BRANCHES',
     'GUARDEX_WORKTREE_MODE',
     'GUARDEX_ADAPTIVE_SESSION_LEASE_SEC',
+    'GUARDEX_HEAVY_REQUIRE_SCOPE',
     'GUARDEX_ON',
   ]) {
     delete cleaned[key];
@@ -70,6 +71,7 @@ function invokeHookAsync(cwd, payload, env = {}) {
     'GUARDEX_PROTECTED_BRANCHES',
     'GUARDEX_WORKTREE_MODE',
     'GUARDEX_ADAPTIVE_SESSION_LEASE_SEC',
+    'GUARDEX_HEAVY_REQUIRE_SCOPE',
     'GUARDEX_ON',
   ]) {
     delete cleaned[key];
@@ -99,6 +101,29 @@ function bashPayload(cmd, cwd, sessionId = 'skill-guard-test') {
     tool_input: { command: cmd },
   };
 }
+
+test('heavy shell work must enter the queue when strict mode is configured', { skip: process.platform !== 'linux' }, (t) => {
+  const cwd = makeRepoOn('agent/codex/heavy-guard');
+  t.after(() => fs.rmSync(cwd, { force: true, recursive: true }));
+  const env = { GUARDEX_HEAVY_REQUIRE_SCOPE: '1' };
+  for (const cmd of [
+    'NODE_ENV=test npx jest', 'pnpm --filter api typecheck', 'npm run test:unit',
+    'node --test', 'node scripts/build-site.mjs', 'pnpm exec next dev',
+    'bash -lc "cd . && pnpm build"', 'true\npnpm build',
+    'gx run-heavy -- pnpm test && pnpm build',
+  ]) {
+    const response = invokeHook(cwd, bashPayload(cmd, cwd), env);
+    assert.equal(response.status, 2, cmd);
+    assert.match(response.stderr, /gx run-heavy --/, cmd);
+  }
+  for (const cmd of [
+    'gx run-heavy -- bash -c "pnpm test && pnpm build"',
+    'rg "pnpm test" README.md', 'node --version',
+  ]) {
+    const response = invokeHook(cwd, bashPayload(cmd, cwd), env);
+    assert.equal(response.status, 0, response.stderr);
+  }
+});
 
 function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {
   return {

@@ -1165,6 +1165,69 @@ def extract_shell_command(tool_input: dict) -> str:
     return ""
 
 
+HEAVY_JS_TOOLS = {"jest", "vitest", "tsc", "tsgo", "vue-tsc", "nx", "turbo"}
+HEAVY_JS_SCRIPTS = re.compile(r"^(?:build|test|typecheck|type-check|dev)(?:[:.-]|$)")
+HEAVY_NODE_ENTRY = re.compile(r"(?:^|/)(?:build-[^/]+|jest|vitest|tsc)\.(?:[cm]?js)$")
+
+
+def unqueued_heavy_command(command: str, depth: int = 0) -> bool:
+    """Recognize common literal foreground build/test/dev commands, not arbitrary shell code."""
+    if not command or depth > 3:
+        return False
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;()\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        words = list(lexer)
+    except ValueError:
+        return False
+    segment: list[str] = []
+    for word in [*words, ";"]:
+        if word and not word.strip("|&;()\n"):
+            if heavy_shell_segment(segment, depth):
+                return True
+            segment = []
+        else:
+            segment.append(word)
+    return False
+
+
+def heavy_shell_segment(words: list[str], depth: int) -> bool:
+    while words and (os.path.basename(words[0]) in {"env", "command", "exec", "time"}
+                     or words[0] in {"--", "-i"} or re.match(r"^\w+=", words[0])):
+        words = words[1:]
+    if not words:
+        return False
+    name, *args = words
+    name = os.path.basename(name)
+    if name == "gx" and args[:2] == ["run-heavy", "--"]:
+        return False
+    if name in {"bash", "sh", "zsh", "dash"}:
+        return any(unqueued_heavy_command(args[i + 1], depth + 1)
+                   for i, flag in enumerate(args[:-1]) if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", flag))
+    if any(flag in {"--help", "--version"} for flag in args):
+        return False
+    if name in HEAVY_JS_TOOLS:
+        return True
+    if name in {"vite", "next", "astro"}:
+        return not args or args[0] not in {"preview", "start", "telemetry", "info"}
+    if name == "node":
+        return (any(word == "--test" or word.startswith("--test=") for word in args)
+                or any(HEAVY_NODE_ENTRY.search(word) for word in args))
+    if name not in {"npm", "npx", "pnpm", "yarn", "bun", "bunx"}:
+        return False
+    # Package manager selectors may appear before the script/tool name.
+    while args and args[0].startswith("-"):
+        size = 2 if args[0] in {"--filter", "-F", "--dir", "-C", "--prefix", "--workspace", "-w"} else 1
+        args = args[size:]
+    if args and args[0] in {"run", "run-script", "exec", "dlx"}:
+        action, *args = args
+        return bool(args and (action in {"run", "run-script"} and HEAVY_JS_SCRIPTS.match(args[0])
+                              or heavy_shell_segment(args, depth)))
+    return bool(args and (HEAVY_JS_SCRIPTS.match(args[0])
+                          or heavy_shell_segment(args, depth)))
+
+
 def normalize_shell_segment(segment: str) -> str:
     trimmed = segment.strip()
     if not trimmed:
@@ -1637,13 +1700,21 @@ def main() -> None:
 
     session_id = input_data.get("session_id", "unknown")
     tool_input = input_data.get("tool_input", {})
+    heavy_only = sys.argv[1:] == ["--heavy-only"]
+    shell_command = extract_shell_command(tool_input)
+    if (sys.platform.startswith("linux") and (heavy_only or os.environ.get("GUARDEX_HEAVY_REQUIRE_SCOPE") == "1")
+            and input_data.get("tool_name") in {"Bash", "exec_command", "shell_command", "local_shell", "shell", "Shell"}
+            and unqueued_heavy_command(shell_command)):
+        print("[gx] Run this build, test, or dev server with gx run-heavy -- <command>.", file=sys.stderr)
+        sys.exit(2)
+    if heavy_only:
+        sys.exit(0)
     file_path = tool_input.get("file_path", "")
     cwd = input_data.get("cwd", "")
     repo_root = resolve_repo_root(file_path, cwd)
     if not guardex_repo_is_enabled(repo_root):
         sys.exit(0)
 
-    shell_command = extract_shell_command(tool_input)
     shell_command_error = ensure_non_agent_shell_command_allowed(
         repo_root,
         shell_command,
