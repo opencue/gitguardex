@@ -34,7 +34,9 @@ console.log('  actual: |');
 console.log('    Bail out! this is assertion output');
 console.log('    not ok 1 - this is assertion output');
 console.log('  ...');
+console.log('# Subtest: downloads the pinned version');
 console.log('    1..1');
+console.log('    # Subtest: setup suite');
 console.log('        not ok 1 - finds no host package');
 console.log('        ok 2 - a passing sibling');
 console.log('          ---');
@@ -57,11 +59,13 @@ console.log('1..1');
 console.log('TAP version 14');
 console.log('not ok ' + '🪲'.repeat(100));
 console.log('not ok 11 fails without a hyphen\\r');
+console.log('# Subtest: a suite with a hook failure');
 console.log('    not ok 1 - child of the hook failure');
 console.log('not ok 12 - a suite with a hook failure');
 console.log('  ---');
 console.log('  failureType: "hookFailed"');
 console.log('  ...');
+console.log('# Subtest: a suite with a generic error');
 console.log('    not ok 1 - child of the generic suite error');
 console.log('not ok 13 - a suite with a generic error');
 console.log('  ---');
@@ -225,11 +229,13 @@ process.exitCode = 1;
       ['real failure']
     ]),
     ['# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1', ['child failure']],
-    [
-      'TAP version 13\nok 1 - passing sibling\n# Subtest: outer\n    # Subtest: inner\n' +
-        '        not ok 1 - interrupted child\n    1..1\n1..2',
+    ...[false, true].map((leading) => [
+      'TAP version 13\nok 1 - passing sibling\n# Subtest: outer\n' +
+        (leading ? '    1..1\n' : '') +
+        '    # Subtest: inner\n        not ok 1 - interrupted child\n' +
+        (leading ? '' : '    1..1\n') + '1..2',
       ['interrupted child']
-    ],
+    ]),
     [
       'TAP version 13\n# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1\n1..1',
       ['child failure']
@@ -349,6 +355,11 @@ process.exitCode = 1;
         'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...',
       ['parent']
     ],
+    ...[false, true].map((marked) => [
+      'TAP version 13\n' + (marked ? '# Subtest: parent\n' : '') +
+        '    not ok 1 - indented failure\nnot ok 1 - parent',
+      marked ? ['indented failure', 'parent'] : ['parent']
+    ]),
     [
       'ok 1 - first test\n    not ok 1 - unowned log\n' +
         'not ok 2 - parent\n  ---\n  failureType: subtestsFailed\n  ...',
@@ -388,6 +399,14 @@ process.exitCode = 1;
     [
       'TAP version 13\nok 1 - first test\nnot ok 1 - duplicate\nnot ok 2 - second test',
       ['second test']
+    ],
+    ...['', '\nBail out! stopped', '\nTAP version 13\n1..1\nok 1 - next stream'].map((suffix) => [
+      'TAP version 13\nok - first test\nnot ok 1 - duplicate\nnot ok 2 - second test' + suffix,
+      ['second test']
+    ]),
+    [
+      'TAP version 13\nnot ok 2 - outside the plan\nnot ok - first test\n1..1',
+      ['first test']
     ],
     [
       '1..2\nok 1 - first test\n# Subtest: duplicate\n    not ok 1 - stray child\n' +

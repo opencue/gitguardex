@@ -141,9 +141,9 @@ summarize_failed_tests() {
         }
       }
     };
-    const discardUnownedTail = (end = results.length) => {
+    const discardUnownedTail = () => {
       // Unowned indented results need a subtest marker.
-      for (let i = end - 1; i >= streamStart && results[i].depth > 0; i--) {
+      for (let i = results.length - 1; i >= streamStart && results[i].depth > 0; i--) {
         if (results[i].markerDepth < 0) results.splice(i, 1);
       }
     };
@@ -184,10 +184,6 @@ summarize_failed_tests() {
               const failureType = field[2]
                 .match(/^(["\x27]?)failureType\1[ \t]*:[ \t]+(["\x27]?)(subtestsFailed|cancelledByParent)\2(?:[ \t]+#.*)?$/)?.[3];
               if (failureType) lastResult.failureType = failureType;
-              if (failureType === "subtestsFailed" && plannedResults === null &&
-                  lastResult.depth === 0 && lastResult === results.at(-1)) {
-                discardUnownedTail(results.length - 1);
-              }
             }
           }
           continue;
@@ -409,17 +405,19 @@ summarize_failed_tests() {
         nestedResults.set(depth, scope);
         lastResult.scope = scope;
         lastResult.testNumber = testNumber;
+        lastResult.validatedBySubtestPlan = nestedResults.get(markerDepth)?.hasSubtestPlan;
       } else {
         const testNumber = number ? Number(number) : topLevelResults + 1;
-        if (plannedResults !== null || (hasTapMarker && number)) {
+        if (plannedResults !== null || hasTapMarker) {
+          // A trailing plan can recalculate implicit slots after rejecting out-of-range results.
           if ((plannedResults !== null && (testNumber < 1 || testNumber > plannedResults)) ||
-              plannedNumbers.has(testNumber)) {
+              ((plannedResults !== null || number) && plannedNumbers.has(testNumber))) {
             while (results.length > streamStart && isChild(results.at(-1), depth)) results.pop();
             continue;
           }
           plannedNumbers.add(testNumber);
         }
-        if (status === "ok" || plannedResults !== null) discardUnownedTail();
+        discardUnownedTail();
         lastResult.testNumber = number ? testNumber : null;
         topLevelResults += 1;
         if (topLevelResults === plannedResults) {
