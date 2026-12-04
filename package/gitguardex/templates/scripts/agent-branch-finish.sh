@@ -330,6 +330,9 @@ def stamp(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns)
 
+# The snapshot owner may have listed and searched source directories via group access.
+directory_owner_access = stat.S_IRUSR | stat.S_IXUSR
+
 for flag, mode, oid, stage, name, root in tracked_entries():
     if flag != b"H" or stage != b"0":
         sys.exit(1)
@@ -342,11 +345,11 @@ for flag, mode, oid, stage, name, root in tracked_entries():
             source_mode = os.lstat(os.path.join(source_root, parent)).st_mode
             if not stat.S_ISDIR(source_mode):
                 sys.exit(1)
-            os.chmod(parent, stat.S_IMODE(source_mode), follow_symlinks=False)
+            os.chmod(parent, stat.S_IMODE(source_mode) | directory_owner_access, follow_symlinks=False)
             directory = os.lstat(parent)
         # A renamed directory can leave all of its descendants' stamps intact.
         stamps[parent] = stamp(directory)
-        fingerprint.update(directory.st_mode.to_bytes(4, "big"))
+        fingerprint.update((directory.st_mode | directory_owner_access).to_bytes(4, "big"))
         parent = os.path.dirname(parent) or b"."
     info = os.lstat(name)
     restored_path = None
@@ -383,6 +386,8 @@ for flag, mode, oid, stage, name, root in tracked_entries():
         if stat.S_ISREG(info.st_mode):
             # The snapshot owner may have read the source through group access.
             permissions = (permissions & 0o777) | stat.S_IRUSR
+        else:
+            permissions |= directory_owner_access
         os.chmod(name, permissions, follow_symlinks=False)
         info = os.lstat(name)
     content = hashlib.sha256()
@@ -414,6 +419,8 @@ for flag, mode, oid, stage, name, root in tracked_entries():
         # Match the snapshot's readable, ordinary permissions for regular files.
         fingerprint_mode &= ~(stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
         fingerprint_mode |= stat.S_IRUSR
+    elif stat.S_ISDIR(fingerprint_mode):
+        fingerprint_mode |= directory_owner_access
     fingerprint.update(fingerprint_mode.to_bytes(4, "big"))
     fingerprint.update(content.digest())
     if restored_path is not None:
