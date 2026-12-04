@@ -10,7 +10,7 @@ const {
   clipWatchLine,
   createFinishStatusReader,
   renderFinishStatus
-} = require('../src/finish/status-watch');
+} = require('../package/gitguardex/src/finish/status-watch');
 
 function fixture(t, pid = process.pid, startedAt = Date.now()) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-status-watch-'));
@@ -345,11 +345,11 @@ test('native Windows watch explains the WSL requirement instead of waiting forev
     [
       '-e',
       `
-    require(${JSON.stringify(require.resolve('../src/git'))}).resolveRepoRoot = () => {
+    require(${JSON.stringify(require.resolve('../package/gitguardex/src/git'))}).resolveRepoRoot = () => {
       throw new Error('repository access attempted');
     };
     Object.defineProperty(process, 'platform', { value: 'win32' });
-    const { watchFinishStatus } = require(${JSON.stringify(require.resolve('../src/finish/status-watch'))});
+    const { watchFinishStatus } = require(${JSON.stringify(require.resolve('../package/gitguardex/src/finish/status-watch'))});
     watchFinishStatus({ json: true }).catch((error) => {
       console.error(error.message);
       process.exitCode = 1;
@@ -372,7 +372,12 @@ test('watch rejects combinations with strict and verbose scan options', () => {
   for (const flag of ['--strict', '--verbose']) {
     const result = spawnSync(
       process.execPath,
-      [path.join(__dirname, '../bin/multiagent-safety.js'), 'status', '--watch', flag],
+      [
+        path.join(__dirname, '../package/gitguardex/bin/multiagent-safety.js'),
+        'status',
+        '--watch',
+        flag
+      ],
       { encoding: 'utf8', timeout: 5000 }
     );
     assert.equal(result.status, 1, result.stderr);
@@ -387,8 +392,8 @@ test('watch keeps exit status 130 when a pending stdout write fails after Ctrl-C
       '-e',
       `
     const { Writable } = require('node:stream');
-    require(${JSON.stringify(require.resolve('../src/git'))}).resolveRepoRoot = () => process.cwd();
-    const { watchFinishStatus } = require(${JSON.stringify(require.resolve('../src/finish/status-watch'))});
+    require(${JSON.stringify(require.resolve('../package/gitguardex/src/git'))}).resolveRepoRoot = () => process.cwd();
+    const { watchFinishStatus } = require(${JSON.stringify(require.resolve('../package/gitguardex/src/finish/status-watch'))});
     const stdout = new Writable({
       highWaterMark: 1,
       write(_chunk, _encoding, callback) {
@@ -462,7 +467,7 @@ test(
     const child = spawn(
       process.execPath,
       [
-        path.join(__dirname, '../bin/multiagent-safety.js'),
+        path.join(__dirname, '../package/gitguardex/bin/multiagent-safety.js'),
         'status',
         '--watch',
         '--json',
