@@ -218,15 +218,23 @@ summarize_failed_tests() {
         const trailingPlan = planSize > 0 && ((hasSubtestMarker && results.length > streamStart &&
           (hasTapMarker || topLevelResults <= planSize)) ||
           (topLevelResults > 0 && (hasTapMarker || matchesHeaderlessPlan)));
-        if (trailingPlan) {
-          for (let i = results.length - 1; i >= streamStart; i--) {
+        if (trailingPlan && topLevelResults > 0) {
+          const seen = new Set();
+          let start = streamStart;
+          let kept = streamStart;
+          // Keep the children only when their enclosing result fits the plan.
+          for (let i = streamStart; i < results.length; i++) {
             const { depth, testNumber } = results[i];
-            if (depth > 0 || (testNumber >= 1 && testNumber <= planSize)) continue;
-            let start = i;
-            while (start > streamStart && results[start - 1].depth > 0) start--;
-            results.splice(start, i - start + 1);
-            i = start;
+            if (depth > 0) continue;
+            const slot = testNumber ?? seen.size + 1;
+            if (slot >= 1 && slot <= planSize && !seen.has(slot)) {
+              seen.add(slot);
+              results.copyWithin(kept, start, i + 1);
+              kept += i - start + 1;
+            }
+            start = i + 1;
           }
+          results.length = kept;
         }
         if (!trailingPlan && (planSize === 0 || !hasTapMarker)) results.length = streamStart;
         hasTapMarker = true;
@@ -284,10 +292,13 @@ summarize_failed_tests() {
       } else {
         const testNumber = number ? Number(number) : topLevelResults + 1;
         if (plannedResults !== null) {
-          if (testNumber < 1 || testNumber > plannedResults || plannedNumbers.has(testNumber)) continue;
+          if (testNumber < 1 || testNumber > plannedResults || plannedNumbers.has(testNumber)) {
+            while (results.length > streamStart && results.at(-1).depth > 0) results.pop();
+            continue;
+          }
           plannedNumbers.add(testNumber);
         }
-        lastResult.testNumber = testNumber;
+        lastResult.testNumber = number ? testNumber : null;
         topLevelResults += 1;
         if (topLevelResults === plannedResults) hasSubtestMarker = false;
         if (number) numberedResults += 1;
