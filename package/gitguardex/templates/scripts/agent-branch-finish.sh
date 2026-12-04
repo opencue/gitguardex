@@ -274,10 +274,14 @@ def submodule_activation_config(root, env):
         # Git uses URL presence to activate a registered submodule. Avoid copying credentials.
         yield scope, key, b"" if key.endswith(b".url") else value
 
-child_env = os.environ.copy()
+source_env = os.environ.copy()
+child_env = source_env.copy()
 for var in git_at(b".", None, "rev-parse", "--local-env-vars").decode().splitlines():
     if var not in ("GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"):
         child_env.pop(var, None)
+if snapshot:
+    os.environ.clear()
+    os.environ.update(child_env)
 
 def tracked_entries(root=b".", env=None):
     if sys.argv[2] == "receipt" and git_at(root, env, "ls-files", "-z", "--others", "--exclude-standard"):
@@ -299,8 +303,8 @@ def tracked_entries(root=b".", env=None):
         fingerprint.update(len(contents).to_bytes(8, "big") + contents)
     if re.search(rb"(?:^|\0)[A-Z] 160000 ", index):
         if source_root:
-            source_env = None if root == b"." else child_env
-            for scope, key, value in submodule_activation_config(os.path.join(source_root, root), source_env):
+            live_env = source_env if root == b"." else child_env
+            for scope, key, value in submodule_activation_config(os.path.join(source_root, root), live_env):
                 if scope in (b"local", b"worktree", b"command"):
                     git_at(root, env, "config", "--local", "--add", "--", key, value)
         config = b"".join(
@@ -370,7 +374,8 @@ for flag, mode, oid, stage, name, root in tracked_entries():
                     with open(name, "rb") as file:
                         canonical = subprocess.check_output(
                             ["git", "-C", os.path.join(source_root, root),
-                             "hash-object", b"--path=" + path, "--stdin"], stdin=file, env=child_env)
+                             "hash-object", b"--path=" + path, "--stdin"], stdin=file,
+                            env=source_env if root == b"." else child_env)
                     if canonical.strip() != oid:
                         sys.exit(1)
                     restored_path = path
@@ -500,11 +505,15 @@ require_unmodified_preflight_snapshot() {
 checkout_preflight_tree() (
   local worktree="$1" snapshot="$2" git_context="$3" head_commit="$4" base_commit="${5:-}"
   local object_dir object_format shallow_file graft_file refs setting value entry fields name oid
+  local alternate_objects=""
   local checkout_config=()
   object_dir="$(git -C "$worktree" rev-parse --path-format=absolute --git-path objects)" || return 1
   object_format="$(git -C "$worktree" rev-parse --show-object-format)" || return 1
   shallow_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path shallow)" || return 1
   graft_file="$(git -C "$worktree" rev-parse --path-format=absolute --git-path info/grafts)" || return 1
+  if [[ -n "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" ]]; then
+    alternate_objects="$(set -o pipefail; git -C "$worktree" count-objects -v | sed -n 's/^alternate: //p')" || return 1
+  fi
   # Git-based checks need the same tags and replacement objects as the source.
   refs="$(git -C "$worktree" for-each-ref --format='create %(refname) %(objectname)' refs/tags "${GIT_REPLACE_REF_BASE-refs/replace/}*")" || return 1
   # Apply Git's built-in checkout and replacement settings.
@@ -537,6 +546,8 @@ checkout_preflight_tree() (
     object_dir="${object_dir//\"/\\\"}"
     object_dir="${object_dir//$'\n'/\\n}"
     printf '"%s"\n' "$object_dir" > "$snapshot/.git/objects/info/alternates" &&
+      { [[ -z "$alternate_objects" ]] ||
+        printf '%s\n' "$alternate_objects" >> "$snapshot/.git/objects/info/alternates"; } &&
       git -C "$snapshot" update-ref --no-deref HEAD "$head_commit" &&
       { [[ -z "$base_commit" ]] || git -C "$snapshot" update-ref refs/guardex/preflight-base "$base_commit"; } &&
       { [[ -z "$refs" ]] || git -C "$snapshot" update-ref --stdin <<< "$refs"; } &&
@@ -560,7 +571,6 @@ make_preflight_snapshot() (
   close_preflight_lock || return 1
   IFS=$'\n' read -r head_commit <<< "$pinned_revision"
   checkout_preflight_tree "$worktree" "$snapshot" "$git_context" "$head_commit" "${pinned_revision##*$'\n'}" || return 1
-  clear_preflight_git_context "$git_context"
   preflight_tracked_fingerprint "$snapshot" snapshot "$worktree"
 )
 
@@ -817,7 +827,8 @@ run_preflight() (
     if [[ "$cache_opt_in" -eq 1 && -n "$pinned_revision" && -n "$preflight_env_fingerprint" ]]; then
       cache_receipt_path="$(preflight_cache_receipt_path "$worktree")"
     fi
-    if [[ -n "$cache_receipt_path" ]]; then
+    if [[ -n "$cache_receipt_path" && ! -L "$script_path" ]] &&
+      git -C "$worktree" --literal-pathspecs ls-files --error-unmatch -- "$script_path" >/dev/null 2>&1; then
       # Only reject a cleanliness loss while waiting, not an already-dirty
       # optional check. The outer publish gate still requires a clean worktree.
       if preflight_index_verifiable "$worktree" && preflight_worktree_clean "$worktree" no; then

@@ -79,17 +79,23 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const live = path.join(root, 'live');
   const snapshot = path.join(root, 'snapshot');
-  const git = (cwd, ...args) => cp.execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  const env = {
+    ...process.env,
+    GIT_CONFIG_COUNT: '2',
+    GIT_CONFIG_KEY_0: 'filter.fixture.clean',
+    GIT_CONFIG_VALUE_0: 'sed s/smudged/pointer/',
+    GIT_CONFIG_KEY_1: 'filter.fixture.smudge',
+    GIT_CONFIG_VALUE_1: 'sed s/pointer/smudged/',
+  };
+  const git = (cwd, ...args) => cp.execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
   for (const dir of [live, snapshot]) {
     fs.mkdirSync(dir);
-    git(dir, 'init', '-q');
+    git(dir, 'init', '-qb', 'agent/filtered');
     fs.mkdirSync(path.join(dir, 'payload'));
     fs.writeFileSync(path.join(dir, '.gitattributes'), 'payload/input filter=fixture\n');
     fs.writeFileSync(path.join(dir, 'payload/input'), 'pointer\n');
     git(dir, 'add', '.');
   }
-  git(live, 'config', 'filter.fixture.clean', 'sed s/smudged/pointer/');
-  git(live, 'config', 'filter.fixture.smudge', 'sed s/pointer/smudged/');
   fs.unlinkSync(path.join(live, 'payload/input'));
   git(live, 'checkout-index', 'payload/input');
   git(live, 'update-index', '--refresh');
@@ -103,7 +109,7 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
     'snapshot_fingerprint="$(preflight_tracked_fingerprint "$2" snapshot "$1")"',
     '[[ "${snapshot_fingerprint%% *}" == "$live_fingerprint" ]]',
     '[[ "$(preflight_tracked_fingerprint "$2" snapshot)" == "$snapshot_fingerprint" ]]'
-  ].join('\n'), 'snapshot-test', live, snapshot], { encoding: 'utf8' });
+  ].join('\n'), 'snapshot-test', live, snapshot], { env, encoding: 'utf8' });
   assert.equal(fs.statSync(snapshot).mode & 0o777, 0o751);
   assert.equal(fs.statSync(path.join(snapshot, 'payload')).mode & 0o777, 0o750);
   assert.equal(fs.readFileSync(path.join(snapshot, 'payload/input'), 'utf8'), 'smudged\n');
@@ -120,10 +126,14 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
     '[[ "$(git describe --tags --exact-match 2>/dev/null)" == fixture-v1 ]] || exit 1',
     'echo filtered > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"'
   ].join('\n'), { mode: 0o755 });
-  git(live, 'config', 'user.name', 'Guardex Test');
-  git(live, 'config', 'user.email', 'guardex@example.test');
-  commitAll(live, 'filtered preflight');
+  fs.appendFileSync(path.join(live, '.git', 'info', 'exclude'), '\n.omx/\n');
+  git(live, 'add', '.');
+  git(live, '-c', 'user.name=Guardex Test', '-c', 'user.email=guardex@example.test', 'commit', '-qm', 'filtered preflight');
   git(live, 'tag', 'fixture-v1');
+  const objects = path.join(live, '.git', 'objects');
+  env.GIT_ALTERNATE_OBJECT_DIRECTORIES = path.join(root, 'alternate objects');
+  fs.renameSync(objects, env.GIT_ALTERNATE_OBJECT_DIRECTORIES);
+  fs.mkdirSync(objects);
   const checkTwice = () => cp.spawnSync('bash', ['-ec', [
     extractPreflightFunctions(),
     'finish_progress() { :; }',
@@ -131,7 +141,7 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
     'SOURCE_BRANCH=agent/filtered start_ref=HEAD',
     'run_preflight "$1"',
     'run_preflight "$1"'
-  ].join('\n'), 'preflight-test', live], { encoding: 'utf8' });
+  ].join('\n'), 'preflight-test', live], { env, encoding: 'utf8' });
   const withTag = checkTwice();
   assert.equal(withTag.status, 0, withTag.stderr);
   assert.match(withTag.stderr, /reusing cached successful result/i);
@@ -420,6 +430,21 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     fs.readFileSync(preflightPath, 'utf8').replace(`${stableInputMarker}\n`, ''),
     { mode: 0o755 }
   );
+  await t.test('an external key-only script does not wait on a receipt lock', () => {
+    fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
+    const result = cp.spawnSync('bash', ['-c', [
+      extractPreflightFunctions(),
+      'finish_progress() { :; }',
+      'PREFLIGHT_ENABLED=1 PREFLIGHT_REQUIRED=0 PREFLIGHT_CACHE_ENABLED=1',
+      'SOURCE_BRANCH=agent/overlap start_ref=main PREFLIGHT_SCRIPT_RAW="$2"',
+      'preflight_lock() { printf "unexpected receipt lock\\n" >&2; return 200; }',
+      'run_preflight "$1"'
+    ].join('\n'), 'external-key', repoDir, mutablePreflight.GUARDEX_FINISH_PREFLIGHT_SCRIPT],
+    { env, encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stderr, /unexpected receipt lock|waiting for concurrent preflight/i);
+    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\n');
+  });
   await t.test('a temporary directory inside the worktree still allows receipt reuse', () => {
     const tmpDir = path.join(repoDir, 'preflight-tmp');
     fs.mkdirSync(tmpDir);
@@ -734,14 +759,14 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '}',
       'run_preflight "$1"'
     ].join('\n'),
-    'submodule-waiter', repoDir, mutablePreflight.GUARDEX_FINISH_PREFLIGHT_SCRIPT], { env, encoding: 'utf8' });
+    'submodule-waiter', repoDir, preflightPath], { env, encoding: 'utf8' });
     assert.equal(git('status', '--porcelain', '--ignore-submodules=none'), '');
     fs.writeFileSync(path.join(repoDir, 'nested', 'input'), 'committed\n');
     git('-C', 'nested', 'update-index', '--no-assume-unchanged', 'input');
     assert.match(waiter.stderr, /waiting for concurrent preflight/i);
-    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\n');
+    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), '');
     assert.equal(waiter.status, 1, waiter.stderr);
-    assert.match(waiter.stderr, /pre-flight inputs changed/i);
+    assert.match(waiter.stderr, /could not prepare a stable-input private checkout/i);
   });
 
   await t.test('stable verification uses a private checkout when the receipt directory is unavailable', () => {
