@@ -322,9 +322,29 @@ def tracked_entries(root=b".", env=None):
     metadata_names = ["shallow", "info/grafts", "info/attributes", "info/exclude"]
     if snapshot:
         metadata_names.append("objects/info/alternates")
+    configured_metadata = {}
+    for setting in ("core.excludesFile", "core.attributesFile"):
+        result = subprocess.run(
+            ["git", "-C", root, "config", "--null", "--type=path", "--get", setting],
+            env=env, stdout=subprocess.PIPE)
+        if result.returncode == 1:
+            fingerprint.update(b"\0")
+            continue
+        result.check_returncode()
+        fingerprint.update(b"\1")
+        configured_metadata[setting] = result.stdout[:-1]
+        metadata_names.append(setting)
     for metadata in metadata_names:
-        metadata_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", metadata)[:-1]
+        if metadata in configured_metadata:
+            configured_path = configured_metadata[metadata]
+            metadata_path = os.path.join(root, configured_path) if configured_path else b""
+        else:
+            metadata_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", metadata)[:-1]
         try:
+            if metadata in configured_metadata and not stat.S_ISREG(os.stat(metadata_path).st_mode):
+                if os.path.samefile(metadata_path, os.devnull):
+                    raise FileNotFoundError
+                sys.exit(1)
             with open(metadata_path, "rb") as file:
                 if snapshot and metadata != "info/attributes":
                     stamps[metadata_path] = stamp(os.fstat(file.fileno()))
@@ -639,6 +659,19 @@ checkout_preflight_tree() (
       metadata_files+=("$metadata_file" "$metadata")
     fi
   done
+  for setting in core.excludesFile core.attributesFile; do
+    if value="$(git -C "$worktree" config --type=path --get "$setting" && printf '.')"; then
+      value="${value%$'\n.'}"
+      metadata="info/guardex-${setting#core.}"
+      checkout_config+=("$setting" "$snapshot/.git/$metadata")
+      if [[ -n "$value" && "$value" != /* ]]; then
+        value="$worktree/$value"
+      fi
+      if [[ -f "$value" ]]; then
+        metadata_files+=("$value" "$metadata")
+      fi
+    fi
+  done
   if [[ -n "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" ]]; then
     alternate_objects="$(set -o pipefail; git -C "$worktree" count-objects -v | sed -n 's/^alternate: //p')" || return 1
   fi
@@ -741,6 +774,14 @@ make_executable_preflight_snapshot_root() {
 # a probe and cached acceptance. The check must be independent of snapshot paths
 # and must leave tracked files and their nested parent directories untouched.
 # The checkout root may receive outputs, but untracked files prevent receipts.
+preflight_root_stamp() {
+  python3 -I -c '
+import os, sys
+root = os.lstat(sys.argv[1])
+print(root.st_dev, root.st_ino, root.st_mode, root.st_mtime_ns, root.st_ctime_ns)
+' "$1"
+}
+
 preflight_input_key() {
   local worktree="$1"
   local script_path="$2"
@@ -748,6 +789,11 @@ preflight_input_key() {
   local input_key=""
   local empty_input_key=""
   local cache_marker='# guardex-preflight-cache-key-v2'
+  local root_before="" root_after="" probe_status=0
+
+  if [[ -n "$git_context" ]]; then
+    root_before="$(preflight_root_stamp "$worktree")" || return 1
+  fi
 
   # Hash stdout directly so shell command substitution never trims the key.
   input_key="$(
@@ -760,7 +806,17 @@ preflight_input_key() {
       (clear_preflight_git_context "$git_context" && git -C "$worktree" hash-object --stdin 2>/dev/null)
     # Check both statuses without changing shell options inherited by the probe.
     (( PIPESTATUS[0] == 0 && PIPESTATUS[1] == 0 ))
-  )" || return 0
+  )" || probe_status=$?
+  # The check may write outputs at the root, but every key probe is read-only.
+  if [[ -n "$root_before" ]]; then
+    root_after="$(preflight_root_stamp "$worktree")" || return 1
+    if [[ "$root_before" != "$root_after" ]]; then
+      finish_progress failed preflight "preflight snapshot changed"
+      echo "[agent-branch-finish] Pre-flight snapshot changed during the key probe; refusing push." >&2
+      return 1
+    fi
+  fi
+  [[ "$probe_status" -eq 0 ]] || return 0
   empty_input_key="$(clear_preflight_git_context "$git_context" && git -C "$worktree" hash-object --stdin </dev/null 2>/dev/null)" || return 0
   [[ -n "$input_key" && "$input_key" != "$empty_input_key" ]] || return 0
   printf '%s' "$input_key"
@@ -772,7 +828,7 @@ preflight_cache_context() {
   preflight_worktree_clean "$worktree" "$untracked" || return 1
   script_sha="$(git -C "$worktree" hash-object --no-filters "$script_path" 2>/dev/null)" || return 1
   context="$(
-    printf 'guardex-preflight-cache-v25\n%s\n%s\n%s\n%s\n%s\n' \
+    printf 'guardex-preflight-cache-v26\n%s\n%s\n%s\n%s\n%s\n' \
       "$pinned_revision" "$PREFLIGHT_SCRIPT_RAW" "$script_sha" "$worktree" "$preflight_env_fingerprint" \
       | git -C "$worktree" hash-object --stdin 2>/dev/null
   )" || return 1
@@ -941,7 +997,7 @@ run_preflight() (
   fi
   local cache_context=""
   local cache_input_key=""
-  local cache_prefix="" locked_input_key=""
+  local cache_prefix="" receipt_input_key=""
   local used_key_path=""
   local cache_receipt_path=""
   local cached_fingerprint=""
@@ -1048,7 +1104,7 @@ run_preflight() (
     fi
     if [[ -n "$cache_prefix" ]]; then
       if [[ "$cache_opt_in" -eq 1 ]]; then
-        cache_input_key="$(preflight_input_key "$preflight_cwd" "$execution_script" "$snapshot_git_context")"
+        cache_input_key="$(preflight_input_key "$preflight_cwd" "$execution_script" "$snapshot_git_context")" || return 1
       fi
       # Only a verified private checkout and a usable key can share an
       # in-flight check or receipt. Different inputs don't wait on one another.
@@ -1059,7 +1115,7 @@ run_preflight() (
         if [[ -n "$entry" ]]; then
           entry="${cache_prefix}.${entry}"
           cache_receipt_path="${entry}.receipt"
-          locked_input_key="$cache_input_key"
+          receipt_input_key="$cache_input_key"
           if mkdir -p "${entry%/*}" 2>/dev/null && open_preflight_lock "${entry}.lock"; then
             preflight_lock 0 "$lock_fd" || lock_status=$?
             if [[ "$lock_status" -eq 200 ]]; then
@@ -1081,8 +1137,12 @@ run_preflight() (
           cached_fingerprint="$(head -n 1 "$cache_receipt_path" 2>/dev/null || true)"
         fi
       fi
+      local confirmed_key
+      if [[ "$waited" -eq 1 ]]; then
+        confirmed_key="$(preflight_input_key "$snapshot" "$execution_script" "$snapshot_git_context")" || return 1
+      fi
       if { [[ "$waited" -eq 1 ]] &&
-          { [[ "$(preflight_input_key "$snapshot" "$execution_script" "$snapshot_git_context")" != "$cache_input_key" ||
+          { [[ "$confirmed_key" != "$cache_input_key" ||
                "$(preflight_cache_context "$worktree" "$script_path" normal)" != "$cache_context" ]] ||
             ! preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint"; }; } ||
         [[ "$(preflight_revision "$worktree" 2>/dev/null)" != "$pinned_revision" ]]; then
@@ -1091,12 +1151,17 @@ run_preflight() (
         return 1
       fi
       if [[ -n "$cache_input_key" && "$cached_fingerprint" == "$cache_context $cache_input_key" ]]; then
-        local confirmed_key
-        confirmed_key="$(preflight_input_key "$snapshot" "$execution_script" "$snapshot_git_context")"
-        if [[ "$confirmed_key" == "$cache_input_key" &&
-          "$(preflight_cache_context "$worktree" "$script_path" normal)" == "$cache_context" &&
+        confirmed_key="$(preflight_input_key "$snapshot" "$execution_script" "$snapshot_git_context")" || return 1
+        # A new key requires its own lock. Retry from a cleanly selected key
+        # instead of executing a different check under the old lock.
+        if [[ "$confirmed_key" != "$cache_input_key" ]]; then
+          finish_progress failed preflight "preflight inputs changed"
+          echo "[agent-branch-finish] Pre-flight inputs changed; rerun finish." >&2
+          return 1
+        fi
+        if [[ "$(preflight_cache_context "$worktree" "$script_path" normal)" == "$cache_context" &&
           "$(preflight_revision "$worktree" 2>/dev/null)" == "$pinned_revision" ]] &&
-          preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint"; then
+          preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" receipt; then
           finish_progress complete preflight "cached pass"
           echo "[agent-branch-finish] Pre-flight unchanged; reusing cached successful result." >&2
           return 0
@@ -1107,13 +1172,14 @@ run_preflight() (
           echo "[agent-branch-finish] Could not invalidate the preflight receipt; refusing push." >&2
           return 1
         fi
-        # Keep the last known key available to validate the fresh check.
-        if [[ -n "$confirmed_key" ]]; then
-          cache_input_key="$confirmed_key"
-        fi
       fi
       if [[ -n "$cache_input_key" ]]; then
-        used_key_path="$(mktemp "${cache_prefix%/*}/guardex-preflight-key.XXXXXX" 2>/dev/null)" || used_key_path=""
+        # Attestation is per run, even without a writable receipt cache.
+        if ! used_key_path="$(mktemp "${snapshot_root:-/tmp}/guardex-preflight-key.XXXXXX" 2>/dev/null)"; then
+          finish_progress failed preflight "could not prepare preflight attestation"
+          echo "[agent-branch-finish] Could not prepare pre-flight attestation; refusing push." >&2
+          return 1
+        fi
       fi
     fi
   fi
@@ -1151,7 +1217,7 @@ run_preflight() (
     local final_cache_context=""
     if [[ -n "$cache_input_key" ]]; then
       require_unmodified_preflight_snapshot "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" || return 1
-      final_input_key="$(preflight_input_key "$preflight_cwd" "$execution_script" "$snapshot_git_context")"
+      final_input_key="$(preflight_input_key "$preflight_cwd" "$execution_script" "$snapshot_git_context")" || return 1
     fi
     if [[ -n "$used_key_path" && -f "$used_key_path" && ! -L "$used_key_path" && -s "$used_key_path" ]]; then
       used_input_key="$(git -C "$worktree" hash-object --stdin < "$used_key_path" 2>/dev/null || true)"
@@ -1180,7 +1246,7 @@ run_preflight() (
     # The snapshot's index and raw bytes are pinned, and new untracked files
     # prevent receipts.
     if [[ -n "$cache_receipt_path" && -n "$used_input_key" &&
-        "$used_input_key" == "$locked_input_key" && "$used_input_key" == "$final_input_key" ]] &&
+        "$used_input_key" == "$receipt_input_key" && "$used_input_key" == "$final_input_key" ]] &&
       preflight_snapshot_matches "$snapshot" "$snapshot_git_context" "$snapshot_fingerprint" receipt &&
       preflight_worktree_clean "$worktree"; then
       write_preflight_cache_receipt "$cache_receipt_path" "$cache_context $used_input_key"

@@ -104,17 +104,33 @@ test('preflight snapshot detects restored index and Git metadata', (t) => {
   assert.equal(result.status, 0, result.stderr);
 });
 
-test('preflight snapshot preserves repository-local ignore rules', (t) => {
+test('preflight snapshot preserves and fingerprints configured Git rule files', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-snapshot-exclude-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const result = cp.spawnSync('bash', ['-ec', [
     extractPreflightFunctions(),
     'mkdir live snapshot',
     'git -C live init -qb agent/exclude-fixture',
-    'git -C live -c user.name=test -c user.email=test@example.test -c commit.gpgsign=false commit -qm fixture --allow-empty',
+    'touch live/input',
+    'git -C live add input',
+    'git -C live -c user.name=test -c user.email=test@example.test -c commit.gpgsign=false commit -qm fixture',
     'printf "/generated\\n" > live/.git/info/exclude',
+    'printf "/configured\\n" > live/.git/excludes',
+    'printf "input fixture=enabled\\n" > live/.git/attributes',
+    'git -C live config core.excludesFile .git/excludes',
+    'git -C live config core.attributesFile "$PWD/live/.git/attributes"',
     'checkout_preflight_tree "$PWD/live" "$PWD/snapshot" "$(git rev-parse --local-env-vars)" "$(git -C live rev-parse HEAD)"',
-    'git -C snapshot check-ignore -q -- generated'
+    'git -C snapshot check-ignore -q -- generated',
+    'git -C snapshot check-ignore -q -- configured',
+    '[[ "$(git -C snapshot check-attr fixture -- input)" == "input: fixture: enabled" ]]',
+    'live="$(preflight_tracked_fingerprint live)"',
+    'private="$(preflight_tracked_fingerprint snapshot snapshot "$PWD/live")"',
+    '[[ "$live" == "${private%% *}" ]]',
+    'for rules in excludes attributes; do',
+    '  printf "# changed\\n" >> "live/.git/$rules"',
+    '  [[ "$(preflight_tracked_fingerprint live)" != "$live" ]]',
+    '  sed -i.bak \'$d\' "live/.git/$rules"',
+    'done'
   ].join('\n'), 'snapshot-exclude'], { cwd: root, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
 });
@@ -299,6 +315,13 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       stableInputMarker,
       'if [[ "${1:-}" == --guardex-preflight-cache-key ]]; then',
       '  if [[ "${PREFLIGHT_PATCH_SNAPSHOT:-}" == probe ]]; then printf corrected > tracked-input; fi',
+      '  if [[ -n "${PREFLIGHT_ROOT_PROBE:-}" && -f "$PREFLIGHT_ROOT_PROBE" ]]; then',
+      '    case "$(cat "$PREFLIGHT_ROOT_PROBE")" in',
+      '      confirm) echo transient > "$PREFLIGHT_ROOT_PROBE" ;;',
+      '      transient) touch root-input && rm root-input ;;',
+      '      *) touch root-input ;;',
+      '    esac',
+      '  fi',
       '  if [[ -n "${PREFLIGHT_PROBE_FAIL:-}" && -f "$PREFLIGHT_PROBE_FAIL" ]]; then exit 75; fi',
       '  if [[ -n "${PREFLIGHT_INPUT:-}" ]]; then',
       '    if [[ -n "${PREFLIGHT_PROBE_RACE:-}" && -f "$PREFLIGHT_PROBE_RACE" ]]; then',
@@ -306,7 +329,7 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       '        : > "$PREFLIGHT_PROBE_RACE"',
       '      else',
       '        rm -- "$PREFLIGHT_PROBE_RACE"',
-      '        printf "1\\n" > "$PREFLIGHT_INPUT"',
+      '        printf "%s\\n" "${PREFLIGHT_RACE_VALUE:-1}" > "$PREFLIGHT_INPUT"',
       '      fi',
       '    fi',
       '    git hash-object --no-filters "$PREFLIGHT_INPUT" || exit 1',
@@ -457,6 +480,26 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       assert.match(result.stderr, /snapshot.*changed/i);
       assert.equal(fs.readFileSync(trackedInput, 'utf8'), 'committed input');
     }
+  });
+
+  await t.test('a key probe cannot add root-level inputs on a cache hit or miss', () => {
+    const arm = path.join(root, 'root-probe');
+    const extra = { PREFLIGHT_ROOT_PROBE: arm };
+    const before = fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8');
+    fs.writeFileSync(arm, 'create');
+    const miss = run(extra);
+    assert.equal(miss.status, 1, miss.stderr);
+    assert.match(miss.stderr, /snapshot.*changed/i);
+    fs.unlinkSync(arm);
+    assert.equal(run(extra).status, 0);
+    assert.match(run(extra).stderr, /reusing cached successful result/i);
+    for (const mode of ['create', 'confirm']) {
+      fs.writeFileSync(arm, mode);
+      const hit = run(extra);
+      assert.equal(hit.status, 1, hit.stderr);
+      assert.match(hit.stderr, /snapshot.*changed/i);
+    }
+    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), before + 'checked\n');
   });
 
   await t.test('a temporary live directory swap cannot pass a pinned preflight', () => {
@@ -731,8 +774,30 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     fs.writeFileSync(arm, 'skip first probe');
     const stale = run(extra);
     assert.equal(stale.status, 1, stale.stderr);
-    assert.match(stale.stderr, /pre-flight failed/i);
+    assert.match(stale.stderr, /pre-flight inputs changed/i);
     assert.doesNotMatch(stale.stderr, /reusing cached successful result/i);
+  });
+
+  await t.test('a changed confirmation key requires a new run under that key', () => {
+    const arm = path.join(root, 'successful-probe-race');
+    const extra = {
+      GUARDEX_FINISH_REVIEWED_HEAD: git('rev-parse', 'HEAD'),
+      PREFLIGHT_INPUT: ignoredInput,
+      PREFLIGHT_PROBE_RACE: arm,
+      PREFLIGHT_RACE_VALUE: '00'
+    };
+    fs.writeFileSync(ignoredInput, '0\n');
+    assert.equal(run(extra).status, 0);
+    const before = fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8');
+    fs.writeFileSync(arm, 'skip first probe');
+    const stale = run(extra);
+    assert.equal(stale.status, 1, stale.stderr);
+    assert.match(stale.stderr, /pre-flight inputs changed/i);
+    assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), before);
+    const fresh = run(extra);
+    assert.equal(fresh.status, 0, fresh.stderr);
+    assert.doesNotMatch(fresh.stderr, /reusing cached successful result/i);
+    assert.match(run(extra).stderr, /reusing cached successful result/i);
   });
 
   await t.test('raw tracked changes invalidate a pass even when Git reports clean', () => {
@@ -817,13 +882,20 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     };
     fs.writeFileSync(ignoredInput, '1\n');
     fs.writeFileSync(arm, '');
-    const swapped = run(extra);
-    assert.equal(swapped.status, 1, swapped.stderr);
-    assert.match(swapped.stderr, /pre-flight inputs changed/i);
-    assert.equal(fs.readFileSync(ignoredInput, 'utf8'), '1\n');
-    const original = run(extra);
-    assert.equal(original.status, 1, original.stderr);
-    assert.doesNotMatch(original.stderr, /reusing cached successful result/i);
+    const receipts = path.join(repoDir, '.git', 'guardex', 'preflight-cache');
+    fs.renameSync(receipts, `${receipts}.saved`);
+    try {
+      const swapped = run(extra);
+      assert.equal(swapped.status, 1, swapped.stderr);
+      assert.match(swapped.stderr, /pre-flight inputs changed/i);
+      assert.equal(fs.readFileSync(ignoredInput, 'utf8'), '1\n');
+      const original = run(extra);
+      assert.equal(original.status, 1, original.stderr);
+      assert.doesNotMatch(original.stderr, /reusing cached successful result/i);
+      assert.equal(fs.existsSync(receipts), false);
+    } finally {
+      fs.renameSync(`${receipts}.saved`, receipts);
+    }
   });
 
   await t.test('an initialized submodule is checked in the private checkout and hidden edits invalidate receipts', () => {
