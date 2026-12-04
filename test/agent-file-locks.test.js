@@ -1076,6 +1076,7 @@ after_commit = phase in ('after destination publication', 'legacy release after 
 before_publish = phase == 'remove at destination publication'
 registry = (destination if after_commit or before_publish else Path(source)) / '.omx/state/agent-file-locks.json'
 replace = Path.replace
+replace_at = os.replace
 read_text = Path.read_text
 unlink = Path.unlink
 journal_writes = 0
@@ -1095,21 +1096,21 @@ def read(src, *args, **kwargs):
         subprocess.run(['git', 'worktree', 'remove', '--force', str(destination)],
                        cwd=Path(source).parent, check=True)
     return content
-def publish(src, dest):
+def publish(src, dest, swap=replace):
     global journal_writes
     if phase == 'legacy release and removal after publication' and dest.suffix == '.cleanup':
         if json.loads(src.read_text()).get('publication_completed'):
-            replace(src, dest)
+            swap(src, dest)
             os.kill(os.getpid(), signal.SIGKILL)
     if phase == 'edit at journal rename' and src.name == 'agent-file-locks.pending.json' and dest.suffix == '.cleanup':
         (Path(source) / files[0]).write_text('edited at journal rename\\n')
-        return replace(src, dest)
+        return swap(src, dest)
     if (phase in ('edit at cleanup write', 'interrupt at cleanup write')
             and src.suffix == '.tmp' and dest.suffix == '.cleanup'):
         state = json.loads(src.read_text())
         if not (state.get('publication_completed') or state.get('validation_pending')):
             (Path(source) / files[0]).write_text('edited at cleanup write\\n')
-            result = replace(src, dest)
+            result = swap(src, dest)
             if phase == 'interrupt at cleanup write':
                 os.kill(os.getpid(), signal.SIGKILL)
             return result
@@ -1119,10 +1120,10 @@ def publish(src, dest):
             if phase == 'edit at intent publication':
                 (Path(source) / files[0]).write_text('edited at intent publication\\n')
             elif phase == 'before destination publication':
-                replace(src, dest)
+                swap(src, dest)
                 os.kill(os.getpid(), signal.SIGKILL)
     if phase == 'remove during primary cleanup':
-        result = replace(src, dest)
+        result = swap(src, dest)
         if dest == Path(source).parent / '.omx/state/agent-file-locks.json' and not json.loads(dest.read_text())['locks']:
             subprocess.run(['git', 'worktree', 'remove', '--force', str(destination)],
                            cwd=Path(source).parent, check=True)
@@ -1132,27 +1133,33 @@ def publish(src, dest):
                  'edit at recovery registration', 'edit at recovery registry read',
                  'remove before publication', 'remove after primary cleanup',
                  'legacy claim after primary cleanup'):
-        return replace(src, dest)
+        return swap(src, dest)
     if dest != registry:
-        return replace(src, dest)
+        return swap(src, dest)
     if phase in ('during source cleanup', 'remove after source cleanup'):
         if files[0] in json.loads(src.read_text())['locks']:
-            return replace(src, dest)
+            return swap(src, dest)
         assert not (Path(source).parent / '.git/agent-file-locks.pending.json').exists()
         if phase == 'remove after source cleanup':
-            replace(src, dest)
+            swap(src, dest)
         os.kill(os.getpid(), signal.SIGKILL)
     if after_commit or before_publish:
         if json.loads(src.read_text())['locks'].get(files[0], {}).get('branch') != 'agent/b':
-            return replace(src, dest)
+            return swap(src, dest)
         if before_publish:
             os.kill(os.getpid(), signal.SIGKILL)
         if phase == 'legacy release and removal after publication':
-            return replace(src, dest)
+            return swap(src, dest)
     else:
         (Path(source) / files[0]).write_text('edited at registry publication\\n')
-    replace(src, dest)
+    swap(src, dest)
     os.kill(os.getpid(), signal.SIGKILL)
+def publish_at(src, dest, **kwargs):
+    if not kwargs:
+        return replace_at(src, dest)
+    return publish(Path(src), destination / '.omx/state' / dest,
+                   lambda *_: replace_at(src, dest, **kwargs))
+os.replace = publish_at
 if phase in ('source moves during recovery', 'edit at recovery registration'):
     main = runpy.run_path(script)['main']
     resolve = main.__globals__['claim_recovery_root']
@@ -1469,8 +1476,8 @@ runpy.run_path(script, run_name='__main__')
     assert.deepEqual(listedLocks(main, '--branch', 'agent/a'), []);
   });
 
-  for (const phase of ['generation', 'destination']) {
-    test(`claim transfer recovers from a transient ${phase} write failure`, () => {
+  for (const phase of ['generation', 'destination', 'cross-device destination']) {
+    test(`claim transfer recovers from a ${phase} write failure`, () => {
       const repo = initRepo({ branch: 'agent/a' });
       const file = writeFile(repo, 'clean.txt');
       seedCommit(repo);
@@ -1495,12 +1502,12 @@ runpy.run_path(script, run_name='__main__')
           '-c',
           `
 from pathlib import Path
-import runpy, sys
+import errno, os, runpy, sys
 script, phase, file = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', file]
 main = runpy.run_path(script)['main']
 replace_json = main.__globals__['replace_json']
-replace_path = Path.replace
+replace_path = os.replace
 failed = False
 def fail_once():
     global failed
@@ -1511,13 +1518,17 @@ def publish(path, state):
     if phase == 'generation' and path.suffix == '.generation':
         fail_once()
     replace_json(path, state)
-def publish_registry(source, target):
-    if (phase == 'destination' and source.suffix == '.publication'
-            and Path(target) == Path.cwd() / '.omx/state/agent-file-locks.json'):
-        fail_once()
-    return replace_path(source, target)
+def publish_registry(source, target, **kwargs):
+    global failed
+    if Path(source).suffix == '.publication' and Path(target).name == 'agent-file-locks.json':
+        if phase == 'destination':
+            fail_once()
+        if phase == 'cross-device destination' and Path(source).parent.name == '.git':
+            failed = True
+            raise OSError(errno.EXDEV, 'injected cross-device rename')
+    return replace_path(source, target, **kwargs)
 main.__globals__['replace_json'] = publish
-Path.replace = publish_registry
+os.replace = publish_registry
 result = main()
 assert failed
 raise SystemExit(result)
@@ -2076,6 +2087,7 @@ scope = main.__globals__
 write_json = scope['write_json']
 write_state = scope['write_state']
 resolve = scope['claim_recovery_root']
+recover = scope['recover_fenced_claim']
 checks = 0
 def move():
     subprocess.check_call(['git', 'worktree', 'move', destination, moved], cwd=source)
@@ -2094,7 +2106,19 @@ def lookup(repo, common, registration):
         if checks == 2:
             move()
     return resolve(repo, common, registration)
-scope.update(write_json=publish, write_state=fence, claim_recovery_root=lookup)
+def recover_with_move(repo, journal, pending, committed, allow_pending, require_destination, validate_sources):
+    if phase == 'source validation' and validate_sources is not None:
+        validate = validate_sources
+        def validate_sources():
+            if not Path(moved).exists():
+                move()
+                registry = Path(destination) / '.omx/state/agent-file-locks.json'
+                registry.parent.mkdir(parents=True)
+                registry.write_text('{"locks":{"unrelated.txt":{"branch":"agent/other"}}}')
+            validate()
+    return recover(repo, journal, pending, committed, allow_pending, require_destination, validate_sources)
+scope.update(write_json=publish, write_state=fence, claim_recovery_root=lookup,
+             recover_fenced_claim=recover_with_move)
 raise SystemExit(main())
 `,
         LOCK_PY,
@@ -2106,13 +2130,20 @@ raise SystemExit(main())
       ],
       { cwd: next, encoding: 'utf8', timeout: 5000 }
     );
-    const committed = phase === 'committed recovery';
+    const committed = phase === 'committed recovery' || phase === 'source validation';
     assert.equal(
       result.status,
       committed ? 0 : 2,
       result.error?.message || result.stderr || result.stdout
     );
-    assert.equal(fs.existsSync(next), false);
+    if (phase === 'source validation') {
+      assert.deepEqual(
+        JSON.parse(fs.readFileSync(path.join(next, '.omx/state/agent-file-locks.json'), 'utf8')),
+        { locks: { 'unrelated.txt': { branch: 'agent/other' } } }
+      );
+    } else {
+      assert.equal(fs.existsSync(next), false);
+    }
     assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.cleanup')), false);
     const registry = '.omx/state/agent-file-locks.json';
     assert.equal(
@@ -2122,7 +2153,7 @@ raise SystemExit(main())
     assert.equal(fs.existsSync(path.join(repo, '.git/agent-file-locks.pending.json')), false);
     assert.deepEqual(listedLocks(repo, '--branch', 'agent/b'), committed ? [file] : []);
   }
-  for (const phase of ['generation', 'fence write', 'committed recovery']) {
+  for (const phase of ['generation', 'fence write', 'committed recovery', 'source validation']) {
     test(`reclaim handles a destination move during ${phase}`, () => checkDestinationMove(phase));
   }
 
@@ -2274,6 +2305,52 @@ scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stderr, /blocked\.txt.*timed out/);
     assert.deepEqual(listedLocks(repo), files.slice(0, 2));
+  });
+
+  test('session end bounds the final common-directory check in a sibling worktree', () => {
+    const repo = initRepo({ branch: 'main' });
+    const file = writeFile(repo, 'clean.txt');
+    seedCommit(repo);
+    const sibling = path.join(repo, 'sibling');
+    assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/a', sibling], repo).status, 0);
+    assert.equal(
+      locksAt(sibling, ['claim', '--branch', 'agent/a', file], {
+        CODEX_THREAD_ID: 'closing'
+      }).status,
+      0
+    );
+    const result = cp.spawnSync(
+      'python3',
+      [
+        '-c',
+        `
+from pathlib import Path
+import runpy, subprocess, sys
+scope = runpy.run_path(sys.argv[1])['cmd_session_end'].__globals__
+run_git = scope['run_git']
+def git(args, cwd, **kw):
+    if args == ['rev-parse', '--git-common-dir'] and cwd == Path(sys.argv[2]):
+        assert kw.get('timeout', 0) > 0
+        raise subprocess.TimeoutExpired(['git', *args], kw['timeout'])
+    return run_git(args, cwd, **kw)
+scope['run_git'] = git
+scope['cmd_session_end']('codex', Path.cwd(), float('inf'))
+`,
+        LOCK_PY,
+        sibling
+      ],
+      {
+        cwd: repo,
+        encoding: 'utf8',
+        input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'closing', reason: 'other' }),
+        timeout: 5000
+      }
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /clean\.txt.*timed out/);
+    assert.deepEqual(listedLocks(sibling), [file]);
+    const claim = locksAt(repo, ['claim', '--branch', 'main', 'unrelated.txt'], {}, 2000);
+    assert.equal(claim.status, 0, claim.stderr);
   });
 
   test('plain claims scan the registries once and reject a competing worktree owner', () => {

@@ -21,6 +21,7 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import math
@@ -661,7 +662,10 @@ def load_all_locks(repo_root: Path) -> dict[str, list[dict[str, Any]]]:
 
 def common_git_dir(repo_root: Path) -> Path:
     """Absolute git common dir — shared by every worktree of the repo."""
-    common = run_git(['rev-parse', '--git-common-dir'], cwd=repo_root, path_output=True)
+    try:
+        common = run_git(['rev-parse', '--git-common-dir'], cwd=repo_root, timeout=5, path_output=True)
+    except subprocess.TimeoutExpired as exc:
+        raise LockError(f'timed out discovering the common Git directory for {repo_root}') from exc
     path = Path(common)
     if not path.is_absolute():
         path = repo_root / path
@@ -816,9 +820,11 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
             staged_registry.lstat()
         except FileNotFoundError:
             publication_completed = True
-    if publish and 'destination' in pending:
+    if 'destination' in pending:
         destination = next((target for target in targets if target[2] == pending['destination']), None)
-        publish = destination is not None or publication_completed
+        publish = publish and (destination is not None or publication_completed)
+    local_stage = (lock_file_path(destination[0]).with_name(staged_registry.name)
+                   if destination is not None else None)
     if (publish and pending.get('validate_before_publication')
             and not publication_completed and destination is not None):
         root, _, _, scope, _, _ = destination
@@ -870,9 +876,37 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
                 write_json(staged_registry, {'locks': locks})
                 write_json(journal.with_suffix('.cleanup'), {**pending, 'publication_staged': True})
                 pending['publication_staged'] = True
-                check_target(root, identity, registration)
-                validate_sources()
-                staged_registry.replace(lock_file_path(root))
+                registry = lock_file_path(root)
+                directory_fd = os.open(registry.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    check_target(root, identity, registration)
+                    directory = os.fstat(directory_fd)
+
+                    def check_publication() -> None:
+                        validate_sources()
+                        if not os.path.samestat(directory, registry.parent.stat()):
+                            raise ClaimWorktreeMoved()
+
+                    check_publication()
+                    try:
+                        os.replace(staged_registry, registry.name, dst_dir_fd=directory_fd)
+                    except OSError as exc:
+                        if exc.errno != errno.EXDEV:
+                            raise
+                        # Keep the common stage until the journal records publication.
+                        # If interrupted, the destination's fences show whether it landed.
+                        def open_local_stage(name: str, flags: int) -> int:
+                            return os.open(name, flags | os.O_NOFOLLOW, 0o666, dir_fd=directory_fd)
+
+                        with staged_registry.open('rb') as source, open(
+                            local_stage.name, 'wb', opener=open_local_stage
+                        ) as target:
+                            shutil.copyfileobj(source, target)
+                        check_publication()
+                        os.replace(local_stage.name, registry.name,
+                                   src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+                finally:
+                    os.close(directory_fd)
             else:
                 write_state(root, {'locks': locks})
         if not publication_completed and destination is not None and registration == destination[2]:
@@ -892,8 +926,10 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
         check_target(root, identity, registration)
         if actual is not None and any(actual.get(path) != entry for path, entry in claimed.items()):
             raise LockError('the destination moved or was removed during claim transfer')
-    staged_registry.with_suffix('.publication.tmp').unlink(missing_ok=True)
-    staged_registry.unlink(missing_ok=True)
+    for stage in (local_stage, staged_registry):
+        if stage is not None:
+            stage.with_suffix('.publication.tmp').unlink(missing_ok=True)
+            stage.unlink(missing_ok=True)
     (journal.with_suffix('.cleanup') if committed else journal).unlink()
     if require_destination and destination is None:
         raise LockError('the destination moved or was removed during claim transfer')
