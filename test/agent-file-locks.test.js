@@ -1141,9 +1141,11 @@ runpy.run_path(script, run_name='__main__')
       const unrelated = writeFile(other, 'unrelated.txt');
       const legacy = journalUnawareLocksAt(other, ['claim', '--branch', 'agent/c', file, unrelated]);
       assert.equal(legacy.status, 0, legacy.stderr);
-      const validation = locksAt(repo, ['validate', '--branch', branch, file, clean]);
+      const validation = locksAt(other, ['validate', '--branch', 'agent/c', file, unrelated]);
       assert.equal(validation.status, 0, validation.stderr);
-      assert.deepEqual(listedLocks(other, '--branch', 'agent/c'), [unrelated]);
+      assert.deepEqual(listedLocks(other, '--branch', 'agent/c'), [file, unrelated].sort());
+      assert.equal(locksAt(repo, ['validate', '--branch', branch, file]).status, 1);
+      assert.equal(locksAt(repo, ['validate', '--branch', branch, clean]).status, 0);
       return;
     }
     if (change === 'remove after source cleanup' || change === 'remove after primary cleanup') {
@@ -1304,7 +1306,7 @@ runpy.run_path(script, run_name='__main__')
     ],
     [
       'legacy claim after primary cleanup',
-      'recovery restores the source despite a legacy claim after primary fence retirement'
+      'recovery preserves a legacy claim made after primary fence retirement'
     ],
     [
       'independent source checkout',
