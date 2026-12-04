@@ -253,6 +253,7 @@ fingerprint = hashlib.sha256()
 snapshot_stamp = hashlib.sha256()
 attributes_fingerprint = hashlib.sha256()
 stamps = {}
+missing_metadata = []
 index_paths = {}
 attributes_paths = {}
 clean_filters = {}
@@ -329,6 +330,8 @@ def tracked_entries(root=b".", env=None):
                 contents = b"\1" + file.read()
         except FileNotFoundError:
             contents = b""
+            if snapshot and metadata != "info/attributes":
+                missing_metadata.append(metadata_path)
         if metadata == "info/attributes":
             attributes_paths[root] = metadata_path
             attributes_fingerprint.update(len(contents).to_bytes(8, "big") + contents)
@@ -525,6 +528,15 @@ if snapshot:
     for attributes_path in attributes_paths.values():
         if os.path.lexists(attributes_path):
             stamps[attributes_path] = stamp(os.lstat(attributes_path))
+    # The containing directory records a create-and-remove even when the file
+    # is absent again. Capture this after the private checkout's setup writes.
+    for metadata_path in missing_metadata:
+        if os.path.lexists(metadata_path):
+            sys.exit(1)
+        parent = os.path.dirname(metadata_path)
+        while not os.path.lexists(parent):
+            parent = os.path.dirname(parent)
+        stamps.setdefault(parent, stamp(os.lstat(parent)))
 
 # Recheck early entries after reading later files.
 for name, original in stamps.items():
@@ -919,6 +931,7 @@ run_preflight() (
   local candidate_revision=""
   if [[ "$PREFLIGHT_REQUIRED" -ne 1 ]]; then
     local stable_marker='# guardex-preflight-cache-stable-inputs-v2'
+    local cache_marker='# guardex-preflight-cache-key-v2'
     local pinned_script=""
     candidate_revision="$(preflight_revision "$worktree" 2>/dev/null)" || candidate_revision=""
     # Git index flags can hide edits that remove the marker from the live script.
@@ -930,7 +943,7 @@ run_preflight() (
       stable_inputs=1
     fi
     if [[ "${PREFLIGHT_CACHE_ENABLED:-1}" -eq 1 ]] &&
-      grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path"; then
+      grep -Fxq -e "$cache_marker" -e "$cache_marker"$'\r' -- "$script_path"; then
       cache_opt_in=1
     fi
   fi
@@ -981,7 +994,8 @@ run_preflight() (
     # Without a usable mutex, atomically published passes are still readable;
     # only in-flight sharing is disabled. Preflight itself is never skipped on error.
     # The script at the configured path may have changed while waiting.
-    if [[ -n "$cache_receipt_path" ]] && ! grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path"; then
+    if [[ -n "$cache_receipt_path" ]] &&
+      ! grep -Fxq -e "$cache_marker" -e "$cache_marker"$'\r' -- "$script_path"; then
       cache_opt_in=0
     fi
     if grep -Fxq -e "$stable_marker" -e "$stable_marker"$'\r' -- "$script_path"; then
@@ -990,7 +1004,7 @@ run_preflight() (
     if [[ ( "$stable_inputs" -eq 1 || "$cache_opt_in" -eq 1 ) && ! -L "$script_path" ]]; then
       IFS= read -r -d '' tracked_script < <(git -C "$worktree" --literal-pathspecs ls-files -z --full-name --error-unmatch -- "$script_path" 2>/dev/null) || tracked_script=""
     fi
-    local snapshot_marker='# guardex-preflight-cache-key-v2'
+    local snapshot_marker="$cache_marker"
     if [[ "$stable_inputs" -eq 1 ]]; then
       snapshot_marker="$stable_marker"
     fi

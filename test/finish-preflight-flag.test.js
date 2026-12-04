@@ -74,7 +74,7 @@ test('--no-preflight is honored: PREFLIGHT_ENABLED normalized after the parse lo
   );
 });
 
-test('preflight snapshot detects a rewritten and restored index', (t) => {
+test('preflight snapshot detects restored index and Git metadata', (t) => {
   const snapshot = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-snapshot-index-'));
   t.after(() => fs.rmSync(snapshot, { recursive: true, force: true }));
   const result = cp.spawnSync('bash', ['-ec', [
@@ -89,7 +89,16 @@ test('preflight snapshot detects a rewritten and restored index', (t) => {
     'git update-index --chmod=-x input',
     'after="$(preflight_tracked_fingerprint . snapshot)"',
     '[[ "${before%% *}" == "${after%% *}" ]]',
-    '[[ "$before" != "$after" ]] || { echo "restored index passed snapshot guard" >&2; exit 1; }'
+    '[[ "$before" != "$after" ]] || { echo "restored index passed snapshot guard" >&2; exit 1; }',
+    'for metadata in shallow info/grafts; do',
+    '  mkdir -p .git/info',
+    '  before="$(preflight_tracked_fingerprint . snapshot)"',
+    '  printf "temporary\n" > ".git/$metadata"',
+    '  rm -- ".git/$metadata"',
+    '  after="$(preflight_tracked_fingerprint . snapshot)"',
+    '  [[ "${before%% *}" == "${after%% *}" ]]',
+    '  [[ "$before" != "$after" ]] || { echo "$metadata passed snapshot guard" >&2; exit 1; }',
+    'done'
   ].join('\n'), 'snapshot-index-test', snapshot], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
 });
@@ -481,16 +490,23 @@ test('overlapping preflight verifies only the pinned revision and never publishe
   );
   await t.test('an external key-only script does not wait on a receipt lock', () => {
     fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
+    fs.writeFileSync(ignoredInput, '0\n');
+    const external = mutablePreflight.GUARDEX_FINISH_PREFLIGHT_SCRIPT;
+    const original = fs.readFileSync(external, 'utf8');
+    fs.writeFileSync(external, original.replace('# guardex-preflight-cache-key-v2\n', '# guardex-preflight-cache-key-v2\r\n'));
     const result = cp.spawnSync('bash', ['-c', [
       extractPreflightFunctions(),
       'finish_progress() { :; }',
       'PREFLIGHT_ENABLED=1 PREFLIGHT_REQUIRED=0 PREFLIGHT_CACHE_ENABLED=1',
       'SOURCE_BRANCH=agent/overlap start_ref=main PREFLIGHT_SCRIPT_RAW="$2"',
       'preflight_lock() { printf "unexpected receipt lock\\n" >&2; return 200; }',
+      'preflight_input_key() { echo "key probe" >&2; }',
       'run_preflight "$1"'
     ].join('\n'), 'external-key', repoDir, mutablePreflight.GUARDEX_FINISH_PREFLIGHT_SCRIPT],
-    { env, encoding: 'utf8', timeout: 5000 });
+    { env: { ...env, PREFLIGHT_INPUT: ignoredInput }, encoding: 'utf8', timeout: 5000 });
+    fs.writeFileSync(external, original);
     assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /key probe/);
     assert.doesNotMatch(result.stderr, /unexpected receipt lock|waiting for concurrent preflight/i);
     assert.equal(fs.readFileSync(env.PREFLIGHT_COUNTER, 'utf8'), 'checked\n');
   });
