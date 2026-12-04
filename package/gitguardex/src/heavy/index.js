@@ -63,7 +63,7 @@ function memDoctor(args) {
     `Memory pressure (10s): some ${report.pressureAvg10.some ?? 'n/a'}%, full ${report.pressureAvg10.full ?? 'n/a'}%`
   );
   console.log(
-    `systemd worker scope: ${report.scopeAvailable ? `available, MemoryHigh ${gib(report.memoryHighBytes)}, MemoryMax ${gib(report.memoryMaxBytes)} per job` : 'unavailable'} (${report.scopeRequired ? 'required' : 'optional'})`
+    `systemd worker scope: ${report.scopeAvailable ? `available, MemoryHigh ${gib(report.memoryHighBytes)}, MemoryMax ${gib(report.memoryMaxBytes)}, MemorySwapMax ${gib(report.memorySwapMaxBytes)} per job` : 'unavailable'} (${report.scopeRequired ? 'required' : 'optional'})`
   );
 }
 

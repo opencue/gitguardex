@@ -100,6 +100,7 @@ def policy(total, available, active):
     job = min(2 * GIB, total // 4)
     additional = min(max_jobs - active, (available - reserve) // max(1, job) - active)
     high = min(4 * GIB, total // 2)
+    maximum, swap = memory_limits(high)
     return {
         "maxJobs": max_jobs,
         "activeJobs": active,
@@ -107,12 +108,25 @@ def policy(total, available, active):
         "reserveBytes": reserve,
         "estimatedJobBytes": job,
         "memoryHighBytes": high,
-        "memoryMaxBytes": memory_max(high),
+        "memoryMaxBytes": maximum,
+        "memorySwapMaxBytes": swap,
     }
 
 
-def memory_max(high):
-    return high * 3 // 2
+def memory_limit(name, default, minimum):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    if not re.fullmatch(r"[0-9]+", value) or int(value) < minimum:
+        raise ValueError(f"{name} must be an integer byte count of at least {minimum}")
+    return int(value)
+
+
+def memory_limits(high):
+    return (
+        memory_limit("GUARDEX_HEAVY_MEMORY_MAX_BYTES", high * 3 // 2, 1),
+        memory_limit("GUARDEX_HEAVY_SWAP_MAX_BYTES", GIB, 0),
+    )
 
 
 def require_scope():
@@ -318,7 +332,7 @@ def node_heap_options(current, high):
     return f"{current or ''} --max-old-space-size={mb}".strip()
 
 
-def run_scope(command, seconds, scope, high, slot_fd):
+def run_scope(command, seconds, scope, high, slot_fd, *, strict):
     # Scope setup and the command can fail with the same exit code. Only the
     # in-scope wrapper can attest that it has taken responsibility for the job.
     # Only the scoped child gets the heap ceiling; restore NODE_OPTIONS before an
@@ -330,15 +344,19 @@ def run_scope(command, seconds, scope, high, slot_fd):
     reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     try:
         scope_args = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
-                      "--description=GitGuardex heavy job", "-p", f"MemoryHigh={high}",
-                      "-p", f"MemoryMax={memory_max(high)}", "-p", f"MemorySwapMax={GIB}"]
+                      "--description=GitGuardex heavy job", "-p", f"MemoryHigh={high}"]
+        maximum, swap = memory_limits(high)
+        hard_limits = ("-p", f"MemoryMax={maximum}", "-p", f"MemorySwapMax={swap}")
         payload = ["--", sys.executable, os.path.abspath(__file__), "scoped", str(writer),
                    "" if seconds is None else str(seconds), str(slot_fd), *command]
-        # Older managers can reject OOMPolicy even when they accept every limit.
-        for oom_policy in (("-p", "OOMPolicy=kill"), ()):
+        # Older managers may reject OOMPolicy or the hard limits.
+        attempts = [(*hard_limits, "-p", "OOMPolicy=kill"), hard_limits]
+        if not strict:
+            attempts.append(())
+        for properties in attempts:
             try:
                 status, interrupted = supervise(
-                    [*scope_args, *oom_policy, *payload], None, (slot_fd, writer), new_session=False,
+                    [*scope_args, *properties, *payload], None, (slot_fd, writer), new_session=False,
                 )
             except (FileNotFoundError, PermissionError):
                 return None
@@ -362,7 +380,7 @@ def run_scope(command, seconds, scope, high, slot_fd):
 
 def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False):
     if scope:
-        status = run_scope(command, seconds, scope, high, slot_fd)
+        status = run_scope(command, seconds, scope, high, slot_fd, strict=strict)
         if status is not None:
             return status
     if strict:

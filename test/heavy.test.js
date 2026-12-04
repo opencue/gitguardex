@@ -146,6 +146,8 @@ function sandbox(t) {
   delete env.GUARDEX_HEAVY_ACTIVE;
   delete env.GUARDEX_HEAVY_REQUIRE_SCOPE;
   delete env.GUARDEX_HEAVY_MAX_JOBS;
+  delete env.GUARDEX_HEAVY_MEMORY_MAX_BYTES;
+  delete env.GUARDEX_HEAVY_SWAP_MAX_BYTES;
   const start = (args, wait = '0') =>
     spawn('python3', ['-c', fixture, runner, cwd, ...args], {
       cwd,
@@ -159,7 +161,7 @@ function sandbox(t) {
       encoding: 'utf8',
       timeout: 5000
     });
-  return { cwd, ram, start, execute };
+  return { cwd, ram, env, start, execute };
 }
 
 for (const [name, kind] of [
@@ -199,8 +201,8 @@ test(
   }
 );
 
-test('scope startup retries without OOMPolicy and keeps every memory limit', { skip: !linux }, (t) => {
-  const { cwd, execute } = sandbox(t);
+test('scope startup preserves memory limits when supported and keeps MemoryHigh on optional fallback', { skip: !linux }, (t) => {
+  const { cwd, env, execute } = sandbox(t);
   writeFileSync(
     path.join(cwd, 'systemd-run'),
     `#!/bin/sh
@@ -208,10 +210,14 @@ printf '%s\\n' "$*" >> attempts
 for arg do
   case "$arg" in
     OOMPolicy=kill) echo 'Unknown assignment: OOMPolicy=kill' >&2; exit 1 ;;
+    MemoryMax=*|MemorySwapMax=*)
+      if [ -f reject ] && [ "\${arg%%=*}" = "$(cat reject)" ]; then
+        echo "Rejected $arg" >&2
+        exit 1
+      fi ;;
     --) break ;;
   esac
 done
-[ ! -f deny ] || { echo 'Rejected MemoryMax' >&2; exit 1; }
 while [ "$1" != -- ]; do shift; done
 shift
 export IN_TEST_SCOPE=1
@@ -219,24 +225,39 @@ exec "$@"
 `,
     { mode: 0o700 }
   );
-  const command = ['sh', '-c', 'echo "${IN_TEST_SCOPE:-unscoped}"'];
-  const result = execute('scope', ...command);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, '1\n');
-
-  writeFileSync(path.join(cwd, 'deny'), '');
+  env.NODE_OPTIONS = '--enable-source-maps';
+  const command = ['sh', '-c', 'echo "${IN_TEST_SCOPE:-unscoped}:$NODE_OPTIONS"'];
+  const runScoped = () => {
+    const result = execute('scope', ...command);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '1:--enable-source-maps --max-old-space-size=4096\n');
+  };
+  runScoped();
+  env.GUARDEX_HEAVY_MEMORY_MAX_BYTES = String(8 * 1024 ** 3);
+  env.GUARDEX_HEAVY_SWAP_MAX_BYTES = '0';
+  runScoped();
+  for (const property of ['MemoryMax', 'MemorySwapMax']) {
+    writeFileSync(path.join(cwd, 'reject'), property);
+    runScoped();
+  }
   const denied = execute('strict-scope', ...command);
   assert.equal(denied.status, 75, denied.stderr);
   assert.equal(denied.stdout, '');
-  assert.match(denied.stderr, /Rejected MemoryMax/);
+  assert.match(denied.stderr, /Rejected MemorySwapMax/);
 
   const attempts = readFileSync(path.join(cwd, 'attempts'), 'utf8').trim().split('\n');
-  assert.equal(attempts.length, 4);
+  assert.equal(attempts.length, 12);
   for (const [index, attempt] of attempts.entries()) {
     assert.match(attempt, /MemoryHigh=4294967296\b/);
-    assert.match(attempt, /MemoryMax=6442450944\b/);
-    assert.match(attempt, /MemorySwapMax=1073741824\b/);
-    assert.equal(attempt.includes('OOMPolicy=kill'), index % 2 === 0);
+    if ([6, 9].includes(index)) {
+      assert.doesNotMatch(attempt, /Memory(?:Swap)?Max=/);
+    } else {
+      const max = index < 2 ? 6442450944 : 8589934592;
+      const swap = index < 2 ? 1073741824 : 0;
+      assert.ok(attempt.includes(`MemoryMax=${max} `), attempt);
+      assert.ok(attempt.includes(`MemorySwapMax=${swap} `), attempt);
+    }
+    assert.equal(attempt.includes('OOMPolicy=kill'), [0, 2, 4, 7, 10].includes(index));
   }
 });
 
