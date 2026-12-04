@@ -198,10 +198,10 @@ summarize_failed_tests() {
           }
           hasSubtestMarker = true;
         }
-        // A new sibling cannot own results confirmed by the previous nested plan.
+        // A new sibling cannot own results from a previous marked subtest, even without its plan.
         for (let i = results.length - 1; i >= streamStart && results[i].depth > depth; i--) {
           const previous = results[i];
-          if (previous.scope?.hasSubtestPlan) {
+          if (previous.markerDepth >= depth || previous.scope?.hasSubtestPlan) {
             previous.closedAt = Math.min(previous.closedAt ?? Infinity, depth);
           }
         }

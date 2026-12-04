@@ -236,6 +236,17 @@ process.exitCode = 1;
       ['child failure']
     ],
     [
+      '# Subtest: interrupted suite\n    not ok 1 - child failure\n' +
+        '# Subtest: skipped sibling\nok 1 - skipped sibling # SKIP',
+      ['child failure']
+    ],
+    [
+      'TAP version 13\n# Subtest: interrupted suite\n    not ok 1 - child failure\n' +
+        '# Subtest: todo sibling\n    not ok 1 - expected failure\n    1..1\n' +
+        'not ok 1 - todo sibling # TODO\n1..1',
+      ['child failure']
+    ],
+    [
       '# Subtest: headerless suite\n    not ok 1 - child failure\n    1..1\nnot ok - headerless suite\n' +
         'TAP version 13\n1..1\nok 1 - next stream',
       ['child failure', 'headerless suite']
