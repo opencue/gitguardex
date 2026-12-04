@@ -1169,8 +1169,9 @@ HEAVY_JS_TOOLS = {"jest", "vitest", "tsc", "tsgo", "vue-tsc", "nx", "turbo"}
 HEAVY_JS_SCRIPTS = re.compile(r"^(?:build|test|typecheck|type-check|dev)(?:[:.-]|$)")
 HEAVY_NODE_ENTRY = re.compile(r"(?:^|/)(?:(jest|vitest|tsc)\.[cm]?js|bin/(tsc)|build-[^/]+\.[cm]?js)$")
 # Keep shell syntax distinct from words until shlex removes quotes and escapes.
+HEAVY_ANSI_QUOTE = r"\$'(?:\\[\s\S]|[^'\\])*'"
 HEAVY_SHELL_WORD_PART = re.compile(
-    r"""(?:\\[\s\S]|'[^']*'|\$(?!\()|[^ \t\r\n|&;()<>'"`\\$])+"""
+    rf"""(?:{HEAVY_ANSI_QUOTE}|\\[\s\S]|'[^']*'|\$(?![('])|[^ \t\r\n|&;()<>'"`\\$])+"""
 )
 HEAVY_SHELL_TOKEN = re.compile(
     r"(?P<comment>#[^\n]*)|(?P<continuation>\\\n)|(?P<newline>\n)|"
@@ -1178,7 +1179,15 @@ HEAVY_SHELL_TOKEN = re.compile(
     r"[ \t\r]+"
 )
 HEAVY_SHELL_PREFIXES = {"!", "{", "if", "elif", "then", "else", "while", "until", "do"}
-HEAVY_SHELL_ESCAPES = re.compile(r"""'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]""")
+HEAVY_SHELL_ESCAPES = re.compile(rf"""{HEAVY_ANSI_QUOTE}|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]""")
+HEAVY_FUNCTION_PARENS_END = re.compile(r"(?:[ \t\r]|\\\n)*\)")
+HEAVY_ANSI_ESCAPE = re.compile(
+    r"\\([0-7]{1,3}|x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|c[\x20-\x7e]|[\s\S])"
+)
+HEAVY_ANSI_ESCAPES = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+    "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"',
+}
 HEAVY_BACKTICKS = re.compile(r"`((?:\\[\s\S]|[^`\\])*)`")
 HEAVY_EXPANSION_WORD = "__gx_expansion__"
 PACKAGE_VALUE_OPTIONS = {
@@ -1188,8 +1197,10 @@ PACKAGE_VALUE_OPTIONS = {
     "--userconfig", "--workspace", "-C", "-F", "-w",
 }
 NODE_VALUE_OPTIONS = {
-    "-C", "-e", "-p", "-r", "--conditions", "--env-file", "--env-file-if-exists",
-    "--eval", "--experimental-loader", "--import", "--input-type", "--loader",
+    "-C", "-e", "-p", "-r", "--conditions", "--cpu-prof-dir", "--cpu-prof-interval",
+    "--cpu-prof-name", "--env-file", "--env-file-if-exists", "--eval",
+    "--experimental-loader", "--heap-prof-dir", "--heap-prof-interval", "--heap-prof-name",
+    "--import", "--input-type", "--loader",
     "--max-old-space-size", "--print", "--require", "--test-concurrency",
     "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
     "--test-shard", "--test-skip-pattern", "--test-timeout", "--title",
@@ -1205,13 +1216,27 @@ HELP_VERSION_OPTIONS = {"--help", "--version"}
 
 
 def heavy_shell_word(raw: str) -> str:
-    def remove_continuation(part: re.Match[str]) -> str:
+    def decode_ansi_escape(match: re.Match[str]) -> str:
+        escape = match[1]
+        if escape[0] in "01234567":
+            return chr(int(escape, 8) & 0xFF)
+        if len(escape) > 1:
+            if escape.startswith("c"):
+                return "\x7f" if escape[1] == "?" else chr(ord(escape[1].upper()) & 0x1F)
+            codepoint = int(escape[1:], 16)
+            return chr(codepoint) if codepoint <= 0x10FFFF else match[0]
+        return HEAVY_ANSI_ESCAPES.get(escape, match[0])
+
+    def normalize_quote(part: re.Match[str]) -> str:
         value = part[0]
+        if value.startswith("$'"):
+            decoded = HEAVY_ANSI_ESCAPE.sub(decode_ansi_escape, value[2:-1]).partition("\0")[0]
+            return "'" + decoded.replace("'", r"'\''") + "'"
         if value.startswith('"'):
             return re.sub(r"\\[\s\S]", lambda escape: "" if escape[0] == "\\\n" else escape[0], value)
         return "" if value == "\\\n" else value
 
-    return HEAVY_SHELL_ESCAPES.sub(remove_continuation, raw)
+    return HEAVY_SHELL_ESCAPES.sub(normalize_quote, raw)
 
 
 def heavy_heredoc_delimiter(raw: str) -> str:
@@ -1346,13 +1371,15 @@ def scan_heavy_shell(
     descriptor_end = -1
     array_depth = 0
     group_depth = 0
+    in_conditional = False
     cases: list[str] = []
     pattern_depth = 0
     pattern_start = False
     heavy = False
     while position < len(command):
         in_pattern = bool(cases and cases[-1] == "pattern")
-        if command.startswith("((", position) and not in_pattern and segment in ([], ["for"]):
+        if (command.startswith("((", position) and not in_pattern
+                and not in_conditional and segment in ([], ["for"])):
             found, position = heavy_shell_arithmetic(command, position + 2, depth)
             heavy |= found
             continue
@@ -1368,7 +1395,9 @@ def scan_heavy_shell(
                 redirect = ""
                 continue
             heavy |= found
-            if redirect:
+            if in_conditional:
+                in_conditional = raw != "]]"
+            elif redirect:
                 redirect = ""
             elif array_depth:
                 continue
@@ -1384,6 +1413,8 @@ def scan_heavy_shell(
                 pattern_start = False
             elif not segment and raw == "case":
                 cases.append("subject")
+            elif not segment and raw == "[[":
+                in_conditional = True
             elif segment or raw not in HEAVY_SHELL_PREFIXES:
                 segment.append(raw)
                 descriptor_end = position if re.fullmatch(r"[0-9]+", raw) else -1
@@ -1392,6 +1423,8 @@ def scan_heavy_shell(
                     position += 1
             continue
         position = token.end()
+        if in_conditional:
+            continue
         if array_depth:
             if token[0] == "(":
                 array_depth += 1
@@ -1411,6 +1444,14 @@ def scan_heavy_shell(
                     pattern_start = False
             continue
         if token.lastgroup in {"separator", "newline"}:
+            if token[0] == "(" and len(segment) == 1:
+                function_end = HEAVY_FUNCTION_PARENS_END.match(command, position)
+                if function_end:
+                    segment = []
+                    descriptor_end = -1
+                    redirect = ""
+                    position = function_end.end()
+                    continue
             segments.append(segment)
             segment = []
             descriptor_end = -1
@@ -1446,7 +1487,7 @@ def scan_heavy_shell(
 
 
 def leading_heavy_options(
-    args: list[str], value_options: set[str], short_value_options: str = "", *, stop_at: str = "",
+    args: list[str], value_options: set[str], short_value_options: str | None = None, *, stop_at: str = "",
 ) -> tuple[set[str], list[str]]:
     options: set[str] = set()
     index = 0
@@ -1460,7 +1501,7 @@ def leading_heavy_options(
         options.add(option)
         if option == stop_at:
             return options, [value, *args[index + 1:]] if equals else args[index + 1:]
-        if short_value_options and re.fullmatch(r"-[a-zA-Z]+", option):
+        if short_value_options is not None and re.fullmatch(r"-[a-zA-Z]+", option):
             # A short option that takes a value consumes the rest of the bundle.
             for position, letter in enumerate(option[1:], start=1):
                 options.add(f"-{letter}")
@@ -1476,20 +1517,25 @@ def leading_heavy_options(
 
 def heavy_shell_source(args: list[str]) -> str:
     index = 0
+    command_string = False
     while index < len(args):
         arg = args[index]
-        if arg in {"--", "-", "--help", "--version"} or not arg.startswith(("-", "+")):
+        if arg in {"--", "-"}:
+            index += 1
             break
-        if arg in {"--rcfile", "--init-file", "-o", "+o", "-O", "+O"}:
+        if arg in {"--help", "--version"}:
+            return ""
+        if not arg.startswith(("-", "+")):
+            break
+        if arg in {"--rcfile", "--init-file"}:
             index += 2
             continue
-        if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", arg):
-            index += 1
-            if args[index:index + 1] == ["--"]:
-                index += 1
-            return args[index] if index < len(args) else ""
+        if re.fullmatch(r"[+-][a-zA-Z]+", arg):
+            if arg.startswith("-") and "c" in arg:
+                command_string = True
+            index += arg.count("o") + arg.count("O")
         index += 1
-    return ""
+    return args[index] if command_string and index < len(args) else ""
 
 
 def bun_test_help(args: list[str]) -> bool:
@@ -1558,7 +1604,8 @@ def heavy_shell_segment(words: list[str], depth: int) -> bool:
             return False
         value_options = PACKAGE_VALUE_OPTIONS | {"-p"} if name == "npx" else PACKAGE_VALUE_OPTIONS
         if name == "pnpm":
-            value_options = value_options - {"-w"}  # pnpm -w is the workspace-root flag.
+            # pnpm -w is the workspace-root flag.
+            value_options = (value_options - {"-w"}) | {"--filter-prod"}
         options, args = leading_heavy_options(args, value_options)
         if options & HELP_VERSION_OPTIONS or not args:
             return False
