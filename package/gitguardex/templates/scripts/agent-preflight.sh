@@ -92,6 +92,9 @@ summarize_failed_tests() {
     let lastResult = null;
     let diagnosticIndent = null;
     let hasSubtestMarker = false;
+    const hasCompletedSubtest = () => hasSubtestMarker && results.slice(streamStart).some(
+      (result, index, stream) => result.depth > 0 && stream[index + 1]?.depth === 0
+    );
     const nestedResults = new Map();
     const clearChildren = (depth) => {
       for (const nestedDepth of nestedResults.keys()) {
@@ -102,7 +105,9 @@ summarize_failed_tests() {
       const text = stripVTControlCharacters(line).trimEnd();
       if (/^TAP version (?:13|14)$/.test(text)) {
         // An explicit header takes precedence over unmarked output before it.
-        if (!hasTapMarker && !bailedOut) results.length = streamStart;
+        if (!hasTapMarker && !bailedOut && !(sequentialResults && hasCompletedSubtest())) {
+          results.length = streamStart;
+        }
         hasTapMarker = true;
         bailedOut = false;
         plannedResults = null;
@@ -194,10 +199,11 @@ summarize_failed_tests() {
         }
         const planSize = Number(plan[1]);
         // After a complete plan, unmarked output needs a matching count.
-        // An unmarked skip-all plan cannot validate earlier result-shaped logs.
-        const trailingPlan = (hasSubtestMarker && results.length > streamStart) ||
-          (topLevelResults > 0 && (hasTapMarker || (planSize > 0 && sequentialResults &&
-            (topLevelResults === planSize || (completedPlan === null && numberedResults > 0)))));
+        const matchesHeaderlessPlan = sequentialResults && (topLevelResults === planSize ||
+          (completedPlan === null && (numberedResults > 0 || topLevelResults < planSize)));
+        // A skip-all plan cannot validate earlier result-shaped logs.
+        const trailingPlan = planSize > 0 && ((hasSubtestMarker && results.length > streamStart) ||
+          (topLevelResults > 0 && (hasTapMarker || matchesHeaderlessPlan)));
         if (!trailingPlan && (planSize === 0 || !hasTapMarker)) results.length = streamStart;
         hasTapMarker = true;
         completedPlan = trailingPlan ? "trailing" : null;
@@ -280,11 +286,8 @@ summarize_failed_tests() {
       results.push(lastResult);
     }
     // Without a header or plan, require explicit sequence numbers or a completed subtest.
-    const hasCompletedSubtest = hasSubtestMarker && results.slice(streamStart).some(
-      (result, index, stream) => result.depth > 0 && stream[index + 1]?.depth === 0
-    );
     if (completedPlan !== null ||
-        (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !hasCompletedSubtest)))) {
+        (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !hasCompletedSubtest())))) {
       results.length = streamStart;
     }
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.

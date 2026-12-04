@@ -171,6 +171,12 @@ process.exitCode = 1;
       ['second stream']
     ],
     ['not ok 1 - incomplete stream\n1..2', ['incomplete stream']],
+    ['not ok - incomplete unnumbered stream\n1..2', ['incomplete unnumbered stream']],
+    [
+      '# Subtest: headerless suite\n    not ok 1 - child failure\n    1..1\nnot ok - headerless suite\n' +
+        'TAP version 13\n1..1\nok 1 - next stream',
+      ['child failure', 'headerless suite']
+    ],
     [
       '# Subtest: incomplete suite\n    not ok 1 - child failure\nnot ok 1 - incomplete suite\n1..2',
       ['child failure', 'incomplete suite']
@@ -205,6 +211,7 @@ process.exitCode = 1;
     'ok 1 - only planned test\n1..1\nnot ok 1 - teardown reported an error\nok 2 - teardown finished',
     '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\n1..2',
     'not ok 1 - startup log\n1..0 # SKIP no tests',
+    'TAP version 13\nnot ok 1 - stray output\n1..0 # SKIP no tests',
     'not ok 1 - application output',
     'ok application started\nnot ok application stopped'
   ]) {
