@@ -218,7 +218,7 @@ preflight_worktree_clean() {
   local worktree_status
   worktree_status="$(
     close_preflight_lock &&
-      GIT_OPTIONAL_LOCKS=0 git -C "$1" -c core.fsmonitor=false -c core.filemode=true status --porcelain --untracked-files="${2:-normal}" --ignore-submodules=none 2>/dev/null
+      GIT_OPTIONAL_LOCKS=0 git -C "$1" -c core.fsmonitor=false status --porcelain --untracked-files="${2:-normal}" --ignore-submodules=none 2>/dev/null
   )" &&
     [[ -z "$worktree_status" ]]
 }
@@ -304,7 +304,8 @@ def tracked_entries(root=b".", env=None):
     replace_base = os.environ.get("GIT_REPLACE_REF_BASE", "refs/replace/")
     refs = git_at(root, env, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags", replace_base + "*")
     fingerprint.update(len(refs).to_bytes(8, "big") + refs)
-    fingerprint.update(git_at(root, env, "config", "--type=bool", "--default=true", "--get", "core.useReplaceRefs"))
+    for setting in ("core.filemode", "core.useReplaceRefs"):
+        fingerprint.update(git_at(root, env, "config", "--type=bool", "--default=true", "--get", setting))
     # Shallow boundaries and grafts can change history without moving a ref.
     for metadata in ("shallow", "info/grafts"):
         metadata_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", metadata)[:-1]
@@ -552,7 +553,7 @@ checkout_preflight_tree() (
       checkout_config+=("$setting" "$value")
     fi
   done
-  for setting in core.symlinks core.useReplaceRefs; do
+  for setting in core.filemode core.symlinks core.useReplaceRefs; do
     value="$(git -C "$worktree" config --type=bool --default=true --get "$setting")" || return 1
     checkout_config+=("$setting" "$value")
   done
@@ -949,7 +950,7 @@ run_preflight() (
         mkdir -- "$snapshot_root/tree" &&
         snapshot_fingerprint="$(make_preflight_snapshot "$worktree" "$snapshot_root/tree" "$snapshot_git_context" 2>/dev/null)" &&
         [[ "${snapshot_fingerprint%% *}" == "${cache_context##*:}" && -x "$snapshot_root/tree/$tracked_script" && ! -L "$snapshot_root/tree/$tracked_script" ]] &&
-        grep -Fxq -- "$snapshot_marker" "$snapshot_root/tree/$tracked_script"; then
+        grep -Fxq -e "$snapshot_marker" -e "$snapshot_marker"$'\r' -- "$snapshot_root/tree/$tracked_script"; then
         snapshot="$snapshot_root/tree"
         execution_script="$snapshot/$tracked_script"
         preflight_cwd="$snapshot"

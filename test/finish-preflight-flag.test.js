@@ -101,11 +101,13 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
   const snapshot = path.join(root, 'snapshot');
   const env = {
     ...process.env,
-    GIT_CONFIG_COUNT: '2',
+    GIT_CONFIG_COUNT: '3',
     GIT_CONFIG_KEY_0: 'filter.fixture.clean',
     GIT_CONFIG_VALUE_0: 'sed s/smudged/pointer/',
     GIT_CONFIG_KEY_1: 'filter.fixture.smudge',
     GIT_CONFIG_VALUE_1: 'sed s/pointer/smudged/',
+    GIT_CONFIG_KEY_2: 'filter.marker.clean',
+    GIT_CONFIG_VALUE_2: "tr -d '\\015'",
   };
   const git = (cwd, ...args) => cp.execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
   for (const dir of [live, snapshot]) {
@@ -150,6 +152,7 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
     '[[ "$(git describe --tags --exact-match 2>/dev/null)" == fixture-v1 ]] || exit 1',
     'echo filtered > "$GUARDEX_PREFLIGHT_USED_KEY_FILE"'
   ].join('\n'), { mode: 0o755 });
+  fs.appendFileSync(path.join(live, '.gitattributes'), 'check.sh filter=marker\n');
   fs.appendFileSync(path.join(live, '.git', 'info', 'exclude'), '\n.omx/\n');
   git(live, 'add', '.');
   git(live, '-c', 'user.name=Guardex Test', '-c', 'user.email=guardex@example.test', 'commit', '-qm', 'filtered preflight');
@@ -169,6 +172,20 @@ test('preflight snapshot preserves directory modes and filtered checkout bytes',
   const withTag = checkTwice();
   assert.equal(withTag.status, 0, withTag.stderr);
   assert.match(withTag.stderr, /reusing cached successful result/i);
+  git(live, 'config', 'core.filemode', 'false');
+  fs.chmodSync(path.join(live, 'payload/input'), 0o755);
+  const withLocalMode = checkTwice();
+  assert.equal(withLocalMode.status, 0, withLocalMode.stderr);
+  assert.match(withLocalMode.stderr, /reusing cached successful result/i);
+  fs.writeFileSync(check, fs.readFileSync(check, 'utf8').replace(
+    '# guardex-preflight-cache-stable-inputs-v2\n',
+    '# guardex-preflight-cache-stable-inputs-v2\r\n'
+  ));
+  git(live, 'add', '--', 'check.sh');
+  assert.equal(git(live, 'diff', '--cached', '--name-only'), '');
+  const withFilteredMarker = checkTwice();
+  assert.equal(withFilteredMarker.status, 0, withFilteredMarker.stderr);
+  assert.match(withFilteredMarker.stderr, /reusing cached successful result/i);
   git(live, 'tag', '-d', 'fixture-v1');
   const withoutTag = checkTwice();
   assert.equal(withoutTag.status, 1, withoutTag.stderr);
