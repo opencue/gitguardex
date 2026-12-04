@@ -128,7 +128,7 @@ summarize_failed_tests() {
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
         // A bailout can precede both the enclosing subtest result and the plan.
-        if (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || numberedResults < 2)) {
+        if (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || numberedResults === 0)) {
           results.length = streamStart;
         }
         bailedOut = true;
@@ -162,7 +162,9 @@ summarize_failed_tests() {
       const number = match?.[3]?.match(/^\d+(?:[ \t]+|$)/)?.[0] ?? "";
       if (bailedOut) {
         // A plan or a result starting a new sequence can begin a headerless stream.
-        if (!plan && (!match || (number && Number(number) !== 1))) continue;
+        if (!plan && (!match || (match[1] && !hasSubtestMarker) || (number && Number(number) !== 1))) {
+          continue;
+        }
         bailedOut = false;
       }
       if (plan) {

@@ -20,7 +20,7 @@ test('quiet preflight names failing TAP tests even when the tail omits them', (t
     path.join(cwd, 'fixture.cjs'),
     `
 if (process.env.GUARDEX_FINISH_EVENT_FILE) throw new Error('finish journal leaked into tests');
-console.log('not ok 1 - not a test result before the TAP stream');
+console.log('not ok 2 - not a test result before the TAP stream');
 console.log('log: Bail out! this text is not part of a TAP stream');
 console.log('Bail out! startup output');
 console.log('TAP version 13');
@@ -130,14 +130,15 @@ console.log('  ---');
 console.log('  failureType: "subtestsFailed"');
 console.log('  ...');
 console.log('1..1');
-console.log('TAP version 13');
-console.log('not ok 1 - failure before bailout');
+console.log('not ok 1 - headerless failure before bailout');
 console.log('Bail out! stopped before the plan');
 console.log('# Subtest: an interrupted headerless stream');
 console.log('    not ok 1 - child failure before bailout');
 console.log('    Bail out! stopped before the parent result');
 console.log('1..1');
 console.log('ok 1 - completes another leading plan');
+console.log('Bail out! stopped after the planned result');
+console.log('    not ok 1 - stray indented output after bailout');
 console.log('not ok - unnumbered failure in a headerless stream');
 console.log('1..1');
 process.exitCode = 1;
@@ -152,7 +153,7 @@ process.exitCode = 1;
   );
   assert.deepEqual(JSON.parse(fs.readFileSync(eventFile, 'utf8')).failedTests, [
     'nested failure in the second stream',
-    'failure before bailout',
+    'headerless failure before bailout',
     'child failure before bailout',
     'unnumbered failure in a headerless stream'
   ]);
