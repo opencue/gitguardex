@@ -292,6 +292,13 @@ def tracked_entries(root=b".", env=None):
         index_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path", "index")[:-1]
         index_paths[root] = index_path
         stamps[index_path] = stamp(os.lstat(index_path))
+        # A tag can influence the check and be restored to the same object.
+        git_dir = os.path.dirname(head_path)
+        refs_dir = os.path.join(git_dir, b"refs")
+        stamps[refs_dir] = stamp(os.lstat(refs_dir))
+        for ref_path in (os.path.join(refs_dir, b"tags"), os.path.join(git_dir, b"packed-refs")):
+            if os.path.lexists(ref_path):
+                stamp_ref_tree(ref_path)
         if root == b".":
             base_path = git_at(root, env, "rev-parse", "--path-format=absolute", "--git-path",
                                "refs/guardex/preflight-base")[:-1]
@@ -343,6 +350,13 @@ def tracked_entries(root=b".", env=None):
 def stamp(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns)
+
+def stamp_ref_tree(path):
+    info = os.lstat(path)
+    stamps[path] = stamp(info)
+    if stat.S_ISDIR(info.st_mode):
+        for entry in sorted(os.listdir(path)):
+            stamp_ref_tree(os.path.join(path, entry))
 
 def regular_file_permissions(path, mode):
     # Preserve the caller's access when the private copy changes file ownership.
@@ -488,6 +502,10 @@ for name, original in stamps.items():
     if original != stamp(os.lstat(name)):
         sys.exit(1)
     if snapshot:
+        # Root-level outputs may change the directory's size and timestamps.
+        # Keep its identity and mode pinned along with the tracked entries.
+        if name == b".":
+            original = original[:3]
         snapshot_stamp.update(repr(original).encode("ascii") + b"\0")
 if snapshot:
     # Bind this private instance, not the live tree or reusable receipt, to
@@ -632,7 +650,8 @@ make_executable_preflight_snapshot_root() {
 # The base commit is at refs/guardex/preflight-base. External scripts can attest
 # their inputs without authorizing reuse. External keyed inputs must remain stable between
 # a probe and cached acceptance. The check must be independent of snapshot paths
-# and must leave tracked files and their containing directories untouched.
+# and must leave tracked files and their nested parent directories untouched.
+# The checkout root may receive outputs, but untracked files prevent receipts.
 preflight_input_key() {
   local worktree="$1"
   local script_path="$2"
@@ -852,10 +871,11 @@ run_preflight() (
     local pinned_script=""
     candidate_revision="$(preflight_revision "$worktree" 2>/dev/null)" || candidate_revision=""
     # Git index flags can hide edits that remove the marker from the live script.
-    if grep -Fxq -- "$stable_marker" "$script_path" ||
+    if grep -Fxq -e "$stable_marker" -e "$stable_marker"$'\r' -- "$script_path" ||
       { [[ -n "$candidate_revision" ]] &&
         IFS= read -r -d '' pinned_script < <(git -C "$worktree" --literal-pathspecs ls-files -z --full-name --error-unmatch -- "$script_path" 2>/dev/null) &&
-        git -C "$worktree" --literal-pathspecs grep -Gq -e "^${stable_marker}$" "${candidate_revision%%$'\n'*}" -- "$pinned_script" 2>/dev/null; }; then
+        git -C "$worktree" --literal-pathspecs grep -Gq -e "^${stable_marker}$" -e "^${stable_marker}"$'\r$' \
+          "${candidate_revision%%$'\n'*}" -- "$pinned_script" 2>/dev/null; }; then
       stable_inputs=1
     fi
     if [[ "${PREFLIGHT_CACHE_ENABLED:-1}" -eq 1 ]] &&
@@ -913,7 +933,7 @@ run_preflight() (
     if [[ -n "$cache_receipt_path" ]] && ! grep -Fxq -- '# guardex-preflight-cache-key-v2' "$script_path"; then
       cache_opt_in=0
     fi
-    if grep -Fxq -- "$stable_marker" "$script_path"; then
+    if grep -Fxq -e "$stable_marker" -e "$stable_marker"$'\r' -- "$script_path"; then
       stable_inputs=1
     fi
     if [[ ( "$stable_inputs" -eq 1 || "$cache_opt_in" -eq 1 ) && ! -L "$script_path" ]]; then
