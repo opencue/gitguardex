@@ -153,13 +153,17 @@ summarize_failed_tests() {
         if (results[i].markerDepth < 0) results.splice(i, 1);
       }
     };
+    const discardUnconfirmedStream = () => {
+      const subtestEvidence = hasSubtestEvidence();
+      if ((completedPlan !== null && !subtestEvidence) ||
+          (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !subtestEvidence)))) {
+        results.length = streamStart;
+      }
+    };
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
       const text = stripVTControlCharacters(line).trimEnd();
       if (/^TAP version (?:13|14)$/.test(text)) {
-        // An explicit header takes precedence over unmarked output before it.
-        if (!hasTapMarker && !bailedOut && !(sequentialResults && hasSubtestEvidence())) {
-          results.length = streamStart;
-        }
+        if (!bailedOut) discardUnconfirmedStream();
         discardUnownedTail();
         hasTapMarker = true;
         bailedOut = false;
@@ -180,6 +184,7 @@ summarize_failed_tests() {
       if (diagnosticIndent !== null) {
         if (text === diagnosticIndent + "...") {
           diagnosticIndent = null;
+          lastResult = null;
           continue;
         }
         if (!text || text.startsWith(diagnosticIndent)) {
@@ -195,7 +200,16 @@ summarize_failed_tests() {
           continue;
         }
         diagnosticIndent = null;
+        lastResult = null;
       }
+      const diagnostic = text.match(/^([ \t]+)---$/);
+      if (diagnostic && lastResult && diagnostic[1].length > lastResult.depth) {
+        diagnosticIndent = diagnostic[1];
+        diagnosticFieldIndent = null;
+        continue;
+      }
+      // Only a diagnostic immediately following a result can belong to it.
+      lastResult = null;
       if (/^[ \t]*Bail out!/i.test(text)) {
         // A bailout can precede both the enclosing subtest result and the plan.
         const hasInterruptedChild = results.slice(streamStart).some(
@@ -214,7 +228,6 @@ summarize_failed_tests() {
         topLevelResults = 0;
         numberedResults = 0;
         sequentialResults = true;
-        lastResult = null;
         hasSubtestMarker = false;
         pendingSubtests.clear();
         nestedResults.clear();
@@ -358,13 +371,6 @@ summarize_failed_tests() {
         topLevelResults = 0;
         numberedResults = 0;
         sequentialResults = true;
-        lastResult = null;
-        continue;
-      }
-      const diagnostic = text.match(/^([ \t]+)---$/);
-      if (diagnostic && lastResult && diagnostic[1].length > lastResult.depth) {
-        diagnosticIndent = diagnostic[1];
-        diagnosticFieldIndent = null;
         continue;
       }
       if (!match) continue;
@@ -465,11 +471,7 @@ summarize_failed_tests() {
         discardNestedOrphans(depth, scope);
       }
     }
-    const subtestEvidence = hasSubtestEvidence();
-    if ((completedPlan !== null && !subtestEvidence) ||
-        (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !subtestEvidence)))) {
-      results.length = streamStart;
-    }
+    discardUnconfirmedStream();
     discardUnownedTail();
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
     const retained = new Set(results);

@@ -223,6 +223,15 @@ process.exitCode = 1;
       '# Subtest: headerless failure\nnot ok 1 - headerless failure' + suffix,
       ['headerless failure']
     ]),
+    ...['', '\nTAP version 13\n1..1\nnot ok 1 - next stream'].map((suffix) => [
+      'not ok 1 - interrupted failure\nok 2 - passing sibling' + suffix,
+      suffix ? ['interrupted failure', 'next stream'] : ['interrupted failure']
+    ]),
+    [
+      'ok 1 - completed stream\n1..1\nnot ok 1 - teardown output\nok 2 - more output\n' +
+        'TAP version 13\n1..1\nnot ok 1 - next stream',
+      ['next stream']
+    ],
     ...['', '\nBail out! stopped', '\nTAP version 13\n1..1\nok 1 - next stream'].map((suffix) => [
       'TAP version 13\n    not ok 1 - unowned log\n# Subtest: real failure\n' +
         'not ok 1 - real failure' + suffix,
@@ -359,6 +368,11 @@ process.exitCode = 1;
       'TAP version 13\n' + (marked ? '# Subtest: parent\n' : '') +
         '    not ok 1 - indented failure\nnot ok 1 - parent',
       marked ? ['indented failure', 'parent'] : ['parent']
+    ]),
+    ...['', '# unrelated log\n', '  ---\n  failureType: hookFailed\n  ...\n'].map((gap) => [
+      'TAP version 13\n# Subtest: parent\n    not ok 1 - child\n    1..1\nnot ok 1 - parent\n' +
+        gap + '  ---\n  failureType: subtestsFailed\n  ...\n1..1',
+      gap ? ['child', 'parent'] : ['child']
     ]),
     [
       'ok 1 - first test\n    not ok 1 - unowned log\n' +
