@@ -975,15 +975,26 @@ raise SystemExit(main())
         '-c',
         `
 from pathlib import Path
-import json, os, runpy, signal, sys
+import json, os, runpy, signal, subprocess, sys
 script, source, phase, *files = sys.argv[1:]
 sys.argv = [script, 'claim', '--branch', 'agent/b', *files]
+destination = Path.cwd()
 after_commit = phase in ('after destination publication', 'legacy release after publication')
-registry = (Path.cwd() if after_commit else Path(source)) / '.omx/state/agent-file-locks.json'
+registry = (destination if after_commit else Path(source)) / '.omx/state/agent-file-locks.json'
 replace = Path.replace
+read_text = Path.read_text
 journal_writes = 0
+def read(src, *args, **kwargs):
+    content = read_text(src, *args, **kwargs)
+    if phase == 'remove before publication' and src.name == 'agent-file-locks.pending.cleanup' and destination.exists():
+        subprocess.run(['git', 'worktree', 'remove', '--force', str(destination)],
+                       cwd=Path(source).parent, check=True)
+    return content
 def publish(src, dest):
     global journal_writes
+    if phase == 'edit at journal rename' and src.name == 'agent-file-locks.pending.json' and dest.suffix == '.cleanup':
+        (Path(source) / files[0]).write_text('edited at journal rename\\n')
+        return replace(src, dest)
     if dest.name == 'agent-file-locks.pending.json':
         journal_writes += 1
         if journal_writes == 2:
@@ -992,7 +1003,8 @@ def publish(src, dest):
             elif phase == 'before destination publication':
                 replace(src, dest)
                 os.kill(os.getpid(), signal.SIGKILL)
-    if phase in ('edit at intent publication', 'before destination publication'):
+    if phase in ('edit at intent publication', 'before destination publication',
+                 'edit at journal rename', 'remove before publication'):
         return replace(src, dest)
     if dest != registry:
         return replace(src, dest)
@@ -1009,6 +1021,7 @@ def publish(src, dest):
     replace(src, dest)
     os.kill(os.getpid(), signal.SIGKILL)
 Path.replace = publish
+Path.read_text = read
 runpy.run_path(script, run_name='__main__')
 `,
         LOCK_PY,
@@ -1023,10 +1036,16 @@ runpy.run_path(script, run_name='__main__')
         timeout: 5000
       }
     );
-    if (change === 'edit at intent publication') {
+    if (change === 'edit at intent publication' || change === 'edit at journal rename') {
       assert.equal(worker.status, 1, worker.error?.message || worker.stderr);
       assert.deepEqual(listedLocks(sibling, '--branch', branch), [file]);
       assert.deepEqual(listedLocks(sibling, '--branch', 'agent/b'), []);
+      return;
+    }
+    if (change === 'remove before publication') {
+      assert.equal(worker.status, 2, worker.error?.message || worker.stderr);
+      assert.equal(fs.existsSync(sibling), false);
+      assert.equal(locksAt(repo, ['validate', '--branch', branch, file, clean]).status, 0);
       return;
     }
     assert.equal(worker.signal, 'SIGKILL', worker.stderr);
@@ -1162,6 +1181,8 @@ runpy.run_path(script, run_name='__main__')
       'a removed destination before claim publication restores the source'
     ],
     ['edit at intent publication', 'an edit at intent publication preserves the source claim'],
+    ['edit at journal rename', 'an edit at journal rename preserves the source claim'],
+    ['remove before publication', 'destination removal during committed recovery preserves the source claim'],
     [
       'during source cleanup',
       'an interrupted cleanup fences a legacy claim while the destination is offline'

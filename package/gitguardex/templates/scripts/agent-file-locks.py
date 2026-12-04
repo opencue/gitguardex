@@ -747,8 +747,7 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
             root = (anchor if registration is None else
                     claim_recovery_root(repo_root, journal.parent, registration))
             if root is not None:
-                targets.append((root, worktree_directory_id(root), registration, scope,
-                                after if committed else before))
+                targets.append((root, worktree_directory_id(root), registration, scope, before, after))
         except ClaimWorktreeUnavailable:
             if not allow_pending:
                 raise
@@ -756,25 +755,33 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
     if blocked:
         return blocked
 
+    publish = committed and not pending.get('validation_pending', False)
+    if publish and 'destination' in pending:
+        # A removed recipient cannot take ownership. Restore the source fences.
+        publish = any(registration == pending['destination'] for _, _, registration, *_ in targets)
+
     def check_target(root, identity, registration):
         resolved = (shared_claim_root(repo_root, journal.parent) if registration is None else
                     claim_recovery_root(repo_root, journal.parent, registration))
+        if resolved is None and publish and registration == pending.get('destination'):
+            raise FileNotFoundError(root)  # Retry recovery with the recipient absent.
         if resolved != root or worktree_directory_id(root) != identity:
             raise LockError('cannot recover the interrupted claim: a worktree moved')
 
-    for root, identity, registration, scope, replacement in targets:
+    for root, identity, registration, scope, before, after in targets:
         check_target(root, identity, registration)
         locks = load_state(root)['locks']
         affected = {path for path in scope if locks.get(path) == barrier}
         if affected:
             # Only replace our own fences. A legacy release or approval on a
             # destination already published must not be rolled back.
+            replacement = after if publish else before
             for path in affected:
                 locks.pop(path)
                 if path in replacement:
                     locks[path] = replacement[path]
             if registration is None:
-                for other, other_id, other_registration, _, _ in targets[:-1]:
+                for other, other_id, other_registration, *_ in targets[:-1]:
                     check_target(other, other_id, other_registration)
             write_state(root, {'locks': locks})
             check_target(root, identity, registration)
@@ -1219,7 +1226,9 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
 
             metadata = read_claim_input(read_metadata, 'source metadata')
             check_releases()
-            write_json(journal, {**rollback, 'fences': list(fences.values())})
+            registration, _, _, claimed = fences[repo_root]
+            intent = {**rollback, 'fences': list(fences.values()), 'destination': registration}
+            write_json(journal, {**intent, 'validation_pending': True})
             # Detect changes to Git's inputs after an earlier source was checked,
             # without starting more Git subprocesses in the sweep.
             changed = []
@@ -1248,18 +1257,22 @@ def cmd_claim(args: argparse.Namespace, repo_root: Path, adaptive_owner: str, jo
                     raise ClaimConflict(reusable, claim_agent, False)
 
             validate_sources()
-            # Commit under the shared fence. Until here a change to the checked
-            # source inputs rolls back; from here recovery only completes the
-            # committed transfer. The legacy-visible lock is published later,
-            # so recovery never guesses whether the old client released it.
-            journal.replace(journal.with_suffix('.cleanup'))
+            cleanup = journal.with_suffix('.cleanup')
+            # Keep rollback recoverable until a second check confirms the
+            # sources were still clean at the rename.
+            journal.replace(cleanup)
+            try:
+                validate_sources()
+                write_json(cleanup, intent)
+            except (ClaimConflict, LockError, OSError, subprocess.TimeoutExpired):
+                recover_claim(repo_root, journal)
+                raise
             try:
                 recover_claim(repo_root, journal)
             except LockError as exc:
                 if not isinstance(exc.__cause__, OSError):
                     raise
                 recover_claim(repo_root, journal)
-            registration, _, _, claimed = fences[repo_root]
             destination = (shared_claim_root(repo_root, journal.parent) if registration is None else
                            claim_recovery_root(repo_root, journal.parent, registration))
             actual = load_state(destination)['locks'] if destination is not None else {}
