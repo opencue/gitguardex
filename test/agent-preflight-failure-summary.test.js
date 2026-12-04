@@ -182,6 +182,15 @@ process.exitCode = 1;
     ],
     ['not ok 1 - incomplete stream\n1..2', ['incomplete stream']],
     [
+      'TAP version 13\nnot ok 3 - startup log\n1..2\n' +
+        'not ok 1 - first planned failure\nnot ok 2 - second planned failure',
+      ['first planned failure', 'second planned failure']
+    ],
+    [
+      '1..1\nok 1 - first stream\n# Subtest: second stream\nnot ok 1 - second stream\n1..2',
+      ['second stream']
+    ],
+    [
       'not ok 1 - first failure\nnot ok 1 - duplicate\nnot ok 3 - out of range\n' +
         'not ok - second failure\n1..2',
       ['first failure', 'second failure']
@@ -216,6 +225,11 @@ process.exitCode = 1;
       ['real failure']
     ]),
     ['# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1', ['child failure']],
+    [
+      'TAP version 13\nok 1 - passing sibling\n# Subtest: outer\n    # Subtest: inner\n' +
+        '        not ok 1 - interrupted child\n    1..1\n1..2',
+      ['interrupted child']
+    ],
     [
       'TAP version 13\n# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1\n1..1',
       ['child failure']
@@ -460,6 +474,10 @@ process.exitCode = 1;
     'ok 1 - only planned test\n1..1\nnot ok 1 - teardown reported an error\n' +
       'ok 2 - teardown finished\n# Subtest: empty marker',
     '1..1\nok 1 - only planned test\nnot ok 1 - teardown reported an error\n1..2',
+    '1..1\nok 1 - only planned test\n# Subtest: unrelated marker\n' +
+      'not ok 1 - teardown reported an error\n1..2',
+    'TAP version 13\nok 1 - passing sibling\n# Subtest: outer\n    # Subtest: inner\n' +
+      '        not ok 1 - interrupted child\n    1..1\n1..1',
     'not ok 1 - startup log\n1..0 # SKIP no tests',
     'TAP version 13\nnot ok 1 - stray output\n1..0 # SKIP no tests',
     'not ok 1 - application output',

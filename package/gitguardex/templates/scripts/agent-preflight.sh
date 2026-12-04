@@ -104,9 +104,11 @@ summarize_failed_tests() {
     };
     const nestedResults = new Map();
     // A nested plan can validate a child even when the reporter never emits its parent result.
+    const hasSubtestPlanEvidence = (result) =>
+      result.scope?.hasSubtestPlan || result.validatedBySubtestPlan;
     const hasSubtestEvidence = () => hasSubtestMarker && results.slice(streamStart).some(
-      ({ matchesSubtest, markerDepth, scope }, index, stream) => matchesSubtest ||
-        (markerDepth >= 0 && (stream[index + 1]?.depth === 0 || scope?.hasSubtestPlan))
+      (result, index, stream) => result.matchesSubtest || (result.markerDepth >= 0 &&
+        (stream[index + 1]?.depth === 0 || hasSubtestPlanEvidence(result)))
     );
     const clearChildren = (depth) => {
       for (const nestedDepth of nestedResults.keys()) {
@@ -129,9 +131,13 @@ summarize_failed_tests() {
           result.markerDepth >= depth || result.scope?.size !== undefined ||
           parent.failureType === "subtestsFailed"
         );
-        const interrupted = result.markerDepth === depth || result.scope?.hasSubtestPlan;
-        if (!attached && (scope.numbers.size >= scope.size || !interrupted)) {
-          results.splice(i, 1);
+        const interrupted = result.markerDepth === depth || hasSubtestPlanEvidence(result);
+        if (!attached) {
+          if (scope.numbers.size >= scope.size || !interrupted) {
+            results.splice(i, 1);
+          } else if (scope.hasSubtestPlan) {
+            result.validatedBySubtestPlan = true;
+          }
         }
       }
     };
@@ -228,7 +234,7 @@ summarize_failed_tests() {
         // A new sibling cannot own results from a previous marked subtest, even without its plan.
         for (let i = results.length - 1; i >= streamStart && results[i].depth > depth; i--) {
           const previous = results[i];
-          if (previous.markerDepth >= depth || previous.scope?.hasSubtestPlan) {
+          if (previous.markerDepth >= depth || hasSubtestPlanEvidence(previous)) {
             previous.closedAt = Math.min(previous.closedAt ?? Infinity, depth);
           }
         }
@@ -280,9 +286,6 @@ summarize_failed_tests() {
           topLevelResults = 0;
         }
         const planSize = Number(plan[1]);
-        const hasStreamEvidence = (hasSubtestMarker &&
-          (hasTapMarker || topLevelResults <= planSize || hasSubtestEvidence())) ||
-          (topLevelResults > 0 && hasTapMarker);
         let trailingPlan = false;
         // A skip-all plan cannot validate earlier result-shaped logs.
         if (planSize > 0 && results.length > streamStart) {
@@ -315,15 +318,14 @@ summarize_failed_tests() {
             start = i + 1;
           }
           // A nested plan or sibling marker can confirm a subtest whose parent result is missing.
+          const tailStart = kept;
           for (let i = start; seen.size < planSize && i < results.length; i++) {
             const result = results[i];
-            if (result.scope?.hasSubtestPlan || (result.markerDepth === 0 && result.closedAt === 0)) {
+            if (hasSubtestPlanEvidence(result) || (result.markerDepth === 0 && result.closedAt === 0)) {
               results[kept++] = result;
             }
           }
-          // After a complete plan, unmarked output needs a full sequence of valid slots.
-          trailingPlan = hasStreamEvidence || (sequentialSlots && seen.size > 0 &&
-            (seen.size === planSize || completedPlan === null));
+          const hasInterruptedSubtest = kept > tailStart;
           results.length = kept;
           if (seen.size === planSize && orphans.size) {
             kept = streamStart;
@@ -332,6 +334,10 @@ summarize_failed_tests() {
             }
             results.length = kept;
           }
+          // Infer plan placement from validated results. Headerless follow-up streams need
+          // corroborating subtest evidence or a full sequence of valid slots.
+          trailingPlan = hasInterruptedSubtest || hasSubtestEvidence() || (seen.size > 0 &&
+            (hasTapMarker || (sequentialSlots && (seen.size === planSize || completedPlan === null))));
         }
         if (!trailingPlan) results.length = streamStart;
         hasTapMarker = true;
