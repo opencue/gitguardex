@@ -112,7 +112,7 @@ function clipWatchLine(line, width) {
 
 function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
   let failure;
-  let failed;
+  let failedOffset;
   // A tail alone cannot establish that a preflight heartbeat belongs to a live attempt.
   let preflightFailed = truncated;
   let lastHeartbeatAt;
@@ -128,7 +128,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     if (typeof event.timestamp !== 'string') continue;
     const timestamp = Date.parse(event.timestamp);
     if (!Number.isFinite(timestamp)) continue;
-    if (event.state === 'finished') return FINISHED;
+    if (event.state === 'finished') return { state: FINISHED, offset: failedOffset ?? offset };
     if (event.kind === 'preflight-test-summary') {
       const age = now - timestamp;
       if (event.stage === 'preflight' && event.state === 'failed') {
@@ -159,7 +159,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
       }
       continue;
     }
-    if (failed) continue;
+    if (failedOffset !== undefined) continue;
     if (
       typeof event.stage !== 'string' ||
       !event.stage.trim() ||
@@ -175,7 +175,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
         preflightFailed = true;
         stages.delete('preflight');
       } else {
-        failed = true;
+        failedOffset = offset;
       }
       continue;
     }
@@ -213,7 +213,7 @@ function summarizeRun(events, now, snapshot, { truncated = false } = {}) {
     const startedOffset = previous?.state === 'running' ? previous.startedOffset : offset;
     stages.set(event.stage, { ...event, startedAt, startedOffset, updatedAt, waitingFor });
   }
-  if (failed) return TERMINAL_FAILURE;
+  if (failedOffset !== undefined) return { state: TERMINAL_FAILURE, offset: failedOffset };
   if (failure) {
     if (snapshot) {
       const expiry = Date.parse(failure.updatedAt) + FAILURE_MAX_AGE_MS + 1;
@@ -322,7 +322,7 @@ function createFinishStatusReader(repoRoot, signal) {
       if (age < -5_000 || age > FAILURE_MAX_AGE_MS) continue;
       if (journalVersion(candidate.stat) === journalVersion(stat)) {
         failures.set(candidate.file, previous);
-      } else {
+      } else if (!replays.has(candidate.file)) {
         // A changed journal requires replay before its failure can be shown again.
         replays.set(candidate.file, previous);
       }
@@ -366,7 +366,8 @@ function createFinishStatusReader(repoRoot, signal) {
       const checkActive = selected.has(candidate);
       try {
         const cached = previousHistories.get(file);
-        const previous = previousFailures.get(file) ?? replays.get(file);
+        // A fallback tail can show the failure while omitting its earlier heartbeat.
+        const previous = replays.get(file) ?? previousFailures.get(file);
         const age = now - Date.parse(previous?.run.updatedAt);
         const carry = age >= -5_000 && age <= FAILURE_MAX_AGE_MS ? previous : undefined;
         const readTail = () =>
@@ -387,7 +388,7 @@ function createFinishStatusReader(repoRoot, signal) {
         }
         let view = tail;
         let historyLimited = tail?.limited ?? false;
-        if (readHistoryFirst || (tail.truncated && tail.run !== FINISHED)) {
+        if (readHistoryFirst || (tail.truncated && tail.run?.state !== FINISHED)) {
           const version = journalVersion(stat);
           const current = cached && now >= cached.readAt && now < cached.validUntil;
           let snapshot = cached;
@@ -412,7 +413,7 @@ function createFinishStatusReader(repoRoot, signal) {
               if (!view) continue;
               // A partial read of the same journal cannot disprove the retained failure.
               if (
-                view.run !== FINISHED &&
+                view.run?.state !== FINISHED &&
                 failures.has(file) &&
                 journalVersion(view.stat) === version
               ) {
@@ -426,19 +427,20 @@ function createFinishStatusReader(repoRoot, signal) {
         }
         let { run } = view;
         failures.delete(file);
-        if (run === FINISHED || run === TERMINAL_FAILURE) {
-          terminals.set(file, view.stat);
+        if (run?.state === FINISHED || run?.state === TERMINAL_FAILURE) {
+          terminals.set(file, { stat: view.stat, offset: run.offset });
           replays.delete(file);
           continue;
         }
         const terminal = terminals.get(file);
-        // A truncated read can omit a terminal marker from the same growing journal.
+        // Retain a marker only when the window omits its preceding record boundary.
         if (
           view.truncated &&
           terminal &&
-          view.stat.dev === terminal.dev &&
-          view.stat.ino === terminal.ino &&
-          view.stat.size >= terminal.size
+          view.stat.dev === terminal.stat.dev &&
+          view.stat.ino === terminal.stat.ino &&
+          view.stat.size >= terminal.stat.size &&
+          view.offset >= terminal.offset
         ) {
           continue;
         }

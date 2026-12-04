@@ -179,8 +179,8 @@ function readWatchWindow(repoRoot, runId, summarize, budget, limit, previous) {
       }
     }
     const run = summarize(events(), { truncated });
-    const firstRecordPending = !truncated && window.length > 0 && !window.includes(10);
-    return { run, limited, truncated, firstRecordPending, stat };
+    const firstRecordPending = !truncated && !window.includes(10);
+    return { run, limited, truncated, firstRecordPending, stat, offset };
   });
 }
 

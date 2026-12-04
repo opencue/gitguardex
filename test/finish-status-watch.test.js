@@ -507,6 +507,23 @@ test('watch keeps observed terminal markers across truncated reads of a growing 
   }
 });
 
+test('watch rechecks a terminal marker inside the reread window', async (t) => {
+  for (const terminal of [{ state: 'finished' }, { kind: 'guard-failure', state: 'failed' }]) {
+    const { root, file, now, emit } = fixture(t);
+    fs.writeFileSync(file, ' '.repeat(2 * 1024 * 1024) + '\n', { mode: 0o600 });
+    const offset = fs.statSync(file).size;
+    emit(terminal);
+    const size = fs.statSync(file).size;
+    const read = createFinishStatusReader(root);
+    assert.equal(await read(now), null);
+
+    fs.truncateSync(file, offset);
+    emit({ detail: 'running after terminal rewrite' });
+    assert.ok(fs.statSync(file).size >= size);
+    assert.equal((await read(now))?.waitingFor, 'running after terminal rewrite');
+  }
+});
+
 test('watch reports an unknown stage when a changed failure is outside the available history', async (t) => {
   const { root, file, now, emit } = fixture(t);
   const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
@@ -595,6 +612,36 @@ test('watch retries a failure replay that fits only in a fresh read budget', asy
   fs.utimesSync(newest, (now + 1000) / 1000, (now + 1000) / 1000);
   assert.equal((await read(now + 1000))?.scanLimited, true);
   assert.equal((await read(now + 2000))?.failureDetail, 'Failed tests');
+});
+
+test('watch keeps deferred heartbeat context when the tail shows a failure', async (t) => {
+  const { root, file, now, emit } = fixture(t, 2147483647);
+  const failure = {
+    stage: 'preflight',
+    kind: 'preflight-test-summary',
+    state: 'failed',
+    detail: 'Failed tests'
+  };
+  emit({});
+  emit({ kind: 'heartbeat' });
+  emit(failure);
+  fs.appendFileSync(file, ' '.repeat(1900 * 1024) + '\n');
+  const read = createFinishStatusReader(root);
+  assert.equal((await read(now))?.lastHeartbeatAgeMs, 0);
+
+  fs.appendFileSync(file, ' '.repeat(1200 * 1024) + '\n');
+  emit(failure);
+  const competing = fixture(t, 2147483647, now + 1);
+  competing.emit({});
+  fs.appendFileSync(competing.file, ' '.repeat(1450 * 1024) + '\n');
+  const newest = path.join(path.dirname(file), path.basename(competing.file));
+  fs.renameSync(competing.file, newest);
+  fs.utimesSync(newest, (now + 1000) / 1000, (now + 1000) / 1000);
+
+  const deferred = await read(now + 1000);
+  assert.equal(deferred?.failureDetail, failure.detail);
+  assert.equal(deferred.scanLimited, true);
+  assert.equal((await read(now + 2000))?.lastHeartbeatAgeMs, 2000);
 });
 
 test('watch replays a rewritten preflight retry beyond the normal history window', async (t) => {
@@ -979,6 +1026,17 @@ test('watch marks the stage unknown when no complete event fits in the history w
     renderFinishStatus({ ...run, scanLimited: true }),
     /unknown stage.*older history unchecked.*more runs unchecked/
   );
+});
+
+test('watch verifies ownership of an empty journal', async (t) => {
+  const { root, file, now } = fixture(t);
+  fs.writeFileSync(file, '', { mode: 0o600 });
+  const read = createFinishStatusReader(root);
+  assert.equal(await read(now), null);
+
+  const writer = fs.openSync(file, 'a');
+  t.after(() => fs.closeSync(writer));
+  assert.deepEqual(await read(now), { runId: path.basename(file, '.jsonl'), state: 'unknown' });
 });
 
 test('watch verifies ownership before the first event is complete', async (t) => {
