@@ -152,6 +152,20 @@ test('watch keeps preflight stopped after a summary-only failure expires', (t) =
   assert.equal(read(now + 60_001)?.state, 'skipped');
 });
 
+test('watch stops preflight after a failed summary with blank detail', (t) => {
+  const { root, now, emit } = fixture(t);
+  const preflight = { stage: 'preflight', index: 2, label: 'Local preflight' };
+  const read = createFinishStatusReader(root);
+  for (const detail of ['', ' \t ']) {
+    emit(preflight);
+    assert.equal(read(now)?.stage, 'preflight');
+    emit({ ...preflight, kind: 'preflight-test-summary', state: 'failed', detail });
+    assert.equal(read(now), null);
+    emit({ ...preflight, kind: 'heartbeat' });
+    assert.equal(read(now), null);
+  }
+});
+
 test('watch favors the last appended running stage when timestamps tie', (t) => {
   const { root, now, emit } = fixture(t);
   emit({ detail: 'earlier review' });
@@ -354,6 +368,17 @@ test('watch recovers a live update behind an oversized incomplete append', (t) =
   });
   assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for Codex');
   assert.ok(copiedBytes <= 256 * 1024, `copied ${copiedBytes} bytes of unfinished data`);
+});
+
+test('watch marks history limited when it skips an oversized complete record', (t) => {
+  const { root, now, emit } = fixture(t);
+  emit({});
+  emit({ state: 'finished', detail: 'x'.repeat(1024 * 1024) });
+
+  const run = createFinishStatusReader(root)(now);
+  assert.equal(run?.stage, 'review');
+  assert.equal(run.historyLimited, true);
+  assert.match(renderFinishStatus(run), /older history unchecked/);
 });
 
 test('watch marks the stage unknown when no complete event fits in the history window', (t) => {

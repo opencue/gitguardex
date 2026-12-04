@@ -155,7 +155,7 @@ function readEventHistory(repoRoot, runId, summarize) {
     const offset = size - bytes.length;
     const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
     const window = bytes.subarray(0, count);
-    const limited = offset > 0;
+    let limited = offset > 0;
     function* events() {
       // Include the byte before the window to recognize a complete first record.
       let start = 0;
@@ -171,11 +171,14 @@ function readEventHistory(repoRoot, runId, summarize) {
           } catch {
             // Keep reading if a record cannot be decoded.
           }
+        } else {
+          limited = true;
         }
         start = end + 1;
       }
     }
-    return summarize(events(), limited);
+    const run = summarize(events());
+    return { run, limited };
   });
 }
 

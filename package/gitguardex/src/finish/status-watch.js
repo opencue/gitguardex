@@ -89,8 +89,7 @@ function summarizeRun(events, now, snapshot) {
     if (event.state === 'finished') return FINISHED;
     if (event.kind === 'preflight-test-summary') {
       const age = now - timestamp;
-      const failureDetail = displayText(event.detail, 680);
-      if (event.stage === 'preflight' && event.state === 'failed' && failureDetail) {
+      if (event.stage === 'preflight' && event.state === 'failed') {
         if (snapshot && age <= FAILURE_MAX_AGE_MS) {
           const nextChange = age < -5_000 ? timestamp - 5_000 : timestamp + FAILURE_MAX_AGE_MS + 1;
           snapshot.validUntil = Math.min(snapshot.validUntil, nextChange);
@@ -100,6 +99,8 @@ function summarizeRun(events, now, snapshot) {
         stages.delete('preflight');
         if (latest?.stage === 'preflight') latest = null;
         if (age > FAILURE_MAX_AGE_MS) continue;
+        const failureDetail = displayText(event.detail, 680);
+        if (!failureDetail) continue;
         failure = {
           runId: event.runId,
           stage: 'preflight',
@@ -246,11 +247,11 @@ function createFinishStatusReader(repoRoot) {
           const current = cached && now >= cached.readAt && now < cached.validUntil;
           let snapshot = cached;
           if (!current || cached.version !== version) {
-            snapshot = readEventHistory(root, id, (history, limited) => {
-              const next = { validUntil: Infinity, version, readAt: now, limited };
-              next.run = summarizeRun(history, now, next);
-              return next;
-            });
+            snapshot = { validUntil: Infinity, version, readAt: now };
+            const result = readEventHistory(root, id, (history) =>
+              summarizeRun(history, now, snapshot)
+            );
+            Object.assign(snapshot, result);
           }
           histories.set(file, snapshot);
           run = snapshot.run;
