@@ -238,7 +238,7 @@ summarize_failed_tests() {
           }
           results.length = kept;
         }
-        if (!trailingPlan && (planSize === 0 || !hasTapMarker)) results.length = streamStart;
+        if (!trailingPlan) results.length = streamStart;
         hasTapMarker = true;
         completedPlan = trailingPlan || planSize === 0 ? "trailing" : null;
         // A trailing or empty plan ends this stream. The next one may omit its header.
@@ -332,10 +332,12 @@ summarize_failed_tests() {
       lastResult.duplicate = duplicate;
       results.push(lastResult);
     }
-    // Without a header or plan, require explicit sequence numbers or a completed subtest.
-    const completedSubtest = hasCompletedSubtest();
-    if ((completedPlan !== null && !completedSubtest) ||
-        (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !completedSubtest)))) {
+    // A nested plan can validate a child even when the reporter never emits its parent result.
+    const hasSubtestEvidence = hasCompletedSubtest() || (hasSubtestMarker && results.slice(streamStart).some(
+      ({ depth, scope }) => scope?.size !== undefined && nestedResults.get(depth) === scope
+    ));
+    if ((completedPlan !== null && !hasSubtestEvidence) ||
+        (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !hasSubtestEvidence)))) {
       results.length = streamStart;
     }
     // Suppress a wrapper only when the reporter explicitly classified it as an aggregate.
