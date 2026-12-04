@@ -269,10 +269,10 @@ test('watch keeps a live update after a complete record that cannot be decoded',
   fs.appendFileSync(file, ' '.repeat(recordSize) + '\n');
   emit({ detail: 'waiting for CI' });
 
-  const toString = Buffer.prototype.toString;
+  const bufferToString = Buffer.prototype.toString;
   t.mock.method(Buffer.prototype, 'toString', function (...args) {
     if (this.length === recordSize) throw new RangeError('Cannot create a string this long');
-    return toString.apply(this, args);
+    return bufferToString.apply(this, args);
   });
   assert.equal(createFinishStatusReader(root)(now)?.waitingFor, 'waiting for CI');
 });
