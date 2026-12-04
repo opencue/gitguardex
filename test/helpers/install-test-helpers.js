@@ -299,7 +299,7 @@ function seedReleasePackageManifest(repoDir, overrides = {}) {
   const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   const mergedPackageJson = {
     ...packageJson,
-    name: packageJson.name || '@imdeadpool/guardex',
+    name: packageJson.name || 'gitguardex',
     version: cliVersion,
     repository: {
       type: 'git',
