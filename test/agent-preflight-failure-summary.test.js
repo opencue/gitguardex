@@ -20,7 +20,7 @@ test('quiet preflight names failing TAP tests even when the tail omits them', (t
     path.join(cwd, 'fixture.cjs'),
     `
 if (process.env.GUARDEX_FINISH_EVENT_FILE) throw new Error('finish journal leaked into tests');
-console.log('not ok 90 - not a test result before the TAP stream');
+console.log('not ok 1 - not a test result before the TAP stream');
 console.log('log: Bail out! this text is not part of a TAP stream');
 console.log('Bail out! startup output');
 console.log('TAP version 13');
@@ -34,12 +34,14 @@ console.log('  actual: |');
 console.log('    Bail out! this is assertion output');
 console.log('    not ok 1 - this is assertion output');
 console.log('  ...');
+console.log('    1..1');
 console.log('        not ok 1 - finds no host package');
 console.log('        ok 2 - a passing sibling');
 console.log('    not ok 1 - setup suite');
 console.log('      ---');
 console.log('      failureType: "subtestsFailed"');
 console.log('      ...');
+console.log('    not ok 2 - nested postamble outside the declared test plan');
 console.log('not ok 2 - downloads the pinned version');
 console.log('not ok 3');
 console.log('not ok 9 - known failure # TODO optional');
@@ -128,6 +130,7 @@ console.log('  ---');
 console.log('  failureType: "subtestsFailed"');
 console.log('  ...');
 console.log('1..1');
+console.log('TAP version 13');
 console.log('not ok 1 - failure before bailout');
 console.log('Bail out! stopped before the plan');
 console.log('# Subtest: an interrupted headerless stream');
@@ -156,6 +159,7 @@ process.exitCode = 1;
 
   for (const output of [
     '    not ok 1 - indented application output',
+    '    not ok 1 - indented application output\nok application started',
     'not ok 1 - application output',
     'ok application started\nnot ok application stopped'
   ]) {

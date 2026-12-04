@@ -89,6 +89,13 @@ summarize_failed_tests() {
     let numberedResults = 0;
     let sequentialResults = true;
     let diagnosticIndent = null;
+    let hasSubtestMarker = false;
+    const nestedResults = new Map();
+    const clearChildren = (depth) => {
+      for (const nestedDepth of nestedResults.keys()) {
+        if (nestedDepth > depth) nestedResults.delete(nestedDepth);
+      }
+    };
     for (const line of fs.readFileSync(0, "utf8").split("\n")) {
       const text = stripVTControlCharacters(line).trimEnd();
       if (/^TAP version (?:13|14)$/.test(text)) {
@@ -102,6 +109,8 @@ summarize_failed_tests() {
         numberedResults = 0;
         sequentialResults = true;
         diagnosticIndent = null;
+        hasSubtestMarker = false;
+        nestedResults.clear();
         continue;
       }
       if (diagnosticIndent !== null) {
@@ -119,7 +128,9 @@ summarize_failed_tests() {
       }
       if (/^[ \t]*Bail out!/i.test(text)) {
         // A bailout can precede both the enclosing subtest result and the plan.
-        if (!hasTapMarker && !sequentialResults) results.length = streamStart;
+        if (!hasTapMarker && !hasSubtestMarker && (!sequentialResults || numberedResults < 2)) {
+          results.length = streamStart;
+        }
         bailedOut = true;
         streamStart = results.length;
         hasTapMarker = false;
@@ -127,6 +138,23 @@ summarize_failed_tests() {
         topLevelResults = 0;
         numberedResults = 0;
         sequentialResults = true;
+        hasSubtestMarker = false;
+        nestedResults.clear();
+        continue;
+      }
+      const subtest = text.match(/^([ \t]*)# Subtest: /);
+      if (subtest) {
+        if (!subtest[1]) hasSubtestMarker = true;
+        clearChildren(subtest[1].length);
+        continue;
+      }
+      const nestedPlan = text.match(/^([ \t]+)1\.\.(\d+)(?:[ \t]+#.*)?$/);
+      if (nestedPlan) {
+        const depth = nestedPlan[1].length;
+        clearChildren(depth);
+        const scope = nestedResults.get(depth) ?? { count: 0 };
+        scope.size = Number(nestedPlan[2]);
+        nestedResults.set(depth, scope);
         continue;
       }
       const plan = text.match(/^1\.\.(\d+)(?:[ \t]+#.*)?$/);
@@ -138,6 +166,7 @@ summarize_failed_tests() {
         bailedOut = false;
       }
       if (plan) {
+        clearChildren(0);
         // A stream with a leading plan already has its plan.
         if (plannedResults !== null) {
           streamStart = results.length;
@@ -155,6 +184,7 @@ summarize_failed_tests() {
           streamStart = results.length;
           hasTapMarker = false;
           plannedResults = null;
+          hasSubtestMarker = false;
         } else {
           plannedResults = planSize;
         }
@@ -170,6 +200,7 @@ summarize_failed_tests() {
       }
       if (!match) continue;
       const [, indent, status, description = ""] = match;
+      clearChildren(indent.length);
       if (plannedResults !== null && topLevelResults >= plannedResults) {
         // A new stream can report subtest children before its first top-level result.
         if (!indent && number && Number(number) !== 1) continue;
@@ -180,7 +211,15 @@ summarize_failed_tests() {
         numberedResults = 0;
         sequentialResults = true;
       }
-      if (!indent) {
+      if (indent) {
+        const depth = indent.length;
+        const scope = nestedResults.get(depth) ?? { count: 0 };
+        const testNumber = number ? Number(number) : scope.count + 1;
+        if (scope.size !== undefined &&
+            (scope.count >= scope.size || testNumber < 1 || testNumber > scope.size)) continue;
+        scope.count += 1;
+        nestedResults.set(depth, scope);
+      } else {
         const testNumber = number ? Number(number) : topLevelResults + 1;
         if (plannedResults !== null && (testNumber < 1 || testNumber > plannedResults)) continue;
         topLevelResults += 1;
@@ -213,7 +252,7 @@ summarize_failed_tests() {
       });
     }
     // Without a header or plan, require explicit sequence numbers or a completed subtest.
-    const hasCompletedSubtest = topLevelResults === 1 && results[streamStart]?.depth > 0;
+    const hasCompletedSubtest = hasSubtestMarker && topLevelResults === 1 && results[streamStart]?.depth > 0;
     if (!hasTapMarker && (!sequentialResults || (numberedResults < 2 && !hasCompletedSubtest))) {
       results.length = streamStart;
     }
