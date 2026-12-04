@@ -92,6 +92,8 @@ test('watch resumes when a failed preflight is retried or skipped', (t) => {
     emit({ ...preflight, state: 'failed', kind: 'preflight-test-summary', detail: 'Failed tests' });
     emit({ ...preflight, state: 'failed' });
     assert.equal(read(now)?.state, 'failed');
+    emit({ ...preflight, state: 'running', kind: 'heartbeat' });
+    assert.equal(read(now)?.state, 'failed');
     emit({ ...preflight, state });
     assert.equal(read(now)?.state, state);
   }
@@ -323,6 +325,8 @@ test('watch keeps a recent failure outside the tail after its writer exits', (t)
   emit({ ...failure, kind: 'preflight-test-summary', detail });
   fs.appendFileSync(file, ' '.repeat(256 * 1024) + '\n');
   emit({ ...failure, detail: 'local preflight failed' });
+  const staleMtime = new Date(now - 66_000);
+  fs.utimesSync(file, staleMtime, staleMtime);
 
   const readSync = fs.readSync;
   const positions = [];
@@ -499,7 +503,7 @@ test('watch reports elapsed time, last heartbeat, and exact wait reason from the
 
 test(
   'gx status --watch --json streams without the normal service scan and stops on Ctrl-C',
-  { timeout: 5000 },
+  { timeout: 5000, skip: process.platform === 'win32' },
   async (t) => {
     const { root, emit } = fixture(t);
     execFileSync('git', ['init', '-q', root]);

@@ -136,6 +136,7 @@ function summarizeRun(events, now, snapshot) {
       continue;
     const previous = stages.get(event.stage);
     if (event.kind === 'heartbeat') {
+      if (event.stage === 'preflight' && preflightFailed) continue;
       if (previous && previous.state !== 'running') continue;
       lastHeartbeatAt = event.timestamp;
     }
@@ -232,12 +233,7 @@ function createFinishStatusReader(repoRoot) {
         if (!checkActive && !recent) continue;
         const { events, truncated } = readEventTail(root, id);
         let run = summarizeRun(events, now);
-        let ownsFile;
-        if (
-          truncated &&
-          run !== FINISHED &&
-          (recent || (checkActive && (ownsFile = ownsJournal(candidate))))
-        ) {
+        if (truncated && run !== FINISHED) {
           // Keep the summary until the file changes or a failure crosses its display window.
           const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
           const cached = previousHistories.get(file);
@@ -255,7 +251,7 @@ function createFinishStatusReader(repoRoot) {
         if (run?.state === 'failed') {
           if (!recentFailure || Date.parse(run.updatedAt) > Date.parse(recentFailure.updatedAt))
             recentFailure = run;
-        } else if (run && checkActive && (ownsFile ?? ownsJournal(candidate))) {
+        } else if (run && checkActive && ownsJournal(candidate)) {
           // Reserve one retained slot for the displayed writer and half the probes for discovery.
           if (activeFiles.size < PID_PROBE_BUDGET / 2 - 2) activeFiles.add(file);
           if (!active || Date.parse(run.updatedAt) > Date.parse(active.updatedAt)) {
