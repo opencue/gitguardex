@@ -171,7 +171,7 @@ function summarizeRun(events, now, snapshot) {
       displayText(event.detail, 180) ||
       (event.kind === 'heartbeat' ? previous?.waitingFor : null) ||
       null;
-    latest = event;
+    if (!latest || timestamp >= Date.parse(latest.timestamp)) latest = event;
     stages.delete(event.stage);
     stages.set(event.stage, { ...event, startedAt, waitingFor });
   }
