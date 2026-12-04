@@ -126,7 +126,7 @@ interface ModeGuide {
 }
 
 const MODE_ORDER: ModeKey[] = ['execute', 'plan', 'merge', 'installation']
-const INSTALL_COMMAND = 'npm i -g @imdeadpool/guardex'
+const INSTALL_COMMAND = 'npm install -g gitguardex'
 const PRODUCT_LABEL = 'Recodee'
 const EDITOR_LABEL = 'recodee — VS Code'
 
@@ -1687,7 +1687,9 @@ const INSTALL_STEPS: TutorialStep[] = [
         kind: 'assistant',
         content: (
           <>
-            One command. Copy the install line from the top of this page and run it in a new shell.
+            Upgrading from the scoped package? Run <code>npm uninstall -g @imdeadpool/guardex</code>{' '}
+            first to avoid a conflict with the existing <code>gx</code> command. Then copy and run
+            the install command at the top of this page.
           </>
         ),
       },
@@ -1697,7 +1699,7 @@ const INSTALL_STEPS: TutorialStep[] = [
         sub: '· global install',
         elapsed: '3.8s',
         rows: [
-          { kind: 'shell', label: 'bash:', value: 'npm i -g @imdeadpool/guardex' },
+          { kind: 'shell', label: 'bash:', value: INSTALL_COMMAND },
         ],
       },
     ],
@@ -1712,7 +1714,7 @@ const INSTALL_STEPS: TutorialStep[] = [
     ],
     worktrees: [],
     codeLines: [
-      { parts: [c('$ npm i -g @imdeadpool/guardex', 'c')] },
+      { parts: [c(`$ ${INSTALL_COMMAND}`, 'c')] },
       { parts: [c('added 1 package in 3.8s')] },
       { parts: [c('')] },
       { parts: [c('$ gx --version')] },
