@@ -556,7 +556,8 @@ function guardHarness(t) {
     // ps stub: the snapshot, or the lstart of one PID ("-o lstart= -p PID").
     [
       'ps',
-      `case "$*" in *lstart=\\ -p*|*"-p "*) for p; do :; done; awk -v p="$p" '$1 == p {print $5, $6, $7, $8, $9}' ${JSON.stringify(path.join(dir, 'ps.txt'))};; *) cat ${JSON.stringify(path.join(dir, 'ps.txt'))};; esac`,
+      // Process names come from a call of their own (names.txt: "pid name").
+      `case "$*" in *lstart=\\ -p*|*"-p "*) for p; do :; done; awk -v p="$p" '$1 == p {print $5, $6, $7, $8, $9}' ${JSON.stringify(path.join(dir, 'ps.txt'))};; *comm=*) cat ${JSON.stringify(path.join(dir, 'names.txt'))};; *) cat ${JSON.stringify(path.join(dir, 'ps.txt'))};; esac`,
     ],
     ['sleep', 'exit 0'],
     ['notify-send', 'exit 0'],
@@ -580,9 +581,10 @@ function guardHarness(t) {
   const log = path.join(dir, 'state/guard.log');
   // rows: [pid, ppid, rssMiB, comm, args, cgroup?]
   const guard = (rows, availableMiB, totalMiB = 0, args = ['--dry-run']) => {
-    const line = ([pid, ppid, rssMiB, comm, cmd, cgroup = '0::/user.slice/app.slice/tmux.scope']) =>
-      `${pid} ${ppid} ${rssMiB * 1024} ${cgroup} Sat Dec 5 11:05:55 2026 ${comm} ${cmd}`;
+    const line = ([pid, ppid, rssMiB, , cmd, cgroup = '0::/user.slice/app.slice/tmux.scope']) =>
+      `${pid} ${ppid} ${rssMiB * 1024} ${cgroup} Sat Dec 5 11:05:55 2026 ${cmd}`;
     writeFileSync(path.join(dir, 'ps.txt'), `${rows.map(line).join('\n')}\n`);
+    writeFileSync(path.join(dir, 'names.txt'), `${rows.map(([pid, , , comm]) => `${pid} ${comm}`).join('\n')}\n`);
     writeFileSync(path.join(dir, 'meminfo'), `MemTotal: ${totalMiB * 1024} kB\nMemAvailable: ${availableMiB * 1024} kB\n`);
     return spawnSync('bash', [path.join(root, 'package/gitguardex/src/heavy/memory-guard.sh'), ...args], {
       encoding: 'utf8',
@@ -648,6 +650,14 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   ];
   assert.match(guard(npm, 1000).stdout, /stopping build\/test tree pid 9001000 \(3055 MiB\)/);
 
+  // Names with spaces keep the columns aligned; pnpm -w is a flag, not a workspace name.
+  const spaced = [
+    [9000100, 1, 900, 'claude', 'claude'],
+    [9001100, 1, 5000, 'tmux: server', 'tmux new -s work'],
+    [9001200, 1, 700, 'pnpm', 'pnpm -w build'],
+  ];
+  assert.match(guard(spaced, 1000).stdout, /stopping build\/test tree pid 9001200 \(700 MiB\): pnpm$/m);
+
   // (sd-pam) stays protected, and inline code never becomes a script label.
   const misc = [
     [9000100, 1, 900, 'claude', 'claude'],
@@ -664,7 +674,7 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   // Memory stalls stop a job even with RAM free, but not within a minute of a
   // stop: the PSI averages still show the stall that stop ended.
   writeFileSync(path.join(dir, 'pressure'), 'some avg10=60.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=50.00 avg60=30.00 avg300=5.00 total=1\n');
-  assert.match(guard(rows, 20000).stdout, /stopping build\/test tree pid 9000210/);
+  assert.match(guard(rows, 20000).stdout, /^Memory stalls \(20000 MiB free\); stopping build\/test tree pid 9000210/m);
   // Stalls with RAM free and nothing to stop are reported, not raised as low RAM.
   const stallOnly = guard(rows.filter(([pid]) => pid === 9000100), 20000).stdout;
   assert.match(stallOnly, /^Memory stalls \(20000 MiB free\); no build\/test\/Codex tree to stop\.$/m);

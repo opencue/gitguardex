@@ -90,10 +90,11 @@ alarm() { # alarm <urgency> <min-interval-s> <title> <body>
   local now last=0
   now="$(date +%s)"
   if [[ -n "$state_dir" ]]; then
-    [[ -r "$state_dir/notify-$1" ]] && read -r last < "$state_dir/notify-$1" || true
+    # One stamp per kind of alarm (urgency and interval), so a stall notice never mutes a RAM warning.
+    [[ -r "$state_dir/notify-$1-$2" ]] && read -r last < "$state_dir/notify-$1-$2" || true
     [[ "$last" =~ ^[0-9]+$ ]] || last=0
     (( now - last >= $2 )) || return 0
-    { printf '%s\n' "$now" > "$state_dir/notify-$1"; } 2>/dev/null || true # best effort
+    { printf '%s\n' "$now" > "$state_dir/notify-$1-$2"; } 2>/dev/null || true # best effort
   fi
   command -v notify-send >/dev/null &&
     notify-send -u "$1" -a 'GitGuardex memory guard' -i dialog-warning "$3" "$4" 2>/dev/null || true
@@ -104,7 +105,10 @@ alarm() { # alarm <urgency> <min-interval-s> <title> <body>
 
 # One snapshot of this user's processes:
 # "pid ppid rss-KiB cgroup <lstart: 5 words> comm args".
-snapshot="$(ps -u "$uid" -o pid=,ppid=,rss=,cgroup:400=,lstart=,comm=,args= 2>/dev/null || true)"
+snapshot="$(ps -u "$uid" -o pid=,ppid=,rss=,cgroup:400=,lstart=,args= 2>/dev/null || true)"
+# Process names may contain spaces ("tmux: server"), so they come in a call of
+# their own, "pid name", and spaces become "_".
+names="$(ps -u "$uid" -o pid=,comm= 2>/dev/null || true)"
 
 # Classify each process by its executable, script and subcommand at fixed
 # positions (free-form arguments never decide) and print
@@ -167,20 +171,22 @@ classified() {
     if (b == "go") return w[i] ~ /^(build|test)$/
     if (b == "docker") return w[i] == "build" || (w[i] == "buildx" && w[i+1] == "build")
     if (b ~ /^(npm|pnpm|yarn|bun|npx)$/) {
-      for (; i <= n && w[i] ~ /^-/; i++) if (w[i] ~ /^(--filter|-F|-C|--dir|--prefix|-w|--workspace)$/) i++
+      for (; i <= n && w[i] ~ /^-/; i++) if (w[i] ~ /^(--filter|-F|-C|--dir|--prefix|--workspace)$/ || (w[i] == "-w" && b == "npm")) i++
       if (w[i] ~ /^(test|t|build|typecheck)$/) return 1
       return w[i] ~ /^(run|run-script)$/ && w[i+1] ~ /^(test|build|typecheck|e2e)([:_-]|$)/
     }
     return 0
   }
+  FILENAME == ARGV[1] { p = $1; sub(/^ *[^ ]+ +/, ""); gsub(/ /, "_"); name[p] = $0; next }
   NF >= 10 && $1 != self {
-    a = $0; for (j = 1; j <= 10; j++) sub(/^ *[^ ]+ +/, "", a)
-    script = ""; t = tier($10, a)
+    a = $0; for (j = 1; j <= 9; j++) sub(/^ *[^ ]+ +/, "", a)
+    # A process without a name (it exited between the two reads) is left alone.
+    script = ""; comm = ($1 in name) ? name[$1] : ""; t = (comm == "") ? -1 : tier(comm, a)
     split(a, v, " ")
     label = base(v[1]) (script != "" ? " " script : "")
     queued = ($4 ~ /-gxheavy\.slice\/run-[^\/]+\.scope/) # stage 1 owns queued jobs
-    printf "%s %s %s %d %d %s_%s_%s_%s_%s %s %s\n", $1, $2, $3, t, queued, $5, $6, $7, $8, $9, $10, substr(label, 1, 160)
-  }' <<< "$snapshot"
+    printf "%s %s %s %d %d %s_%s_%s_%s_%s %s %s\n", $1, $2, $3, t, queued, $5, $6, $7, $8, $9, (comm == "" ? "?" : comm), substr(label, 1, 160)
+  }' <(printf '%s\n' "$names") - <<< "$snapshot"
 }
 
 # Print "<root-pid> <tier> <tree-MiB> <label>" for the unqueued job tree to stop:
@@ -341,7 +347,9 @@ if (( host < critical || pressure )); then
   read -r rpid rtier rmib rargs < <(pick_job) || true
   if [[ -n "${rpid:-}" ]]; then
     label=('' 'build/test' 'Codex worker' 'interactive Codex')
-    say 'CRITICAL: %s MiB host headroom; stopping %s tree pid %s (%s MiB): %s' "$host" "${label[$rtier]}" "$rpid" "$rmib" "$rargs"
+    if (( host < critical )); then cause="CRITICAL: ${host} MiB host headroom"; title="Low RAM: ${host} MiB free"
+    else cause="Memory stalls (${host} MiB free)"; title='Memory stalls'; fi
+    say '%s; stopping %s tree pid %s (%s MiB): %s' "$cause" "${label[$rtier]}" "$rpid" "$rmib" "$rargs"
     (( ! dry_run )) || exit 0
     members="$(tree_members "$rpid")"
     if (( $(signal_members TERM "$members") == 0 )); then
@@ -349,7 +357,7 @@ if (( host < critical || pressure )); then
       exit 0
     fi
     mark_stop
-    alarm critical 0 "Low RAM: ${host} MiB free" "Stopped ${label[$rtier]} pid ${rpid} (${rmib} MiB)."
+    alarm critical 0 "$title" "Stopped ${label[$rtier]} pid ${rpid} (${rmib} MiB)."
     sleep 3
     # Escalate only while RAM is still short; a job that exits on SIGTERM frees it.
     if short_of_ram "$critical"; then signal_members KILL "$members" >/dev/null; fi
