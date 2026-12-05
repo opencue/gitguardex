@@ -101,10 +101,25 @@ def guard_reserve(total):
     # scopes once available RAM drops below min(7 GiB, 22% of RAM), whatever
     # their size. Admitting a job below that line only starts it to be
     # stopped seconds later (exit 143), so the queue keeps the same reserve.
+    # The guard scales by the host's MemTotal, not a cgroup limit.
     override = os.environ.get("GX_BUILD_GUARD_AVAILABLE_MIB", "")
     if override.isdigit():
         return int(override) * MIB
-    return min(7168, (total // MIB) * 22 // 100) * MIB
+    if override:
+        print(f"[gx] GX_BUILD_GUARD_AVAILABLE_MIB={override!r} is not whole MiB; ignoring.", file=sys.stderr)
+    host = host_mem_total() or total
+    return min(7168, (host // MIB) * 22 // 100) * MIB
+
+
+def host_mem_total():
+    try:
+        with open("/proc/meminfo") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
 
 
 def policy(total, available, active):
