@@ -1392,7 +1392,8 @@ function runPrReview(options, deps = {}) {
           bugHunter: true,
           bugHunterTimeoutMs: limitMs
         });
-      bugHunter = batches ? huntBatches(batches, bugHunterTimeoutMs, timeoutMs, hunt) : hunt(diff);
+      // Each batch gets the time one unbatched run would, under one overall deadline.
+      bugHunter = batches ? huntBatches(batches, timeoutMs, timeoutMs * batches.length, hunt) : hunt(diff);
     } catch {
       // Never publish raw secondary-provider errors, which could echo prompt data.
       bugHunter = bugHunterUnavailable('unexpected review error');

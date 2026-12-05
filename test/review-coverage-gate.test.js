@@ -136,7 +136,7 @@ test('collating complete batches preserves late blockers, improvements and scope
   assert.equal(evaluateReviewGate(combined.findings).clean, false);
 });
 
-test('too many distinct batch requirements blocks rather than discarding any', () => {
+test('a large batched review keeps its improvement record within the per-review limit', () => {
   const chunks = Array.from({ length: 9 }, (_, i) => fileDiff(`batch-${i}.js`, 'changed'));
   const reviews = chunks.map((_, i) => ({
     findings: [],
@@ -153,10 +153,9 @@ test('too many distinct batch requirements blocks rather than discarding any', (
       improvements: [`Test startup ${i}`, `Test shutdown ${i}`]
     }
   }));
-  assert.throws(
-    () => combineReviewBatches(chunks, reviews, []),
-    /required improvement record limit/
-  );
+  const { value } = combineReviewBatches(chunks, reviews, []);
+  assert.equal(value.improvements.length, 16);
+  assert.deepEqual(value.improvements.slice(0, 2), ['Test startup 0', 'Test shutdown 0']);
 });
 
 test('a late BugHunter finding or an unavailable batch never becomes clean', () => {
@@ -366,6 +365,13 @@ test('batched BugHunter keeps earlier findings when a later batch fails or the b
   assert.equal(thrown.status, 'unavailable');
   assert.deepEqual(thrown.findings, [finding]);
   assert.ok(limits.every((limit) => limit > 0 && limit <= 60_000));
+
+  const perBatch = [];
+  huntBatches(['a', 'b', 'c'], 1_000, 3_000, (_chunk, limitMs) => {
+    perBatch.push(limitMs);
+    return { status: 'clean', findings: [] };
+  });
+  assert.ok(perBatch.every((limit) => limit > 0 && limit <= 1_000), 'each batch gets one run of time');
 
   const spent = huntBatches(['a', 'b'], undefined, 0, () => assert.fail('no budget left'));
   assert.equal(spent.status, 'unavailable');

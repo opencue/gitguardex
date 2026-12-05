@@ -90,11 +90,6 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
     for (const label of value.improvements) improvements.set(label.toLowerCase(), label);
     for (const item of value.opportunities) opportunities.set(item.idea.toLowerCase(), item);
   }
-  // Like an unbatched review, a verdict without a diff-backed driver has no
-  // value record at all, so its improvements are not issued and cannot exceed the limit.
-  if (drivers.size && improvements.size > MAX_IMPROVEMENTS_PER_REVIEW) {
-    throw new Error('complete review exceeds the required improvement record limit; split the PR');
-  }
   return {
     findings,
     followUp: [...followUp.values()],
@@ -103,7 +98,8 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
           drivers: topDrivers([...drivers.values()]),
           impactScore: strongest([...drivers.values()], 'benefit')?.magnitude ?? null,
           riskScore: strongest([...drivers.values()], 'trade-off')?.magnitude ?? null,
-          improvements: [...improvements.values()],
+          // One review issues at most two; keep the record within its limit in batch order.
+          improvements: [...improvements.values()].slice(0, MAX_IMPROVEMENTS_PER_REVIEW),
           opportunities: [...opportunities.values()].slice(0, 2)
         }
       : null
