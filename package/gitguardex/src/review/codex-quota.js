@@ -20,7 +20,10 @@ function codexAuth(env = process.env) {
     const auth = JSON.parse(fs.readFileSync(path.join(home, 'auth.json'), 'utf8'));
     const tokens = auth && auth.tokens;
     if (!tokens || typeof tokens.access_token !== 'string' || !tokens.access_token) return null;
-    return { accessToken: tokens.access_token, accountId: typeof tokens.account_id === 'string' ? tokens.account_id : '' };
+    return {
+      accessToken: tokens.access_token,
+      accountId: typeof tokens.account_id === 'string' ? tokens.account_id : ''
+    };
   } catch (_) {
     return null;
   }
@@ -41,13 +44,23 @@ function pick(env, names) {
   return out;
 }
 
-function fetchUsage(auth, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, spawn = spawnSync } = {}) {
+function fetchUsage(
+  auth,
+  { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, spawn = spawnSync } = {}
+) {
   const result = spawn(process.execPath, ['-e', FETCH_SCRIPT], {
     encoding: 'utf8',
     timeout: timeoutMs + 1000,
     env: {
       PATH: env.PATH || '',
-      ...pick(env, ['HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE']),
+      ...pick(env, [
+        'HTTPS_PROXY',
+        'https_proxy',
+        'NO_PROXY',
+        'no_proxy',
+        'NODE_EXTRA_CA_CERTS',
+        'SSL_CERT_FILE'
+      ]),
       GX_CODEX_TOKEN: auth.accessToken,
       GX_CODEX_ACCOUNT: auth.accountId,
       GX_CODEX_USAGE_URL: env.GX_CODEX_USAGE_URL || USAGE_URL,
@@ -75,7 +88,8 @@ function windowState(fallback, window, nowMs) {
   const name = windowName(fallback, window.limit_window_seconds);
   let resetAt = null;
   if (typeof window.reset_at === 'number') resetAt = new Date(window.reset_at * 1000);
-  else if (typeof window.reset_after_seconds === 'number') resetAt = new Date(nowMs + window.reset_after_seconds * 1000);
+  else if (typeof window.reset_after_seconds === 'number')
+    resetAt = new Date(nowMs + window.reset_after_seconds * 1000);
   return { name, usedPercent: window.used_percent, resetAt };
 }
 
@@ -109,16 +123,27 @@ function codexQuotaStatus(deps = {}) {
   const useCache = !deps.fetchUsage && !deps.auth;
   if (useCache && cached && now - cached.at < CACHE_MS) return cached.status;
   const auth = (deps.auth || codexAuth)(env);
-  const status = auth ? quotaFromUsage((deps.fetchUsage || fetchUsage)(auth, { env, timeoutMs: deps.timeoutMs }), now) : null;
+  const status = auth
+    ? quotaFromUsage((deps.fetchUsage || fetchUsage)(auth, { env, timeoutMs: deps.timeoutMs }), now)
+    : null;
   if (useCache) cached = { at: now, status };
   return status;
 }
 
 function describeQuota(status) {
   if (!status) return 'Codex quota unknown';
-  const parts = (status.exhausted ? status.blocking : status.windows).map((w) =>
-    `${w.name} ${Math.round(w.usedPercent)}%${w.resetAt ? ` (resets ${w.resetAt.toISOString()})` : ''}`);
+  const parts = (status.exhausted ? status.blocking : status.windows).map(
+    (w) =>
+      `${w.name} ${Math.round(w.usedPercent)}%${w.resetAt ? ` (resets ${w.resetAt.toISOString()})` : ''}`
+  );
   return `Codex quota ${status.exhausted ? 'exhausted' : 'available'}: ${parts.join(', ')}`;
 }
 
-module.exports = { codexAuth, codexQuotaStatus, describeQuota, fetchUsage, quotaFromUsage, USAGE_URL };
+module.exports = {
+  codexAuth,
+  codexQuotaStatus,
+  describeQuota,
+  fetchUsage,
+  quotaFromUsage,
+  USAGE_URL
+};
