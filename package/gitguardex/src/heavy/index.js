@@ -131,6 +131,8 @@ function guardUnits(script, logFile = guardLogFile()) {
       '',
       '[Service]',
       'Type=oneshot',
+      // A oneshot has no start timeout by default; a hung tick would stall the timer.
+      'TimeoutStartSec=30s',
       // Escape systemd specifiers (%) and environment references ($) in the path.
       `ExecStart=/usr/bin/env bash ${JSON.stringify(script).replace(/%/g, '%%').replace(/\$/g, '$$$$')}`,
       // The log path mem-doctor reads, fixed at install time (Environment= expands only %).

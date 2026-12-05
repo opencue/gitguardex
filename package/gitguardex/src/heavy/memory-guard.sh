@@ -238,13 +238,22 @@ pressure=0
 stalled && pressure=1
 # The 10-60 s PSI averages still show a stall a recent stop already ended:
 # for a minute after one, act on MemAvailable alone.
-if (( pressure )) && [[ -n "$state_dir" ]] && read -r last_stop < "$state_dir/last-stop" 2>/dev/null &&
+if (( pressure )) && [[ -n "$state_dir" ]] && read -r last_stop 2>/dev/null < "$state_dir/last-stop" &&
   [[ "$last_stop" =~ ^[0-9]+$ ]] && (( $(date +%s) - last_stop < 60 )); then
   pressure=0
 fi
 
 # Leave evidence: under pressure, name the largest processes (name and script only).
-if (( host < notify_below || pressure )); then
+# Above the critical level once a minute, so a long low-RAM stretch does not flood the log.
+snapshot_due=1
+if (( host >= critical && ! dry_run )) && [[ -n "$state_dir" ]]; then
+  last_snapshot=0
+  read -r last_snapshot 2>/dev/null < "$state_dir/last-snapshot" || true
+  [[ "$last_snapshot" =~ ^[0-9]+$ ]] || last_snapshot=0
+  (( $(date +%s) - last_snapshot >= 60 )) || snapshot_due=0
+fi
+if (( snapshot_due && (host < notify_below || pressure) )); then
+  (( dry_run )) || [[ -z "$state_dir" ]] || { date +%s > "$state_dir/last-snapshot"; } 2>/dev/null || true
   while IFS= read -r line; do say 'Top RAM: pid %s' "$line"; done < <(
     classified | sort -k3,3nr | awk '{a=$0; for (j=1;j<=7;j++) sub(/^ *[^ ]+ +/, "", a); printf "%s %d %s %s\n", $1, $3/1024, $7, a; if (++k >= 3) exit}')
 fi
@@ -346,8 +355,13 @@ if (( host < critical || pressure )); then
     if short_of_ram "$critical"; then signal_members KILL "$members" >/dev/null; fi
     exit 0
   fi
-  say 'CRITICAL: %s MiB host headroom; no build/test/Codex tree to stop.' "$host"
-  alarm critical 30 "Low RAM: ${host} MiB free" 'No build, test or Codex job to stop. Close something now.'
+  if (( host < critical )); then
+    say 'CRITICAL: %s MiB host headroom; no build/test/Codex tree to stop.' "$host"
+    alarm critical 30 "Low RAM: ${host} MiB free" 'No build, test or Codex job to stop. Close something now.'
+  else # memory stalls with RAM free: report them, but this is not a low-RAM alarm
+    say 'Memory stalls (%s MiB free); no build/test/Codex tree to stop.' "$host"
+    alarm normal 300 'Memory stalls' "The system is waiting on memory (${host} MiB free); no build, test or Codex job to stop."
+  fi
 elif (( host < threshold )); then
   printf 'Memory warning: %s MiB host headroom; no eligible GitGuardex build/test to stop.\n' "$host"
   (( host >= notify_below )) ||

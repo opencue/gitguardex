@@ -87,14 +87,15 @@ the largest `gx run-heavy` scope. Below 3.5 GiB free RAM
 process tree per tick that runs outside the queue: builds and tests first, then
 headless Codex (`codex exec`), then interactive Codex; Codex servers such as
 `codex app-server` are never selected. It never selects agent CLIs such as
-Claude Code, the desktop, shells, or databases. Each stop raises a desktop
+Claude Code, the desktop, shells, or databases. Shells a job started itself
+(`sh -c` from npm scripts or make) are part of its tree and stop with it. Each stop raises a desktop
 notification (`notify-send`), and a warning appears below 5 GiB
 (`GX_GUARD_NOTIFY_MIB`). A single build, test or Codex process larger than a quarter of RAM
 (`GX_GUARD_RUNAWAY_MIB`) that grew by 200 MiB or more since the last tick is
 stopped once free RAM is below the reserve. The guard only signals your own
 processes, skips jobs queued by `gx run-heavy` in that stage, never signals
-protected processes (agent CLIs, shells, desktop, browsers, editors, databases,
-Codex servers) inside a stopped tree, and checks each process's start time
+protected processes (agent CLIs, desktop, browsers, editors, databases, Codex
+servers) inside a stopped tree, and checks each process's start time
 before escalating to SIGKILL. On hosts under 32 GiB the default thresholds shrink with RAM.
 Under pressure the guard logs the three largest processes by name and script
 only, never their arguments. Stops and snapshots go to the journal and to

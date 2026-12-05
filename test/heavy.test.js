@@ -542,7 +542,7 @@ test('install-guard writes the memory guard and its timer once and enables it', 
   const oddService = readFileSync(path.join(odd, 'cfg/systemd/user/gx-build-memory-guard.service'), 'utf8');
   assert.ok(oddService.includes('odd %%h $$X/'), oddService);
   assert.throws(
-    () => installMemoryGuard({ home, systemctl: () => ({ status: 1, stderr: 'no user bus' }) }),
+    () => installMemoryGuard({ home, env: {}, systemctl: () => ({ status: 1, stderr: 'no user bus' }) }),
     /daemon-reload failed: no user bus/
   );
 });
@@ -665,6 +665,10 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   // stop: the PSI averages still show the stall that stop ended.
   writeFileSync(path.join(dir, 'pressure'), 'some avg10=60.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=50.00 avg60=30.00 avg300=5.00 total=1\n');
   assert.match(guard(rows, 20000).stdout, /stopping build\/test tree pid 9000210/);
+  // Stalls with RAM free and nothing to stop are reported, not raised as low RAM.
+  const stallOnly = guard(rows.filter(([pid]) => pid === 9000100), 20000).stdout;
+  assert.match(stallOnly, /^Memory stalls \(20000 MiB free\); no build\/test\/Codex tree to stop\.$/m);
+  assert.doesNotMatch(stallOnly, /CRITICAL/);
   mkdirSync(path.join(dir, 'gx-memory-guard'), { recursive: true });
   writeFileSync(path.join(dir, 'gx-memory-guard/last-stop'), `${Math.floor(Date.now() / 1000)}\n`);
   assert.equal(guard(rows, 20000).stdout, '');
