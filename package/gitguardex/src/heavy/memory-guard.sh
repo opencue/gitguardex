@@ -7,9 +7,10 @@
 #      Codex. Desktop, agent CLIs (claude), shells, databases are never chosen.
 # It also raises a desktop alarm, so the user sees why work stopped.
 set -euo pipefail
+umask 077 # the log and state files name processes; keep them private
 
 meminfo="${GX_GUARD_MEMINFO:-/proc/meminfo}"
-total_mib="$(awk '/^MemTotal:/ {print int($2/1024); exit}' "$meminfo")"
+total_mib="$(awk '/^MemTotal:/ && $2 ~ /^[0-9]+$/ {print int($2/1024); exit}' "$meminfo" 2>/dev/null || true)"
 total_mib="${total_mib:-0}"
 # Defaults fit 32 GiB and shrink with RAM, so a small host is not "low" at idle:
 # reserve 7 GiB/22%, notify 5 GiB/16%, critical 3.5 GiB/11% (above earlyoom's 10%).
@@ -17,10 +18,18 @@ scaled() { local cap="$1" percent="$2" share; share=$(( total_mib * percent / 10
 threshold="${GX_BUILD_GUARD_AVAILABLE_MIB:-$(scaled 7168 22)}"
 critical="${GX_GUARD_CRITICAL_MIB:-$(scaled 3584 11)}"
 notify_below="${GX_GUARD_NOTIFY_MIB:-$(scaled 5120 16)}"
+runaway_mib="${GX_GUARD_RUNAWAY_MIB:-$(( total_mib / 4 ))}"
+growth_mib="${GX_GUARD_RUNAWAY_GROWTH_MIB:-200}" # per tick, to count as growing
 psi="${GX_GUARD_PRESSURE:-/proc/pressure/memory}"
-manager="${GX_GUARD_CGROUP_MANAGER:-/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service}"
+proc="${GX_GUARD_PROC:-/proc}"
+uid="$(id -u)"
+manager="${GX_GUARD_CGROUP_MANAGER:-/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service}"
+state_dir="${XDG_RUNTIME_DIR:-/tmp}/gx-memory-guard-$uid"
 dry_run=0
 [[ "${1:-}" != --dry-run ]] || dry_run=1
+
+# Never stopped, and never signalled as part of another job's tree.
+protected='^(claude|gnome-.*|gdm.*|Xwayland|Xorg|systemd.*|\(sd-pam\)|dbus.*|pipewire.*|wireplumber|plasmashell|kwin.*|postgres|mysqld|redis-server|containerd.*|dockerd|docker-proxy|tmux.*|screen|bash|sh|dash|fish|zsh|sudo|ps|awk|sleep|earlyoom|kitty|ghostty|alacritty|wezterm.*|chrome|chromium|firefox.*|code|nvim|vim|emacs)$'
 
 log_file="${GX_GUARD_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/gitguardex/memory-guard.log}"
 say() { # say <printf-format> [args...]: journal line + timestamped log file entry
@@ -36,8 +45,8 @@ say() { # say <printf-format> [args...]: journal line + timestamped log file ent
   printf '%s %s\n' "$(date '+%F %T')" "$line" >> "$log_file" 2>/dev/null || true
 }
 
-host_available_mib() {
-  awk '/^MemAvailable:/ {print int($2/1024); exit}' "$meminfo"
+host_available_mib() { # fails on a missing or malformed reading: no reading, no action
+  awk '/^MemAvailable:/ && $2 ~ /^[0-9]+$/ {print int($2/1024); found=1; exit} END {exit !found}' "$meminfo" 2>/dev/null
 }
 available_mib() {
   # A separate app.slice limit can get much closer to OOM than MemAvailable
@@ -55,19 +64,27 @@ available_mib() {
   done
   printf '%d\n' "$((host > 0 ? host : 0))"
 }
-stalled() {
+stalled() { # true only for a well-formed "full" row over the limits
   [[ -r "$psi" ]] &&
-    awk '/^full / {split($2,a,"="); split($3,b,"="); exit !(a[2]>=35 && b[2]>=20)}' "$psi"
+    awk '/^full / && $2 ~ /^avg10=[0-9.]+$/ && $3 ~ /^avg60=[0-9.]+$/ {
+      split($2,a,"="); split($3,b,"="); hit=(a[2]>=35 && b[2]>=20); exit
+    } END {exit !hit}' "$psi" 2>/dev/null
+}
+short_of_ram() { # short_of_ram <limit-MiB>: fresh reading below the limit, or stalled
+  local now
+  now="$(host_available_mib)" || return 1
+  (( now < $1 )) || stalled
 }
 
 alarm() { # alarm <urgency> <min-interval-s> <title> <body>
   (( ! dry_run )) || return 0
-  local dir="${XDG_RUNTIME_DIR:-/tmp}/gx-memory-guard" now last=0
-  mkdir -p "$dir"
+  local now last=0
+  mkdir -p "$state_dir" 2>/dev/null || return 0
   now="$(date +%s)"
-  [[ -r "$dir/notify-$1" ]] && read -r last < "$dir/notify-$1"
+  [[ -r "$state_dir/notify-$1" ]] && read -r last < "$state_dir/notify-$1" || true
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
   (( now - last >= $2 )) || return 0
-  printf '%s\n' "$now" > "$dir/notify-$1"
+  printf '%s\n' "$now" > "$state_dir/notify-$1"
   command -v notify-send >/dev/null &&
     notify-send -u "$1" -a 'GitGuardex memory guard' -i dialog-warning "$3" "$4" 2>/dev/null || true
   if [[ "$1" == critical ]] && command -v canberra-gtk-play >/dev/null; then
@@ -75,82 +92,117 @@ alarm() { # alarm <urgency> <min-interval-s> <title> <body>
   fi
 }
 
-# Print "<root-pid> <tier> <tree-MiB> <args>" for the process tree to stop.
-pick_runaway() {
-  ps -eo pid=,ppid=,rss=,comm=,args= | awk -v self="$$" '
+# One snapshot of this user's processes: "pid ppid rss-KiB cgroup comm args".
+snapshot="$(ps -u "$uid" -o pid=,ppid=,rss=,cgroup:400=,comm=,args= 2>/dev/null || true)"
+
+# Classify every process (tier 1 build/test, 2 headless Codex, 3 interactive
+# Codex, 0 other, -1 protected) and print "<pid> <ppid> <rss> <tier> <queued> <comm> <args>".
+classified() {
+  awk -v self="$$" -v protected="$protected" '
   function tier(c, a,   b) {
-    if (c ~ /^(claude|gnome-|gdm|Xwayland|Xorg|systemd|dbus|pipewire|wireplumber|postgres|mysqld|redis|containerd|dockerd|docker-proxy|tmux|screen|bash|sh|dash|fish|zsh|sudo|ps|awk|sleep|earlyoom|kitty|ghostty|alacritty|wezterm)/) return 0
+    if (c ~ protected && !(c ~ /^chrom/ && a ~ /--user-data-dir=\/tmp\/playwright/)) return -1
     b = a; sub(/ .*/, "", b); sub(/.*\//, "", b)
+    # Codex first: servers and other subcommands are never jobs, whatever their arguments say.
+    if (a ~ /(^|[ \/])codex( [^ ]+)* (app-server|mcp-server|mcp|login|logout|proto|completion|sandbox)( |$)/) return -1
+    if (a ~ /(^|[ \/])codex( [^ ]+)* (exec|e)( |$)|codex-companion/) return 2
+    # Dev servers and watchers are long-lived helpers, not finite builds or tests.
+    if (a ~ /(^|[ \/])(esbuild|webpack|tsc|vite|vitest|jest|next|astro|nuxt)( [^ ]+)* (--service|--serve|--watch|-w|serve|dev|preview)( |=|$)/) return 0
     if (b ~ /^(cargo|rustc|cc1|cc1plus|ld|ld\.lld|mold|tsc|vitest|jest|mocha|pytest|webpack|esbuild|rollup|ninja|make|gradle)$/) return 1
     if (a ~ /(^|[ \/])(vitest|jest|mocha|playwright|tsc|turbo|nx)( |$)/) return 1
     if (a ~ /--test( |$)|\.(test|spec)\.[cm]?[jt]sx?( |$)|build-site|scripts\/build|(next|vite|astro|nuxt|svelte-kit) build|go (build|test)|docker build/) return 1
     if (a ~ /(^|\/)(npm|pnpm|yarn|bun|npx)( [^ ]+)* (test|build|typecheck|run (test|build|typecheck|e2e)[^ ]*)( |$)/) return 1
     if (a ~ /--user-data-dir=\/tmp\/playwright/) return 1
-    # Codex: headless "exec" runs are workers; a bare TUI launch is interactive.
-    # Servers and other subcommands (app-server, mcp-server, login, ...) are never stopped.
-    if (a ~ /codex( [^ ]+)* (app-server|mcp-server|mcp|login|logout|proto|completion|sandbox)( |$)/) return 0
-    if (a ~ /codex( [^ ]+)* (exec|e)( |$)|codex-companion/) return 2
     if (a ~ /(^|\/)codex( |$)|launch codex/) return 3
     return 0
   }
-  {
-    pid=$1; pp[pid]=$2; rss[pid]=$3
-    a=$0; sub(/^ *[0-9]+ +[0-9]+ +[0-9]+ +[^ ]+ +/, "", a); args[pid]=a
-    t[pid]=(pid==self ? 0 : tier($4, a)); kids[$2]=kids[$2] " " pid
-  }
-  function treerss(p,   n, i, s, k) { s=rss[p]; n=split(kids[p], k, " "); for (i=1;i<=n;i++) s+=treerss(k[i]); return s }
+  NF >= 5 && $1 != self {
+    a=$0; sub(/^ *[0-9]+ +[0-9]+ +[0-9]+ +[^ ]+ +[^ ]+ */, "", a)
+    queued=($4 ~ /-gxheavy\.slice\/run-[^\/]+\.scope/) # stage 1 owns queued jobs
+    printf "%s %s %s %d %d %s %s\n", $1, $2, $3, tier($5, a), queued, $5, a
+  }' <<< "$snapshot"
+}
+
+# Print "<root-pid> <tier> <tree-MiB> <args>" for the unqueued job tree to stop:
+# lowest tier first (build/test, then headless Codex, then interactive Codex), then largest.
+pick_job() {
+  classified | awk '
+  { pid=$1; pp[pid]=$2; rss[pid]=$3; t[pid]=$4; q[pid]=$5; kids[$2]=kids[$2] " " pid
+    a=$0; for (i=1;i<=6;i++) sub(/^ *[^ ]+ +/, "", a); args[pid]=a }
+  function treerss(p,   n, i, s, k) { s=(t[p] < 0 ? 0 : rss[p]); n=split(kids[p], k, " "); for (i=1;i<=n;i++) s+=treerss(k[i]); return s }
   END {
     for (p in t) {
-      if (!t[p]) continue
-      r=p; while ((pp[r] in t) && t[pp[r]]==t[p]) r=pp[r]  # job root: climb within one tier
+      if (t[p] < 1 || q[p]) continue
+      r=p; while ((pp[r] in t) && t[pp[r]]==t[p] && !q[pp[r]]) r=pp[r]  # job root: climb within one tier
       if (r in seen) continue; seen[r]=1
-      s=treerss(r)
-      # Trees of 256 MiB+ first, then by tier (build/test < codex worker < codex), then size.
-      score=(s>=262144 ? t[p] : t[p]+3)*1e9 - s
+      s=treerss(r); score=t[p]*1e12 - s
       if (best=="" || score<bestscore) { best=r; bestscore=score; bt=t[p]; bs=s }
     }
     if (best!="") printf "%s %d %d %s\n", best, bt, bs/1024, substr(args[best],1,160)
   }'
 }
 
-tree_pids() {
-  ps -eo pid=,ppid= | awk -v root="$1" '{k[$2]=k[$2]" "$1} END{q[1]=root;n=1;i=1;while(i<=n){p=q[i++];print p;m=split(k[p],c," ");for(j=1;j<=m;j++)q[++n]=c[j]}}'
+start_time() { awk '{sub(/.*\) /, ""); print $20}' "$proc/$1/stat" 2>/dev/null || true; }
+
+# Print "<pid> <start-time>" for a tree, skipping protected descendants (a shell
+# or agent CLI beneath a job is not signalled; its own children still are).
+tree_members() {
+  local pid
+  while read -r pid; do printf '%s %s\n' "$pid" "$(start_time "$pid")"; done < <(
+    classified | awk -v root="$1" '
+      { k[$2]=k[$2] " " $1; t[$1]=$4 }
+      END { q[1]=root; n=1; i=1
+        while (i<=n) { p=q[i++]; if (p==root || t[p] >= 0) print p; m=split(k[p], c, " "); for (j=1;j<=m;j++) q[++n]=c[j] } }')
 }
 
-# Print "<pid> <rss-MiB> <comm> <args>" for the N largest processes (all, or
-# only those an agent may stop when the second argument is "stoppable").
-top_processes() {
-  ps -eo pid=,rss=,comm=,args= --sort=-rss | awk -v n="$1" -v only="${2:-}" -v self="$$" '
-    $1 == self { next }
-    only == "stoppable" && $3 ~ /^(claude|gnome-|gdm|Xwayland|Xorg|systemd|dbus|pipewire|wireplumber|postgres|mysqld|redis|containerd|dockerd|tmux|screen|bash|sh|dash|fish|zsh|sudo|earlyoom|kitty|ghostty|alacritty|wezterm|chrome|firefox)/ { next }
-    { a=$0; sub(/^ *[0-9]+ +[0-9]+ +[^ ]+ +/, "", a); printf "%s %d %s %s\n", $1, $2/1024, $3, substr(a,1,200); if (++k >= n) exit }'
+# signal_members <signal> <members>: only processes whose start time still
+# matches, so a PID reused during the grace period is never hit.
+signal_members() {
+  local sig="$1" pid start
+  while read -r pid start; do
+    [[ -n "$pid" && -n "$start" && "$(start_time "$pid")" == "$start" ]] || continue
+    kill "-$sig" "$pid" 2>/dev/null || true
+  done <<< "$2"
 }
 
-host="$(host_available_mib)"
+if ! host="$(host_available_mib)"; then
+  echo 'Memory guard: no valid MemAvailable reading; no action this tick.'
+  exit 0
+fi
 pressure=0
 stalled && pressure=1
 
-# Stage 0: one runaway process (default: a quarter of RAM) is stopped once RAM
-# falls below the reserve, before it drains RAM and earlyoom picks a browser tab.
-runaway_mib="${GX_GUARD_RUNAWAY_MIB:-$(( total_mib / 4 ))}"
+# Stage 0: one runaway process (default: a quarter of RAM) that grew by at least
+# GX_GUARD_RUNAWAY_GROWTH_MIB since the last tick is stopped once RAM falls below
+# the reserve, before it drains RAM and earlyoom picks a browser tab.
 if (( runaway_mib > 0 )); then
-  read -r big_pid big_mib big_comm big_args < <(top_processes 1 stoppable) || true
-  # Only once RAM runs short: a large process on an otherwise healthy host stays.
-  if [[ -n "${big_pid:-}" ]] && (( big_mib >= runaway_mib && host < threshold )); then
-    say 'RUNAWAY: pid %s %s uses %s MiB (limit %s MiB, %s MiB free): %s' "$big_pid" "$big_comm" "$big_mib" "$runaway_mib" "$host" "$big_args"
-    (( ! dry_run )) || exit 0
-    mapfile -t pids < <(tree_pids "$big_pid")
-    kill -TERM "${pids[@]}" 2>/dev/null || true
-    alarm critical 0 "Runaway process stopped: ${big_mib} MiB" "${big_comm} pid ${big_pid}: ${big_args:0:120}"
-    sleep 3
-    kill -KILL "${pids[@]}" 2>/dev/null || true
-    exit 0
+  read -r big_pid big_kib big_tier big_comm big_args < <(
+    classified | awk '$4 >= 0 && !$5' | sort -k3,3nr | awk '{a=$0; for (i=1;i<=6;i++) sub(/^ *[^ ]+ +/, "", a); print $1, $3, $4, $6, a; exit}') || true
+  if [[ -n "${big_pid:-}" ]]; then
+    big_mib=$(( big_kib / 1024 ))
+    big_start="$(start_time "$big_pid")"
+    last_pid='' last_start='' last_mib=0
+    mkdir -p "$state_dir" 2>/dev/null &&
+      { read -r last_pid last_start last_mib < "$state_dir/runaway-sample" || true; } 2>/dev/null
+    printf '%s %s %s\n' "$big_pid" "${big_start:-0}" "$big_mib" > "$state_dir/runaway-sample" 2>/dev/null || true
+    if [[ "$last_pid" == "$big_pid" && "$last_start" == "${big_start:-0}" ]] &&
+      (( big_mib >= runaway_mib && big_mib - ${last_mib:-0} >= growth_mib && host < threshold )); then
+      say 'RUNAWAY: pid %s %s uses %s MiB (+%s MiB in one tick; limit %s MiB, %s MiB free): %s' \
+        "$big_pid" "$big_comm" "$big_mib" "$(( big_mib - last_mib ))" "$runaway_mib" "$host" "$big_args"
+      (( ! dry_run )) || exit 0
+      members="$(tree_members "$big_pid")"
+      signal_members TERM "$members"
+      alarm critical 0 "Runaway process stopped: ${big_mib} MiB" "${big_comm} pid ${big_pid} grew past ${runaway_mib} MiB."
+      sleep 3
+      if short_of_ram "$threshold"; then signal_members KILL "$members"; fi
+      exit 0
+    fi
   fi
 fi
 
 # Leave evidence: under pressure, name the largest processes in the journal.
 if (( host < notify_below || pressure )); then
-  while IFS= read -r line; do say 'Top RAM: pid %s' "$line"; done < <(top_processes 3)
+  while IFS= read -r line; do say 'Top RAM: pid %s' "$line"; done < <(
+    sort -k3,3nr <<< "$snapshot" | awk 'NF >= 5 {a=$0; for (i=1;i<=5;i++) sub(/^ *[^ ]+ +/, "", a); printf "%s %d %s %s\n", $1, $3/1024, $5, substr(a,1,160); if (++k >= 3) exit}')
 fi
 
 # Stage 1: transient, memory-limited GitGuardex workers only.
@@ -182,8 +234,8 @@ if [[ -n "$target" ]]; then
   alarm critical 30 "Low RAM: ${target_available} MiB free" "Stopping GitGuardex heavy job ${target} ($((largest/1024/1024)) MiB)."
   systemctl --user kill --kill-whom=all --signal=SIGTERM "$target" || exit 0
   sleep 2
-  if systemctl --user is-active --quiet "$target" &&
-    { (( $(available_mib "$(host_available_mib)" "$target_cgroup") < threshold )) || stalled; }; then
+  if systemctl --user is-active --quiet "$target" && now="$(host_available_mib)" &&
+    { (( $(available_mib "$now" "$target_cgroup") < threshold )) || stalled; }; then
     systemctl --user kill --kill-whom=all --signal=SIGKILL "$target" || true
   fi
   exit 0
@@ -191,19 +243,17 @@ fi
 
 # Stage 2: heavy work started outside the queue (agent shells, tmux, Codex).
 if (( host < critical || pressure )); then
-  read -r rpid rtier rmib rargs < <(pick_runaway) || true
+  read -r rpid rtier rmib rargs < <(pick_job) || true
   if [[ -n "${rpid:-}" ]]; then
     label=('' 'build/test' 'Codex worker' 'interactive Codex')
     say 'CRITICAL: %s MiB host headroom; stopping %s tree pid %s (%s MiB): %s' "$host" "${label[$rtier]}" "$rpid" "$rmib" "$rargs"
     (( ! dry_run )) || exit 0
-    mapfile -t pids < <(tree_pids "$rpid")
-    kill -TERM "${pids[@]}" 2>/dev/null || true
-    alarm critical 0 "Low RAM: ${host} MiB free" "Stopped ${label[$rtier]} (${rmib} MiB): ${rargs:0:90}"
+    members="$(tree_members "$rpid")"
+    signal_members TERM "$members"
+    alarm critical 0 "Low RAM: ${host} MiB free" "Stopped ${label[$rtier]} pid ${rpid} (${rmib} MiB)."
     sleep 3
     # Escalate only while RAM is still short; a job that exits on SIGTERM frees it.
-    if (( $(host_available_mib) < critical )) || stalled; then
-      kill -KILL "${pids[@]}" 2>/dev/null || true
-    fi
+    if short_of_ram "$critical"; then signal_members KILL "$members"; fi
     exit 0
   fi
   say 'CRITICAL: %s MiB host headroom; no build/test/Codex tree to stop.' "$host"

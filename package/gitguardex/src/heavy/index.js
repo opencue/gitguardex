@@ -132,7 +132,6 @@ function guardUnits(script) {
       '[Service]',
       'Type=oneshot',
       `ExecStart=/usr/bin/env bash ${JSON.stringify(script)}`,
-      'Nice=-5',
       '',
     ].join('\n'),
     timer: [
