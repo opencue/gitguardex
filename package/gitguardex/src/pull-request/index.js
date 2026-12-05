@@ -426,7 +426,7 @@ function getPullRequestStatus(repoRoot, branch, checkNames) {
     headSha: pr.headRefOid || '',
     base: pr.baseRefName,
     checks: rollup.summary,
-    ...(checkNames ? { hasAnyChecks: Boolean(checks?.length) } : {}),
+    ...(checkNames ? { hasAnyChecks: Boolean(checks?.length), skippedNames: rollup.skippedNames } : {}),
     failedNames: rollup.failedNames,
     successNames: rollup.successNames,
     billingWaivedNames: rollup.waivedNames,

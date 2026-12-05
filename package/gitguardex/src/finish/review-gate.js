@@ -150,7 +150,8 @@ function waitForPullRequestHead(repoRoot, branch, expectedHeadSha, options = {})
  * keeps polling rather than being misread as check-less.
  *
  * With checkNames, wait for the configured names and accept GitHub's
- * mergeable UNSTABLE verdict. Otherwise the gate considers the full rollup.
+ * mergeable UNSTABLE verdict. A passing test merge commit can satisfy the
+ * named checks directly. Otherwise the gate considers the PR rollup.
  *
  * Default fail-closed semantics:
  *  - any failed OR cancelled check blocks (a cancelled required check is NOT a pass);
@@ -160,7 +161,7 @@ function waitForPullRequestHead(repoRoot, branch, expectedHeadSha, options = {})
  *  - a check-less PR is only declared `no-checks` after a grace window, so a freshly
  *    promoted PR whose checks have not registered yet is not misread.
  *
- * @returns {{status: 'green'|'checks-failed'|'merge-blocked'|'no-checks'|'stale-head'|'timeout'|'no-pr', pr?: object}}
+ * @returns {{status: 'green'|'checks-failed'|'merge-blocked'|'no-checks'|'stale-head'|'wrong-base'|'timeout'|'no-pr', pr?: object, mergeChecksPassed?: boolean}}
  */
 function waitForGreenCi(repoRoot, branch, options = {}) {
   const timeoutSeconds = options.timeoutSeconds || DEFAULT_GATE_TIMEOUT_SECONDS;
@@ -175,6 +176,7 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
   // auto-fix round), where the checks GitHub reports can still belong to the
   // commit that push replaced.
   const expectHeadSha = String(options.expectHeadSha || '').trim();
+  const expectBase = options.expectBase;
   // Checks already failing on the base branch. Empty (the default) reproduces
   // the original absolute-green behavior exactly.
   const baseline = options.baselineFailures instanceof Set ? options.baselineFailures : new Set();
@@ -212,6 +214,13 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
       // eslint-disable-next-line no-continue
       continue;
     }
+    if (expectBase && snap.base !== expectBase) return { status: 'wrong-base', pr: snap };
+    const mss = snap.mergeStateStatus;
+    const mergeable = !snap.isDraft && snap.mergeable === 'MERGEABLE';
+    // The test merge commit can have a different rollup from the PR head.
+    if (mergeable && (!mss || trustedStates.has(mss)) && options.verifyMergeChecks?.()) {
+      return { status: 'green', pr: snap, mergeChecksPassed: true };
+    }
     const c = snap.checks;
     // A failed or cancelled check is terminal and never a pass — UNLESS it is
     // already failing on the base branch, in which case this change did not
@@ -240,12 +249,11 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
 
     const accountedNames = checkNames && new Set([
       ...(snap.successNames || []),
+      ...(snap.skippedNames || []),
       ...billingWaivedNames,
       ...(onlyBaselineFailures ? failedNames : [])
     ]);
     const namedReady = !checkNames || options.checkNames.every((name) => accountedNames.has(name));
-    const mss = snap.mergeStateStatus;
-    const mergeable = !snap.isDraft && snap.mergeable === 'MERGEABLE';
     // In baseline mode GitHub can still call the PR BLOCKED solely because a
     // known-red, non-required check failed. If every failure is already in the
     // base baseline and GitHub still says the branch is mergeable, that state is
@@ -937,6 +945,11 @@ function failUnlessGreen(ci, { prNumber, baseBranch, options = {}, progress, pus
         'commit that push replaced, so their green says nothing about the code being merged.'
     );
   }
+  if (ci.status === 'wrong-base') {
+    const seen = ci.pr?.base || 'unknown';
+    reportProgress(progress, 'fail', 'ci', `unexpected PR base ${seen}`);
+    throw new Error(`CI gate: PR #${prNumber} targets '${seen}', expected '${baseBranch}'. Refusing to merge.`);
+  }
   if (ci.status === 'timeout') {
     reportProgress(progress, 'fail', 'ci', 'timed out');
     throw new Error(`review gate: timed out waiting for CI to go green on PR #${prNumber}.`);
@@ -1012,7 +1025,9 @@ function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {
       requireChecks: true,
       baselineFailures,
       checkNames: ciChecks,
-      expectHeadSha: pushedHeadSha
+      expectHeadSha: pushedHeadSha,
+      expectBase: baseBranch,
+      verifyMergeChecks: () => hasPassingMergeChecks(repoRoot, prNumber, testedBaseSha, pushedHeadSha, ciChecks)
     });
   } catch (error) {
     reportProgress(progress, 'fail', 'ci', error.message);
@@ -1026,11 +1041,11 @@ function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {
   const missing = ciChecks.filter((name) => !passed.has(name));
   const waived = Array.isArray(ci.billingWaivedNames) ? ci.billingWaivedNames : [];
   let fallback = '';
-  if (waived.length > 0 || ci.requiresLocalPreflight) fallback = 'GitHub checks did not run';
-  else if (missing.length > 0) fallback = `named check(s) did not pass: ${missing.join(', ')}`;
-  else if (reviewedBaseSha !== testedBaseSha) fallback = `'${baseBranch}' moved while CI ran`;
-  else if (!hasPassingMergeChecks(repoRoot, prNumber, reviewedBaseSha, pushedHeadSha, ciChecks)) {
-    fallback = 'named checks did not verify the current test merge commit';
+  if (reviewedBaseSha !== testedBaseSha) fallback = `'${baseBranch}' moved while CI ran`;
+  else if (!ci.mergeChecksPassed) {
+    if (waived.length > 0 || ci.requiresLocalPreflight) fallback = 'GitHub checks did not run';
+    else if (missing.length > 0) fallback = `named check(s) did not pass: ${missing.join(', ')}`;
+    else fallback = 'named checks did not verify the current test merge commit';
   }
   if (fallback) {
     reportProgress(progress, 'complete', 'ci', `${fallback}; local preflight required`);

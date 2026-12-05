@@ -121,7 +121,11 @@ function harness(overrides = {}, successNames = ['test', 'lint', 'docs']) {
         [...options.baselineFailures],
         options.checkNames
       ]);
-      return { status: 'green', pr: { mergeStateStatus: 'CLEAN', successNames } };
+      return {
+        status: 'green',
+        pr: { mergeStateStatus: 'CLEAN', successNames },
+        mergeChecksPassed: options.verifyMergeChecks()
+      };
     },
     waitForPullRequestHead: () => assert.fail('head already current'),
     ...overrides
@@ -152,7 +156,7 @@ test('CI gate skips the local preflight only when every named check passed on th
   assert.ok(ok.stages.some(([method, stage]) => method === 'skip' && stage === 'review'));
 
   // An unrelated green workflow does not stand in for the suite.
-  const missing = harness({}, ['docs', 'lint']);
+  const missing = harness({ hasPassingMergeChecks: () => false }, ['docs', 'lint']);
   assert.equal(missing.run().requiresLocalPreflight, true);
   assert.ok(
     missing.stages.some(([, stage, detail]) => stage === 'ci' && /did not pass: test/.test(detail))
@@ -219,6 +223,7 @@ test('CI waiter keeps polling for missing named checks and accepts an unrelated 
   t.mock.getter(require('../package/gitguardex/src/context'), 'GH_BIN', () => fakeGh);
   const snapshot = {
     headRefOid: 'head1',
+    baseRefName: 'main',
     mergeable: 'MERGEABLE',
     mergeStateStatus: 'UNSTABLE'
   };
@@ -231,7 +236,7 @@ test('CI waiter keeps polling for missing named checks and accepts an unrelated 
   const namedGreen = check('test', 'SUCCESS');
   writeRollup('CLEAN', check('docs', 'SUCCESS'));
   let time = 0;
-  const wait = () => waitForGreenCi(checkout, 'agent/x', {
+  const wait = (options = {}) => waitForGreenCi(checkout, 'agent/x', {
     checkNames: ['test'],
     expectHeadSha: 'head1',
     timeoutSeconds: 3,
@@ -240,7 +245,8 @@ test('CI waiter keeps polling for missing named checks and accepts an unrelated 
     sleep: () => {
       time += 1000;
       writeRollup('UNSTABLE', unrelatedRed, ...(time >= 2000 ? [namedGreen] : []));
-    }
+    },
+    ...options
   });
   assert.equal(wait().status, 'green');
   assert.equal(time, 2000);
@@ -248,6 +254,52 @@ test('CI waiter keeps polling for missing named checks and accepts an unrelated 
   assert.equal(wait().status, 'checks-failed');
   writeRollup('BLOCKED', unrelatedRed, namedGreen);
   assert.equal(wait().status, 'merge-blocked');
+
+  for (const state of ['DIRTY', 'BEHIND']) {
+    writeRollup(state, unrelatedRed);
+    assert.equal(wait({ sleep: () => assert.fail('known merge blocker') }).status, 'merge-blocked');
+  }
+
+  const runGate = (hasPassingMergeChecks) => harness({
+    waitForGreenCi: (_repo, _branch, options) => wait({
+      ...options,
+      sleep: () => assert.fail('checks already settled')
+    }),
+    hasPassingMergeChecks
+  }).run({ ciChecks: ['test'], agentQuiet: true });
+
+  writeRollup('CLEAN', unrelatedRed, check('test', 'SKIPPED'));
+  assert.equal(runGate(() => false).requiresLocalPreflight, true);
+
+  for (const checks of [[unrelatedRed], [unrelatedRed, check('test', 'FAILURE')]]) {
+    writeRollup('UNSTABLE', ...checks);
+    assert.equal(runGate(() => true).requiresLocalPreflight, undefined);
+  }
+  assert.throws(() => runGate(() => false), /CI checks failed\/cancelled/);
+});
+
+test('CI gate rejects a retargeted PR before judging its checks against the original baseline', () => {
+  const pending = {
+    headSha: 'head1',
+    base: 'main',
+    checks: { total: 1, pending: 1 }
+  };
+  const retargeted = {
+    ...pending,
+    base: 'release',
+    checks: { total: 1, failed: 1 },
+    failedNames: ['test']
+  };
+  const snapshots = [pending, retargeted];
+  const gate = harness({
+    waitForGreenCi: (repo, branch, options) => waitForGreenCi(repo, branch, {
+      ...options,
+      getStatus: () => snapshots.shift(),
+      sleep: () => {}
+    }),
+    hasPassingMergeChecks: () => assert.fail('unexpected target')
+  });
+  assert.throws(() => gate.run(), /targets 'release', expected 'main'/);
 });
 
 test('CI gate refuses to merge on red CI or a stale PR head', () => {

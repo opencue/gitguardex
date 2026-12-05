@@ -94,6 +94,7 @@ function summarizeStatusCheckRollup(value, { isWaived = () => false } = {}) {
   const { checks, superseded } = latestStatusChecks(value);
   const failedNames = [];
   const successNames = [];
+  const skippedNames = [];
   const waivedNames = [];
   let waivedCount = 0;
   const summary = checks.reduce(
@@ -110,7 +111,11 @@ function summarizeStatusCheckRollup(value, { isWaived = () => false } = {}) {
         const name = checkName(check);
         if (name) successNames.push(name);
       }
-      else if (state === 'SKIPPED') acc.skipped = (acc.skipped || 0) + 1;
+      else if (state === 'SKIPPED') {
+        acc.skipped = (acc.skipped || 0) + 1;
+        const name = checkName(check);
+        if (name) skippedNames.push(name);
+      }
       else if (state === 'CANCELLED') acc.cancelled += 1;
       else if (failing) acc.failed += 1;
       else if (state === 'PENDING' || state === 'IN_PROGRESS' || state === 'QUEUED') acc.pending += 1;
@@ -130,6 +135,7 @@ function summarizeStatusCheckRollup(value, { isWaived = () => false } = {}) {
     summary,
     failedNames,
     successNames,
+    skippedNames,
     waivedNames,
     supersededCount: superseded.length,
   };
