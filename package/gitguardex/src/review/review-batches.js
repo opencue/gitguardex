@@ -63,6 +63,8 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
     const { lineMap } = partitionByAnchor([], diff);
     for (const row of normalizeImpactFollowUp(previousImpact, review.followUp, lineMap)) {
       const current = followUp.get(row.id);
+      // Every verified row cites evidence from its own batch. When batches
+      // disagree, the unmet requirement wins: fail closed, as the gate must.
       if (!current || current.status === 'unverified' || row.status === 'still-applies') {
         followUp.set(row.id, row);
       }
@@ -78,7 +80,9 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
     for (const label of value.improvements) improvements.set(label.toLowerCase(), label);
     for (const item of value.opportunities) opportunities.set(item.idea.toLowerCase(), item);
   }
-  if (improvements.size > MAX_IMPROVEMENTS_PER_REVIEW) {
+  // Like an unbatched review, a verdict without a diff-backed driver has no
+  // value record at all, so its improvements are not issued and cannot exceed the limit.
+  if (drivers.size && improvements.size > MAX_IMPROVEMENTS_PER_REVIEW) {
     throw new Error('complete review exceeds the required improvement record limit; split the PR');
   }
   return {

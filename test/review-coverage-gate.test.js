@@ -368,3 +368,10 @@ test('batched BugHunter keeps earlier findings when a later batch fails or the b
   const spent = huntBatches(['a', 'b'], undefined, 0, () => assert.fail('no budget left'));
   assert.equal(spent.status, 'unavailable');
 });
+
+test('collated batches without a diff-backed driver have no value record, as an unbatched review', () => {
+  const chunks = [fileDiff('a.js', 'a'), fileDiff('b.js', 'b')];
+  const labels = Array.from({ length: 20 }, (_, index) => `Requirement ${index}`);
+  const noDrivers = { findings: [], value: { drivers: [], improvements: labels, opportunities: [] } };
+  assert.equal(combineReviewBatches(chunks, [noDrivers, noDrivers], []).value, null);
+});
