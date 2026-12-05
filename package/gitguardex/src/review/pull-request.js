@@ -978,6 +978,8 @@ function runProviderReview(provider, diff, repoRoot, timeoutMs, runner = run, se
 }
 
 class ReviewProviderUnavailable extends Error {}
+const PROVIDER_QUOTA_PATTERN =
+  /usage limit|hit your (?:usage |rate )?limit|quota (?:exceeded|exhausted)|insufficient_quota|rate[_ ]limit(?:ed|[_ ](?:exceeded|reached))|\b429\b.*too many requests/i;
 
 function bugHunterUnavailable(reason) {
   return { status: 'unavailable', findings: [], reason };
@@ -1060,6 +1062,11 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
       if (result.status !== 0) {
         if (settings.bugHunter) return bugHunterUnavailable('provider exited unsuccessfully');
         const detail = String(result.stderr || '').trim();
+        // A provider out of quota never reviewed anything; let the caller switch
+        // reviewers instead of stalling every finish until the quota resets.
+        if (provider !== 'claude' && PROVIDER_QUOTA_PATTERN.test(`${detail}\n${result.stdout || ''}`)) {
+          throw new ReviewProviderUnavailable(`${provider} review unavailable: usage limit reached`);
+        }
         throw new Error(`${provider} review failed${detail ? `\n${detail}` : ''}`);
       }
       // A compliant provider always emits the findings JSON object (empty array

@@ -647,6 +647,15 @@ test('default PR review uses Codex, falling back to Claude only when Codex canno
   runCase(absent, 'codex', ['exec'], /codex review unavailable/);
   runCase(absent, undefined, ['exec', '--safe-mode'], /claude review unavailable/, absent);
   runCase({ status: 1 }, undefined, ['exec'], /codex review failed/);
+  // Out of quota, Codex reviewed nothing: Claude reviews instead of stalling the gate.
+  for (const stderr of ["You've hit your usage limit. Try again later.", 'ERROR: rate_limit_exceeded', 'HTTP 429 Too Many Requests']) {
+    runCase({ status: 1, stderr }, undefined, ['exec', '--safe-mode']);
+  }
+  runCase({ status: 1, stderr: 'usage limit reached' }, 'codex', ['exec'], /codex review unavailable: usage limit/);
+  runCase({ status: 1, stderr: 'usage limit reached' }, undefined, ['exec', '--safe-mode'], /claude review failed/, {
+    status: 1,
+    stderr: 'usage limit reached',
+  });
   runCase({ status: null, error: { code: 'ETIMEDOUT' } }, undefined, ['exec'], /timed out/);
   runCase({ status: 0, stdout: 'not JSON' }, undefined, ['exec', 'exec'], /parseable JSON findings/);
   runCase({
