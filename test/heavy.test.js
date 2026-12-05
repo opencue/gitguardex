@@ -594,7 +594,6 @@ function guardHarness(t) {
         PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
         XDG_RUNTIME_DIR: dir,
         GX_GUARD_LOG: log,
-        GX_GUARD_PROC: path.join(dir, 'proc'),
         GX_GUARD_MEMINFO: path.join(dir, 'meminfo'),
         GX_GUARD_PRESSURE: path.join(dir, 'pressure'),
         GX_GUARD_CGROUP_MANAGER: path.join(dir, 'cg'),
@@ -699,9 +698,9 @@ test('memory guard stops a growing runaway process and logs it', { skip: !linux 
   const { log, guard } = guardHarness(t);
   const base = [[9000100, 1, 900, 'claude', 'claude'], [9000600, 1, 12000, 'chrome', 'chrome --type=renderer']];
   const leak = (mib) => [...base, [9000500, 1, mib, 'node', 'node scripts/leak.test.mjs --secret=hunter2']];
-  // First sighting only records a sample; a steady process is never stopped.
-  assert.doesNotMatch(guard(leak(9000), 6000, 32000).stdout, /RUNAWAY/);
-  assert.doesNotMatch(guard(leak(9000), 6000, 32000).stdout, /RUNAWAY/);
+  // First sighting only records a sample (live ticks; a dry run leaves samples alone); a steady process is never stopped.
+  assert.doesNotMatch(guard(leak(9000), 6000, 32000, []).stdout, /RUNAWAY/);
+  assert.doesNotMatch(guard(leak(9000), 6000, 32000, []).stdout, /RUNAWAY/);
   // Grown past a quarter of RAM by 200+ MiB in one tick while RAM is short: stopped.
   const grown = guard(leak(9500), 6000, 32000, []);
   assert.equal(grown.status, 0, grown.stderr);
@@ -714,8 +713,8 @@ test('memory guard stops a growing runaway process and logs it', { skip: !linux 
   assert.doesNotMatch(readFileSync(log, 'utf8'), /hunter2/);
   // A large, growing process that is not a job (a dev server, an app) is never a runaway.
   const app = (mib) => [...base, [9000510, 1, mib, 'node', 'node server.js']];
-  guard(app(9000), 6000, 32000);
-  assert.doesNotMatch(guard(app(9800), 6000, 32000).stdout, /RUNAWAY/);
+  guard(app(9000), 6000, 32000, []);
+  assert.doesNotMatch(guard(app(9800), 6000, 32000, []).stdout, /RUNAWAY/);
   // With RAM to spare, growth alone is not a reason to stop anything.
   guard(leak(9500), 20000, 32000);
   assert.doesNotMatch(guard(leak(10500), 20000, 32000).stdout, /RUNAWAY/);
@@ -731,7 +730,15 @@ test('memory guard takes no action without a valid MemAvailable reading', { skip
   writeFileSync(path.join(dir, 'meminfo'), 'MemTotal: 32768000 kB\nMemAvailable: n/a\n');
   const result = spawnSync('bash', [path.join(root, 'package/gitguardex/src/heavy/memory-guard.sh'), '--dry-run'], {
     encoding: 'utf8',
-    env: { ...process.env, PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`, GX_GUARD_MEMINFO: path.join(dir, 'meminfo'), GX_GUARD_PRESSURE: path.join(dir, 'none') },
+    env: {
+      ...process.env,
+      PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
+      XDG_RUNTIME_DIR: dir,
+      GX_GUARD_LOG: path.join(dir, 'state/guard.log'),
+      GX_GUARD_MEMINFO: path.join(dir, 'meminfo'),
+      GX_GUARD_PRESSURE: path.join(dir, 'none'),
+      GX_GUARD_CGROUP_MANAGER: path.join(dir, 'cg'),
+    },
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /no valid MemAvailable reading; no action/);
@@ -761,6 +768,7 @@ test('memory guard stops the largest queued scope that accepts SIGTERM', { skip:
   const live = guard([], 1000, 0, []);
   assert.equal(live.status, 0, live.stderr);
   assert.match(live.stdout, /SIGTERM failed for run-a\.scope; trying the next scope/);
+  assert.match(readFileSync(path.join(dir, 'state/guard.log'), 'utf8'), /Memory guard: run-b\.scope accepted SIGTERM\./);
   assert.deepEqual(calls(), [
     '--user kill --kill-whom=all --signal=SIGTERM run-a.scope',
     '--user kill --kill-whom=all --signal=SIGTERM run-b.scope',

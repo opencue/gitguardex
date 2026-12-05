@@ -26,7 +26,6 @@ notify_below="$(mib "${GX_GUARD_NOTIFY_MIB:-}" "$(scaled 5120 16)")"
 runaway_mib="$(mib "${GX_GUARD_RUNAWAY_MIB:-}" "$(( total_mib / 4 ))")"
 growth_mib="$(mib "${GX_GUARD_RUNAWAY_GROWTH_MIB:-}" 200)" # per tick, to count as growing
 psi="${GX_GUARD_PRESSURE:-/proc/pressure/memory}"
-proc="${GX_GUARD_PROC:-/proc}"
 uid="$(id -u)"
 manager="${GX_GUARD_CGROUP_MANAGER:-/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service}"
 state_dir="${XDG_RUNTIME_DIR:-$HOME/.local/state/gitguardex}/gx-memory-guard"
@@ -278,8 +277,8 @@ if (( runaway_mib > 0 )); then
   previous=''
   [[ -z "$state_dir" ]] || previous="$(cat "$state_dir/runaway-samples" 2>/dev/null || true)"
   jobs="$(classified | awk -v floor="$(( runaway_mib * 1024 / 2 ))" '$4 >= 1 && !$5 && $3 >= floor')"
-  # Keep this tick's samples: "pid start MiB epoch".
-  if [[ -n "$state_dir" ]]; then
+  # Keep this tick's samples: "pid start MiB epoch". A dry run leaves the live samples alone.
+  if [[ -n "$state_dir" ]] && (( ! dry_run )); then
     { awk -v e="$now_epoch" '{print $1, $6, int($3/1024), e}' <<< "$jobs" > "$state_dir/runaway-samples"; } 2>/dev/null || true
   fi
   read -r big_pid big_mib big_grew big_comm big_label < <(
