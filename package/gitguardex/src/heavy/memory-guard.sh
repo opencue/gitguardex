@@ -73,10 +73,12 @@ stalled() { # true only for a well-formed "full" row over the limits
       split($2,a,"="); split($3,b,"="); hit=(a[2]>=35 && b[2]>=20); exit
     } END {exit !hit}' "$psi" 2>/dev/null
 }
-short_of_ram() { # short_of_ram <limit-MiB>: fresh reading below the limit, or stalled
+short_of_ram() { # short_of_ram <limit-MiB>: a fresh MemAvailable reading below the limit
+  # PSI averages (10-60 s windows) still show the stall a SIGTERM already ended,
+  # so escalation to SIGKILL looks at memory alone.
   local now
   now="$(host_available_mib)" || return 1
-  (( now < $1 )) || stalled
+  (( now < $1 ))
 }
 
 alarm() { # alarm <urgency> <min-interval-s> <title> <body>
@@ -107,7 +109,9 @@ snapshot="$(ps -u "$uid" -o pid=,ppid=,rss=,cgroup:400=,lstart=,comm=,args= 2>/d
 # start is lstart with "_" for spaces, and label is the executable plus script
 # only, so logs never carry arguments, prompts or credentials.
 classified() {
-  awk -v self="$$" -v protected="$protected" '
+  # The pattern goes through ENVIRON: awk -v would rewrite its backslash escapes.
+  GX_GUARD_PROTECTED="$protected" awk -v self="$$" '
+  BEGIN { protected = ENVIRON["GX_GUARD_PROTECTED"] }
   function base(x) { sub(/.*\//, "", x); return x }
   function codex_tier(w, n, i) {
     for (; i <= n && w[i] ~ /^-/; i++)
@@ -129,7 +133,8 @@ classified() {
       for (; i <= n && w[i] ~ /^-/; i++) {
         if (w[i] ~ /^--test(=.*)?$/) return 1
         if (w[i] == "-m") return (w[i+1] == "pytest") ? 1 : 0
-        if (w[i] ~ /^(-r|--require|--import|--loader|--experimental-loader|-e|--eval|-p|--print)$/) i++
+        if (w[i] ~ /^(-c|-e|--eval|-p|--print)$/) return 0 # inline code: no script to name
+        if (w[i] ~ /^(-r|--require|--import|--loader|--experimental-loader|-W|-X)$/) i++
       }
       if (i > n) return 0
       script = w[i]; b = base(script); i++
@@ -256,7 +261,7 @@ if (( runaway_mib > 0 )); then
     fi
     alarm critical 0 "Runaway process stopped: ${big_mib} MiB" "${big_comm} pid ${big_pid} grew past ${runaway_mib} MiB."
     sleep 3
-    if short_of_ram "$threshold"; then signal_members KILL "$members" >/dev/null; fi
+    if short_of_ram "$critical"; then signal_members KILL "$members" >/dev/null; fi
     exit 0
   fi
 fi
@@ -295,7 +300,7 @@ while read -r bytes target_available target_cgroup; do
   sleep 2
   # Escalate only the scope that accepted SIGTERM, and only while RAM is still short.
   if systemctl --user is-active --quiet "$target" && now="$(host_available_mib)" &&
-    { (( $(available_mib "$now" "$target_cgroup") < threshold )) || stalled; }; then
+    (( $(available_mib "$now" "$target_cgroup") < threshold )); then
     systemctl --user kill --kill-whom=all --signal=SIGKILL "$target" || true
   fi
   exit 0

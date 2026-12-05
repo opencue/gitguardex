@@ -637,6 +637,17 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   const dev = [[9000100, 1, 900, 'claude', 'claude'], [9000800, 1, 300, 'esbuild', '/x/esbuild --service=0.25.12 --ping'], [9000810, 1, 400, 'node', 'node /x/vite dev']];
   assert.match(guard(dev, 1000).stdout, /no build\/test\/Codex tree to stop/);
 
+  // (sd-pam) stays protected, and inline code never becomes a script label.
+  const misc = [
+    [9000100, 1, 900, 'claude', 'claude'],
+    [9000900, 1, 9000, '(sd-pam)', '(sd-pam)'],
+    [9000910, 1, 8000, 'python3', 'python3 -c import_secret_token'],
+  ];
+  const miscRun = guard(misc, 1000);
+  assert.match(miscRun.stdout, /no build\/test\/Codex tree to stop/);
+  assert.match(miscRun.stdout, /^Top RAM: pid 9000910 8000 python3 python3$/m);
+  assert.doesNotMatch(miscRun.stdout + miscRun.stderr, /import_secret_token|escape sequence/);
+
   assert.equal(guard(rows, 20000).stdout, '');
   // Thresholds scale with RAM: 3 GiB free on a 6 GiB host is healthy, not critical.
   assert.equal(guard(rows, 3000, 6000).stdout, '');
