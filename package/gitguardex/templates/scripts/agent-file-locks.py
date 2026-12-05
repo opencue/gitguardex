@@ -802,7 +802,23 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
                     claim_recovery_root(repo_root, journal.parent, registration))
             if root is not None:
                 targets.append((root, worktree_directory_id(root), registration, scope, before, after))
-        except ClaimWorktreeUnavailable:
+        except ClaimWorktreeUnavailable as exc:
+            if registration == pending.get('destination'):
+                if not before:
+                    # Destination held no prior claims before the transfer; skip it
+                    # and let rollback of the sources proceed.
+                    continue
+                # Destination had claims before the transfer; fail closed so the
+                # operator can decide.  Tell them exactly which registration to prune.
+                git_dir = (journal.parent / registration['git_dir']
+                           if isinstance(registration, dict) and 'git_dir' in registration
+                           else None)
+                hint = (f" Run 'git worktree prune' to remove the stale registration"
+                        f" and unblock recovery (git_dir: {git_dir})." if git_dir else '')
+                raise ClaimWorktreeUnavailable(
+                    'cannot recover the interrupted claim: destination worktree unavailable'
+                    f' — its checkout is gone but the registration still exists.{hint}'
+                ) from exc.__cause__
             if not allow_pending:
                 raise
             blocked.update(paths, before)
@@ -828,7 +844,7 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
     if (publish and pending.get('validate_before_publication')
             and not publication_completed and destination is not None):
         root, _, _, scope, _, _ = destination
-        current = load_state(root)['locks']
+        current = read_claim_input(lambda: load_state(root), 'lock registry')['locks']
         if any(current.get(path) == barrier for path in scope):
             publish = validate_sources is not None
             if publish:
@@ -857,7 +873,7 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
 
     for root, identity, registration, scope, before, after in targets:
         check_target(root, identity, registration)
-        locks = load_state(root)['locks']
+        locks = read_claim_input(lambda: load_state(root), 'lock registry')['locks']
         affected = {path for path in scope if locks.get(path) == barrier}
         if affected:
             # Preserve legacy releases and approvals on a published destination.
@@ -908,6 +924,17 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
                 finally:
                     os.close(directory_fd)
             else:
+                if (publish and not publication_completed and destination is not None
+                        and registration != destination[2]):
+                    # Recheck each released source under the mutex right before its
+                    # registry is written; an edit since validate_sources aborts the
+                    # transfer. After a committed publication the destination owns the
+                    # claim, so a later edit is blocked by the owner check instead.
+                    for path in affected:
+                        orig = before.get(path)
+                        if (isinstance(orig, dict) and isinstance(orig.get('session_release'), dict)
+                                and not session_release_ready(root, path, orig)):
+                            raise ClaimConflict([(path, orig)], str(orig.get('agent', '')), False)
                 write_state(root, {'locks': locks})
         if not publication_completed and destination is not None and registration == destination[2]:
             # A committed destination's fences are gone after the atomic write,
@@ -921,7 +948,7 @@ def recover_fenced_claim(repo_root: Path, journal: Path, pending: dict[str, Any]
             check_target(root, identity, registration)
     if destination is not None:
         root, identity, registration, _, _, claimed = destination
-        actual = load_state(root)['locks'] if require_destination else None
+        actual = read_claim_input(lambda: load_state(root), 'lock registry')['locks'] if require_destination else None
         # Keep the journal until the recipient survives primary fence retirement.
         check_target(root, identity, registration)
         if actual is not None and any(actual.get(path) != entry for path, entry in claimed.items()):
@@ -994,7 +1021,7 @@ def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False
                 # The destination registry is published atomically. Before it
                 # is published, a lost or interrupted destination rolls back.
                 if root is not None:
-                    current = load_state(root)['locks']
+                    current = read_claim_input(lambda: load_state(root), 'lock registry')['locks']
                     committed = all(current.get(path) != barrier for path in paths) and any(
                         current.get(path, {}).get('branch') == pending['destination_branch']
                         for path in paths)
@@ -1061,7 +1088,7 @@ def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False
         discard_sources = committed
         if committed and any(
             entry == barrier for root, _, _ in restore
-            for path, entry in load_state(root)['locks'].items() if path in paths
+            for path, entry in read_claim_input(lambda: load_state(root), 'lock registry')['locks'].items() if path in paths
         ):
             try:
                 # Keep the remaining fences if the published claim is offline.
@@ -1076,7 +1103,7 @@ def recover_claim(repo_root: Path, journal: Path, *, allow_pending: bool = False
             for root, identity, state in restore:
                 if worktree_directory_id(root) != identity:
                     raise LockError('cannot recover the interrupted claim: a worktree moved')
-                current = load_state(root)
+                current = read_claim_input(lambda: load_state(root), 'lock registry')
                 if discard_sources:
                     state = {'locks': {}}
                 if paths is not None:

@@ -3068,6 +3068,248 @@ function readLocks(repoDir) {
   return JSON.parse(fs.readFileSync(lockPath, 'utf8')).locks || {};
 }
 
+// --- Bug-fix regression tests (bugs 1, 3) ---
+
+defineSpawnSuite('agent-file-locks fenced-recovery regressions', () => {
+  // Helpers shared by the tests below.
+  function fencedJournal({ transferId, file, destReg, sourceEntry, destAfterEntry, extra = {} }) {
+    return {
+      barrier_id: transferId,
+      paths: [file],
+      fences: [
+        // destination fence: before={} (held nothing before transfer)
+        [destReg, {}, [file], { [file]: destAfterEntry }],
+        // anchor/source fence: before={file: original claim}
+        [null, { [file]: sourceEntry }, [file], {}]
+      ],
+      destination: destReg,
+      ...extra
+    };
+  }
+
+  function destRegistration(repo, name) {
+    const gitDir = path.join(repo, '.git');
+    const destGitDir = path.join(gitDir, 'worktrees', name);
+    const { dev, ino } = fs.statSync(destGitDir);
+    return { git_dir: `worktrees/${name}`, id: [dev, ino] };
+  }
+
+  function writeBarrierToRegistry(registry, file, barrier) {
+    const state = JSON.parse(fs.readFileSync(registry, 'utf8'));
+    state.locks[file] = barrier;
+    fs.writeFileSync(registry, JSON.stringify(state));
+  }
+
+  // Bug 1a: removed-destination with EMPTY before-state must NOT block recovery.
+  test(
+    'removed destination with empty before-state does not block fenced transfer recovery',
+    { skip: process.platform === 'win32' },
+    () => {
+      const branch = 'agent/a';
+      const repo = initRepo({ branch });
+      const file = writeFile(repo, 'tracked.txt');
+      seedCommit(repo);
+      const dest = path.join(repo, 'dest-wt');
+      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', dest], repo).status, 0);
+
+      // Claim the file so the registry has a real entry.
+      assert.equal(
+        locksAt(repo, ['claim', '--branch', branch, file], {
+          CODEX_THREAD_ID: 'tid-b1a',
+          CLAUDE_CODE_SESSION_ID: ''
+        }).status,
+        0
+      );
+      const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+      const sourceSnapshot = JSON.parse(fs.readFileSync(registry, 'utf8'));
+      const sourceEntry = sourceSnapshot.locks[file];
+      assert.ok(sourceEntry, 'claim was recorded');
+
+      const destReg = destRegistration(repo, 'dest-wt');
+      const transferId = 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1';
+      const barrier = {
+        branch: '', claimed_at: '', allow_delete: false,
+        agent: `guardex-transfer-${transferId}`, pane: ''
+      };
+      const destAfterEntry = { ...sourceEntry, branch: 'agent/b' };
+
+      // Simulate mid-transfer: source registry has barrier.
+      writeBarrierToRegistry(registry, file, barrier);
+
+      // Destination registry shows the barrier installed there too.
+      const destRegistryPath = path.join(dest, '.omx/state/agent-file-locks.json');
+      fs.mkdirSync(path.dirname(destRegistryPath), { recursive: true });
+      fs.writeFileSync(destRegistryPath, JSON.stringify({ locks: { [file]: barrier } }));
+
+      // Write a non-committed fenced journal (no .cleanup → committed=False).
+      const journal = path.join(repo, '.git/agent-file-locks.pending.json');
+      fs.writeFileSync(journal, JSON.stringify(fencedJournal({
+        transferId, file, destReg, sourceEntry, destAfterEntry
+      })));
+
+      // Remove the destination CHECKOUT but leave the git registration in place
+      // so that claim_recovery_root raises ClaimWorktreeUnavailable.
+      fs.rmSync(dest, { recursive: true, force: true });
+      assert.ok(
+        fs.existsSync(path.join(repo, '.git/worktrees/dest-wt')),
+        'git registration still present after checkout removal'
+      );
+
+      // Recovery must succeed: destination before-state is empty, skip it, rollback source.
+      const recovered = locksAt(repo, ['validate', '--branch', branch, file]);
+      assert.equal(recovered.status, 0, `recovery failed: ${recovered.stderr}`);
+      assert.equal(fs.existsSync(journal), false, 'journal cleaned up after recovery');
+      const afterLocks = JSON.parse(fs.readFileSync(registry, 'utf8')).locks;
+      assert.ok(afterLocks[file], 'source claim was restored by rollback');
+      assert.equal(afterLocks[file].branch, branch, 'claim is on the source branch');
+    }
+  );
+
+  // Bug 1b: removed-destination with NON-EMPTY before-state must fail with a prune hint.
+  test(
+    'removed destination with non-empty before-state fails with git worktree prune hint',
+    { skip: process.platform === 'win32' },
+    () => {
+      const branch = 'agent/a';
+      const repo = initRepo({ branch });
+      const file = writeFile(repo, 'tracked.txt');
+      seedCommit(repo);
+      const dest = path.join(repo, 'dest-wt2');
+      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', dest], repo).status, 0);
+
+      // Claim on source.
+      assert.equal(
+        locksAt(repo, ['claim', '--branch', branch, file], {
+          CODEX_THREAD_ID: 'tid-b1b',
+          CLAUDE_CODE_SESSION_ID: ''
+        }).status,
+        0
+      );
+      const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+      const sourceSnapshot = JSON.parse(fs.readFileSync(registry, 'utf8'));
+      const sourceEntry = sourceSnapshot.locks[file];
+
+      const destReg = destRegistration(repo, 'dest-wt2');
+      const transferId = 'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2';
+      const barrier = {
+        branch: '', claimed_at: '', allow_delete: false,
+        agent: `guardex-transfer-${transferId}`, pane: ''
+      };
+      const destAfterEntry = { ...sourceEntry, branch: 'agent/b' };
+
+      // A prior claim on the destination for the same file (non-empty before-state).
+      const priorDestEntry = {
+        branch: 'agent/b', claimed_at: '2026-01-01T00:00:00+00:00',
+        allow_delete: false, agent: '', pane: ''
+      };
+
+      writeBarrierToRegistry(registry, file, barrier);
+      const destRegistryPath = path.join(dest, '.omx/state/agent-file-locks.json');
+      fs.mkdirSync(path.dirname(destRegistryPath), { recursive: true });
+      fs.writeFileSync(destRegistryPath, JSON.stringify({ locks: { [file]: barrier } }));
+
+      // Journal with NON-EMPTY before-state for destination (it held a prior claim).
+      const journal = path.join(repo, '.git/agent-file-locks.pending.json');
+      const journalData = {
+        barrier_id: transferId,
+        paths: [file],
+        fences: [
+          // destination before-state has a prior entry — non-empty
+          [destReg, { [file]: priorDestEntry }, [file], { [file]: destAfterEntry }],
+          [null, { [file]: sourceEntry }, [file], {}]
+        ],
+        destination: destReg
+      };
+      fs.writeFileSync(journal, JSON.stringify(journalData));
+
+      // Remove destination checkout, leave git registration.
+      fs.rmSync(dest, { recursive: true, force: true });
+
+      // Recovery must fail closed and mention 'git worktree prune'.
+      const result = locksAt(repo, ['validate', '--branch', branch, file]);
+      assert.notEqual(result.status, 0, 'must not succeed when destination had prior claims');
+      assert.match(
+        result.stderr,
+        /git worktree prune/i,
+        'error must mention git worktree prune to unblock'
+      );
+      assert.equal(fs.existsSync(journal), true, 'journal must remain when recovery is blocked');
+    }
+  );
+
+  // Bug 3: source file edited after validate_sources (or on the publication_completed recovery
+  // path) must keep its claim rather than silently releasing it.
+  test(
+    'a source edit after a committed publication stays blocked by the destination claim',
+    { skip: process.platform === 'win32' },
+    () => {
+      const branch = 'agent/a';
+      const repo = initRepo({ branch });
+      const file = writeFile(repo, 'source.txt');
+      seedCommit(repo);
+      const dest = path.join(repo, 'dest-wt3');
+      assert.equal(runHumanCmd('git', ['worktree', 'add', '-b', 'agent/b', dest], repo).status, 0);
+
+      // Claim with a session ID so the entry carries a session_release proof.
+      assert.equal(
+        locksAt(repo, ['claim', '--branch', branch, file], {
+          CODEX_THREAD_ID: 'tid-b3',
+          CLAUDE_CODE_SESSION_ID: ''
+        }).status,
+        0
+      );
+      // A clean claim gets its session_release proof when the session ends.
+      fireSessionHook(repo, 'codex', {
+        hook_event_name: 'SessionEnd',
+        session_id: 'tid-b3',
+        reason: 'other'
+      });
+      const registry = path.join(repo, '.omx/state/agent-file-locks.json');
+      const sourceSnapshot = JSON.parse(fs.readFileSync(registry, 'utf8'));
+      const sourceEntry = sourceSnapshot.locks[file];
+      assert.ok(
+        sourceEntry && typeof sourceEntry.session_release === 'object',
+        'claim must carry a session_release proof'
+      );
+
+      const destReg = destRegistration(repo, 'dest-wt3');
+      const transferId = 'c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3';
+      const barrier = {
+        branch: '', claimed_at: '', allow_delete: false,
+        agent: `guardex-transfer-${transferId}`, pane: ''
+      };
+      const destAfterEntry = { ...sourceEntry, branch: 'agent/b' };
+
+      // Simulate: destination was written (publication_completed = true).
+      // Source registry still has the barrier (crash before source cleanup).
+      writeBarrierToRegistry(registry, file, barrier);
+      const destRegistryPath = path.join(dest, '.omx/state/agent-file-locks.json');
+      fs.mkdirSync(path.dirname(destRegistryPath), { recursive: true });
+      fs.writeFileSync(destRegistryPath, JSON.stringify({ locks: { [file]: destAfterEntry } }));
+
+      // .cleanup journal (committed=True) with publication_completed=True.
+      const cleanup = path.join(repo, '.git/agent-file-locks.pending.cleanup');
+      fs.writeFileSync(cleanup, JSON.stringify(fencedJournal({
+        transferId, file, destReg, sourceEntry, destAfterEntry,
+        extra: { publication_completed: true }
+      })));
+
+      // Edit the source file so its content no longer matches the session_release proof.
+      writeFile(repo, file, 'modified after publication\n');
+
+      // The committed transfer completes: the claim is not lost, it belongs to the
+      // destination, so the source edit cannot be committed under the old owner.
+      const recovered = locksAt(repo, ['validate', '--branch', branch, file]);
+      assert.notEqual(recovered.status, 0);
+      assert.match(recovered.stderr, /claimed by another owner[\s\S]*owner: agent\/b/);
+      assert.equal(fs.existsSync(cleanup), false, 'cleanup journal removed after recovery');
+      const destLocks = JSON.parse(fs.readFileSync(destRegistryPath, 'utf8')).locks;
+      assert.equal(destLocks[file].branch, 'agent/b');
+      assert.equal(JSON.parse(fs.readFileSync(registry, 'utf8')).locks[file], undefined);
+    }
+  );
+});
+
 defineSpawnSuite('agent-file-locks atomic claims (G3)', () => {
   test('concurrent claims of DISTINCT files are all recorded (no lost updates)', async () => {
     const repoDir = makeRepo();
