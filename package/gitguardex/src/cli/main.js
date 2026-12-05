@@ -303,6 +303,9 @@ async function main() {
 
   if (command === 'status') {
     const { found: strict, remaining } = extractFlag(rest, '--strict');
+    if (strict && extractFlag(remaining, '--watch').found) {
+      throw new Error('gx status --watch cannot be combined with --strict');
+    }
     if (strict) return require('./commands/bootstrap').scan(remaining);
     return require('./commands/status').status(remaining);
   }

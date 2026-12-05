@@ -5,8 +5,10 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { EVENT_DIRECTORY, FINISH_RUN_ID_RE, primaryCheckout } = require('./event-location');
 
 const MAX_READ_BYTES = 256 * 1024;
+const MAX_HISTORY_RECORD_BYTES = 4 * MAX_READ_BYTES;
+const MAX_WATCH_HISTORY_BYTES = 8 * MAX_READ_BYTES;
 
-function eventFileInCheckout(repoRoot, runId) {
+function finishEventDirectory(repoRoot) {
   let directory = fs.realpathSync(repoRoot);
   for (const part of EVENT_DIRECTORY) {
     directory = path.join(directory, part);
@@ -15,7 +17,11 @@ function eventFileInCheckout(repoRoot, runId) {
       throw new Error('Unsafe finish event directory');
     }
   }
-  const file = path.join(directory, `${runId}.jsonl`);
+  return directory;
+}
+
+function eventFileInCheckout(repoRoot, runId) {
+  const file = path.join(finishEventDirectory(repoRoot), `${runId}.jsonl`);
   return { file, entry: fs.lstatSync(file) };
 }
 
@@ -34,8 +40,7 @@ function locateEventFile(repoRoot, runId) {
   }
 }
 
-// Observation only: event files never authorize a merge or replace gate checks.
-function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
+function withEventFile(repoRoot, runId, read) {
   if (!FINISH_RUN_ID_RE.test(runId)) throw new Error('Invalid finish run ID');
   const { file, entry } = locateEventFile(repoRoot, runId);
   if (!entry.isFile() || entry.isSymbolicLink()) throw new Error('Unsafe finish event file');
@@ -55,6 +60,15 @@ function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
     ) {
       throw new Error('Unsafe finish event file');
     }
+    return read(fd, stat);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// Observation only: event files never authorize a merge or replace gate checks.
+function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
+  return withEventFile(repoRoot, runId, (fd, stat) => {
     const identity = `${runId}:${stat.dev}:${stat.ino}`;
     let offset = 0;
     if (cursor) {
@@ -107,9 +121,99 @@ function readEventPage(repoRoot, runId, cursor = '', stateOptions) {
         ? { watermark, pageComplete: offset + count >= watermark, anchor: anchorAt(offset + end) }
         : {})
     };
-  } finally {
-    fs.closeSync(fd);
-  }
+  });
+}
+
+function watchReadSize(size, limit, budget) {
+  const length = Math.min(limit + 1, size);
+  if (!budget) return length;
+  if (length > budget.remaining) return null;
+  budget.remaining -= length;
+  return length;
+}
+
+function readWatchWindow(repoRoot, runId, summarize, budget, limit, previous) {
+  return withEventFile(repoRoot, runId, (fd, stat) => {
+    const { size } = stat;
+    const sameJournal =
+      previous &&
+      stat.dev === previous.stat.dev &&
+      stat.ino === previous.stat.ino &&
+      previous.offset < size;
+    // Revalidate the failure and its heartbeat; the journal can be edited in place.
+    const capacity = budget?.capacity ?? Infinity;
+    const fits = (bytes) => Math.min(bytes + 1, size) <= capacity;
+    const context = sameJournal ? size - previous.contextOffset : 0;
+    const replay = fits(context) ? context : sameJournal ? size - previous.offset : 0;
+    // If replay fits in a fresh budget, defer instead of committing a shorter
+    // window that cannot confirm or invalidate the observed failure.
+    const readLimit = replay > limit && fits(replay) ? replay : limit;
+    const length = watchReadSize(size, readLimit, budget);
+    if (length === null) return null;
+    const bytes = Buffer.alloc(length);
+    const offset = size - bytes.length;
+    const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
+    const window = bytes.subarray(0, count);
+    const truncated = offset > 0;
+    // Include one extra byte so a newline before the first full entry preserves it.
+    const boundary = truncated ? window.indexOf(10) : -1;
+    const first = truncated && boundary < 0 ? count : boundary + 1;
+    let limited = truncated;
+    function* events() {
+      let start = first;
+      for (let end = window.indexOf(10, start); end >= 0; end = window.indexOf(10, start)) {
+        if (end - start <= MAX_HISTORY_RECORD_BYTES) {
+          try {
+            const event = JSON.parse(window.subarray(start, end).toString('utf8'));
+            if (event?.runId === runId && event.schemaVersion === 1) {
+              yield { event, offset: offset + start };
+            }
+          } catch {
+            // Ignore malformed records in the watch view.
+          }
+        } else {
+          limited = true;
+          yield { event: null };
+        }
+        start = end + 1;
+      }
+    }
+    const replayFailureOffset =
+      sameJournal && offset + first <= previous.contextOffset ? previous.offset : undefined;
+    const run = summarize(events(), { truncated, replayFailureOffset });
+    let terminalRecord;
+    if (run?.offset !== undefined) {
+      const start = run.offset - offset;
+      const recordStart = Math.max(0, start - 1);
+      const record = window.subarray(recordStart, window.indexOf(10, start) + 1);
+      terminalRecord = {
+        offset: offset + recordStart,
+        length: record.length,
+        hash: createHash('sha256').update(record).digest('hex')
+      };
+    }
+    return { run, limited, truncated, terminalRecord, stat, offset };
+  });
+}
+
+function matchesWatchRecord(repoRoot, runId, { offset, length, hash }, expected, budget) {
+  if (watchReadSize(length, length, budget) === null) return null;
+  return withEventFile(repoRoot, runId, (fd, stat) => {
+    if (stat.dev !== expected.dev || stat.ino !== expected.ino) return false;
+    const bytes = Buffer.alloc(length);
+    return (
+      fs.readSync(fd, bytes, 0, length, offset) === length &&
+      createHash('sha256').update(bytes).digest('hex') === hash
+    );
+  });
+}
+
+function readEventTail(repoRoot, runId, summarize, budget) {
+  return readWatchWindow(repoRoot, runId, summarize, budget, MAX_READ_BYTES);
+}
+
+function readEventHistory(repoRoot, runId, summarize, budget, previous) {
+  return readWatchWindow(repoRoot, runId, summarize, budget, MAX_WATCH_HISTORY_BYTES, previous);
 }
 
 // Bounded observation cursor: only stage fingerprints, never merge authority.
@@ -270,4 +374,13 @@ async function finishEvents(args) {
   }
 }
 
-module.exports = { readEventPage, readStatePage, waitForEvents, finishEvents };
+module.exports = {
+  finishEventDirectory,
+  readEventTail,
+  readEventHistory,
+  matchesWatchRecord,
+  readEventPage,
+  readStatePage,
+  waitForEvents,
+  finishEvents
+};
