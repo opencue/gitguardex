@@ -18,7 +18,7 @@ const {
   runPackageAsset,
   invokePackageAsset,
 } = require('../../core/runtime');
-const { runReviewGate, enforceCiGate } = require('../../finish/review-gate');
+const { runReviewGate } = require('../../finish/review-gate');
 const { branchPreflightDuringCi } = require('../../finish/preflight');
 const { createFinishProgress, summarizeFinishRun } = require('../../finish/progress');
 const { autoCommitWorktreeForFinish } = require('../../finish');
@@ -64,41 +64,6 @@ COMMIT
   --commit-message <message>  Message for the automatic finish commit
 
   -h, --help                  Show this help without touching the repository`);
-}
-
-/**
- * Whether a PR finish should wait for the repository's pull-request CI instead
- * of running the local preflight. An explicit --preflight / --no-preflight or
- * GUARDEX_FINISH_PREFLIGHT wins; GUARDEX_FINISH_CI_REPLACES_PREFLIGHT=0 opts out.
- */
-function ciReplacesPreflight(checkout, scriptArgs, env = process.env) {
-  if (/^(0|false|no|off)$/i.test(String(env.GUARDEX_FINISH_CI_REPLACES_PREFLIGHT || '').trim())) return false;
-  if (String(env.GUARDEX_FINISH_PREFLIGHT || '').trim()) return false;
-  if (scriptArgs.some((arg) => arg === '--preflight' || arg === '--no-preflight')) return false;
-  const mode = readFlagValue(scriptArgs, '--mode');
-  const prFinish = scriptArgs.includes('--via-pr') || mode === 'pr';
-  if (!prFinish || scriptArgs.includes('--direct-only') || scriptArgs.includes('--no-push') || (mode && mode !== 'pr')) {
-    return false;
-  }
-  return hasPullRequestWorkflow(checkout);
-}
-
-function hasPullRequestWorkflow(checkout) {
-  const directory = path.join(checkout, '.github', 'workflows');
-  let names = [];
-  try {
-    names = fs.readdirSync(directory).filter((name) => /\.ya?ml$/.test(name));
-  } catch (_error) {
-    return false;
-  }
-  return names.some((name) => {
-    try {
-      const text = fs.readFileSync(path.join(directory, name), 'utf8');
-      return /^\s*on\s*:.*\bpull_request\b|^\s+pull_request\s*:?\s*$|^\s+-\s*pull_request\s*$/m.test(text);
-    } catch (_error) {
-      return false;
-    }
-  });
 }
 
 function isBranchFinishHelpRequest(args) {
@@ -430,19 +395,6 @@ function branch(rawArgs) {
         progress,
         preflight: branchPreflightDuringCi(repoRoot, scriptArgs, { activeCwd, agentQuiet, progress }),
       }));
-    } else if (ciReplacesPreflight(finishWorktree || repoRoot, scriptArgs)) {
-      // Pull-request CI runs the same suite on GitHub, so wait for it instead of
-      // running the full local preflight on a shared workstation.
-      gateResult = progress.trackFailure(() => enforceCiGate({
-        repoRoot,
-        worktreePath: finishWorktree,
-        branch: finishBranch,
-        baseBranch: finishBase,
-        // Block only on checks this branch turns red, as the local preflight would.
-        options: { gateBaseline: true, allowNoChecks, agentQuiet },
-        progress,
-      }));
-      if (!gateResult.requiresLocalPreflight) scriptArgs.push('--no-preflight');
     } else {
       progress.skip('review', 'review gate disabled');
       progress.skip('autofix', 'review gate disabled');
@@ -601,7 +553,6 @@ function worktree(rawArgs) {
 
 module.exports = {
   splitGateReviewFlags,
-  ciReplacesPreflight,
   branch,
   pivot,
   ship,
