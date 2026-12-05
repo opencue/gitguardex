@@ -89,13 +89,23 @@ def cgroup_headroom(total, available):
     return total, available
 
 
+def cpu_count():
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
 def policy(total, available, active):
     # ponytail: one conservative estimate per job; add job-specific weights only
     # if measured workloads consistently need different admission thresholds.
     configured_slots = int(os.environ.get("GUARDEX_HEAVY_MAX_JOBS", str(MAX_SLOTS)))
     if not 1 <= configured_slots <= MAX_SLOTS:
         raise ValueError(f"GUARDEX_HEAVY_MAX_JOBS must be between 1 and {MAX_SLOTS}")
-    max_jobs = min(configured_slots, max(1, total // (8 * GIB))) if total else 0
+    # Test runners fan out to every core (node --test, jest, vitest), so one job
+    # can saturate the host. Admit one job per 4 cores and split the CPU between them.
+    cpus = cpu_count()
+    max_jobs = min(configured_slots, max(1, total // (8 * GIB)), max(1, cpus // 4)) if total else 0
     reserve = max(total // 8, min(512 * MIB, total // 4))
     job = min(2 * GIB, total // 4)
     additional = min(max_jobs - active, (available - reserve) // max(1, job) - active)
@@ -110,7 +120,17 @@ def policy(total, available, active):
         "memoryHighBytes": high,
         "memoryMaxBytes": maximum,
         "memorySwapMaxBytes": swap,
+        "cpuQuotaPercent": cpu_quota(cpus, max_jobs),
     }
+
+
+def cpu_quota(cpus, max_jobs):
+    configured = os.environ.get("GUARDEX_HEAVY_CPU_PERCENT")
+    if configured is not None:
+        if not configured.isdigit() or int(configured) < 1:
+            raise ValueError("GUARDEX_HEAVY_CPU_PERCENT must be a positive integer")
+        return int(configured)
+    return max(100, cpus * 100 // max(1, max_jobs))
 
 
 def memory_limit(name, default, minimum):
@@ -333,6 +353,13 @@ def node_heap_options(current, high):
     return f"{current or ''} --max-old-space-size={mb}".strip()
 
 
+def scope_cpu_quota():
+    try:
+        return snapshot(0).get("cpuQuotaPercent")
+    except (OSError, ValueError):
+        return None
+
+
 def run_scope(command, seconds, scope, high, slot_fd, *, strict):
     # Scope setup and the command can fail with the same exit code. Only the
     # in-scope wrapper can attest that it has taken responsibility for the job.
@@ -346,6 +373,9 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict):
     try:
         scope_args = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
                       "--description=GitGuardex heavy job", "-p", f"MemoryHigh={high}"]
+        quota = scope_cpu_quota()
+        if quota:
+            scope_args += ["-p", f"CPUQuota={quota}%"]
         maximum, swap = memory_limits(high)
         hard_limits = ("-p", f"MemoryMax={maximum}", "-p", f"MemorySwapMax={swap}")
         payload = ["--", sys.executable, os.path.abspath(__file__), "scoped", str(writer),

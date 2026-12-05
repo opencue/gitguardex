@@ -48,6 +48,7 @@ root = Path(sys.argv[2])
 gib = impl["GIB"]
 impl["queue_dir"] = lambda: root / "slots"
 impl["worker_slice"] = lambda: None
+impl["cpu_count"] = lambda: 32
 def snapshot(active):
     available = int((root / "ram").read_text()) * gib
     return {"availableBytes": available, **ns["policy"](8 * gib, available, active)}
@@ -55,6 +56,17 @@ impl["snapshot"] = snapshot
 if sys.argv[3] == "policy":
     assert ns["policy"](8*gib, 8*gib, 0)["maxJobs"] == 1
     assert ns["policy"](32*gib, 32*gib, 0)["maxJobs"] == 4
+    assert ns["policy"](32*gib, 32*gib, 0)["cpuQuotaPercent"] == 800
+    impl["cpu_count"] = lambda: 8
+    assert ns["policy"](32*gib, 32*gib, 0)["maxJobs"] == 2
+    assert ns["policy"](32*gib, 32*gib, 0)["cpuQuotaPercent"] == 400
+    impl["cpu_count"] = lambda: 2
+    assert ns["policy"](32*gib, 32*gib, 0)["maxJobs"] == 1
+    assert ns["policy"](32*gib, 32*gib, 0)["cpuQuotaPercent"] == 200
+    os.environ["GUARDEX_HEAVY_CPU_PERCENT"] = "150"
+    assert ns["policy"](32*gib, 32*gib, 0)["cpuQuotaPercent"] == 150
+    del os.environ["GUARDEX_HEAVY_CPU_PERCENT"]
+    impl["cpu_count"] = lambda: 32
     assert ns["policy"](32*gib, 3*gib, 0)["admissibleJobs"] == 0
     assert ns["policy"](32*gib, 8*gib, 1)["admissibleJobs"] == 1
     os.environ["GUARDEX_HEAVY_MAX_JOBS"] = "2"
@@ -255,6 +267,7 @@ exec "$@"
   assert.equal(attempts.length, 12);
   for (const [index, attempt] of attempts.entries()) {
     assert.match(attempt, /MemoryHigh=4294967296\b/);
+    assert.match(attempt, /CPUQuota=\d+% /);
     if ([6, 9].includes(index)) {
       assert.doesNotMatch(attempt, /Memory(?:Swap)?Max=/);
     } else {
@@ -450,4 +463,56 @@ print(repr(m.node_heap_options(sys.argv[2] or None, int(sys.argv[3]) if len(sys.
   assert.equal(probe('--max-old-space-size=8192'), 'None');
   assert.equal(probe('--max_old_space_size=512'), 'None');
   assert.equal(probe('', 512 * 1024 ** 2), "'--max-old-space-size=512'");
+});
+
+test('install-hooks registers the heavy guard in every Claude and Codex config once', (t) => {
+  const { installHeavyHooks } = require('../package/gitguardex/src/heavy');
+  const { mkdirSync } = require('node:fs');
+  const home = mkdtempSync(path.join(tmpdir(), 'gx-heavy-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const write = (file, value) => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+  };
+  const other = { type: 'command', command: 'other-hook' };
+  const claude = path.join(home, '.config/cue/runtime/core/claude/settings.json');
+  const legacy = path.join(home, '.config/cue/runtime/core@claude4/claude/settings.json');
+  const codex = path.join(home, '.config/cue/runtime/core/codex/hooks.json');
+  const broken = path.join(home, '.claude/settings.json');
+  write(claude, { model: 'x', hooks: { PreToolUse: [{ matcher: 'Read', hooks: [other] }] } });
+  write(legacy, {
+    hooks: {
+      PreToolUse: [
+        { matcher: 'Bash', hooks: [{ type: 'command', command: '/usr/bin/python3 /old/skill_guard.py --heavy-only' }] },
+      ],
+    },
+  });
+  write(codex, { hooks: {} });
+  mkdirSync(path.dirname(broken), { recursive: true });
+  writeFileSync(broken, '{not json');
+  const source = path.join(home, 'skill_guard.py');
+  writeFileSync(source, '# guard\n');
+
+  const first = installHeavyHooks({ home, env: {}, source });
+  const status = Object.fromEntries(first.results.map(({ file, status }) => [file, status]));
+  assert.equal(status[claude], 'updated');
+  assert.equal(status[legacy], 'updated');
+  assert.equal(status[codex], 'updated');
+  assert.equal(status[broken], 'skipped');
+  assert.equal(readFileSync(first.hook, 'utf8'), '# guard\n');
+
+  const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
+  const guards = (file) =>
+    read(file).hooks.PreToolUse.flatMap((group) => group.hooks).filter((hook) => /--heavy-only/.test(hook.command));
+  assert.equal(read(claude).model, 'x');
+  assert.deepEqual(read(claude).hooks.PreToolUse[1], { matcher: 'Read', hooks: [other] });
+  for (const file of [claude, legacy]) {
+    assert.equal(guards(file).length, 1);
+    assert.match(guards(file)[0].command, /--heavy-only --rewrite$/);
+  }
+  assert.equal(read(legacy).hooks.PreToolUse.length, 1);
+  assert.match(guards(codex)[0].command, /--heavy-only$/);
+
+  const second = installHeavyHooks({ home, env: {}, source });
+  assert.ok(second.results.filter(({ file }) => file !== broken).every(({ status }) => status === 'unchanged'));
 });
