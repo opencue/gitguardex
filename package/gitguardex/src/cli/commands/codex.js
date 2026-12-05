@@ -1,9 +1,9 @@
-// `gx codex` — Codex hook wiring for abide (github.com/coldteadotai/abide).
+// `gx codex` — Codex hook wiring for abide and session lock cleanup.
 //
-//   gx codex install     write abide's four rule hooks into .codex/hooks.json
+//   gx codex install     write managed hooks into .codex/hooks.json
 //   gx codex check       diagnose the wiring (read-only)
 //   gx codex doctor      alias for `check --fix`
-//   gx codex uninstall   remove the abide entries (--yes required)
+//   gx codex uninstall   remove managed hooks (--yes required)
 //
 // Codex reads the same hooks JSON shape as Claude Code, from .codex/hooks.json.
 // The entries point at the repo's own shim, .claude/hooks/abide_hook.js, in the
@@ -20,8 +20,9 @@ const abide = require('../../abide');
 const { mergeSettings, installHooks } = require('./claude');
 
 const HOOKS_REL = '.codex/hooks.json';
+const SESSION_END_COMMAND = `${SHORT_TOOL_NAME} locks session-end codex`;
 const CODEX_AFTERWARDS =
-  'Codex trusts new hooks once: start codex, type /hooks, accept the four abide entries.';
+  'Codex trusts new hooks once: start codex, type /hooks, accept the managed entries.';
 
 function logInfo(msg) {
   console.log(`[${TOOL_NAME}] ${msg}`);
@@ -73,6 +74,7 @@ function codexHooksTemplate(repoRoot) {
       }
     ];
   }
+  hooks.SessionEnd = [{ hooks: [{ type: 'command', command: SESSION_END_COMMAND, timeout: 3 }] }];
   return { hooks };
 }
 
@@ -97,18 +99,40 @@ function codexHooksStatus(repoRoot) {
       )
     )
   ];
-  return { file, present, current, missingEvents, foreign, shimFileExists: fs.existsSync(wanted) };
+  const sessionEndPresent =
+    Array.isArray(settings?.hooks?.SessionEnd) &&
+    settings.hooks.SessionEnd.some(
+      (group) =>
+        group &&
+        !group.matcher &&
+        Array.isArray(group.hooks) &&
+        group.hooks.some((hook) => hook?.type === 'command' && hook.command === SESSION_END_COMMAND)
+    );
+  return {
+    file,
+    present,
+    current,
+    missingEvents,
+    foreign,
+    sessionEndPresent,
+    shimFileExists: fs.existsSync(wanted)
+  };
 }
 
-function pruneAbideEntries(repoRoot, { dryRun }) {
+function pruneAbideEntries(repoRoot, { dryRun, includeSessionEnd = false }) {
   const file = path.join(repoRoot, HOOKS_REL);
   const settings = readJsonIfExists(file);
   if (!settings || !settings.hooks) return { status: 'absent', dest: file };
   let removed = 0;
   for (const eventName of Object.keys(settings.hooks)) {
     const groups = (settings.hooks[eventName] || [])
+      .filter((group) => group !== null)
       .map((group) => {
-        const kept = (group.hooks || []).filter((h) => !abide.isAbideHookCommand(h.command));
+        const kept = (group.hooks || []).filter(
+          (h) =>
+            !abide.isAbideHookCommand(h?.command) &&
+            !(includeSessionEnd && eventName === 'SessionEnd' && h?.command === SESSION_END_COMMAND)
+        );
         removed += (group.hooks || []).length - kept.length;
         return { ...group, hooks: kept };
       })
@@ -124,23 +148,33 @@ function pruneAbideEntries(repoRoot, { dryRun }) {
 function installCodexHooks(repoRoot, { dryRun }) {
   const before = codexHooksStatus(repoRoot);
   const rewrite = before.foreign.length > 0;
-  const wire = before.missingEvents.length > 0 || rewrite;
+  const wire = before.missingEvents.length > 0 || !before.sessionEndPresent || rewrite;
   if (!wire && before.shimFileExists) return { status: 'unchanged', dest: before.file };
   if (dryRun) return { status: rewrite ? 'would-rewrite' : 'would-install', dest: before.file };
 
   // The shim ships with the Claude hook files; install it if the repo lacks it.
   if (!before.shimFileExists) installHooks(repoRoot, { dryRun: false });
   if (wire) {
-    pruneAbideEntries(repoRoot, { dryRun: false });
+    if (before.missingEvents.length > 0 || rewrite) pruneAbideEntries(repoRoot, { dryRun: false });
     const settings = readJsonIfExists(before.file);
+    if (Array.isArray(settings?.hooks?.SessionEnd)) {
+      settings.hooks.SessionEnd = settings.hooks.SessionEnd.filter((group) => group !== null);
+      for (const group of settings.hooks.SessionEnd) {
+        if (Array.isArray(group.hooks)) group.hooks = group.hooks.filter((hook) => hook !== null);
+      }
+    }
     writeJson(before.file, mergeSettings(settings, codexHooksTemplate(repoRoot)));
   }
   const after = codexHooksStatus(repoRoot);
-  if (after.missingEvents.length > 0 || !after.shimFileExists) {
+  if (after.missingEvents.length > 0 || !after.sessionEndPresent || !after.shimFileExists) {
     return {
       status: 'failed',
       dest: before.file,
-      note: `${HOOKS_REL} still lacks: ${after.missingEvents.join(', ') || 'shim file'}`
+      note: `${HOOKS_REL} still lacks: ${[
+        ...after.missingEvents,
+        ...(!after.sessionEndPresent ? ['SessionEnd'] : []),
+        ...(!after.shimFileExists ? ['shim file'] : [])
+      ].join(', ')}`
     };
   }
   return {
@@ -189,7 +223,7 @@ function runInstall(rawArgs) {
     );
     return;
   }
-  const line = `abide rule hooks (${HOOKS_REL}): ${result.status}${result.note ? ` (${result.note})` : ''}`;
+  const line = `managed hooks (${HOOKS_REL}): ${result.status}${result.note ? ` (${result.note})` : ''}`;
   if (result.status === 'failed') {
     logWarn(line);
     process.exitCode = 1;
@@ -216,6 +250,13 @@ function runCheck(rawArgs) {
   }
   if (hooks) {
     const install = `run '${SHORT_TOOL_NAME} codex install'`;
+    if (!hooks.sessionEndPresent) {
+      issues.push({
+        severity: 'warning',
+        kind: 'session-end-hook-missing',
+        message: `${HOOKS_REL} has no GitGuardex SessionEnd hook (${install}).`
+      });
+    }
     if (hooks.present.length === 0) {
       issues.push({
         severity: 'warning',
@@ -287,13 +328,11 @@ function runUninstall(rawArgs) {
   const opts = parseArgs(rawArgs);
   const repoRoot = resolveRepoRoot(opts.target);
   if (!opts.yes) {
-    logWarn(
-      `Refusing to uninstall without --yes. This removes the abide entries from ${HOOKS_REL}.`
-    );
+    logWarn(`Refusing to uninstall without --yes. This removes managed hooks from ${HOOKS_REL}.`);
     process.exitCode = 1;
     return;
   }
-  const result = pruneAbideEntries(repoRoot, opts);
+  const result = pruneAbideEntries(repoRoot, { ...opts, includeSessionEnd: true });
   if (opts.json) {
     process.stdout.write(
       `${JSON.stringify({ repoRoot, hooks: result, dryRun: opts.dryRun }, null, 2)}\n`
@@ -302,8 +341,8 @@ function runUninstall(rawArgs) {
   }
   logOk(
     result.status === 'pruned'
-      ? `Removed ${result.removed} abide hook entr${result.removed === 1 ? 'y' : 'ies'} from ${HOOKS_REL}${opts.dryRun ? ' (dry-run)' : ''}.`
-      : `No abide entries in ${HOOKS_REL}.`
+      ? `Removed ${result.removed} managed hook entr${result.removed === 1 ? 'y' : 'ies'} from ${HOOKS_REL}${opts.dryRun ? ' (dry-run)' : ''}.`
+      : `No managed hooks in ${HOOKS_REL}.`
   );
 }
 
@@ -311,10 +350,10 @@ function printUsage() {
   console.log(`Usage: ${SHORT_TOOL_NAME} codex <subcommand> [flags]
 
 Subcommands:
-  install     write abide's rule hooks (AGENTS.md / CLAUDE.md enforced on every edit) into ${HOOKS_REL}.
+  install     write abide rule hooks and the session lock cleanup hook into ${HOOKS_REL}.
   check       diagnose the Codex wiring (read-only by default).
   doctor      alias: 'check --fix'.
-  uninstall   remove the abide entries from ${HOOKS_REL} (--yes required).
+  uninstall   remove managed hooks from ${HOOKS_REL} (--yes required).
 
 Flags:
   --target <path>   Operate in a different repo directory.

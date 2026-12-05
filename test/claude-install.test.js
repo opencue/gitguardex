@@ -66,6 +66,9 @@ test('installSettings creates .claude/settings.json from scratch', () => {
     assert.ok(written.hooks.PreToolUse);
     assert.ok(written.hooks.PreToolUse.some((g) =>
       (g.hooks || []).some((h) => (h.command || '').includes('skill_guard.py'))));
+    assert.ok(written.hooks.SessionEnd.flatMap((group) => group.hooks)
+      .some((hook) => hook.command === 'gx locks session-end claude'));
+    assert.ok(!JSON.stringify(written.hooks.Stop).includes('locks session-end'));
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
   }
