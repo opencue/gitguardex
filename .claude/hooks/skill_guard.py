@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -2310,6 +2311,17 @@ def ensure_main_rs_lock(file_path: str, session_id: str) -> str | None:
     )
 
 
+def queued_heavy_tool_input(tool_input: dict, shell_command: str) -> "dict | None":
+    """Claude Code Bash input rewritten to run the whole command in the heavy queue."""
+    if not isinstance(tool_input.get("command"), str) or tool_input.get("run_in_background"):
+        # A background shell would hold a slot for its whole lifetime; make the agent decide.
+        return None
+    gx = shutil.which("gx")
+    if not gx:
+        return None
+    return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- bash -c {shlex.quote(shell_command)}"}
+
+
 def main() -> None:
     if len(sys.argv) == 6 and sys.argv[1] == "--adaptive-command-lock":
         run_with_adaptive_command_lock(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
@@ -2321,11 +2333,16 @@ def main() -> None:
 
     session_id = input_data.get("session_id", "unknown")
     tool_input = input_data.get("tool_input", {})
-    heavy_only = sys.argv[1:] == ["--heavy-only"]
+    heavy_rewrite = sys.argv[1:] == ["--heavy-only", "--rewrite"]
+    heavy_only = heavy_rewrite or sys.argv[1:] == ["--heavy-only"]
     shell_command = extract_shell_command(tool_input)
     if (sys.platform.startswith("linux") and (heavy_only or os.environ.get("GUARDEX_HEAVY_REQUIRE_SCOPE") == "1")
             and input_data.get("tool_name") in {"Bash", "exec_command", "shell_command", "local_shell", "shell", "Shell"}
             and unqueued_heavy_command(shell_command)):
+        queued = queued_heavy_tool_input(tool_input, shell_command) if heavy_rewrite else None
+        if queued is not None and input_data.get("tool_name") == "Bash":
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": queued}}))
+            sys.exit(0)
         print("[gx] Run this build, test, or dev server with gx run-heavy -- <command>.", file=sys.stderr)
         sys.exit(2)
     if heavy_only:
