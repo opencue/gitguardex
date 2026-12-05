@@ -334,3 +334,37 @@ test('a standalone review still labels a truncated diff as partial', (t) => {
     /100\/100|A claimed benefit|What would make this PR better|Test subscription cancellation/
   );
 });
+
+test('collated batches keep distinct drivers, the strongest of each kind, and at most three', () => {
+  const chunks = [fileDiff('a.js', 'a'), fileDiff('b.js', 'b')];
+  const driver = (path, impact, label, magnitude) => ({
+    area: 'reliability', impact, magnitude, likelihood: impact === 'trade-off' ? 'likely' : null, label, reason: 'why',
+    evidence: { path, line: 1 },
+    ...(impact === 'trade-off' ? { suggestedFix: null, doneWhen: null } : {})
+  });
+  const review = (path, drivers) => ({ findings: [], value: { drivers, improvements: [], opportunities: [] } });
+  const { value } = combineReviewBatches(chunks, [
+    review('a.js', [driver('a.js', 'benefit', 'Faster finish', 40), driver('a.js', 'trade-off', 'More RAM', 20)]),
+    review('b.js', [driver('b.js', 'benefit', 'Fewer stalls', 60), driver('b.js', 'benefit', 'Clearer logs', 10)])
+  ], []);
+  assert.deepEqual(value.drivers.map((item) => item.label), ['Fewer stalls', 'Faster finish', 'More RAM']);
+  assert.equal(value.impactScore, 60);
+  assert.equal(value.riskScore, 20);
+});
+
+test('batched BugHunter keeps earlier findings when a later batch fails or the budget runs out', () => {
+  const { huntBatches } = require('../package/gitguardex/src/review/pull-request');
+  const finding = { path: 'a.js', line: 1, severity: 'medium', message: 'bug' };
+  const limits = [];
+  const thrown = huntBatches(['a', 'b'], undefined, 60_000, (chunk, limitMs) => {
+    limits.push(limitMs);
+    if (chunk === 'b') throw new Error('provider crashed');
+    return { status: 'findings', findings: [finding] };
+  });
+  assert.equal(thrown.status, 'unavailable');
+  assert.deepEqual(thrown.findings, [finding]);
+  assert.ok(limits.every((limit) => limit > 0 && limit <= 60_000));
+
+  const spent = huntBatches(['a', 'b'], undefined, 0, () => assert.fail('no budget left'));
+  assert.equal(spent.status, 'unavailable');
+});

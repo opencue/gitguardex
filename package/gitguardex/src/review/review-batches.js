@@ -70,9 +70,10 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
     const value = normalizeReviewValue(review.value, lineMap);
     if (!value) continue;
     for (const driver of value.drivers) {
-      if (!drivers.has(driver.impact) || drivers.get(driver.impact).magnitude < driver.magnitude) {
-        drivers.set(driver.impact, driver);
-      }
+      // Distinct effects stay distinct; the same effect seen twice keeps its strongest evidence.
+      const key = `${driver.impact}\u0000${driver.area}\u0000${String(driver.label || '').toLowerCase()}`;
+      if (!drivers.has(key) || drivers.get(key).magnitude < driver.magnitude)
+        drivers.set(key, driver);
     }
     for (const label of value.improvements) improvements.set(label.toLowerCase(), label);
     for (const item of value.opportunities) opportunities.set(item.idea.toLowerCase(), item);
@@ -85,14 +86,32 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
     followUp: [...followUp.values()],
     value: drivers.size
       ? {
-          drivers: [...drivers.values()].sort((a, b) => b.magnitude - a.magnitude),
-          impactScore: drivers.get('benefit')?.magnitude ?? null,
-          riskScore: drivers.get('trade-off')?.magnitude ?? null,
+          drivers: topDrivers([...drivers.values()]),
+          impactScore: strongest([...drivers.values()], 'benefit')?.magnitude ?? null,
+          riskScore: strongest([...drivers.values()], 'trade-off')?.magnitude ?? null,
           improvements: [...improvements.values()],
           opportunities: [...opportunities.values()].slice(0, 2)
         }
       : null
   };
+}
+
+function strongest(drivers, impact) {
+  return drivers
+    .filter((driver) => driver.impact === impact)
+    .sort((a, b) => b.magnitude - a.magnitude)[0];
+}
+
+// A review carries at most three drivers. Keep the strongest benefit and the
+// strongest trade-off, then fill the remaining slot by magnitude.
+function topDrivers(drivers) {
+  const sorted = [...drivers].sort((a, b) => b.magnitude - a.magnitude);
+  const picked = [strongest(sorted, 'benefit'), strongest(sorted, 'trade-off')].filter(Boolean);
+  for (const driver of sorted) {
+    if (picked.length >= 3) break;
+    if (!picked.includes(driver)) picked.push(driver);
+  }
+  return picked.sort((a, b) => b.magnitude - a.magnitude);
 }
 
 function combineBugHunterBatches(reviews) {

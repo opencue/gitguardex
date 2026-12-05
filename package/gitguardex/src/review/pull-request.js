@@ -1008,6 +1008,25 @@ function bugHunterUnavailable(reason) {
   return { status: 'unavailable', findings: [], reason };
 }
 
+/**
+ * BugHunter over review batches under one shared time budget. A batch that
+ * throws or runs past the budget is unavailable, but the findings of the other
+ * batches are kept, so the combined verdict is never clean and never loses them.
+ */
+function huntBatches(batches, configuredMs, budgetMs, hunt) {
+  const deadline = Date.now() + budgetMs;
+  return combineBugHunterBatches(batches.map((chunk) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return bugHunterUnavailable('shared batch deadline exceeded');
+    try {
+      return hunt(chunk, Math.min(configuredMs ?? remaining, remaining));
+    } catch {
+      // Never publish raw secondary-provider errors, which could echo prompt data.
+      return bugHunterUnavailable('unexpected review error');
+    }
+  }));
+}
+
 function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, settings) {
   const prompt = settings.graphRepair
     ? [
@@ -1364,13 +1383,16 @@ function runPrReview(options, deps = {}) {
       configuredTimeout > 0 && configuredTimeout <= DEFAULT_REVIEW_TIMEOUT_MS
       ? configuredTimeout : undefined;
     try {
-      const hunt = (chunk) => runProviderReviewPayload(provider, chunk, repoRoot, options.timeoutMs, runner, {
-        model,
-        truncated,
-        bugHunter: true,
-        bugHunterTimeoutMs
-      });
-      bugHunter = batches ? combineBugHunterBatches(batches.map(hunt)) : hunt(diff);
+      const timeoutMs = bugHunterTimeoutMs ??
+        Math.min(resolveReviewTimeoutMs(options.timeoutMs), DEFAULT_BUG_HUNTER_TIMEOUT_MS);
+      const hunt = (chunk, limitMs = bugHunterTimeoutMs) =>
+        runProviderReviewPayload(provider, chunk, repoRoot, options.timeoutMs, runner, {
+          model,
+          truncated,
+          bugHunter: true,
+          bugHunterTimeoutMs: limitMs
+        });
+      bugHunter = batches ? huntBatches(batches, bugHunterTimeoutMs, timeoutMs, hunt) : hunt(diff);
     } catch {
       // Never publish raw secondary-provider errors, which could echo prompt data.
       bugHunter = bugHunterUnavailable('unexpected review error');
@@ -1597,6 +1619,7 @@ function printPrReviewResult(result) {
 }
 
 module.exports = {
+  huntBatches,
   MARKER,
   abideReviewEnabled,
   collectAbideFindings,
