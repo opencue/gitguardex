@@ -561,6 +561,7 @@ function guardHarness(t) {
     ],
     ['sleep', 'exit 0'],
     ['notify-send', 'exit 0'],
+    ['canberra-gtk-play', 'exit 0'],
     // systemctl stub: logs calls; "show" reads <unit>.desc, "kill" fails for units in
     // fail-term, "is-active" succeeds for units in active.
     [
@@ -657,6 +658,12 @@ test('memory guard stops the largest build/test tree first and never an agent CL
     [9001200, 1, 700, 'pnpm', 'pnpm -w build'],
   ];
   assert.match(guard(spaced, 1000).stdout, /stopping build\/test tree pid 9001200 \(700 MiB\): pnpm$/m);
+
+  // A combined inline-code flag (-pe, -uc) never names its code as a script; a bad override is ignored.
+  const inline = [[9000100, 1, 900, 'claude', 'claude'], [9001300, 1, 8000, 'node', 'node -pe secret_code']];
+  const inlineRun = guard(inline, 1000, 0, ['--dry-run']);
+  assert.match(inlineRun.stdout, /^Top RAM: pid 9001300 8000 node node$/m);
+  assert.doesNotMatch(inlineRun.stdout, /secret_code/);
 
   // (sd-pam) stays protected, and inline code never becomes a script label.
   const misc = [

@@ -15,11 +15,16 @@ total_mib="${total_mib:-0}"
 # Defaults fit 32 GiB and shrink with RAM, so a small host is not "low" at idle:
 # reserve 7 GiB/22%, notify 5 GiB/16%, critical 3.5 GiB/11% (above earlyoom's 10%).
 scaled() { local cap="$1" percent="$2" share; share=$(( total_mib * percent / 100 )); (( total_mib == 0 || share > cap )) && echo "$cap" || echo "$share"; }
-threshold="${GX_BUILD_GUARD_AVAILABLE_MIB:-$(scaled 7168 22)}"
-critical="${GX_GUARD_CRITICAL_MIB:-$(scaled 3584 11)}"
-notify_below="${GX_GUARD_NOTIFY_MIB:-$(scaled 5120 16)}"
-runaway_mib="${GX_GUARD_RUNAWAY_MIB:-$(( total_mib / 4 ))}"
-growth_mib="${GX_GUARD_RUNAWAY_GROWTH_MIB:-200}" # per tick, to count as growing
+mib() { # mib <override> <default>: a whole-MiB override, else the default
+  if [[ "$1" =~ ^[0-9]+$ ]]; then echo "$1"; else
+    [[ -z "$1" ]] || echo "Memory guard: ignoring non-numeric MiB value '$1'." >&2
+    echo "$2"; fi
+}
+threshold="$(mib "${GX_BUILD_GUARD_AVAILABLE_MIB:-}" "$(scaled 7168 22)")"
+critical="$(mib "${GX_GUARD_CRITICAL_MIB:-}" "$(scaled 3584 11)")"
+notify_below="$(mib "${GX_GUARD_NOTIFY_MIB:-}" "$(scaled 5120 16)")"
+runaway_mib="$(mib "${GX_GUARD_RUNAWAY_MIB:-}" "$(( total_mib / 4 ))")"
+growth_mib="$(mib "${GX_GUARD_RUNAWAY_GROWTH_MIB:-}" 200)" # per tick, to count as growing
 psi="${GX_GUARD_PRESSURE:-/proc/pressure/memory}"
 proc="${GX_GUARD_PROC:-/proc}"
 uid="$(id -u)"
@@ -99,7 +104,8 @@ alarm() { # alarm <urgency> <min-interval-s> <title> <body>
   command -v notify-send >/dev/null &&
     notify-send -u "$1" -a 'GitGuardex memory guard' -i dialog-warning "$3" "$4" 2>/dev/null || true
   if [[ "$1" == critical ]] && command -v canberra-gtk-play >/dev/null; then
-    canberra-gtk-play -i dialog-warning >/dev/null 2>&1 &
+    # In the foreground: systemd ends a oneshot's leftover children when it exits.
+    timeout 5 canberra-gtk-play -i dialog-warning >/dev/null 2>&1 || true
   fi
 }
 
@@ -145,7 +151,7 @@ classified() {
       for (; i <= n && w[i] ~ /^-/; i++) {
         if (w[i] ~ /^--test(=.*)?$/) return 1
         if (w[i] == "-m") return (w[i+1] == "pytest") ? 1 : 0
-        if (w[i] ~ /^(-c|-e|--eval|-p|--print)$/) return 0 # inline code: no script to name
+        if (w[i] ~ /^(--eval|--print)$/ || w[i] ~ /^-[A-Za-z]*[cep]$/) return 0 # inline code (-c, -pe, -uc): no script to name
         if (w[i] ~ /^(-r|--require|--import|--loader|--experimental-loader|-W|-X)$/) i++
       }
       if (i > n) return 0

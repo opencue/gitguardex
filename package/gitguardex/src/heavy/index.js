@@ -224,7 +224,7 @@ function memDoctor(args) {
     console.log(`[gx] Host memory guard: ${script}`);
     for (const { file, status } of results) console.log(`  ${status.padEnd(9)} ${file}`);
     console.log(`[gx] ${GUARD_UNIT}.timer is active: every 5s it stops builds, tests, then Codex jobs when free RAM runs critically low (3.5 GiB on 32 GiB hosts, scaled to RAM)`);
-    console.log('[gx] and raises a desktop alarm. Tune with GX_GUARD_CRITICAL_MIB / GX_GUARD_NOTIFY_MIB in the unit environment.');
+    console.log(`[gx] and raises a desktop alarm. Tune with GX_GUARD_CRITICAL_MIB / GX_GUARD_NOTIFY_MIB (systemctl --user edit ${GUARD_UNIT}.service, Environment=).`);
     return;
   }
   if (args[0] === '--install-hooks' && args.length === 1) {
