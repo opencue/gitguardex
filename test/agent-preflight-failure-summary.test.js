@@ -209,10 +209,7 @@ process.exitCode = 1;
         'not ok 3 - paragraph\u2029separator\n1..3',
       ['line separator', 'paragraph separator']
     ],
-    [
-      'not ok 1 - real failure\n1..1\nnot ok 1 - teardown reported an error',
-      ['real failure']
-    ],
+    ['not ok 1 - real failure\n1..1\nnot ok 1 - teardown reported an error', ['real failure']],
     [
       'not ok 1 - first failure\n1..1\nnot ok 1 - second failure\n1..1',
       ['first failure', 'second failure']
@@ -234,7 +231,8 @@ process.exitCode = 1;
     ],
     ...['', '\nBail out! stopped', '\nTAP version 13\n1..1\nok 1 - next stream'].map((suffix) => [
       'TAP version 13\n    not ok 1 - unowned log\n# Subtest: real failure\n' +
-        'not ok 1 - real failure' + suffix,
+        'not ok 1 - real failure' +
+        suffix,
       ['real failure']
     ]),
     ['# Subtest: interrupted suite\n    not ok 1 - child failure\n    1..1', ['child failure']],
@@ -242,7 +240,8 @@ process.exitCode = 1;
       'TAP version 13\nok 1 - passing sibling\n# Subtest: outer\n' +
         (leading ? '    1..1\n' : '') +
         '    # Subtest: inner\n        not ok 1 - interrupted child\n' +
-        (leading ? '' : '    1..1\n') + '1..2',
+        (leading ? '' : '    1..1\n') +
+        '1..2',
       ['interrupted child']
     ]),
     [
@@ -365,13 +364,15 @@ process.exitCode = 1;
       ['parent']
     ],
     ...[false, true].map((marked) => [
-      'TAP version 13\n' + (marked ? '# Subtest: parent\n' : '') +
+      'TAP version 13\n' +
+        (marked ? '# Subtest: parent\n' : '') +
         '    not ok 1 - indented failure\nnot ok 1 - parent',
       marked ? ['indented failure', 'parent'] : ['parent']
     ]),
     ...['', '# unrelated log\n', '  ---\n  failureType: hookFailed\n  ...\n'].map((gap) => [
       'TAP version 13\n# Subtest: parent\n    not ok 1 - child\n    1..1\nnot ok 1 - parent\n' +
-        gap + '  ---\n  failureType: subtestsFailed\n  ...\n1..1',
+        gap +
+        '  ---\n  failureType: subtestsFailed\n  ...\n1..1',
       gap ? ['child', 'parent'] : ['child']
     ]),
     [
@@ -381,7 +382,8 @@ process.exitCode = 1;
     ],
     ...['', '1..1'].map((plan) => [
       'TAP version 13\n# Subtest: parent\n        not ok 1 - deep application output\n' +
-        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n' + plan,
+        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n' +
+        plan,
       ['parent']
     ]),
     [
@@ -418,10 +420,7 @@ process.exitCode = 1;
       'TAP version 13\nok - first test\nnot ok 1 - duplicate\nnot ok 2 - second test' + suffix,
       ['second test']
     ]),
-    [
-      'TAP version 13\nnot ok 2 - outside the plan\nnot ok - first test\n1..1',
-      ['first test']
-    ],
+    ['TAP version 13\nnot ok 2 - outside the plan\nnot ok - first test\n1..1', ['first test']],
     [
       'TAP version 13\nok 9 - outside the plan\nok - first test\nnot ok 2 - second test\n1..2',
       ['second test']
@@ -432,7 +431,9 @@ process.exitCode = 1;
       ['real child', 'parent']
     ],
     ...[false, true].map((leading) => [
-      'TAP version 13\n' + (leading ? '1..2\n' : '') + 'ok 1 - first\n' +
+      'TAP version 13\n' +
+        (leading ? '1..2\n' : '') +
+        'ok 1 - first\n' +
         '# Subtest: abandoned\n    not ok 1 - stray child\nnot ok 2 - actual failure' +
         (leading ? '' : '\n1..2'),
       ['actual failure']
@@ -472,14 +473,18 @@ process.exitCode = 1;
         'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
       ['parent']
     ],
-    ...[false, true].flatMap((leading) => [2, 3].map((size) => [
-      'TAP version 13\n# Subtest: parent\n' + (leading ? `    1..${size}\n` : '') +
-        '    ok 1 - first child\n' +
-        '    # Subtest: abandoned\n        not ok 1 - orphan\n        1..1\n' +
-        '    # Subtest: sibling\n    ok 2 - second child\n' + (leading ? '' : `    1..${size}\n`) +
-        'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
-      size === 2 ? ['parent'] : ['orphan']
-    ])),
+    ...[false, true].flatMap((leading) =>
+      [2, 3].map((size) => [
+        'TAP version 13\n# Subtest: parent\n' +
+          (leading ? `    1..${size}\n` : '') +
+          '    ok 1 - first child\n' +
+          '    # Subtest: abandoned\n        not ok 1 - orphan\n        1..1\n' +
+          '    # Subtest: sibling\n    ok 2 - second child\n' +
+          (leading ? '' : `    1..${size}\n`) +
+          'not ok 1 - parent\n  ---\n  failureType: subtestsFailed\n  ...\n1..1',
+        size === 2 ? ['parent'] : ['orphan']
+      ])
+    ),
     [
       'TAP version 13\n# Subtest: parent\n    ok 1 - planned child\n' +
         '    # Subtest: orphan\n        not ok 1 - orphaned descendant\n        1..1\n    1..1\n' +
@@ -502,8 +507,12 @@ process.exitCode = 1;
     const report = run();
     assert.ifError(report.error);
     assert.equal(report.status, 1, report.stderr);
-    assert.ok(report.stderr.split('\n').includes('[agent-preflight] Failed tests: ' + failedTests.join('; ')),
-      report.stderr);
+    assert.ok(
+      report.stderr
+        .split('\n')
+        .includes('[agent-preflight] Failed tests: ' + failedTests.join('; ')),
+      report.stderr
+    );
     assert.deepEqual(JSON.parse(fs.readFileSync(eventFile, 'utf8')).failedTests, failedTests);
   }
 
