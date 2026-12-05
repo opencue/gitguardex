@@ -1792,7 +1792,9 @@ test('interactive watch keeps details after reflow to one row and restores the t
   );
   assert.ifError(result.error);
   assert.equal(result.status, 130);
-  const [enter, twoRows, running, failed] = fs.readFileSync(outputPath, 'utf8').split('\x1b[2J\x1b[H');
+  const [enter, twoRows, running, failed] = fs
+    .readFileSync(outputPath, 'utf8')
+    .split('\x1b[2J\x1b[H');
   assert.equal(enter, '\x1b[?1049h');
   assert.match(twoRows, /\n\r  waiting for tests$/);
   assert.match(running, /^GITGUARDEX FINISH[^\n]*waiting for tests$/);
