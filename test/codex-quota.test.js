@@ -62,6 +62,15 @@ test('fetchUsage passes the token only through the child environment', () => {
   assert.equal(quota.fetchUsage({ accessToken: 't' }, { spawn: () => ({ status: 0, stdout: 'oops' }) }), null);
 });
 
+test('fetchUsage forwards proxy and CA settings but no empty proxy variable', () => {
+  let env;
+  const spawn = (_c, _a, opts) => { env = opts.env; return { status: 2, stdout: '' }; };
+  quota.fetchUsage({ accessToken: 't' }, { env: { PATH: '/bin', NO_PROXY: 'localhost', NODE_EXTRA_CA_CERTS: '/ca.pem' }, spawn });
+  assert.equal(env.NO_PROXY, 'localhost');
+  assert.equal(env.NODE_EXTRA_CA_CERTS, '/ca.pem');
+  assert.equal('HTTPS_PROXY' in env, false);
+});
+
 test('codexQuotaStatus is unknown without a login and can be switched off', () => {
   let fetched = 0;
   const fetchUsage = () => { fetched++; return usage(100, 0); };

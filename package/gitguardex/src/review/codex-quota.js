@@ -35,13 +35,19 @@ fetch(process.env.GX_CODEX_USAGE_URL, { headers, signal: AbortSignal.timeout(Num
   .catch(() => { process.exitCode = 3; });
 `;
 
+function pick(env, names) {
+  const out = {};
+  for (const name of names) if (env[name]) out[name] = env[name];
+  return out;
+}
+
 function fetchUsage(auth, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, spawn = spawnSync } = {}) {
   const result = spawn(process.execPath, ['-e', FETCH_SCRIPT], {
     encoding: 'utf8',
     timeout: timeoutMs + 1000,
     env: {
       PATH: env.PATH || '',
-      HTTPS_PROXY: env.HTTPS_PROXY || '',
+      ...pick(env, ['HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE']),
       GX_CODEX_TOKEN: auth.accessToken,
       GX_CODEX_ACCOUNT: auth.accountId,
       GX_CODEX_USAGE_URL: env.GX_CODEX_USAGE_URL || USAGE_URL,
@@ -90,13 +96,22 @@ function quotaFromUsage(payload, nowMs = Date.now()) {
  * Codex quota for the signed-in account, or null when it cannot be read
  * (no login, offline, unexpected payload, GX_CODEX_QUOTA_CHECK=0).
  */
+// One answer per process for a few minutes: the finish gate reviews up to
+// several fix rounds and must not block on a fresh request (or an offline
+// timeout) every round.
+const CACHE_MS = 5 * 60 * 1000;
+let cached = null;
+
 function codexQuotaStatus(deps = {}) {
   const env = deps.env || process.env;
   if (env.GX_CODEX_QUOTA_CHECK === '0') return null;
+  const now = deps.nowMs || Date.now();
+  const useCache = !deps.fetchUsage && !deps.auth;
+  if (useCache && cached && now - cached.at < CACHE_MS) return cached.status;
   const auth = (deps.auth || codexAuth)(env);
-  if (!auth) return null;
-  const payload = (deps.fetchUsage || fetchUsage)(auth, { env, timeoutMs: deps.timeoutMs });
-  return quotaFromUsage(payload, deps.nowMs);
+  const status = auth ? quotaFromUsage((deps.fetchUsage || fetchUsage)(auth, { env, timeoutMs: deps.timeoutMs }), now) : null;
+  if (useCache) cached = { at: now, status };
+  return status;
 }
 
 function describeQuota(status) {

@@ -1285,6 +1285,8 @@ function runPrReview(options, deps = {}) {
   // --provider codex is honoured. Unknown quota keeps Codex (fail-open), and the
   // error-time fallback below still applies.
   if (!options.provider && provider === 'codex') {
+    // An injected runner means a test or harness: skip the real network check
+    // unless it also injects deps.codexQuota.
     const quotaCheck = deps.codexQuota || (deps.run ? null : codexQuotaStatus);
     const quota = quotaCheck ? quotaCheck({ env }) : null;
     if (quota && quota.exhausted) {
