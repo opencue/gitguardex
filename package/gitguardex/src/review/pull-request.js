@@ -5,6 +5,12 @@ const { repoApiPath, repoNameWithOwner } = require('../github/api');
 const { codexReviewEffort, resolveProviderBin, withProviderStderr } = require('./provider-binary');
 const { partitionByAnchor } = require('./diff');
 const {
+  combineBugHunterBatches,
+  combineReviewBatches,
+  runReviewBatches,
+  splitDiffForReview
+} = require('./review-batches');
+const {
   METHODOLOGY: BUG_HUNTER_METHODOLOGY,
   bugHunterEnabled,
   bugHunterPrompt,
@@ -1247,7 +1253,12 @@ function runPrReview(options, deps = {}) {
       if (projection.diff.length > MAX_DIFF_CHARS) projection = snapshot;
     }
   }
-  const { diff, truncated } = capDiff(projection.diff);
+  // A complete review of an oversized diff runs in whole-file batches rather
+  // than truncating; a single file over the limit still cannot be reviewed.
+  const batches = options.requireCompleteDiff && !lensContext && projection.diff.length > MAX_DIFF_CHARS
+    ? splitDiffForReview(projection.diff, MAX_DIFF_CHARS)
+    : null;
+  const { diff, truncated } = batches ? { diff: projection.diff, truncated: false } : capDiff(projection.diff);
   const { snapshotPath, sourceMapPath } = projection;
   const projectedPaths = [snapshotPath, sourceMapPath].filter(Boolean);
   if (lensContext && truncated)
@@ -1270,7 +1281,9 @@ function runPrReview(options, deps = {}) {
   const priorImprovements = options.post && prHeadSha
     ? readPublishedImprovements(repoRoot, pr, runner, scope)
     : options.pendingImprovements ?? [];
-  const prBaseSha = prHeadSha && (priorImprovements.length || refs) ? scope.base : undefined;
+  // Batches take longer, so pin the base the review ran against and let the
+  // post-time check refuse a review whose base moved meanwhile.
+  const prBaseSha = prHeadSha && (priorImprovements.length || refs || batches) ? scope.base : undefined;
   if (prBaseSha && options.expectedBaseSha && prBaseSha !== options.expectedBaseSha) {
     throw new Error(`PR #${pr} base changed before review; rerun against the current diff.`);
   }
@@ -1283,7 +1296,7 @@ function runPrReview(options, deps = {}) {
   const previousImpact = [
     ...(history?.previous ?? []), ...priorImprovements.slice(0, MAX_IMPROVEMENTS_PER_REVIEW)
   ];
-  const providerDiff = !truncated && !lensContext
+  const providerDiff = !truncated && !lensContext && !batches
     && /^(1|true|yes|on)$/i.test(String(env.GUARDEX_REVIEW_COMPACT_DIFF || '').trim())
     ? compactGeneratedReviewDiff(diff)
     : diff;
@@ -1291,8 +1304,8 @@ function runPrReview(options, deps = {}) {
   const requirementComparisons = !truncated && prBaseSha
     ? evidenceChecker.context(previousImpact.filter((item) => item.revision && item.revision !== revision))
     : '';
-  const reviewWithProvider = () =>
-    runProviderReviewPayload(provider, providerDiff, repoRoot, options.timeoutMs, runner, {
+  const reviewChunk = (chunk, timeoutMs) =>
+    runProviderReviewPayload(provider, chunk, repoRoot, timeoutMs, runner, {
       model,
       agentQuiet: options.agentQuiet,
       compactedLockContext: providerDiff !== diff,
@@ -1303,6 +1316,13 @@ function runPrReview(options, deps = {}) {
       prLens: Boolean(lensContext),
       truncated
     });
+  const reviewWithProvider = () => {
+    if (!batches) return reviewChunk(providerDiff, options.timeoutMs);
+    console.log(`${TOOL_PREFIX} review diff exceeds ${MAX_DIFF_CHARS} characters; reviewing ${batches.length} whole-file batches`);
+    const reviews = runReviewBatches(batches, resolveReviewTimeoutMs(options.timeoutMs), (chunk, batch) =>
+      reviewChunk(chunk, batch.timeoutMs));
+    return combineReviewBatches(batches, reviews, previousImpact);
+  };
   let review;
   try {
     review = reviewWithProvider();
@@ -1328,12 +1348,13 @@ function runPrReview(options, deps = {}) {
       configuredTimeout > 0 && configuredTimeout <= DEFAULT_REVIEW_TIMEOUT_MS
       ? configuredTimeout : undefined;
     try {
-      bugHunter = runProviderReviewPayload(provider, diff, repoRoot, options.timeoutMs, runner, {
+      const hunt = (chunk) => runProviderReviewPayload(provider, chunk, repoRoot, options.timeoutMs, runner, {
         model,
         truncated,
         bugHunter: true,
         bugHunterTimeoutMs
       });
+      bugHunter = batches ? combineBugHunterBatches(batches.map(hunt)) : hunt(diff);
     } catch {
       // Never publish raw secondary-provider errors, which could echo prompt data.
       bugHunter = bugHunterUnavailable('unexpected review error');
