@@ -526,14 +526,16 @@ test('install-guard writes the memory guard and its timer once and enables it', 
     calls.push(args.join(' '));
     return { status: 0, stdout: '', stderr: '' };
   };
-  const first = installMemoryGuard({ home, systemctl });
+  const first = installMemoryGuard({ home, env: {}, systemctl });
   assert.deepEqual(first.results.map(({ status }) => status), ['created', 'created', 'created']);
   assert.deepEqual(calls, ['daemon-reload', 'enable --now gx-build-memory-guard.timer']);
   const service = readFileSync(path.join(home, '.config/systemd/user/gx-build-memory-guard.service'), 'utf8');
   assert.ok(service.includes(`ExecStart=/usr/bin/env bash ${JSON.stringify(first.script)}`));
   assert.match(readFileSync(path.join(home, '.config/systemd/user/gx-build-memory-guard.timer'), 'utf8'), /OnUnitInactiveSec=5s/);
-  const second = installMemoryGuard({ home, systemctl });
+  const second = installMemoryGuard({ home, env: {}, systemctl });
   assert.ok(second.results.every(({ status }) => status === 'unchanged'));
+  // The unit pins the log path mem-doctor reads.
+  assert.ok(service.includes(`Environment="GX_GUARD_LOG=${path.join(home, '.local/state/gitguardex/memory-guard.log')}"`), service);
   // Units follow XDG_CONFIG_HOME, and systemd specifiers in the path are escaped.
   const odd = path.join(home, 'odd %h $X');
   installMemoryGuard({ home: odd, env: { XDG_CONFIG_HOME: path.join(odd, 'cfg') }, systemctl });
@@ -636,6 +638,15 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   // A dev server helper (esbuild --service, vite dev) is not a build.
   const dev = [[9000100, 1, 900, 'claude', 'claude'], [9000800, 1, 300, 'esbuild', '/x/esbuild --service=0.25.12 --ping'], [9000810, 1, 400, 'node', 'node /x/vite dev']];
   assert.match(guard(dev, 1000).stdout, /no build\/test\/Codex tree to stop/);
+
+  // A job's tree runs through the shells npm and make start: the work behind them counts and stops.
+  const npm = [
+    [9000100, 1, 900, 'claude', 'claude'],
+    [9001000, 9000100, 50, 'npm', 'npm run build'],
+    [9001010, 9001000, 5, 'sh', 'sh -c node heavy.js'],
+    [9001020, 9001010, 3000, 'node', 'node heavy.js'],
+  ];
+  assert.match(guard(npm, 1000).stdout, /stopping build\/test tree pid 9001000 \(3055 MiB\)/);
 
   // (sd-pam) stays protected, and inline code never becomes a script label.
   const misc = [

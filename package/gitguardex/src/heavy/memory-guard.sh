@@ -187,10 +187,12 @@ classified() {
 # lowest tier first (build/test, then headless Codex, then interactive Codex), then largest.
 pick_job() {
   classified | awk '
-  { pid=$1; pp[pid]=$2; rss[pid]=$3; t[pid]=$4; q[pid]=$5; kids[$2]=kids[$2] " " pid
+  { pid=$1; pp[pid]=$2; rss[pid]=$3; t[pid]=$4; q[pid]=$5; c[pid]=$7; kids[$2]=kids[$2] " " pid
     a=$0; for (j=1;j<=7;j++) sub(/^ *[^ ]+ +/, "", a); label[pid]=a }
   # A tree ends at protected processes and queued scopes: they are other workloads.
-  function treerss(p,   n, i, s, k) { s=rss[p]; n=split(kids[p], k, " "); for (i=1;i<=n;i++) if (t[k[i]] >= 0 && !q[k[i]]) s+=treerss(k[i]); return s }
+  # Shells are the exception: npm scripts, make recipes and tool calls run under sh -c.
+  function inside(x) { return !q[x] && (t[x] >= 0 || c[x] ~ /^(bash|sh|dash|zsh|fish)$/) }
+  function treerss(p,   n, i, s, k) { s=rss[p]; n=split(kids[p], k, " "); for (i=1;i<=n;i++) if (inside(k[i])) s+=treerss(k[i]); return s }
   END {
     for (p in t) {
       if (t[p] < 1 || q[p]) continue
@@ -207,14 +209,14 @@ pick_job() {
 start_time() { ps -o lstart= -p "$1" 2>/dev/null | awk 'NF == 5 {print $1"_"$2"_"$3"_"$4"_"$5}'; }
 
 # Print "<pid> <start>" for a tree, with identities from the snapshot. The walk
-# does not enter protected processes or queued scopes: those are other workloads.
+# does not enter protected processes (shells excepted) or queued scopes.
 tree_members() {
   classified | awk -v root="$1" '
-    { k[$2]=k[$2] " " $1; t[$1]=$4; q[$1]=$5; st[$1]=$6 }
+    { k[$2]=k[$2] " " $1; t[$1]=$4; q[$1]=$5; st[$1]=$6; cm[$1]=$7 }
     END { if (!(root in t)) exit
       q2[1]=root; n=1; i=1
       while (i<=n) { p=q2[i++]; print p, st[p]; m=split(k[p], c, " ")
-        for (j=1;j<=m;j++) if (t[c[j]] >= 0 && !q[c[j]]) q2[++n]=c[j] } }'
+        for (j=1;j<=m;j++) if (!q[c[j]] && (t[c[j]] >= 0 || cm[c[j]] ~ /^(bash|sh|dash|zsh|fish)$/)) q2[++n]=c[j] } }'
 }
 
 # signal_members <signal> <members>: signal only processes whose start time

@@ -123,7 +123,7 @@ function installHeavyHooks({ home = homedir(), env = process.env, source } = {})
 const GUARD_UNIT = 'gx-build-memory-guard';
 const guardScript = path.join(__dirname, 'memory-guard.sh');
 
-function guardUnits(script) {
+function guardUnits(script, logFile = guardLogFile()) {
   return {
     service: [
       '[Unit]',
@@ -133,6 +133,8 @@ function guardUnits(script) {
       'Type=oneshot',
       // Escape systemd specifiers (%) and environment references ($) in the path.
       `ExecStart=/usr/bin/env bash ${JSON.stringify(script).replace(/%/g, '%%').replace(/\$/g, '$$$$')}`,
+      // The log path mem-doctor reads, fixed at install time (Environment= expands only %).
+      `Environment=${JSON.stringify(`GX_GUARD_LOG=${logFile}`).replace(/%/g, '%%')}`,
       '',
     ].join('\n'),
     timer: [
@@ -174,7 +176,7 @@ const systemctlUser = (...args) =>
 function installMemoryGuard({ home = homedir(), env = process.env, systemctl = systemctlUser, source = guardScript } = {}) {
   const script = path.join(home, '.local', 'share', 'gitguardex', 'memory-guard.sh');
   const unitDir = path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'systemd', 'user');
-  const units = guardUnits(script);
+  const units = guardUnits(script, guardLogFile(env, home));
   const results = [
     [script, writeIfChanged(script, fs.readFileSync(source, 'utf8'), 0o755)],
     [path.join(unitDir, `${GUARD_UNIT}.service`), writeIfChanged(path.join(unitDir, `${GUARD_UNIT}.service`), units.service, 0o644)],
