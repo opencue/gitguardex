@@ -703,6 +703,23 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   assert.equal(guard(rows, 3000, 6000).stdout, '');
 });
 
+test('memory guard really stops a live job process at critical RAM', { skip: !linux }, async (t) => {
+  const { log, guard } = guardHarness(t);
+  // A real, disposable process stands in for a test runner; the stubbed ps names it.
+  const child = spawn('sleep', ['300'], { stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  const exited = new Promise((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
+  const rows = [
+    [9000100, 1, 900, 'claude', 'claude'],
+    [child.pid, 1, 2000, 'node', 'node --test'],
+  ];
+  const result = guard(rows, 1000, 0, []);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`stopping build/test tree pid ${child.pid} \\(2000 MiB\\)`));
+  assert.ok(['SIGTERM', 'SIGKILL'].includes(await exited));
+  assert.doesNotMatch(readFileSync(log, 'utf8'), /could not signal/);
+});
+
 test('memory guard stops a growing runaway process and logs it', { skip: !linux }, (t) => {
   const { guardLogTail } = require('../package/gitguardex/src/heavy');
   const { log, guard } = guardHarness(t);

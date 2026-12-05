@@ -136,8 +136,13 @@ classified() {
   }
   function watching(w, n, i, b,   k) {
     for (k = i; k <= n; k++) {
-      if (w[k] ~ /^(--service|--service=.*|--serve|--watch|--watch=true|--ui)$/) return 1
+      if (w[k] ~ /^(--service(=.*)?|--serve|--watch(All)?(=.*)?|--ui)$/ && w[k] !~ /=(false|0)$/) return 1
       if (w[k] == "-w" && b ~ /^(tsc|webpack|rollup|esbuild|vitest|mocha)$/) return 1 # elsewhere -w is not watch
+    }
+    # vitest without "run" watches by default (outside CI).
+    if (b == "vitest" && w[i] != "run" && w[i] != "bench") {
+      for (k = i; k <= n; k++) if (w[k] == "--run") return 0
+      return 1
     }
     return w[i] ~ /^(dev|serve|server|watch|preview|s)$/
   }
