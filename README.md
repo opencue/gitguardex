@@ -79,6 +79,17 @@ shells, it rejects the command and asks for `gx run-heavy -- <command>`. Re-run
 it after a profile is added. It is not a general shell parser or a security
 boundary. Existing jobs are not retroactively contained.
 
+Hooks only queue the commands they see. As a host-level backstop, run
+`gx mem-doctor --install-guard` once: it installs the `gx-build-memory-guard`
+systemd user timer, which checks RAM every 5 seconds. Near the reserve it stops
+the largest `gx run-heavy` scope. Below 3.5 GiB free RAM
+(`GX_GUARD_CRITICAL_MIB`), or under sustained memory stalls, it stops one
+process tree per tick that runs outside the queue: builds and tests first, then
+headless Codex, then interactive Codex. It never selects agent CLIs such as
+Claude Code, the desktop, shells, or databases. Each stop raises a desktop
+notification (`notify-send`), and a warning appears below 5 GiB
+(`GX_GUARD_NOTIFY_MIB`). `gx mem-doctor` reports whether the timer is active.
+
 ## Code-assist review gate
 
 For AI code review, install and authenticate the Codex or Claude Code CLI.

@@ -516,3 +516,72 @@ test('install-hooks registers the heavy guard in every Claude and Codex config o
   const second = installHeavyHooks({ home, env: {}, source });
   assert.ok(second.results.filter(({ file }) => file !== broken).every(({ status }) => status === 'unchanged'));
 });
+
+test('install-guard writes the memory guard and its timer once and enables it', (t) => {
+  const { installMemoryGuard } = require('../package/gitguardex/src/heavy');
+  const home = mkdtempSync(path.join(tmpdir(), 'gx-guard-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const calls = [];
+  const systemctl = (...args) => {
+    calls.push(args.join(' '));
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const first = installMemoryGuard({ home, systemctl });
+  assert.deepEqual(first.results.map(({ status }) => status), ['created', 'created', 'created']);
+  assert.deepEqual(calls, ['daemon-reload', 'enable --now gx-build-memory-guard.timer']);
+  const service = readFileSync(path.join(home, '.config/systemd/user/gx-build-memory-guard.service'), 'utf8');
+  assert.ok(service.includes(`ExecStart=/usr/bin/env bash ${JSON.stringify(first.script)}`));
+  assert.match(readFileSync(path.join(home, '.config/systemd/user/gx-build-memory-guard.timer'), 'utf8'), /OnUnitInactiveSec=5s/);
+  const second = installMemoryGuard({ home, systemctl });
+  assert.ok(second.results.every(({ status }) => status === 'unchanged'));
+  assert.throws(
+    () => installMemoryGuard({ home, systemctl: () => ({ status: 1, stderr: 'no user bus' }) }),
+    /daemon-reload failed: no user bus/
+  );
+});
+
+test('memory guard stops the largest build/test tree first and never an agent CLI', { skip: !linux }, (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'gx-guard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { mkdirSync, chmodSync } = require('node:fs');
+  mkdirSync(path.join(dir, 'bin'));
+  const table = (rows) =>
+    rows.map(([pid, ppid, rssMiB, comm, args]) => `${pid} ${ppid} ${rssMiB * 1024} ${comm} ${args}`).join('\n');
+  const guard = (rows, availableMiB) => {
+    writeFileSync(path.join(dir, 'ps.txt'), `${table(rows)}\n`);
+    writeFileSync(path.join(dir, 'bin/ps'), `#!/bin/sh\ncase "$*" in *args=*) cat ${JSON.stringify(path.join(dir, 'ps.txt'))};; *) awk '{print $1, $2}' ${JSON.stringify(path.join(dir, 'ps.txt'))};; esac\n`);
+    chmodSync(path.join(dir, 'bin/ps'), 0o755);
+    writeFileSync(path.join(dir, 'meminfo'), `MemAvailable: ${availableMiB * 1024} kB\n`);
+    return spawnSync('bash', [path.join(root, 'package/gitguardex/src/heavy/memory-guard.sh'), '--dry-run'], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
+        GX_GUARD_MEMINFO: path.join(dir, 'meminfo'),
+        GX_GUARD_PRESSURE: path.join(dir, 'none'),
+        GX_GUARD_CGROUP_MANAGER: path.join(dir, 'none'),
+      },
+    });
+  };
+  const rows = [
+    [100, 1, 900, 'claude', '/usr/bin/claude --append-system-prompt npm run test build'],
+    [200, 100, 5, 'bash', 'bash -c npm test'],
+    [210, 200, 60, 'node', 'node --test test/'],
+    [220, 210, 400, 'node', 'node scripts/site.test.mjs'],
+    [230, 220, 700, 'node', 'node scripts/build-site.mjs /tmp/out'],
+    [300, 1, 1500, 'node', 'node /usr/bin/codex --yolo'],
+    [400, 1, 3000, 'postgres', 'postgres: writer'],
+  ];
+  const critical = guard(rows, 1000);
+  assert.equal(critical.status, 0, critical.stderr);
+  assert.match(critical.stdout, /^CRITICAL: 1000 MiB host headroom; stopping build\/test tree pid 210 \(1160 MiB\): node --test/);
+
+  const codexOnly = guard(rows.filter(([pid]) => pid < 200 || pid >= 300), 1000);
+  assert.match(codexOnly.stdout, /stopping interactive Codex tree pid 300 \(1500 MiB\)/);
+
+  const nothing = guard(rows.filter(([pid]) => pid === 100 || pid === 400), 1000);
+  assert.match(nothing.stdout, /no build\/test\/Codex tree to stop/);
+
+  const healthy = guard(rows, 20000);
+  assert.equal(healthy.stdout, '');
+});

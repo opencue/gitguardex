@@ -120,7 +120,93 @@ function installHeavyHooks({ home = homedir(), env = process.env, source } = {})
   return { hook, results };
 }
 
+const GUARD_UNIT = 'gx-build-memory-guard';
+const guardScript = path.join(__dirname, 'memory-guard.sh');
+
+function guardUnits(script) {
+  return {
+    service: [
+      '[Unit]',
+      'Description=GitGuardex host memory guard: stop builds, tests and Codex jobs before the OOM killer',
+      '',
+      '[Service]',
+      'Type=oneshot',
+      `ExecStart=/usr/bin/env bash ${JSON.stringify(script)}`,
+      'Nice=-5',
+      '',
+    ].join('\n'),
+    timer: [
+      '[Unit]',
+      'Description=Run the GitGuardex host memory guard every 5 seconds',
+      '',
+      '[Timer]',
+      'OnStartupSec=10s',
+      'OnUnitInactiveSec=5s',
+      'AccuracySec=1s',
+      `Unit=${GUARD_UNIT}.service`,
+      '',
+      '[Install]',
+      'WantedBy=timers.target',
+      '',
+    ].join('\n'),
+  };
+}
+
+function writeIfChanged(file, content, mode) {
+  let before = null;
+  try {
+    before = fs.readFileSync(file, 'utf8');
+  } catch (_error) {
+    // New file.
+  }
+  if (before === content) return 'unchanged';
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temporary = `${file}.gx-${process.pid}.tmp`;
+  fs.writeFileSync(temporary, content, { mode });
+  fs.renameSync(temporary, file);
+  return before === null ? 'created' : 'updated';
+}
+
+const systemctlUser = (...args) =>
+  spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8', timeout: 10000 });
+
+/** Install the host memory guard as a systemd user timer (replaces an older gx-build-memory-guard). */
+function installMemoryGuard({ home = homedir(), systemctl = systemctlUser, source = guardScript } = {}) {
+  const script = path.join(home, '.local', 'share', 'gitguardex', 'memory-guard.sh');
+  const unitDir = path.join(home, '.config', 'systemd', 'user');
+  const units = guardUnits(script);
+  const results = [
+    [script, writeIfChanged(script, fs.readFileSync(source, 'utf8'), 0o755)],
+    [path.join(unitDir, `${GUARD_UNIT}.service`), writeIfChanged(path.join(unitDir, `${GUARD_UNIT}.service`), units.service, 0o644)],
+    [path.join(unitDir, `${GUARD_UNIT}.timer`), writeIfChanged(path.join(unitDir, `${GUARD_UNIT}.timer`), units.timer, 0o644)],
+  ].map(([file, status]) => ({ file, status }));
+  fs.chmodSync(script, 0o755);
+  for (const args of [['daemon-reload'], ['enable', '--now', `${GUARD_UNIT}.timer`]]) {
+    const result = systemctl(...args);
+    if (result.status !== 0) {
+      const detail = (result.stderr || result.error?.message || '').trim();
+      throw new Error(`systemctl --user ${args.join(' ')} failed${detail ? `: ${detail}` : ''}`);
+    }
+  }
+  return { script, results };
+}
+
+function memoryGuardStatus(systemctl = systemctlUser) {
+  if (process.platform !== 'linux') return 'unsupported';
+  const result = systemctl('is-active', `${GUARD_UNIT}.timer`);
+  return result.status === 0 ? 'active' : (result.stdout || '').trim() || 'unavailable';
+}
+
 function memDoctor(args) {
+  if (args[0] === '--install-guard' && args.length === 1) {
+    if (process.platform !== 'linux') throw new Error('The host memory guard needs Linux with a systemd user manager');
+    const { script, results } = installMemoryGuard();
+    console.log(`[gx] Host memory guard: ${script}`);
+    for (const { file, status } of results) console.log(`  ${status.padEnd(9)} ${file}`);
+    console.log(`[gx] ${GUARD_UNIT}.timer is active: every 5s it stops builds, tests, then Codex jobs below 3.5 GiB free RAM`);
+    console.log('[gx] and raises a desktop alarm. Tune with GX_GUARD_CRITICAL_MIB / GX_GUARD_NOTIFY_MIB in the unit environment.');
+    return;
+  }
   if (args[0] === '--install-hooks' && args.length === 1) {
     const { hook, results } = installHeavyHooks();
     console.log(`[gx] Heavy-job guard: ${hook}`);
@@ -132,9 +218,9 @@ function memDoctor(args) {
     return;
   }
   if (args.length && (args.length !== 1 || args[0] !== '--json')) {
-    throw new Error('Usage: gx mem-doctor [--json | --install-hooks]');
+    throw new Error('Usage: gx mem-doctor [--json | --install-hooks | --install-guard]');
   }
-  const report = inspect();
+  const report = { ...inspect(), memoryGuard: memoryGuardStatus() };
   if (args[0] === '--json') {
     console.log(JSON.stringify(report, null, 2));
     return;
@@ -154,6 +240,9 @@ function memDoctor(args) {
   );
   console.log(
     `Memory pressure (10s): some ${report.pressureAvg10.some ?? 'n/a'}%, full ${report.pressureAvg10.full ?? 'n/a'}%`
+  );
+  console.log(
+    `Host memory guard: ${report.memoryGuard}${report.memoryGuard === 'active' ? '' : ' (run gx mem-doctor --install-guard)'}`
   );
   console.log(
     `systemd worker scope: ${report.scopeAvailable ? `available, MemoryHigh ${gib(report.memoryHighBytes)}, MemoryMax ${gib(report.memoryMaxBytes)}, MemorySwapMax ${gib(report.memorySwapMaxBytes)} per job` : 'unavailable'} (${report.scopeRequired ? 'required' : 'optional'})`
@@ -208,6 +297,8 @@ async function runHeavy(args) {
 module.exports = {
   installReport,
   installHeavyHooks,
+  installMemoryGuard,
+  memoryGuardStatus,
   memDoctor,
   runHeavy,
   heavyInvocation,
