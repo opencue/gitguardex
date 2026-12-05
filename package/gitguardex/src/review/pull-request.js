@@ -978,8 +978,17 @@ function runProviderReview(provider, diff, repoRoot, timeoutMs, runner = run, se
 }
 
 class ReviewProviderUnavailable extends Error {}
+// Only the provider's own error lines count: the prompt and transcript are
+// echoed too, and a diff that mentions rate limits must not mask a real crash.
+const PROVIDER_ERROR_LINE = /^\s*(?:error|fatal)\b\s*[:\]]/i;
 const PROVIDER_QUOTA_PATTERN =
-  /usage limit|hit your (?:usage |rate )?limit|quota (?:exceeded|exhausted)|insufficient_quota|rate[_ ]limit(?:ed|[_ ](?:exceeded|reached))|\b429\b.*too many requests/i;
+  /usage limit|hit your (?:usage |rate )?limit|quota (?:exceeded|exhausted)|insufficient_quota|rate[_ ]limit(?:ed|[_ ](?:exceeded|reached))|\b429\b|too many requests/i;
+
+function providerQuotaExhausted(output) {
+  return String(output || '')
+    .split('\n')
+    .some((line) => PROVIDER_ERROR_LINE.test(line) && PROVIDER_QUOTA_PATTERN.test(line));
+}
 
 function bugHunterUnavailable(reason) {
   return { status: 'unavailable', findings: [], reason };
@@ -1064,8 +1073,8 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
         const detail = String(result.stderr || '').trim();
         // A provider out of quota never reviewed anything; let the caller switch
         // reviewers instead of stalling every finish until the quota resets.
-        if (provider !== 'claude' && PROVIDER_QUOTA_PATTERN.test(`${detail}\n${result.stdout || ''}`)) {
-          throw new ReviewProviderUnavailable(`${provider} review unavailable: usage limit reached`);
+        if (provider !== 'claude' && providerQuotaExhausted(`${detail}\n${result.stdout || ''}`)) {
+          throw new ReviewProviderUnavailable(`${provider} review unavailable: usage limit reached\n${detail}`);
         }
         throw new Error(`${provider} review failed${detail ? `\n${detail}` : ''}`);
       }

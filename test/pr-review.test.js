@@ -648,13 +648,25 @@ test('default PR review uses Codex, falling back to Claude only when Codex canno
   runCase(absent, undefined, ['exec', '--safe-mode'], /claude review unavailable/, absent);
   runCase({ status: 1 }, undefined, ['exec'], /codex review failed/);
   // Out of quota, Codex reviewed nothing: Claude reviews instead of stalling the gate.
-  for (const stderr of ["You've hit your usage limit. Try again later.", 'ERROR: rate_limit_exceeded', 'HTTP 429 Too Many Requests']) {
-    runCase({ status: 1, stderr }, undefined, ['exec', '--safe-mode']);
+  for (const response of [
+    { stderr: 'ERROR: You\u2019ve hit your usage limit. Try again at Dec 11th.' },
+    { stderr: 'prompt echo\nERROR: rate_limit_exceeded' },
+    { stderr: 'Error: Too Many Requests (429)' },
+    { stdout: 'ERROR: insufficient_quota' }
+  ]) {
+    runCase({ status: 1, ...response }, undefined, ['exec', '--safe-mode']);
   }
-  runCase({ status: 1, stderr: 'usage limit reached' }, 'codex', ['exec'], /codex review unavailable: usage limit/);
-  runCase({ status: 1, stderr: 'usage limit reached' }, undefined, ['exec', '--safe-mode'], /claude review failed/, {
+  // A real failure stays a failure even when the echoed diff talks about rate limits.
+  runCase(
+    { status: 1, stderr: '+ handle rate_limit_exceeded and 429 Too Many Requests\nERROR: config.toml is invalid' },
+    undefined,
+    ['exec'],
+    /codex review failed/
+  );
+  runCase({ status: 1, stderr: 'ERROR: usage limit reached, resets at 11:04' }, 'codex', ['exec'], /usage limit reached\nERROR: usage limit reached, resets at 11:04/);
+  runCase({ status: 1, stderr: 'ERROR: usage limit reached' }, undefined, ['exec', '--safe-mode'], /claude review failed/, {
     status: 1,
-    stderr: 'usage limit reached',
+    stderr: 'ERROR: usage limit reached',
   });
   runCase({ status: null, error: { code: 'ETIMEDOUT' } }, undefined, ['exec'], /timed out/);
   runCase({ status: 0, stdout: 'not JSON' }, undefined, ['exec', 'exec'], /parseable JSON findings/);
