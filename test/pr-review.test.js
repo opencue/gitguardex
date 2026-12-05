@@ -667,7 +667,8 @@ test('default PR review uses Codex, falling back to Claude only when Codex canno
   for (const stderr of [
     "    error: 'rate_limit_exceeded',\n  Error: Too Many Requests\nERROR: provider crashed",
     'ERROR: config.toml:429: unknown key',
-    'ERROR: failed to read file (429 bytes)'
+    'ERROR: failed to read file (429 bytes)',
+    'ERROR: rate_limit_exceeded, retrying\nERROR: config.toml is invalid'
   ]) {
     runCase({ status: 1, stderr }, undefined, ['exec'], /codex review failed/);
   }
