@@ -663,6 +663,14 @@ test('default PR review uses Codex, falling back to Claude only when Codex canno
     ['exec'],
     /codex review failed/
   );
+  for (const stderr of [
+    "    error: 'rate_limit_exceeded',\n  Error: Too Many Requests\nERROR: provider crashed",
+    'ERROR: config.toml:429: unknown key',
+    'ERROR: failed to read file (429 bytes)'
+  ]) {
+    runCase({ status: 1, stderr }, undefined, ['exec'], /codex review failed/);
+  }
+  runCase({ status: 1, stderr: 'ERROR: request failed with HTTP 429' }, undefined, ['exec', '--safe-mode']);
   runCase({ status: 1, stderr: 'ERROR: usage limit reached, resets at 11:04' }, 'codex', ['exec'], /usage limit reached\nERROR: usage limit reached, resets at 11:04/);
   runCase({ status: 1, stderr: 'ERROR: usage limit reached' }, undefined, ['exec', '--safe-mode'], /claude review failed/, {
     status: 1,
