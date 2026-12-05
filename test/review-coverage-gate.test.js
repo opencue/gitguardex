@@ -383,3 +383,32 @@ test('collated batches without a diff-backed driver have no value record, as an 
   const noDrivers = { findings: [], value: { drivers: [], improvements: labels, opportunities: [] } };
   assert.equal(combineReviewBatches(chunks, [noDrivers, noDrivers], []).value, null);
 });
+
+test('a complete review of a single file over the limit is refused before the provider runs', () => {
+  const head = 'a'.repeat(40);
+  const diff = fileDiff('huge.js', 'x'.repeat(230_000));
+  const calls = [];
+  assert.throws(
+    () =>
+      runPrReview(
+        { pr: 42, post: false, requireCompleteDiff: true, prLens: false, abide: false, provider: 'claude' },
+        {
+          env: {},
+          run(_cmd, args, settings) {
+            calls.push(args.slice(0, 2).join(' '));
+            if (settings?.input) assert.fail('the provider must not run on an unsplittable diff');
+            if (args[1] === 'diff') return { status: 0, stdout: diff };
+            if (args[0] === 'pr' && args[1] === 'view') {
+              const stdout = args.includes('baseRefOid,headRefOid')
+                ? JSON.stringify({ baseRefOid: 'b'.repeat(40), headRefOid: head })
+                : head;
+              return { status: 0, stdout };
+            }
+            return { status: 0, stdout: '' };
+          }
+        }
+      ),
+    /exceeds the 220000 character limit/
+  );
+  assert.ok(calls.includes('pr diff'));
+});
