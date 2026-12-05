@@ -327,8 +327,10 @@ while read -r bytes target_available target_cgroup; do
   [[ -n "${target_cgroup:-}" ]] || continue
   target="${target_cgroup##*/}"
   reason="below ${threshold} MiB RAM reserve"
+  title="Low RAM: ${target_available} MiB free"
   if (( target_available >= threshold )); then
     reason='sustained memory stalls (PSI full avg10 ≥35%, avg60 ≥20%)'
+    title='Memory stalls'
   fi
   say 'Memory warning: %s MiB effective headroom (%s); %s uses %s MiB.' "$target_available" "$reason" "$target" "$((bytes/1024/1024))"
   (( ! dry_run )) || exit 0
@@ -338,7 +340,7 @@ while read -r bytes target_available target_cgroup; do
   fi
   say 'Memory guard: %s accepted SIGTERM.' "$target"
   mark_stop
-  alarm critical 0 "Low RAM: ${target_available} MiB free" "Stopping GitGuardex heavy job ${target} ($((bytes/1024/1024)) MiB)."
+  alarm critical 0 "$title" "Stopping GitGuardex heavy job ${target} ($((bytes/1024/1024)) MiB)."
   sleep 2
   # Escalate only the scope that accepted SIGTERM, and only while RAM is still short.
   if systemctl --user is-active --quiet "$target" && now="$(host_available_mib)" &&
