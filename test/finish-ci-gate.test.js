@@ -8,7 +8,7 @@ const git = require('../package/gitguardex/src/git');
 const runtime = require('../package/gitguardex/src/core/runtime');
 const pr = require('../package/gitguardex/src/pull-request');
 const progress = require('../package/gitguardex/src/finish/progress');
-const { enforceCiGate, waitForGreenCi } = require('../package/gitguardex/src/finish/review-gate');
+const { enforceCiGate, waitForGreenCi, waitForPullRequestHead } = require('../package/gitguardex/src/finish/review-gate');
 
 test('without named CI checks, branch finish leaves the local preflight in charge whatever the workflows', (t) => {
   const checkout = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-finish-preflight-'));
@@ -108,9 +108,9 @@ function harness(overrides = {}, successNames = ['test', 'lint', 'docs']) {
     },
     readHeadSha: () => 'head1',
     readBaseSha: () => bases.shift(),
-    hasPassingMergeChecks: (_repo, number, base, head, names) => {
+    mergeCheckStatus: (_repo, number, base, head, names) => {
       calls.push(['merge checks', number, base, head, names]);
-      return true;
+      return 'passed';
     },
     baselineFailures: () => ({ failing: new Set(['flaky']) }),
     waitForGreenCi: (_repo, _branch, options) => {
@@ -124,10 +124,10 @@ function harness(overrides = {}, successNames = ['test', 'lint', 'docs']) {
       return {
         status: 'green',
         pr: { mergeStateStatus: 'CLEAN', successNames },
-        mergeChecksPassed: options.verifyMergeChecks()
+        mergeChecksPassed: options.verifyMergeChecks() === 'passed'
       };
     },
-    waitForPullRequestHead: () => assert.fail('head already current'),
+    waitForPullRequestHead: () => ({ status: 'current', pr: { headSha: 'head1', base: 'main' } }),
     ...overrides
   };
   const run = (options = { gateBaseline: true, ciChecks: ['test', 'lint'], agentQuiet: true }) =>
@@ -156,7 +156,7 @@ test('CI gate skips the local preflight only when every named check passed on th
   assert.ok(ok.stages.some(([method, stage]) => method === 'skip' && stage === 'review'));
 
   // An unrelated green workflow does not stand in for the suite.
-  const missing = harness({ hasPassingMergeChecks: () => false }, ['docs', 'lint']);
+  const missing = harness({ mergeCheckStatus: () => 'unverified' }, ['docs', 'lint']);
   assert.equal(missing.run().requiresLocalPreflight, true);
   assert.ok(
     missing.stages.some(([, stage, detail]) => stage === 'ci' && /did not pass: test/.test(detail))
@@ -189,30 +189,48 @@ test('CI gate requires checks on the exact test merge commit even when the base 
     { __typename: 'CheckRun', name: 'test', conclusion: 'SUCCESS' },
     { __typename: 'StatusContext', context: 'lint', state: 'SUCCESS' }
   ];
-  const verify = (baseOid, headOid, nodes = checks) => (...args) => pr.hasPassingMergeChecks(
+  const verify = (baseOid, headOid, pages = [checks]) => (...args) => pr.mergeCheckStatus(
     ...args,
     (_command, argv) => {
       assert.deepEqual(argv.slice(0, 2), ['api', 'graphql']);
+      assert.deepEqual(argv.slice(2, 4), ['--paginate', '--slurp']);
       assert.ok(argv.includes('number=7'));
       return {
         status: 0,
-        stdout: JSON.stringify({
+        stdout: JSON.stringify(pages.map((nodes, index) => ({
           data: { repository: { pullRequest: { potentialMergeCommit: {
+            oid: 'merge1',
             parents: { totalCount: 2, nodes: [{ oid: baseOid }, { oid: headOid }] },
-            statusCheckRollup: { contexts: { totalCount: nodes.length, nodes } }
+            statusCheckRollup: { contexts: {
+              totalCount: pages.reduce((count, page) => count + page.length, 0),
+              pageInfo: { hasNextPage: index < pages.length - 1 },
+              nodes
+            } }
           } } } }
-        })
+        })))
       };
     }
   );
   const reuse = { openPullRequest: () => ({ created: false, pr: {
     number: 7, headRefOid: 'head1', isDraft: false
   } }) };
-  const fallback = (hasPassingMergeChecks) => harness({ ...reuse, hasPassingMergeChecks }).run().requiresLocalPreflight;
+  const fallback = (mergeCheckStatus) => harness({ ...reuse, mergeCheckStatus }).run().requiresLocalPreflight;
   assert.equal(fallback(verify('older-base', 'head1')), true);
   assert.equal(fallback(verify('base1', 'older-head')), true);
-  assert.equal(fallback(verify('base1', 'head1', checks.slice(0, 1))), true);
+  assert.equal(fallback(verify('base1', 'head1', [checks.slice(0, 1)])), true);
   assert.equal(fallback(verify('base1', 'head1')), undefined);
+  const unrelated = Array.from({ length: 98 }, (_, index) =>
+    ({ __typename: 'StatusContext', context: `unrelated-${index}`, state: 'FAILURE' })
+  );
+  const firstPage = [...checks, ...unrelated];
+  assert.equal(fallback(verify('base1', 'head1', [firstPage, unrelated.slice(0, 1)])), undefined);
+  // A second context with the same name can prevent a pass, even on a later page.
+  const failedLintRun = { __typename: 'CheckRun', name: 'lint', conclusion: 'FAILURE' };
+  assert.equal(fallback(verify('base1', 'head1', [firstPage, [failedLintRun]])), true);
+  const pendingTest = { ...checks[0], conclusion: null, status: 'IN_PROGRESS' };
+  assert.equal(verify('base1', 'head1', [[pendingTest, checks[1]]])(
+    '/repo', 7, 'base1', 'head1', ['test', 'lint']
+  ), 'pending');
 });
 
 test('CI waiter keeps polling for missing named checks and accepts an unrelated red check', (t) => {
@@ -260,22 +278,22 @@ test('CI waiter keeps polling for missing named checks and accepts an unrelated 
     assert.equal(wait({ sleep: () => assert.fail('known merge blocker') }).status, 'merge-blocked');
   }
 
-  const runGate = (hasPassingMergeChecks) => harness({
+  const runGate = (mergeCheckStatus) => harness({
     waitForGreenCi: (_repo, _branch, options) => wait({
       ...options,
       sleep: () => assert.fail('checks already settled')
     }),
-    hasPassingMergeChecks
+    mergeCheckStatus
   }).run({ ciChecks: ['test'], agentQuiet: true });
 
   writeRollup('CLEAN', unrelatedRed, check('test', 'SKIPPED'));
-  assert.equal(runGate(() => false).requiresLocalPreflight, true);
+  assert.equal(runGate(() => 'unverified').requiresLocalPreflight, true);
 
   for (const checks of [[unrelatedRed], [unrelatedRed, check('test', 'FAILURE')]]) {
     writeRollup('UNSTABLE', ...checks);
-    assert.equal(runGate(() => true).requiresLocalPreflight, undefined);
+    assert.equal(runGate(() => 'passed').requiresLocalPreflight, undefined);
   }
-  assert.throws(() => runGate(() => false), /CI checks failed\/cancelled/);
+  assert.throws(() => runGate(() => 'unverified'), /CI checks failed\/cancelled/);
 });
 
 test('CI gate rejects a retargeted PR before judging its checks against the original baseline', () => {
@@ -297,9 +315,88 @@ test('CI gate rejects a retargeted PR before judging its checks against the orig
       getStatus: () => snapshots.shift(),
       sleep: () => {}
     }),
-    hasPassingMergeChecks: () => assert.fail('unexpected target')
+    mergeCheckStatus: () => {
+      assert.equal(snapshots.length, 1, 'only inspect checks on the expected target');
+      return 'unverified';
+    }
   });
   assert.throws(() => gate.run(), /targets 'release', expected 'main'/);
+});
+
+test('CI gate keeps waiting for pending test merge checks regardless of the head rollup', () => {
+  for (const [checks, initialState, mergeable = 'MERGEABLE'] of [
+    [{ success: 1 }, 'CLEAN'],
+    [{ failed: 1 }, 'UNSTABLE'],
+    [{ cancelled: 1 }, 'BLOCKED'],
+    [{ failed: 1 }, 'UNKNOWN', 'UNKNOWN']
+  ]) {
+    let time = 0;
+    const result = waitForGreenCi('/repo', 'agent/x', {
+      checkNames: ['test'],
+      getStatus: () => ({
+        mergeable: time ? 'MERGEABLE' : mergeable,
+        mergeStateStatus: time ? 'UNSTABLE' : initialState,
+        checks: { total: 1, ...checks },
+        successNames: checks.success ? ['test'] : []
+      }),
+      verifyMergeChecks: () => time ? 'passed' : 'pending',
+      now: () => time,
+      sleep: () => { time += 1000; },
+      timeoutSeconds: 2
+    });
+    assert.equal(time, 1000);
+    assert.equal(result.status, 'green');
+    assert.equal(result.mergeChecksPassed, true);
+  }
+});
+
+test('CI gate accepts named checks on a replacement test merge commit after base advances', () => {
+  let time = 0;
+  const gate = harness({
+    readBaseSha: () => time ? 'base2' : 'base1',
+    mergeCheckStatus: (_repo, _number, base) => {
+      if (!time) return 'pending';
+      return base === 'base2' ? 'passed' : 'unverified';
+    },
+    waitForGreenCi: (repo, branch, options) => waitForGreenCi(repo, branch, {
+      ...options,
+      getStatus: () => ({
+        headSha: 'head1',
+        base: 'main',
+        mergeable: 'MERGEABLE',
+        mergeStateStatus: 'UNSTABLE',
+        checks: { total: 0 },
+        hasAnyChecks: true
+      }),
+      now: () => time,
+      sleep: () => { time += 1000; },
+      timeoutSeconds: 2
+    })
+  });
+  assert.deepEqual(gate.run(), { prNumber: 7, reviewedHeadSha: 'head1', reviewedBaseSha: 'base2' });
+  assert.equal(time, 1000);
+});
+
+test('CI gate checks a draft PR target before promoting it even when its head is current', () => {
+  for (const base of ['main', 'release']) {
+    const gate = harness({
+      openPullRequest: () => ({
+        pr: { number: 7, headRefOid: 'head1', baseRefName: 'main', isDraft: true }
+      }),
+      waitForPullRequestHead: (repo, branch, head, options) => waitForPullRequestHead(repo, branch, head, {
+        ...options,
+        getStatus: () => ({ headSha: 'head1', base }),
+        sleep: () => assert.fail('head already current')
+      })
+    });
+    if (base === 'main') {
+      assert.equal(gate.run().requiresLocalPreflight, undefined);
+      assert.ok(gate.calls.includes('ready'));
+    } else {
+      assert.throws(() => gate.run(), /targets 'release', expected 'main'/);
+      assert.deepEqual(gate.calls, []);
+    }
+  }
 });
 
 test('CI gate refuses to merge on red CI or a stale PR head', () => {

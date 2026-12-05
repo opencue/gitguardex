@@ -126,8 +126,7 @@ function waitForPullRequestHead(repoRoot, branch, expectedHeadSha, options = {})
   const pollSeconds = options.pollSeconds || DEFAULT_PR_HEAD_POLL_SECONDS;
   const sleep = options.sleep || ((seconds) => run('sleep', [String(seconds)], { cwd: repoRoot }));
   const now = options.now || (() => Date.now());
-  // Only headSha is needed here; use the lightweight query to avoid fetching
-  // the full statusCheckRollup on every 2-second poll.
+  // Avoid fetching the full statusCheckRollup on every 2-second poll.
   const getStatus = options.getStatus || ((r, b) => pr.getPrHeadOid(r, b));
   const deadline = now() + timeoutSeconds * 1000;
   let snapshot;
@@ -135,6 +134,9 @@ function waitForPullRequestHead(repoRoot, branch, expectedHeadSha, options = {})
   // eslint-disable-next-line no-constant-condition
   while (true) {
     snapshot = getStatus(repoRoot, branch);
+    if (snapshot && options.expectBase && snapshot.base !== options.expectBase) {
+      return { status: 'wrong-base', pr: snapshot };
+    }
     if (snapshot?.headSha === expected) return { status: 'current', pr: snapshot };
     if (now() >= deadline) {
       return snapshot ? { status: 'stale-head', pr: snapshot } : { status: 'no-pr' };
@@ -150,8 +152,8 @@ function waitForPullRequestHead(repoRoot, branch, expectedHeadSha, options = {})
  * keeps polling rather than being misread as check-less.
  *
  * With checkNames, wait for the configured names and accept GitHub's
- * mergeable UNSTABLE verdict. A passing test merge commit can satisfy the
- * named checks directly. Otherwise the gate considers the PR rollup.
+ * mergeable UNSTABLE verdict. Wait for pending test merge checks and accept
+ * their success directly when GitHub reports the PR is mergeable.
  *
  * Default fail-closed semantics:
  *  - any failed OR cancelled check blocks (a cancelled required check is NOT a pass);
@@ -218,8 +220,18 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
     const mss = snap.mergeStateStatus;
     const mergeable = !snap.isDraft && snap.mergeable === 'MERGEABLE';
     // The test merge commit can have a different rollup from the PR head.
-    if (mergeable && (!mss || trustedStates.has(mss)) && options.verifyMergeChecks?.()) {
-      return { status: 'green', pr: snap, mergeChecksPassed: true };
+    if (options.verifyMergeChecks && !snap.isDraft && snap.mergeable !== 'CONFLICTING' &&
+        mss !== 'DIRTY' && mss !== 'BEHIND') {
+      const mergeChecks = options.verifyMergeChecks();
+      if (mergeChecks === 'pending') {
+        if (now() >= deadline) return { status: 'timeout', pr: snap };
+        sleep(pollSeconds);
+        // eslint-disable-next-line no-continue
+        continue;
+      }
+      if (mergeChecks === 'passed' && mergeable && (!mss || trustedStates.has(mss))) {
+        return { status: 'green', pr: snap, mergeChecksPassed: true };
+      }
     }
     const c = snap.checks;
     // A failed or cancelled check is terminal and never a pass — UNLESS it is
@@ -974,7 +986,7 @@ function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {
   const readBaseline = deps.baselineFailures || pr.baselineFailures;
   const headSha = deps.readHeadSha || readHeadSha;
   const baseSha = deps.readBaseSha || readBaseSha;
-  const hasPassingMergeChecks = deps.hasPassingMergeChecks || pr.hasPassingMergeChecks;
+  const mergeCheckStatus = deps.mergeCheckStatus || pr.mergeCheckStatus;
   const waitHead = deps.waitForPullRequestHead || waitForPullRequestHead;
   const cwd = worktreePath || resolveWorktreeForBranch(repoRoot, branch);
   const ciChecks = [...new Set((options.ciChecks || []).map((name) => String(name).trim()).filter(Boolean))];
@@ -991,13 +1003,18 @@ function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {
   const prNumber = opened.pr.number;
   const pushedHeadSha = headSha(cwd);
   if (!pushedHeadSha) throw new Error('CI gate: cannot resolve the pushed commit. Refusing to merge.');
-  const testedBaseSha = baseSha(cwd, baseBranch);
-  if (!testedBaseSha) throw new Error('CI gate: cannot resolve the remote base commit. Refusing to merge.');
-  if (opened.pr.headRefOid !== pushedHeadSha) {
+  const needsPromotion = opened.pr.isDraft !== false;
+  if (needsPromotion || opened.pr.headRefOid !== pushedHeadSha) {
     const sync = waitHead(repoRoot, branch, pushedHeadSha, {
       timeoutSeconds: options.gateHeadTimeoutSeconds,
-      pollSeconds: options.gateHeadPollSeconds
+      pollSeconds: options.gateHeadPollSeconds,
+      expectBase: baseBranch
     });
+    if (sync.status === 'wrong-base') {
+      const seen = sync.pr?.base || 'unknown';
+      reportProgress(progress, 'fail', 'pr', `unexpected PR base ${seen}`);
+      throw new Error(`CI gate: PR #${prNumber} targets '${seen}', expected '${baseBranch}'. Refusing to merge.`);
+    }
     if (sync.status !== 'current') {
       const seen = sync.pr?.headSha || 'unknown';
       reportProgress(progress, 'fail', 'pr', `PR head is still ${seen}`);
@@ -1007,7 +1024,7 @@ function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {
   reportProgress(progress, 'complete', 'pr', `PR #${prNumber}`);
   reportProgress(progress, 'skip', 'review', 'named CI checks replace the local preflight; no AI review requested');
   reportProgress(progress, 'skip', 'autofix', 'no AI review requested');
-  if (opened.pr.isDraft !== false) {
+  if (needsPromotion) {
     requireGhAction(
       markReady(repoRoot, prNumber),
       `CI gate: could not mark PR #${prNumber} ready so its checks run. Refusing to merge.`
@@ -1017,6 +1034,7 @@ function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {
   let baselineFailures = new Set();
   if (options.gateBaseline) baselineFailures = readBaseline(repoRoot, baseBranch).failing;
   reportProgress(progress, 'start', 'ci', `waiting for ${ciChecks.join(', ')}`);
+  let testedBaseSha;
   let ci;
   try {
     ci = waitGreen(repoRoot, branch, {
@@ -1027,7 +1045,11 @@ function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {
       checkNames: ciChecks,
       expectHeadSha: pushedHeadSha,
       expectBase: baseBranch,
-      verifyMergeChecks: () => hasPassingMergeChecks(repoRoot, prNumber, testedBaseSha, pushedHeadSha, ciChecks)
+      verifyMergeChecks: () => {
+        testedBaseSha = baseSha(cwd, baseBranch);
+        if (!testedBaseSha) throw new Error('CI gate: cannot resolve the remote base commit. Refusing to merge.');
+        return mergeCheckStatus(repoRoot, prNumber, testedBaseSha, pushedHeadSha, ciChecks);
+      }
     });
   } catch (error) {
     reportProgress(progress, 'fail', 'ci', error.message);
@@ -1041,7 +1063,7 @@ function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {
   const missing = ciChecks.filter((name) => !passed.has(name));
   const waived = Array.isArray(ci.billingWaivedNames) ? ci.billingWaivedNames : [];
   let fallback = '';
-  if (reviewedBaseSha !== testedBaseSha) fallback = `'${baseBranch}' moved while CI ran`;
+  if (testedBaseSha && reviewedBaseSha !== testedBaseSha) fallback = `'${baseBranch}' moved while CI ran`;
   else if (!ci.mergeChecksPassed) {
     if (waived.length > 0 || ci.requiresLocalPreflight) fallback = 'GitHub checks did not run';
     else if (missing.length > 0) fallback = `named check(s) did not pass: ${missing.join(', ')}`;

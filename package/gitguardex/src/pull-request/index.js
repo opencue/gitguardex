@@ -434,17 +434,20 @@ function getPullRequestStatus(repoRoot, branch, checkNames) {
   };
 }
 
-/** Verify successes on GitHub's test merge commit for this exact base and head. */
-function hasPassingMergeChecks(repoRoot, prNumber, baseSha, headSha, checkNames, runner = run) {
+/** Read the named check verdict on the test merge commit for this exact base and head. */
+function mergeCheckStatus(repoRoot, prNumber, baseSha, headSha, checkNames, runner = run) {
   const result = ghJson(repoRoot, [
-    'api', 'graphql', '-F', 'owner={owner}', '-F', 'repo={repo}', '-F', `number=${prNumber}`,
-    '-f', `query=query($owner: String!, $repo: String!, $number: Int!) {
+    'api', 'graphql', '--paginate', '--slurp',
+    '-F', 'owner={owner}', '-F', 'repo={repo}', '-F', `number=${prNumber}`,
+    '-f', `query=query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
       repository(owner: $owner, name: $repo) {
         pullRequest(number: $number) {
           potentialMergeCommit {
+            oid
             parents(first: 2) { totalCount nodes { oid } }
             statusCheckRollup {
-              contexts(first: 100) {
+              contexts(first: 100, after: $endCursor) {
+                pageInfo { hasNextPage endCursor }
                 totalCount
                 nodes {
                   __typename
@@ -458,36 +461,43 @@ function hasPassingMergeChecks(repoRoot, prNumber, baseSha, headSha, checkNames,
       }
     }`,
   ], runner);
-  const commit = result.data?.data?.repository?.pullRequest?.potentialMergeCommit;
-  const parents = commit?.parents;
-  const contexts = commit?.statusCheckRollup?.contexts;
-  if (!result.ok || result.data?.errors?.length || parents?.totalCount !== 2 ||
+  const pages = result.data;
+  if (!result.ok || !Array.isArray(pages) || !pages.length) return 'unverified';
+  const commits = pages.map((page) => page?.data?.repository?.pullRequest?.potentialMergeCommit);
+  const contexts = commits.map((commit) => commit?.statusCheckRollup?.contexts);
+  const oid = commits[0]?.oid;
+  if (!oid || commits.some((commit, index) => {
+    const parents = commit?.parents;
+    return pages[index]?.errors?.length || commit?.oid !== oid || parents?.totalCount !== 2 ||
       parents.nodes?.[0]?.oid !== baseSha || parents.nodes?.[1]?.oid !== headSha ||
-      !Array.isArray(contexts?.nodes) || contexts.totalCount !== contexts.nodes.length) return false;
+      !Array.isArray(contexts[index]?.nodes) ||
+      contexts[index].pageInfo?.hasNextPage !== (index < pages.length - 1);
+  })) return 'unverified';
+  const nodes = contexts.flatMap((page) => page.nodes);
+  if (!contexts.every((page) => page.totalCount === nodes.length)) return 'unverified';
 
   const named = new Set(checkNames);
-  const checks = contexts.nodes.filter((check) => named.has(String(check?.name || check?.context || '').trim()));
+  const checks = nodes.filter((check) => named.has(String(check?.name || check?.context || '').trim()));
   const { summary, successNames } = summarizeStatusCheckRollup(checks);
-  return summary.success === summary.total && checkNames.every((name) => successNames.includes(name));
+  if (summary.pending > 0) return 'pending';
+  return summary.success === summary.total && checkNames.every((name) => successNames.includes(name))
+    ? 'passed'
+    : 'unverified';
 }
 
 /**
- * Lightweight poll: fetch only the open PR's headRefOid for `branch`.
- * Used when only the head SHA is needed (e.g. waiting for a push to propagate)
- * and fetching the full statusCheckRollup would be wasteful.
- *
- * Returns `{ headSha }` when an open PR exists, or `null` otherwise.
+ * Lightweight poll for the open PR's head and base, without a check rollup.
  */
 function getPrHeadOid(repoRoot, branch) {
   const result = ghJson(repoRoot, [
     'pr', 'list',
     '--head', branch,
     '--state', 'open',
-    '--json', 'headRefOid',
+    '--json', 'headRefOid,baseRefName',
     '--limit', '1',
   ]);
   if (!result.ok || !Array.isArray(result.data) || !result.data.length) return null;
-  return { headSha: result.data[0].headRefOid || '' };
+  return { headSha: result.data[0].headRefOid || '', base: result.data[0].baseRefName };
 }
 
 /**
@@ -710,7 +720,7 @@ module.exports = {
   pushBranch,
   openPullRequest,
   getPullRequestStatus,
-  hasPassingMergeChecks,
+  mergeCheckStatus,
   getPrHeadOid,
   githubActionsWorkflowsDisabled,
   githubActionsJobId,
