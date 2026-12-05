@@ -131,7 +131,8 @@ function guardUnits(script) {
       '',
       '[Service]',
       'Type=oneshot',
-      `ExecStart=/usr/bin/env bash ${JSON.stringify(script)}`,
+      // Escape systemd specifiers (%) and environment references ($) in the path.
+      `ExecStart=/usr/bin/env bash ${JSON.stringify(script).replace(/%/g, '%%').replace(/\$/g, '$$$$')}`,
       '',
     ].join('\n'),
     timer: [
@@ -170,9 +171,9 @@ const systemctlUser = (...args) =>
   spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8', timeout: 10000 });
 
 /** Install the host memory guard as a systemd user timer (replaces an older gx-build-memory-guard). */
-function installMemoryGuard({ home = homedir(), systemctl = systemctlUser, source = guardScript } = {}) {
+function installMemoryGuard({ home = homedir(), env = process.env, systemctl = systemctlUser, source = guardScript } = {}) {
   const script = path.join(home, '.local', 'share', 'gitguardex', 'memory-guard.sh');
-  const unitDir = path.join(home, '.config', 'systemd', 'user');
+  const unitDir = path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'systemd', 'user');
   const units = guardUnits(script);
   const results = [
     [script, writeIfChanged(script, fs.readFileSync(source, 'utf8'), 0o755)],

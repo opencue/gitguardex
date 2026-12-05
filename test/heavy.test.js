@@ -534,6 +534,11 @@ test('install-guard writes the memory guard and its timer once and enables it', 
   assert.match(readFileSync(path.join(home, '.config/systemd/user/gx-build-memory-guard.timer'), 'utf8'), /OnUnitInactiveSec=5s/);
   const second = installMemoryGuard({ home, systemctl });
   assert.ok(second.results.every(({ status }) => status === 'unchanged'));
+  // Units follow XDG_CONFIG_HOME, and systemd specifiers in the path are escaped.
+  const odd = path.join(home, 'odd %h $X');
+  installMemoryGuard({ home: odd, env: { XDG_CONFIG_HOME: path.join(odd, 'cfg') }, systemctl });
+  const oddService = readFileSync(path.join(odd, 'cfg/systemd/user/gx-build-memory-guard.service'), 'utf8');
+  assert.ok(oddService.includes('odd %%h $$X/'), oddService);
   assert.throws(
     () => installMemoryGuard({ home, systemctl: () => ({ status: 1, stderr: 'no user bus' }) }),
     /daemon-reload failed: no user bus/

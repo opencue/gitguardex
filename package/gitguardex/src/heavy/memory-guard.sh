@@ -24,7 +24,10 @@ psi="${GX_GUARD_PRESSURE:-/proc/pressure/memory}"
 proc="${GX_GUARD_PROC:-/proc}"
 uid="$(id -u)"
 manager="${GX_GUARD_CGROUP_MANAGER:-/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service}"
-state_dir="${XDG_RUNTIME_DIR:-/tmp}/gx-memory-guard-$uid"
+state_dir="${XDG_RUNTIME_DIR:-$HOME/.local/state/gitguardex}/gx-memory-guard"
+# Samples and notification stamps steer decisions: only trust a private directory.
+mkdir -p "$state_dir" 2>/dev/null || true
+if [[ -L "$state_dir" || ! -d "$state_dir" || ! -O "$state_dir" ]]; then state_dir=''; fi
 dry_run=0
 [[ "${1:-}" != --dry-run ]] || dry_run=1
 
@@ -38,7 +41,7 @@ say() { # say <printf-format> [args...]: journal line + timestamped log file ent
   line="$(printf "$@")"
   printf '%s\n' "$line"
   (( ! dry_run )) || return 0
-  mkdir -p "${log_file%/*}" 2>/dev/null || return 0
+  mkdir -p "$(dirname -- "$log_file")" 2>/dev/null || return 0
   if [[ -f "$log_file" ]] && (( $(stat -c %s "$log_file" 2>/dev/null || echo 0) > 5242880 )); then
     mv -f "$log_file" "$log_file.1" 2>/dev/null || true
   fi
@@ -79,12 +82,13 @@ short_of_ram() { # short_of_ram <limit-MiB>: fresh reading below the limit, or s
 alarm() { # alarm <urgency> <min-interval-s> <title> <body>
   (( ! dry_run )) || return 0
   local now last=0
-  mkdir -p "$state_dir" 2>/dev/null || return 0
   now="$(date +%s)"
-  [[ -r "$state_dir/notify-$1" ]] && read -r last < "$state_dir/notify-$1" || true
-  [[ "$last" =~ ^[0-9]+$ ]] || last=0
-  (( now - last >= $2 )) || return 0
-  printf '%s\n' "$now" > "$state_dir/notify-$1"
+  if [[ -n "$state_dir" ]]; then
+    [[ -r "$state_dir/notify-$1" ]] && read -r last < "$state_dir/notify-$1" || true
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    (( now - last >= $2 )) || return 0
+    { printf '%s\n' "$now" > "$state_dir/notify-$1"; } 2>/dev/null || true # best effort
+  fi
   command -v notify-send >/dev/null &&
     notify-send -u "$1" -a 'GitGuardex memory guard' -i dialog-warning "$3" "$4" 2>/dev/null || true
   if [[ "$1" == critical ]] && command -v canberra-gtk-play >/dev/null; then
@@ -226,11 +230,13 @@ fi
 # stopped once RAM falls below the reserve, before earlyoom picks a browser tab.
 if (( runaway_mib > 0 )); then
   now_epoch="$(date +%s)"
-  mkdir -p "$state_dir" 2>/dev/null || true
-  previous="$(cat "$state_dir/runaway-samples" 2>/dev/null || true)"
+  previous=''
+  [[ -z "$state_dir" ]] || previous="$(cat "$state_dir/runaway-samples" 2>/dev/null || true)"
   jobs="$(classified | awk -v floor="$(( runaway_mib * 1024 / 2 ))" '$4 >= 1 && !$5 && $3 >= floor')"
   # Keep this tick's samples: "pid start MiB epoch".
-  awk -v e="$now_epoch" '{print $1, $6, int($3/1024), e}' <<< "$jobs" > "$state_dir/runaway-samples" 2>/dev/null || true
+  if [[ -n "$state_dir" ]]; then
+    { awk -v e="$now_epoch" '{print $1, $6, int($3/1024), e}' <<< "$jobs" > "$state_dir/runaway-samples"; } 2>/dev/null || true
+  fi
   read -r big_pid big_mib big_grew big_comm big_label < <(
     awk -v e="$now_epoch" -v limit="$runaway_mib" -v growth="$growth_mib" '
       NR == FNR { if (NF == 4 && e - $4 <= 15) prev[$1 " " $2] = $3; next }
@@ -284,6 +290,7 @@ while read -r bytes target_available target_cgroup; do
     say 'Memory guard: SIGTERM failed for %s; trying the next scope.' "$target"
     continue
   fi
+  say 'Memory guard: %s accepted SIGTERM.' "$target"
   alarm critical 0 "Low RAM: ${target_available} MiB free" "Stopping GitGuardex heavy job ${target} ($((bytes/1024/1024)) MiB)."
   sleep 2
   # Escalate only the scope that accepted SIGTERM, and only while RAM is still short.
