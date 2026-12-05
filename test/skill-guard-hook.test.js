@@ -379,6 +379,40 @@ test('heavy shell guard respects command and argument boundaries', { skip: proce
   assert.deepEqual(failures, []);
 });
 
+test('heavy-only --rewrite queues Claude Bash work instead of rejecting it', { skip: process.platform !== 'linux' }, (t) => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-guard-gx-'));
+  t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
+  fs.writeFileSync(path.join(bin, 'gx'), '#!/bin/sh\n', { mode: 0o700 });
+  const python = cp.execFileSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).trim();
+  const hook = (payload, env = {}) => cp.spawnSync(python, [hookPath, '--heavy-only', '--rewrite'], {
+    input: JSON.stringify(payload),
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...env },
+  });
+
+  const command = "cd app && node --test 'a b.test.mjs' | tail -5";
+  const queued = hook({ ...bashPayload(command, repoRoot), tool_input: { command, timeout: 600000 } });
+  assert.equal(queued.status, 0, queued.stderr);
+  const { updatedInput } = JSON.parse(queued.stdout).hookSpecificOutput;
+  assert.equal(updatedInput.timeout, 600000);
+  assert.equal(
+    updatedInput.command,
+    `${path.join(bin, 'gx')} run-heavy -- bash -c 'cd app && node --test '"'"'a b.test.mjs'"'"' | tail -5'`,
+  );
+  // The rewritten command is already queued, so the hook leaves it alone.
+  const again = hook(bashPayload(updatedInput.command, repoRoot));
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.stdout, '');
+
+  assert.equal(hook(bashPayload('git status', repoRoot)).stdout, '');
+  const background = hook({ ...bashPayload('pnpm test', repoRoot), tool_input: { command: 'pnpm test', run_in_background: true } });
+  assert.equal(background.status, 2);
+  const codex = hook({ ...bashPayload('pnpm test', repoRoot), tool_name: 'exec_command', tool_input: { cmd: 'pnpm test' } });
+  assert.equal(codex.status, 2);
+  const noGx = hook(bashPayload('pnpm test', repoRoot), { PATH: '/nonexistent' });
+  assert.equal(noGx.status, 2);
+});
+
 function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {
   return {
     session_id: sessionId,

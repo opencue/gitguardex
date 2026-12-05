@@ -1,6 +1,8 @@
 const { spawn, spawnSync } = require('node:child_process');
-const { totalmem, freemem, constants } = require('node:os');
+const fs = require('node:fs');
+const { totalmem, freemem, constants, homedir } = require('node:os');
 const path = require('node:path');
+const { CHECKOUT_ROOT } = require('../context');
 
 const runner = path.join(__dirname, 'run.py');
 const GiB = 1024 ** 3;
@@ -37,9 +39,100 @@ function installReport() {
   );
 }
 
+const SHELL_TOOLS = 'Bash|exec_command|shell_command|local_shell|shell';
+
+// Every Claude Code and Codex config on this account, including cue profile runtimes.
+function agentConfigFiles(home, env) {
+  const claude = [path.join(home, '.claude', 'settings.json')];
+  if (env.CLAUDE_CONFIG_DIR) claude.push(path.join(env.CLAUDE_CONFIG_DIR, 'settings.json'));
+  const codex = [path.join(env.CODEX_HOME || path.join(home, '.codex'), 'hooks.json')];
+  const runtime = path.join(home, '.config', 'cue', 'runtime');
+  let profiles = [];
+  try {
+    profiles = fs.readdirSync(runtime);
+  } catch (_error) {
+    // No cue runtimes on this machine.
+  }
+  for (const profile of profiles) {
+    claude.push(path.join(runtime, profile, 'claude', 'settings.json'));
+    codex.push(path.join(runtime, profile, 'codex', 'hooks.json'));
+  }
+  const unique = (files) => [...new Set(files.map((file) => path.resolve(file)))];
+  return { claude: unique(claude), codex: unique(codex) };
+}
+
+function withHeavyHook(config, command) {
+  const hooks = config.hooks && typeof config.hooks === 'object' ? config.hooks : {};
+  const groups = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
+  // Drop older registrations (blocking or another checkout's path), keep everything else.
+  const kept = groups
+    .map((group) => ({
+      ...group,
+      hooks: (group.hooks || []).filter(
+        (hook) => !/skill_guard\.py['"]?\s+--heavy-only/.test(String(hook.command || ''))
+      ),
+    }))
+    .filter((group) => group.hooks.length);
+  const entry = { matcher: SHELL_TOOLS, hooks: [{ type: 'command', command, timeout: 5 }] };
+  return { ...config, hooks: { ...hooks, PreToolUse: [entry, ...kept] } };
+}
+
+function writeJsonAtomic(file, value) {
+  const temporary = `${file}.gx-${process.pid}.tmp`;
+  const mode = fs.statSync(file).mode & 0o777;
+  fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode });
+  fs.renameSync(temporary, file);
+}
+
+/** Register the heavy-job guard in every agent config so direct builds and tests queue. */
+function installHeavyHooks({ home = homedir(), env = process.env, source } = {}) {
+  const hookDir = path.join(home, '.local', 'share', 'gitguardex', 'hooks');
+  const hook = path.join(hookDir, 'skill_guard.py');
+  const from = source || path.join(CHECKOUT_ROOT, '.claude', 'hooks', 'skill_guard.py');
+  if (fs.existsSync(from)) {
+    fs.mkdirSync(hookDir, { recursive: true, mode: 0o700 });
+    fs.copyFileSync(from, hook);
+    fs.chmodSync(hook, 0o600);
+  } else if (!fs.existsSync(hook)) {
+    throw new Error(`No skill_guard.py to install: run this from a gitguardex checkout (${from} is missing)`);
+  }
+  const python = spawnSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).stdout.trim() || 'python3';
+  const base = `${JSON.stringify(python)} ${JSON.stringify(hook)} --heavy-only`;
+  const results = [];
+  const files = agentConfigFiles(home, env);
+  for (const [kind, command] of [['claude', `${base} --rewrite`], ['codex', base]]) {
+    for (const file of files[kind]) {
+      if (!fs.existsSync(file)) continue;
+      try {
+        const before = fs.readFileSync(file, 'utf8');
+        const next = withHeavyHook(JSON.parse(before), command);
+        if (`${JSON.stringify(next, null, 2)}\n` === before) {
+          results.push({ file, status: 'unchanged' });
+        } else {
+          writeJsonAtomic(file, next);
+          results.push({ file, status: 'updated' });
+        }
+      } catch (error) {
+        results.push({ file, status: 'skipped', reason: error.message });
+      }
+    }
+  }
+  return { hook, results };
+}
+
 function memDoctor(args) {
+  if (args[0] === '--install-hooks' && args.length === 1) {
+    const { hook, results } = installHeavyHooks();
+    console.log(`[gx] Heavy-job guard: ${hook}`);
+    for (const { file, status, reason } of results) {
+      console.log(`  ${status.padEnd(9)} ${file}${reason ? ` (${reason})` : ''}`);
+    }
+    console.log('[gx] Claude Code queues direct builds and tests automatically; Codex is told to use gx run-heavy.');
+    console.log('[gx] Running sessions pick this up on their next start (Codex: accept the hook once via /hooks).');
+    return;
+  }
   if (args.length && (args.length !== 1 || args[0] !== '--json')) {
-    throw new Error('Usage: gx mem-doctor [--json]');
+    throw new Error('Usage: gx mem-doctor [--json | --install-hooks]');
   }
   const report = inspect();
   if (args[0] === '--json') {
@@ -112,4 +205,11 @@ async function runHeavy(args) {
   }
 }
 
-module.exports = { installReport, memDoctor, runHeavy, heavyInvocation, needsPythonFallback };
+module.exports = {
+  installReport,
+  installHeavyHooks,
+  memDoctor,
+  runHeavy,
+  heavyInvocation,
+  needsPythonFallback,
+};
