@@ -54,6 +54,7 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
   }
   const findings = [];
   const followUp = new Map();
+  const conflicted = new Set();
   const drivers = new Map();
   const improvements = new Map();
   const opportunities = new Map();
@@ -63,10 +64,19 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
     const { lineMap } = partitionByAnchor([], diff);
     for (const row of normalizeImpactFollowUp(previousImpact, review.followUp, lineMap)) {
       const current = followUp.get(row.id);
-      // Every verified row cites evidence from its own batch. When batches
-      // disagree, the unmet requirement wins: fail closed, as the gate must.
-      if (!current || current.status === 'unverified' || row.status === 'still-applies') {
-        followUp.set(row.id, row);
+      // Each batch saw only part of the diff. When verified rows disagree, no
+      // reviewer saw both pieces of evidence: neither claim stands, and the
+      // requirement stays open as unverified.
+      if (conflicted.has(row.id)) continue;
+      if (!current || current.status === 'unverified') followUp.set(row.id, row);
+      else if (row.status !== 'unverified' && row.status !== current.status) {
+        followUp.set(row.id, {
+          ...current,
+          status: 'unverified',
+          observation: '',
+          evidence: undefined
+        });
+        conflicted.add(row.id);
       }
     }
     const value = normalizeReviewValue(review.value, lineMap);

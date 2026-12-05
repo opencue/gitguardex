@@ -130,7 +130,9 @@ test('collating complete batches preserves late blockers, improvements and scope
   assert.deepEqual(combined.findings, [high]);
   assert.deepEqual(combined.value.improvements, ['Add a setup test', 'Add a teardown test']);
   assert.equal(combined.value.impactScore, 60);
-  assert.equal(combined.followUp[0].status, 'still-applies');
+  // Batches that disagree leave the requirement open, with no claim either way.
+  assert.equal(combined.followUp[0].status, 'unverified');
+  assert.equal(combined.followUp[0].evidence, undefined);
   assert.equal(evaluateReviewGate(combined.findings).clean, false);
 });
 
