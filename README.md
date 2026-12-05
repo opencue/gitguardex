@@ -85,13 +85,16 @@ systemd user timer, which checks RAM every 5 seconds. Near the reserve it stops
 the largest `gx run-heavy` scope. Below 3.5 GiB free RAM
 (`GX_GUARD_CRITICAL_MIB`), or under sustained memory stalls, it stops one
 process tree per tick that runs outside the queue: builds and tests first, then
-headless Codex, then interactive Codex. It never selects agent CLIs such as
+headless Codex (`codex exec`), then interactive Codex; Codex servers such as
+`codex app-server` are never selected. It never selects agent CLIs such as
 Claude Code, the desktop, shells, or databases. Each stop raises a desktop
 notification (`notify-send`), and a warning appears below 5 GiB
-(`GX_GUARD_NOTIFY_MIB`). Under pressure the guard logs the PIDs, memory usage,
-and process names of the three largest processes. The guard records stops and
-snapshots in the journal and in `~/.local/state/gitguardex/memory-guard.log`
-(`GX_GUARD_LOG`, rotated at 5 MiB).
+(`GX_GUARD_NOTIFY_MIB`). A single process larger than a quarter of RAM
+(`GX_GUARD_RUNAWAY_MIB`) is stopped while it grows, once free RAM is below the
+reserve. On hosts under 32 GiB the default thresholds shrink with RAM.
+Under pressure the guard logs the three largest processes with their full
+command lines. Stops and snapshots go to the journal and to
+`~/.local/state/gitguardex/memory-guard.log` (`GX_GUARD_LOG`; rotated at 5 MiB).
 `gx mem-doctor` reports whether the timer is active and prints the latest entries.
 
 ## Code-assist review gate
