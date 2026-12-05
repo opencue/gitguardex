@@ -685,6 +685,32 @@ function withEnv(overrides, fn) {
 
 const ABIDE_ENV_CLEAR = { TYPESAFE_AI_API_KEY: undefined, AI_GATEWAY_API_KEY: undefined };
 
+function withoutHostAbide(repoRoot, overrides, fn) {
+  const originalNode = process.execPath;
+  const node = path.join(repoRoot, 'bin', path.basename(originalNode));
+  fs.mkdirSync(path.dirname(node), { recursive: true });
+  // The shim also searches next to the real Node binary; a symlink would
+  // still report the host binary's path in the shim's child process.
+  if (!fs.existsSync(node)) fs.copyFileSync(originalNode, node, fs.constants.COPYFILE_FICLONE);
+  process.execPath = node;
+  try {
+    return withEnv(
+      {
+        HOME: repoRoot,
+        npm_config_prefix: repoRoot,
+        NPM_CONFIG_PREFIX: repoRoot,
+        npm_config_cache: path.join(repoRoot, 'nocache'),
+        GUARDEX_ABIDE_PACKAGE_DIR: path.join(repoRoot, 'nope'),
+        GUARDEX_ABIDE_BIN: path.join(repoRoot, 'no-such-abide'),
+        ...overrides
+      },
+      fn
+    );
+  } finally {
+    process.execPath = originalNode;
+  }
+}
+
 // A stand-in @coldtea/abide package the shim can resolve via GUARDEX_ABIDE_PACKAGE_DIR.
 function makeFakeAbidePackage(dir) {
   const pkg = path.join(dir, 'fake-abide');
@@ -781,13 +807,9 @@ test('installAbide still wires the hooks when abide is not on this machine, and 
   const repoRoot = makeRepo();
   try {
     claudeModule.installHooks(repoRoot, { dryRun: false });
-    // Nothing resolvable: bogus package dir, empty HOME for the npx cache, no abide/npx on PATH.
-    const result = withEnv({
-      GUARDEX_ABIDE_PACKAGE_DIR: path.join(repoRoot, 'nope'),
-      HOME: repoRoot,
-      npm_config_cache: path.join(repoRoot, 'nocache'),
-      GUARDEX_ABIDE_BIN: path.join(repoRoot, 'no-such-abide'),
-    }, () => claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false }));
+    const result = withoutHostAbide(repoRoot, {}, () =>
+      claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false })
+    );
     assert.equal(result.status, 'installed');
     assert.equal(result.packageDir, null);
     assert.match(result.note, /could not fetch @coldtea\/abide/);
@@ -805,15 +827,13 @@ test('installAbide fetches the package for an already-wired repo that lacks it',
     withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () => claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false }));
 
     // Same repo on a machine without abide: nothing resolvable, and the fetch fails.
-    const absent = {
-      GUARDEX_ABIDE_PACKAGE_DIR: path.join(repoRoot, 'nope'),
-      HOME: repoRoot,
-      npm_config_cache: path.join(repoRoot, 'nocache'),
-      GUARDEX_ABIDE_BIN: path.join(repoRoot, 'no-such-abide'),
-    };
-    const dry = withEnv(absent, () => claudeModule.installAbide(repoRoot, { dryRun: true, noAbide: false }));
+    const dry = withoutHostAbide(repoRoot, {}, () =>
+      claudeModule.installAbide(repoRoot, { dryRun: true, noAbide: false })
+    );
     assert.equal(dry.status, 'would-fetch');
-    const failed = withEnv(absent, () => claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false }));
+    const failed = withoutHostAbide(repoRoot, {}, () =>
+      claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false })
+    );
     assert.equal(failed.status, 'unchanged');
     assert.equal(failed.packageDir, null);
     assert.match(failed.note, /could not fetch @coldtea\/abide/);
@@ -822,7 +842,14 @@ test('installAbide fetches the package for an already-wired repo that lacks it',
     const fetcher = path.join(repoRoot, 'fake-fetch.sh');
     fs.writeFileSync(fetcher, `#!/usr/bin/env bash\nmkdir -p "${path.join(repoRoot, 'late')}"\ncp -r "${pkg}" "${path.join(repoRoot, 'late', 'abide')}"\n`);
     fs.chmodSync(fetcher, 0o755);
-    const fetched = withEnv({ ...absent, GUARDEX_ABIDE_PACKAGE_DIR: path.join(repoRoot, 'late', 'abide'), GUARDEX_ABIDE_BIN: fetcher }, () => claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false }));
+    const fetched = withoutHostAbide(
+      repoRoot,
+      {
+        GUARDEX_ABIDE_PACKAGE_DIR: path.join(repoRoot, 'late', 'abide'),
+        GUARDEX_ABIDE_BIN: fetcher
+      },
+      () => claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false })
+    );
     assert.equal(fetched.status, 'fetched');
     assert.equal(fetched.packageDir, path.join(repoRoot, 'late', 'abide'));
   } finally {
@@ -943,10 +970,7 @@ test('gx claude check walks legacy → migrated → keyed → rubric-stale; doct
 
       // Shim referenced but the abide package is nowhere on this machine.
       fs.writeFileSync(path.join(repoRoot, 'AGENTS.md'), '# rules\n- one\n');
-      withEnv({
-        GUARDEX_ABIDE_PACKAGE_DIR: path.join(repoRoot, 'nope'),
-        npm_config_cache: path.join(repoRoot, 'nocache'),
-      }, () => {
+      withoutHostAbide(repoRoot, {}, () => {
         const kinds = abideIssueKinds(runClaudeJson(['check', '--target', repoRoot]));
         assert.ok(kinds.includes('warning:abide-unresolved'), kinds.join(','));
       });

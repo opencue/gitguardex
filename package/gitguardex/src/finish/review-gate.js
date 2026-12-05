@@ -844,6 +844,44 @@ function enforceReviewGate(
     reportProgress(progress, 'fail', 'ci', error.message);
     throw error;
   }
+  failUnlessGreen(ci, { prNumber, baseBranch, options, progress, pushedHeadSha });
+
+  assertReviewedRevision();
+  if (readPending(pushedHeadSha)?.length !== 0) {
+    throw new Error('review gate: required PR improvement history changed or is unavailable. Rerun before merging.');
+  }
+  if (reusable && getReceipt(pushedHeadSha)?.read()?.id !== reusable.id) {
+    throw new Error('review gate: the saved Codex review changed during CI. Rerun before merging.');
+  }
+  const mss = ci.pr && ci.pr.mergeStateStatus;
+  const billingChecksWaived = Array.isArray(ci.billingWaivedNames) ? ci.billingWaivedNames : [];
+  if (billingChecksWaived.length > 0) {
+    reportProgress(
+      progress,
+      'complete',
+      'ci',
+      `${billingChecksWaived.length} GitHub billing-blocked check(s) waived; local preflight required`
+    );
+    gateLog(
+      `PR #${prNumber}: review clean; GitHub billing prevented [${billingChecksWaived.join(', ')}] from starting. ` +
+        'Proceeding only with mandatory repository preflight.'
+    );
+    return { prNumber, ...revision, billingChecksWaived, requiresLocalPreflight: true };
+  }
+  if (ci.requiresLocalPreflight) {
+    reportProgress(progress, 'complete', 'ci', 'GitHub Actions workflows disabled; local preflight required');
+    gateLog(`PR #${prNumber}: review clean; GitHub confirms workflows are disabled. Proceeding only with mandatory repository preflight.`);
+    return { prNumber, ...revision, requiresLocalPreflight: true };
+  }
+  reportProgress(progress, 'complete', 'ci', `green${mss ? `, mergeStateStatus=${mss}` : ''}`);
+  logProgress(
+    `PR #${prNumber}: review clean + CI green${mss ? ` + mergeStateStatus=${mss}` : ''} — proceeding to merge`
+  );
+  return { prNumber, ...revision };
+}
+
+/** Throw a fail-closed block unless waitForGreenCi settled green. */
+function failUnlessGreen(ci, { prNumber, baseBranch, options = {}, progress, pushedHeadSha }) {
   if (ci.status === 'checks-failed') {
     reportProgress(progress, 'fail', 'ci', 'checks failed or were cancelled');
     const novel =
@@ -896,39 +934,6 @@ function enforceReviewGate(
     reportProgress(progress, 'fail', 'ci', ci.status);
     throw new Error(`review gate: PR #${prNumber} not in a mergeable state (${ci.status}).`);
   }
-
-  assertReviewedRevision();
-  if (readPending(pushedHeadSha)?.length !== 0) {
-    throw new Error('review gate: required PR improvement history changed or is unavailable. Rerun before merging.');
-  }
-  if (reusable && getReceipt(pushedHeadSha)?.read()?.id !== reusable.id) {
-    throw new Error('review gate: the saved Codex review changed during CI. Rerun before merging.');
-  }
-  const mss = ci.pr && ci.pr.mergeStateStatus;
-  const billingChecksWaived = Array.isArray(ci.billingWaivedNames) ? ci.billingWaivedNames : [];
-  if (billingChecksWaived.length > 0) {
-    reportProgress(
-      progress,
-      'complete',
-      'ci',
-      `${billingChecksWaived.length} GitHub billing-blocked check(s) waived; local preflight required`
-    );
-    gateLog(
-      `PR #${prNumber}: review clean; GitHub billing prevented [${billingChecksWaived.join(', ')}] from starting. ` +
-        'Proceeding only with mandatory repository preflight.'
-    );
-    return { prNumber, ...revision, billingChecksWaived, requiresLocalPreflight: true };
-  }
-  if (ci.requiresLocalPreflight) {
-    reportProgress(progress, 'complete', 'ci', 'GitHub Actions workflows disabled; local preflight required');
-    gateLog(`PR #${prNumber}: review clean; GitHub confirms workflows are disabled. Proceeding only with mandatory repository preflight.`);
-    return { prNumber, ...revision, requiresLocalPreflight: true };
-  }
-  reportProgress(progress, 'complete', 'ci', `green${mss ? `, mergeStateStatus=${mss}` : ''}`);
-  logProgress(
-    `PR #${prNumber}: review clean + CI green${mss ? ` + mergeStateStatus=${mss}` : ''} — proceeding to merge`
-  );
-  return { prNumber, ...revision };
 }
 
 module.exports = {
