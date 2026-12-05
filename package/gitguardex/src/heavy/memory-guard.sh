@@ -24,7 +24,7 @@ say() { # say <printf-format> [args...]: journal line + timestamped log file ent
   line="$(printf "$@")"
   printf '%s\n' "$line"
   (( ! dry_run )) || return 0
-  mkdir -p "${log_file%/*}" 2>/dev/null || return 0
+  mkdir -p -- "$(dirname -- "$log_file")" 2>/dev/null || return 0
   if [[ -f "$log_file" ]] && (( $(stat -c %s "$log_file" 2>/dev/null || echo 0) > 5242880 )); then
     mv -f "$log_file" "$log_file.1" 2>/dev/null || true
   fi
@@ -32,7 +32,13 @@ say() { # say <printf-format> [args...]: journal line + timestamped log file ent
 }
 
 host_available_mib() {
-  awk '/^MemAvailable:/ {print int($2/1024); exit}' "$meminfo"
+  awk '$1 == "MemAvailable:" {
+    if (NF == 3 && $2 ~ /^[0-9]+$/ && length($2) <= 18 && $3 == "kB") {
+      printf "%.0f\n", int($2/1024)
+      valid=1
+    }
+    exit
+  } END { exit !valid }' "$meminfo"
 }
 available_mib() {
   # A separate app.slice limit can get much closer to OOM than MemAvailable
@@ -60,11 +66,15 @@ stalled() {
 alarm() { # alarm <urgency> <min-interval-s> <title> <body>
   (( ! dry_run )) || return 0
   local dir="${XDG_RUNTIME_DIR:-/tmp}/gx-memory-guard" now last=0
-  mkdir -p "$dir"
-  now="$(date +%s)"
-  [[ -r "$dir/notify-$1" ]] && read -r last < "$dir/notify-$1"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  now="$(date +%s)" || return 0
+  if [[ -r "$dir/notify-$1" ]]; then
+    read -r last < "$dir/notify-$1" || last=0
+    [[ "$last" =~ ^[0-9]{1,12}$ ]] || last=0
+    last=$((10#$last))
+  fi
   (( $2 == 0 || now - last >= $2 )) || return 0
-  printf '%s\n' "$now" > "$dir/notify-$1"
+  { printf '%s\n' "$now" > "$dir/notify-$1"; } 2>/dev/null || return 0
   command -v notify-send >/dev/null &&
     notify-send -u "$1" -a 'GitGuardex memory guard' -i dialog-warning "$3" "$4" 2>/dev/null || true
   if [[ "$1" == critical ]] && command -v canberra-gtk-play >/dev/null; then
@@ -112,7 +122,7 @@ tree_pids() {
 }
 
 pick_build() {
-  python3 - "$dry_run" <<'PY'
+  python3 - "${1:-$dry_run}" <<'PY'
 import os
 import re
 import signal
@@ -125,7 +135,7 @@ dry_run = sys.argv[1] == "1"
 proc = Path(os.environ.get("GX_GUARD_PROC", "/proc") if dry_run else "/proc")
 uid = os.geteuid()
 page_kib = os.sysconf("SC_PAGE_SIZE") // 1024
-Process = namedtuple("Process", "pid parent start rss tier")
+Process = namedtuple("Process", "pid parent start rss tier group session")
 protected = re.compile(
     r"^(claude|gnome-|gdm|Xwayland|Xorg|systemd|dbus|pipewire|wireplumber|"
     r"postgres|mysqld|redis|containerd|dockerd|docker-proxy|tmux|screen|"
@@ -136,8 +146,8 @@ queued = re.compile(
     rf"^0::/user\.slice/user-{uid}\.slice/user@{uid}\.service/"
     r"(app|session)\.slice/\1-gxheavy\.slice/run-[^/]+\.scope(?:/|$)", re.M
 )
-tools = set("cargo rustc cc1 cc1plus ld ld.lld mold tsc vitest jest mocha pytest "
-            "playwright webpack esbuild rollup ninja make gradle turbo nx build-site".split())
+tools = set("rustc cc1 cc1plus ld ld.lld mold pytest "
+            "ninja make gradle build-site".split())
 managers = {"npm", "npm-cli", "pnpm", "yarn", "bun", "npx"}
 job_script = re.compile(r"(?:\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|/)scripts/build\.[cm]?[jt]s$)")
 job_task = re.compile(r"^(?:test|build|typecheck|e2e)(?:$|[:_-])")
@@ -154,6 +164,33 @@ def position(args, options):
             break
         i += 1 + (options[key] and not equals)
     return args[i:]
+
+
+def build_tool(command, args):
+    if command == "cargo":
+        args = position(args, {"--locked": False, "--offline": False, "--frozen": False})
+        if args and args[0].startswith("+"):
+            args = args[1:]
+        return 1 if args and args[0] in {"build", "b", "check", "c", "test", "t", "bench", "rustc", "clippy"} else None
+    if command == "playwright":
+        return 1 if args[:1] == ["test"] else None
+    if command in {"turbo", "nx"}:
+        tasks = args[1:] if args[:1] in (["run"], ["run-many"]) else args
+        if tasks[:1] in (["-t"], ["--target"], ["--targets"]):
+            tasks = tasks[1:]
+        task = tasks[0].split(":") if tasks else []
+        return 1 if any(job_task.match(part) for part in task[:2]) else None
+    if command in {"esbuild", "rollup", "webpack", "vitest", "tsc", "jest", "mocha"}:
+        if any(arg != "--watch=false" and
+               arg.split("=", 1)[0] in {"--service", "--serve", "--watch", "--watchAll", "-w", "--ui"} or
+               arg.startswith("--serve-") for arg in args):
+            return None
+        if command == "vitest":
+            return 1 if args[:1] == ["run"] or "--run" in args or "--watch=false" in args else None
+        if command == "webpack" and args[:1] in (["serve"], ["server"], ["watch"], ["s"]):
+            return None
+        return 1
+    return 1 if command in tools else 0
 
 
 def classify(name, argv):
@@ -188,16 +225,21 @@ def classify(name, argv):
     elif name != command[:15]:
         return 0
 
-    if command in tools:
-        return 1
+    tier = build_tool(command, args)
+    if tier != 0:
+        return tier
     if command in managers:
         args = position(args, {"--filter": True, "-C": True, "--dir": True,
                                "--prefix": True, "-w": True, "--workspace": True,
                                "-r": False, "--recursive": False})
         if args and (args[0] in {"test", "build", "typecheck"} or
-                     (args[0] in {"run", "run-script"} and len(args) > 1 and job_task.match(args[1])) or
-                     (command == "npx" and args[0] in tools)):
+                     (args[0] in {"run", "run-script"} and len(args) > 1 and job_task.match(args[1]))):
             return 1
+        if command in {"npx", "bun", "pnpm", "yarn"} and args:
+            if args[0] in {"exec", "dlx", "x"}:
+                args = args[1:]
+            if args:
+                return build_tool(args[0], args[1:])
     if command in {"next", "vite", "astro", "nuxt", "svelte-kit", "go", "docker"}:
         if args[:1] == ["build"] or (command == "go" and args[:1] == ["test"]):
             return 1
@@ -226,9 +268,9 @@ def read_process(pid):
             return None
         argv = os.fsdecode((directory / "cmdline").read_bytes()).rstrip("\0").split("\0")
         tier = classify(name, argv)
-        if tier is not None:
-            return Process(pid, int(fields[1]), int(fields[19]), int(fields[21]) * page_kib, tier)
-    except (OSError, ValueError, IndexError):
+        return Process(pid, int(fields[1]), int(fields[19]), int(fields[21]) * page_kib,
+                       tier, int(fields[2]), int(fields[3]))
+    except (FileNotFoundError, ProcessLookupError):
         pass
     return None
 
@@ -243,41 +285,61 @@ def snapshot():
     return processes, children
 
 
-def tree(root, children):
-    members = [root]
+def tree(roots, children):
+    seen = {root.pid: root for root in roots}
+    members = list(seen.values())
     for parent in members:
-        members.extend(child for child in children[parent.pid] if child.start >= parent.start)
+        for child in children[parent.pid]:
+            if child.pid not in seen and child.start >= parent.start:
+                seen[child.pid] = child
+                members.append(child)
     return members
 
 
-def send(process, fd, sig):
+def live(process):
     current = read_process(process.pid)
-    if current is None or current.start != process.start:
-        return False
+    return current is not None and current.start == process.start and current.tier is not None
+
+
+def send(process, fd, sig):
+    if not live(process):
+        return None
     try:
         signal.pidfd_send_signal(fd, sig)
         return True
+    except ProcessLookupError:
+        return None
     except OSError:
         return False
 
 
 def stop(root, members):
     handles = {}
+    unopened = {}
+    groups = {}
+    tracked = {}
 
     def terminate(process):
         key = (process.pid, process.start)
+        tracked[key] = process
+        if process.tier is None:
+            return True
         if key in handles:
             return True
+        if not live(process):
+            unopened.pop(key, None)
+            return False
+        if process.pid == process.group:
+            groups[process.group] = process
         try:
             # Keep the kernel identity across the grace period, even if the PID is reused.
             fd = os.pidfd_open(process.pid)
         except OSError:
+            unopened[key] = process
             return False
-        if not send(process, fd, signal.SIGTERM):
-            os.close(fd)
-            return False
+        unopened.pop(key, None)
         handles[key] = (process, fd)
-        return True
+        return send(process, fd, signal.SIGTERM)
 
     try:
         if not terminate(root):
@@ -289,40 +351,95 @@ def stop(root, members):
             time.sleep(max(0, min(0.25, deadline - time.monotonic())))
             processes, children = snapshot()
             # Keep tracking observed children when their original parent exits.
-            for process, fd in list(handles.values()):
-                if send(process, fd, 0):
-                    for member in tree(process, children)[1:]:
-                        terminate(member)
+            anchors = []
+            for process in tracked.values():
+                current = processes.get(process.pid)
+                if current is not None and current.start == process.start:
+                    anchors.append(current)
+            # A dedicated process group survives its leader and can retain children
+            # forked during TERM. Shared shell/session groups are never swept.
+            for group, leader in list(groups.items()):
+                current = processes.get(group)
+                if current is not None and current.start != leader.start:
+                    del groups[group]
+            for member in processes.values():
+                leader = groups.get(member.group)
+                if leader and member.session == leader.session and member.start >= leader.start:
+                    anchors.append(member)
+            for member in tree(anchors, children):
+                terminate(member)
             if time.monotonic() >= deadline:
                 break
+        failed = [process.pid for process in unopened.values() if live(process)]
         for process, fd in handles.values():
-            send(process, fd, signal.SIGKILL)
+            if send(process, fd, signal.SIGKILL) is False and live(process):
+                failed.append(process.pid)
+        if failed:
+            print(f"incomplete stop for tree pid {root.pid}; signals failed for pid(s) {', '.join(map(str, failed))}")
+            return None
         return True
     finally:
         for _, fd in handles.values():
             os.close(fd)
 
 
+def probe_signaling():
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        print("Python lacks pidfd_open or pidfd_send_signal")
+        return False
+    try:
+        fd = os.pidfd_open(os.getpid())
+        try:
+            signal.pidfd_send_signal(fd, 0)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        print(f"pidfd probe failed: {error}")
+        return False
+    return True
+
+
 def main():
-    if not dry_run and not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
-        return
+    if not dry_run and not probe_signaling():
+        return 2
+    if sys.argv[1] == "--check-signaling":
+        return 0
+    try:
+        return select_and_stop()
+    except (OSError, ValueError, IndexError) as error:
+        print(f"process scan failed: {error}")
+        return 3
+
+
+def select_and_stop():
     processes, children = snapshot()
     candidates = []
     for process in processes.values():
-        parent = processes.get(process.parent)
-        if not process.tier or (parent and parent.tier == process.tier):
+        if not process.tier:
             continue
-        members = tree(process, children)
-        rss = sum(member.rss for member in members)
+        parent = processes.get(process.parent)
+        while parent and parent.tier is None and parent.start <= process.start:
+            parent = processes.get(parent.parent)
+        if parent and parent.tier == process.tier and parent.start <= process.start:
+            continue
+        members = tree([process], children)
+        rss = sum(member.rss for member in members if member.tier is not None)
         candidates.append((process, rss, members))
     for process, rss, members in sorted(candidates, key=lambda job: (job[0].tier, -job[1], job[0].pid)):
-        if dry_run or stop(process, members):
+        stopped = True if dry_run else stop(process, members)
+        if stopped:
             print(process.pid, rss // 1024, labels[process.tier])
-            return
+            return 0
+        if stopped is None:
+            return 4
+    if candidates:
+        print("SIGTERM failed or the job exited for every eligible root")
+        return 4
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
 PY
 }
 
@@ -336,7 +453,15 @@ top_processes() {
     }'
 }
 
-host="$(host_available_mib)"
+if [[ "${1:-}" == --check-signaling ]]; then
+  pick_build --check-signaling
+  exit
+fi
+
+if ! host="$(host_available_mib)"; then
+  say 'Memory guard skipped: no valid MemAvailable reading.'
+  exit 0
+fi
 pressure=0
 stalled && pressure=1
 
@@ -347,43 +472,61 @@ fi
 
 # Stage 1: transient, memory-limited GitGuardex workers only.
 shopt -s nullglob
-target='' target_cgroup='' largest=0 target_available=0
+scopes=() sizes=() headrooms=()
 for cgroup in "$manager"/{app,session}.slice/{app,session}-gxheavy.slice/run-*.scope; do
   IFS= read -r bytes < "$cgroup/memory.current" || continue
   IFS= read -r limit < "$cgroup/memory.max" || continue
   [[ "$bytes" =~ ^[0-9]+$ && "$limit" =~ ^[0-9]+$ ]] || continue
-  (( bytes > largest )) || continue
+  (( bytes > 0 )) || continue
   available="$(available_mib "$host" "$cgroup")"
   (( available < threshold || (pressure && bytes >= 512*1024*1024) )) || continue
   unit="${cgroup##*/}"
   description="$(systemctl --user show --property=Description --value "$unit")" || continue
   [[ "$description" == 'GitGuardex heavy job' ]] || continue
-  largest="$bytes"
-  target="$unit"
-  target_cgroup="$cgroup"
-  target_available="$available"
+  scopes+=("$cgroup")
+  sizes+=("$bytes")
+  headrooms+=("$available")
 done
 
-if [[ -n "$target" ]]; then
+while read -r largest index; do
+  [[ -n "$index" ]] || continue
+  target_cgroup="${scopes[index]}"
+  target="${target_cgroup##*/}"
+  target_available="${headrooms[index]}"
   reason="below ${threshold} MiB RAM reserve"
   if (( target_available >= threshold )); then
     reason='sustained memory stalls (PSI full avg10 ≥35%, avg60 ≥20%)'
   fi
   say 'Memory warning: %s MiB effective headroom (%s); %s uses %s MiB.' "$target_available" "$reason" "$target" "$((largest/1024/1024))"
   (( ! dry_run )) || exit 0
-  systemctl --user kill --kill-whom=all --signal=SIGTERM "$target" || exit 0
+  if ! systemctl --user kill --kill-whom=all --signal=SIGTERM "$target"; then
+    say 'Memory guard: SIGTERM failed for %s.' "$target"
+    continue
+  fi
   alarm critical 0 "Low RAM: ${target_available} MiB free" "Stopping GitGuardex heavy job ${target} ($((largest/1024/1024)) MiB)."
   sleep 2
-  if systemctl --user is-active --quiet "$target" &&
-    { (( $(available_mib "$(host_available_mib)" "$target_cgroup") < threshold )) || stalled; }; then
-    systemctl --user kill --kill-whom=all --signal=SIGKILL "$target" || true
+  if systemctl --user is-active --quiet "$target"; then
+    if ! host="$(host_available_mib)"; then
+      say 'Memory guard skipped SIGKILL for %s: no valid MemAvailable reading.' "$target"
+    elif (( $(available_mib "$host" "$target_cgroup") < threshold )) || stalled; then
+      systemctl --user kill --kill-whom=all --signal=SIGKILL "$target" ||
+        say 'Memory guard: SIGKILL failed for %s.' "$target"
+    fi
   fi
   exit 0
-fi
+done < <(for index in "${!scopes[@]}"; do printf '%s %s\n' "${sizes[index]}" "$index"; done | sort -k1,1nr -k2,2n)
 
 # Stage 2: heavy work started outside the queue (agent shells, tmux, Codex).
 if (( host < critical || pressure )); then
-  read -r rpid rmib label < <(pick_build) || true
+  result=0
+  selection="$(pick_build 2>&1)" || result=$?
+  case "$result" in
+    0) ;;
+    2|126|127) say 'Memory guard: unqueued signaling unavailable: %s' "$selection"; exit 1 ;;
+    4) say 'Memory guard: %s' "$selection"; exit 1 ;;
+    *) say 'Memory guard: unqueued scan failed: %s' "$selection"; exit 1 ;;
+  esac
+  read -r rpid rmib label <<< "$selection" || true
   if [[ -n "${rpid:-}" ]]; then
     say 'CRITICAL: %s MiB host headroom; stopping %s tree pid %s (%s MiB).' "$host" "$label" "$rpid" "$rmib"
     alarm critical 0 "Low RAM: ${host} MiB free" "Stopped ${label} tree pid ${rpid} (${rmib} MiB)."

@@ -517,7 +517,7 @@ test('install-hooks registers the heavy guard in every Claude and Codex config o
   assert.ok(second.results.filter(({ file }) => file !== broken).every(({ status }) => status === 'unchanged'));
 });
 
-test('install-guard writes the memory guard and its timer once and enables it', (t) => {
+test('install-guard writes the memory guard and its timer once and enables it', { skip: !linux }, (t) => {
   const { installMemoryGuard } = require('../package/gitguardex/src/heavy');
   const home = mkdtempSync(path.join(tmpdir(), 'gx-guard-home-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -526,6 +526,10 @@ test('install-guard writes the memory guard and its timer once and enables it', 
     calls.push(args.join(' '));
     return { status: 0, stdout: '', stderr: '' };
   };
+  const unavailable = path.join(home, 'unavailable.sh');
+  writeFileSync(unavailable, 'echo "pidfd probe failed"; exit 2\n');
+  assert.throws(() => installMemoryGuard({ home, systemctl, source: unavailable }), /pidfd probe failed/);
+  assert.deepEqual(calls, []);
   const first = installMemoryGuard({ home, systemctl });
   assert.deepEqual(first.results.map(({ status }) => status), ['created', 'created', 'created']);
   assert.deepEqual(calls, ['daemon-reload', 'enable --now gx-build-memory-guard.timer']);
@@ -563,10 +567,11 @@ function guardFixture(t) {
     GX_GUARD_NOTIFY_MIB: '5120',
   };
   const stub = (name, body) => writeFileSync(path.join(bin, name), '#!/bin/sh\n' + body, { mode: 0o755 });
-  const guard = (available, args = ['--dry-run']) => {
-    writeFileSync(env.GX_GUARD_MEMINFO, 'MemTotal: 32768000 kB\nMemAvailable: ' + available * 1024 + ' kB\n');
-    const result = spawnSync('bash', [guardScript, ...args], { encoding: 'utf8', env, timeout: 5000 });
-    assert.equal(result.status, 0, result.stderr || String(result.error));
+  const guard = (available, args = ['--dry-run'], status = 0) => {
+    writeFileSync(env.GX_GUARD_MEMINFO, typeof available === 'string' ? available :
+      'MemTotal: 32768000 kB\nMemAvailable: ' + available * 1024 + ' kB\n');
+    const result = spawnSync('bash', [guardScript, ...args], { cwd: dir, encoding: 'utf8', env, timeout: 5000 });
+    assert.equal(result.status, status, result.stderr || result.stdout || String(result.error));
     return result.stdout;
   };
   return { dir, env, guard, stub, mkdirSync };
@@ -597,17 +602,24 @@ test('memory guard ranks eligible unqueued trees by tier then size and keeps arg
   proc(200, 100, 5, 'bash', ['bash', '-c', 'npm test']);
   proc(210, 200, 60, 'node', ['node', '--test', 'test/', '--key=private-value']);
   proc(220, 210, 40, 'node', ['node', 'scripts/site.test.mjs']);
-  proc(230, 220, 70, 'node', ['node', 'scripts/build-site.mjs']);
-  proc(240, 1, 160, 'node', ['node', 'node_modules/.bin/vitest', 'site.test.mjs']);
+  proc(230, 225, 70, 'esbuild', ['esbuild', 'site.ts', '--bundle']);
+  proc(240, 1, 160, 'node', ['node', 'node_modules/.bin/vitest', 'run', 'site.test.mjs']);
   proc(300, 1, 1500, 'node', ['node', '/usr/bin/codex', '--yolo']);
   proc(310, 1, 80, 'codex', ['codex', '-c', 'key=value', 'exec']);
   proc(400, 210, 3000, 'postgres', ['postgres: writer']);
   proc(410, 210, 3000, 'claude', ['claude', '--key=private-value']);
-  proc(420, 210, 3000, 'bash', ['bash']);
+  proc(225, 210, 3000, 'bash', ['bash']);
   proc(500, 1, 9000, 'node', ['node', 'server.js', '--test', 'fixtures/site.test.mjs']);
   proc(510, 1, 4000, 'editor', ['editor', 'site.test.mjs', 'vitest']);
   proc(520, 1, 5000, 'node', ['node', '--test'], { owner: uid + 1 });
   proc(530, 1, 480, 'node', ['node', '--test'], { group: queued });
+  proc(540, 500, 300, 'esbuild', ['esbuild', '--service=0.25.0', '--ping']);
+  proc(550, 1, 600, 'node', ['node', '/bin/playwright', 'show-report']);
+  proc(560, 1, 700, 'cargo', ['cargo', 'metadata']);
+  proc(570, 1, 50, 'cargo', ['cargo', '+stable', 'test']);
+  proc(580, 1, 40, 'npx', ['npx', 'playwright', 'test']);
+  proc(590, 1, 600, 'npx', ['npx', 'playwright', 'show-report']);
+  proc(600, 1, 500, 'node', ['node', '/bin/tsc', '--watch']);
 
   const critical = guard(1000);
   assert.match(critical, /run-small\.scope uses 480 MiB/);
@@ -626,11 +638,17 @@ test('memory guard ranks eligible unqueued trees by tier then size and keeps arg
   for (const pid of [210, 220, 230]) rmSync(path.join(env.GX_GUARD_PROC, String(pid)), { recursive: true });
   assert.match(guard(20000), /stopping build\/test tree pid 240 \(160 MiB\)/);
   rmSync(path.join(env.GX_GUARD_PROC, '240'), { recursive: true });
+  assert.match(guard(20000), /stopping build\/test tree pid 570 \(50 MiB\)/);
+  rmSync(path.join(env.GX_GUARD_PROC, '570'), { recursive: true });
+  assert.match(guard(20000), /stopping build\/test tree pid 580 \(40 MiB\)/);
+  rmSync(path.join(env.GX_GUARD_PROC, '580'), { recursive: true });
   assert.match(guard(20000), /stopping Codex worker tree pid 310 \(80 MiB\)/);
   rmSync(path.join(env.GX_GUARD_PROC, '310'), { recursive: true });
   assert.match(guard(20000), /stopping interactive Codex tree pid 300 \(1500 MiB\)/);
   rmSync(path.join(env.GX_GUARD_PROC, '300'), { recursive: true });
   assert.match(guard(20000), /no build\/test\/Codex tree to stop/);
+  env.GX_GUARD_PROC = path.join(env.GX_GUARD_PROC, 'missing');
+  assert.match(guard(20000, ['--dry-run'], 1), /unqueued scan failed/);
 });
 
 test('memory guard tracks late children, rejects reused PIDs and skips failed root signals', { skip: !linux }, () => {
@@ -645,37 +663,52 @@ source = Path(sys.argv[1]).read_text().split("<<'PY'\n", 1)[1].split("\nPY\n", 1
 sys.argv[1] = "0"
 guard = {}
 exec(source, guard)
+guard["original_probe"] = guard["probe_signaling"]
 process = guard["Process"]
-denied = process(9, 1, 9, 1000, 1)
-root = process(10, 1, 10, 60, 1)
-old = process(11, 10, 11, 50, 0)
-reused = process(11, 1, 14, 50, 0)
-late = process(12, 10, 13, 30, 0)
-initial = {9: denied, 10: root, 11: old}
-current = {9: denied, 10: root, 11: reused, 12: late}
-snapshots = iter([
-    (initial, guard["defaultdict"](list, {10: [old]})),
-    (current, guard["defaultdict"](list, {10: [late]})),
-])
-events = []
+denied = process(9, 1, 9, 1000, 1, 1, 1)
+root = process(10, 1, 10, 60, 1, 10, 1)
+wrapper = process(13, 10, 11, 5000, None, 10, 1)
+old = process(11, 13, 11, 50, 0, 10, 1)
+reused = process(11, 1, 14, 50, 0, 1, 1)
+late = process(12, 1, 13, 30, 0, 10, 1)
+unrelated = process(14, 1, 15, 30, 0, 1, 1)
 
-def send(fd, sig):
-    events.append((fd, sig))
-    if fd == 9:
-        raise PermissionError()
+def check(fail_kill):
+    initial = {9: denied, 10: root, 11: old, 13: wrapper}
+    current = {9: denied, 11: reused, 12: late, 14: unrelated}
+    snapshots = iter([
+        (initial, guard["defaultdict"](list, {10: [wrapper], 13: [old]})),
+        (current, guard["defaultdict"](list)),
+    ])
+    events = []
 
-def sleep(_):
-    initial.update(current)
+    def send(fd, sig):
+        events.append((fd, sig))
+        if fd == 9 or (fd == 12 and (sig == 15 or fail_kill)):
+            raise PermissionError()
 
-guard.update(snapshot=lambda: next(snapshots), read_process=initial.get)
-with patch("os.pidfd_open", side_effect=lambda pid: pid), patch("os.close"), \
-     patch("signal.pidfd_send_signal", side_effect=send), patch("time.sleep", side_effect=sleep), \
-     patch("time.monotonic", side_effect=[0, 0, 3]), contextlib.redirect_stdout(io.StringIO()) as output:
-    guard["main"]()
-assert output.getvalue().split()[0] == "10", output.getvalue()
-assert [(fd, sig) for fd, sig in events if sig] == [
-    (9, 15), (10, 15), (11, 15), (12, 15), (10, 9), (12, 9)
-], events
+    def sleep(_):
+        initial.clear()
+        initial.update(current)
+
+    guard.update(snapshot=lambda: next(snapshots), read_process=initial.get, probe_signaling=lambda: True)
+    with patch("os.pidfd_open", side_effect=lambda pid: pid, create=True), patch("os.close"), \
+         patch("signal.pidfd_send_signal", side_effect=send, create=True), patch("time.sleep", side_effect=sleep), \
+         patch("time.monotonic", side_effect=[0, 0, 3]), contextlib.redirect_stdout(io.StringIO()) as output:
+        assert guard["main"]() == (4 if fail_kill else 0)
+    assert events == [(9, 15), (10, 15), (11, 15), (12, 15), (12, 9)], events
+    assert output.getvalue().startswith("incomplete stop for tree pid 10" if fail_kill else "10 "), output.getvalue()
+
+check(False)
+check(True)
+with patch.dict(guard, {"os": object(), "probe_signaling": guard["original_probe"]}), contextlib.redirect_stdout(io.StringIO()) as output:
+    assert guard["main"]() == 2
+assert "Python lacks pidfd" in output.getvalue()
+with patch.dict(guard, {"probe_signaling": guard["original_probe"]}), \
+     patch("os.pidfd_open", side_effect=OSError("unsupported"), create=True), \
+     patch("signal.pidfd_send_signal", create=True), contextlib.redirect_stdout(io.StringIO()) as output:
+    assert guard["main"]() == 2
+assert "pidfd probe failed" in output.getvalue()
 `, guardScript], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
 });
@@ -717,4 +750,59 @@ test('memory guard stops the largest labeled scope and notifies on each stop', {
   assert.equal(lines.length, 2);
   assert.match(lines[0], /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d Memory warning:.*run-b-largest\.scope/);
   assert.deepEqual(guardLogTail(5, path.join(dir, 'missing.log')).lines, []);
+
+  env.GX_GUARD_LOG = 'guard.log';
+  writeFileSync(env.FIXTURE_CALLS, '');
+  writeFileSync(env.GX_GUARD_PRESSURE, 'full avg10=90.00 avg60=90.00\n');
+  for (const invalid of ['MemTotal: 32768000 kB\n', 'MemAvailable: 100oops kB\n', 'MemAvailable: 10 B\n']) {
+    assert.match(guard(invalid, []), /no valid MemAvailable reading/);
+  }
+  assert.equal(readFileSync(env.FIXTURE_CALLS, 'utf8'), '');
+  assert.match(readFileSync(path.join(dir, 'guard.log'), 'utf8'), /no valid MemAvailable reading/);
+
+  // Recreate the large scope and fail its TERM. The smaller scope should still
+  // escalate even when the notification timestamp cannot be written.
+  const largest = path.join(slice, 'run-b-largest.scope');
+  mkdirSync(largest);
+  writeFileSync(path.join(largest, 'memory.current'), '943718400\n');
+  writeFileSync(path.join(largest, 'memory.max'), '2147483648\n');
+  const blockedRuntime = path.join(dir, 'blocked-runtime');
+  mkdirSync(path.join(blockedRuntime, 'gx-memory-guard/notify-critical'), { recursive: true });
+  env.XDG_RUNTIME_DIR = blockedRuntime;
+  stub('systemctl', [
+    'case "$2:$5" in',
+    '  show:run-c-unrelated.scope) printf "Unrelated job\\n";;',
+    '  show:*) printf "GitGuardex heavy job\\n";;',
+    '  kill:*) printf "%s\\n" "$*" >> "$FIXTURE_CALLS"; test "$5" != run-b-largest.scope;;',
+    '  is-active:*) exit 0;;',
+    'esac\n',
+  ].join('\n'));
+  assert.match(guard(4500, []), /SIGTERM failed for run-b-largest\.scope/);
+  assert.match(readFileSync(env.FIXTURE_CALLS, 'utf8'), /SIGKILL run-a-small\.scope/);
+
+  env.XDG_RUNTIME_DIR = blockedRuntime + '/gx-memory-guard/notify-critical/file';
+  writeFileSync(env.XDG_RUNTIME_DIR, '');
+  writeFileSync(env.FIXTURE_CALLS, '');
+  guard(4500, []);
+  assert.match(readFileSync(env.FIXTURE_CALLS, 'utf8'), /SIGKILL run-a-small\.scope/);
+
+  for (const invalid of ['', 'MemAvailable: -5 kB', 'MemAvailable: nonsense kB']) {
+    writeFileSync(env.FIXTURE_CALLS, '');
+    stub('sleep', 'printf "%s\\n" ' + JSON.stringify(invalid) + ' > "$GX_GUARD_MEMINFO"\n');
+    assert.match(guard(4500, []), /skipped SIGKILL.*no valid MemAvailable reading/);
+    assert.doesNotMatch(readFileSync(env.FIXTURE_CALLS, 'utf8'), /SIGKILL/);
+  }
+
+  writeFileSync(env.FIXTURE_CALLS, '');
+  stub('sleep', 'printf "MemAvailable: 20480000 kB\\n" > "$GX_GUARD_MEMINFO"; : > "$GX_GUARD_PRESSURE"\n');
+  guard(4500, []);
+  assert.doesNotMatch(readFileSync(env.FIXTURE_CALLS, 'utf8'), /SIGKILL/);
+
+  rmSync(path.join(slice, 'run-a-small.scope'), { recursive: true });
+  stub('python3', 'echo "python3 not found" >&2; exit 127\n');
+  assert.match(guard(1000, [], 1), /unqueued signaling unavailable: python3 not found/);
+  stub('python3', 'echo "process scan failed"; exit 3\n');
+  assert.match(guard(1000, [], 1), /unqueued scan failed/);
+  stub('python3', 'exit 0\n');
+  assert.match(guard(1000, []), /no build\/test\/Codex tree to stop/);
 });

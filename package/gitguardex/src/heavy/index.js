@@ -171,6 +171,11 @@ const systemctlUser = (...args) =>
 
 /** Install the host memory guard as a systemd user timer (replaces an older gx-build-memory-guard). */
 function installMemoryGuard({ home = homedir(), systemctl = systemctlUser, source = guardScript } = {}) {
+  const probe = spawnSync('bash', [source, '--check-signaling'], { encoding: 'utf8', timeout: 10000 });
+  if (probe.status !== 0) {
+    const detail = (probe.stdout || probe.stderr || probe.error?.message || '').trim();
+    throw new Error(`Host memory guard requires Python 3 and working pidfd signaling${detail ? `: ${detail}` : ''}`);
+  }
   const script = path.join(home, '.local', 'share', 'gitguardex', 'memory-guard.sh');
   const unitDir = path.join(home, '.config', 'systemd', 'user');
   const units = guardUnits(script);
