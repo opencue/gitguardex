@@ -549,6 +549,19 @@ function guardHarness(t) {
     ['ps', `cat ${JSON.stringify(path.join(dir, 'ps.txt'))}`],
     ['sleep', 'exit 0'],
     ['notify-send', 'exit 0'],
+    // systemctl stub: logs calls; "show" reads <unit>.desc, "kill" fails for units in
+    // fail-term, "is-active" succeeds for units in active.
+    [
+      'systemctl',
+      [
+        `d=${JSON.stringify(dir)}; echo "$*" >> "$d/systemctl.log"; for u; do :; done`,
+        'case "$*" in',
+        '  *show*) cat "$d/$u.desc" 2>/dev/null || exit 1;;',
+        '  *SIGTERM*) ! grep -qx "$u" "$d/fail-term" 2>/dev/null;;',
+        '  *is-active*) grep -qx "$u" "$d/active" 2>/dev/null;;',
+        'esac',
+      ].join('\n'),
+    ],
   ]) {
     writeFileSync(path.join(dir, 'bin', tool), `#!/bin/sh\n${body}\n`);
     chmodSync(path.join(dir, 'bin', tool), 0o755);
@@ -570,7 +583,7 @@ function guardHarness(t) {
         GX_GUARD_PROC: path.join(dir, 'proc'),
         GX_GUARD_MEMINFO: path.join(dir, 'meminfo'),
         GX_GUARD_PRESSURE: path.join(dir, 'none'),
-        GX_GUARD_CGROUP_MANAGER: path.join(dir, 'none'),
+        GX_GUARD_CGROUP_MANAGER: path.join(dir, 'cg'),
       },
     });
   };
@@ -652,4 +665,45 @@ test('memory guard takes no action without a valid MemAvailable reading', { skip
   });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /no valid MemAvailable reading; no action/);
+});
+
+test('memory guard stops the largest queued scope that accepts SIGTERM', { skip: !linux }, (t) => {
+  const { mkdirSync } = require('node:fs');
+  const { dir, guard } = guardHarness(t);
+  const scope = (unit, mib, description) => {
+    const cgroup = path.join(dir, 'cg/app.slice/app-gxheavy.slice', unit);
+    mkdirSync(cgroup, { recursive: true });
+    writeFileSync(path.join(cgroup, 'memory.current'), `${mib * 1024 * 1024}\n`);
+    writeFileSync(path.join(cgroup, 'memory.max'), `${6 * 1024 ** 3}\n`);
+    writeFileSync(path.join(dir, `${unit}.desc`), `${description}\n`);
+  };
+  scope('run-big.scope', 5000, 'Some other transient unit');
+  scope('run-a.scope', 3000, 'GitGuardex heavy job');
+  scope('run-b.scope', 1000, 'GitGuardex heavy job');
+  const calls = () => readFileSync(path.join(dir, 'systemctl.log'), 'utf8').trim().split('\n').filter((line) => !/ show /.test(line));
+
+  // The largest labeled scope is chosen; an unrelated larger unit is ignored.
+  assert.match(guard([], 1000).stdout, /run-a\.scope uses 3000 MiB/);
+
+  // A scope that rejects SIGTERM is skipped for the next one, which alone is escalated.
+  writeFileSync(path.join(dir, 'fail-term'), 'run-a.scope\n');
+  writeFileSync(path.join(dir, 'active'), 'run-a.scope\nrun-b.scope\n');
+  const live = guard([], 1000, 0, []);
+  assert.equal(live.status, 0, live.stderr);
+  assert.match(live.stdout, /SIGTERM failed for run-a\.scope; trying the next scope/);
+  assert.deepEqual(calls(), [
+    '--user kill --kill-whom=all --signal=SIGTERM run-a.scope',
+    '--user kill --kill-whom=all --signal=SIGTERM run-b.scope',
+    '--user is-active --quiet run-b.scope',
+    '--user kill --kill-whom=all --signal=SIGKILL run-b.scope',
+  ]);
+
+  // Once RAM has recovered, the stopped scope is not escalated to SIGKILL.
+  rmSync(path.join(dir, 'systemctl.log'));
+  rmSync(path.join(dir, 'fail-term'));
+  writeFileSync(path.join(dir, 'meminfo'), 'MemTotal: 0 kB\nMemAvailable: 1000 kB\n');
+  writeFileSync(path.join(dir, 'bin/sleep'), `#!/bin/sh\nprintf 'MemTotal: 0 kB\\nMemAvailable: %s kB\\n' ${20000 * 1024} > ${JSON.stringify(path.join(dir, 'meminfo'))}\n`);
+  const recovered = guard([], 1000, 0, []);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.ok(!calls().some((line) => /SIGKILL/.test(line)), calls().join('\n'));
 });

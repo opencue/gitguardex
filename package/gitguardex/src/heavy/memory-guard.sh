@@ -205,41 +205,44 @@ if (( host < notify_below || pressure )); then
     sort -k3,3nr <<< "$snapshot" | awk 'NF >= 5 {a=$0; for (i=1;i<=5;i++) sub(/^ *[^ ]+ +/, "", a); printf "%s %d %s %s\n", $1, $3/1024, $5, substr(a,1,160); if (++k >= 3) exit}')
 fi
 
-# Stage 1: transient, memory-limited GitGuardex workers only.
+# Stage 1: transient, memory-limited GitGuardex workers only. Try eligible
+# scopes from the largest down; the first that accepts SIGTERM ends the tick.
 shopt -s nullglob
-target='' target_cgroup='' largest=0 target_available=0
+candidates=''
 for cgroup in "$manager"/{app,session}.slice/{app,session}-gxheavy.slice/run-*.scope; do
   IFS= read -r bytes < "$cgroup/memory.current" || continue
   IFS= read -r limit < "$cgroup/memory.max" || continue
   [[ "$bytes" =~ ^[0-9]+$ && "$limit" =~ ^[0-9]+$ ]] || continue
-  (( bytes > largest )) || continue
   available="$(available_mib "$host" "$cgroup")"
   (( available < threshold || (pressure && bytes >= 512*1024*1024) )) || continue
   unit="${cgroup##*/}"
-  description="$(systemctl --user show --property=Description --value "$unit")" || continue
+  description="$(systemctl --user show --property=Description --value "$unit" 2>/dev/null)" || continue
   [[ "$description" == 'GitGuardex heavy job' ]] || continue
-  largest="$bytes"
-  target="$unit"
-  target_cgroup="$cgroup"
-  target_available="$available"
+  candidates+="$bytes $available $cgroup"$'\n'
 done
 
-if [[ -n "$target" ]]; then
+while read -r bytes target_available target_cgroup; do
+  [[ -n "${target_cgroup:-}" ]] || continue
+  target="${target_cgroup##*/}"
   reason="below ${threshold} MiB RAM reserve"
   if (( target_available >= threshold )); then
     reason='sustained memory stalls (PSI full avg10 ≥35%, avg60 ≥20%)'
   fi
-  say 'Memory warning: %s MiB effective headroom (%s); %s uses %s MiB.' "$target_available" "$reason" "$target" "$((largest/1024/1024))"
+  say 'Memory warning: %s MiB effective headroom (%s); %s uses %s MiB.' "$target_available" "$reason" "$target" "$((bytes/1024/1024))"
   (( ! dry_run )) || exit 0
-  alarm critical 30 "Low RAM: ${target_available} MiB free" "Stopping GitGuardex heavy job ${target} ($((largest/1024/1024)) MiB)."
-  systemctl --user kill --kill-whom=all --signal=SIGTERM "$target" || exit 0
+  if ! systemctl --user kill --kill-whom=all --signal=SIGTERM "$target" 2>/dev/null; then
+    say 'Memory guard: SIGTERM failed for %s; trying the next scope.' "$target"
+    continue
+  fi
+  alarm critical 30 "Low RAM: ${target_available} MiB free" "Stopping GitGuardex heavy job ${target} ($((bytes/1024/1024)) MiB)."
   sleep 2
+  # Escalate only the scope that accepted SIGTERM, and only while RAM is still short.
   if systemctl --user is-active --quiet "$target" && now="$(host_available_mib)" &&
     { (( $(available_mib "$now" "$target_cgroup") < threshold )) || stalled; }; then
     systemctl --user kill --kill-whom=all --signal=SIGKILL "$target" || true
   fi
   exit 0
-fi
+done < <(sort -k1,1nr <<< "$candidates")
 
 # Stage 2: heavy work started outside the queue (agent shells, tmux, Codex).
 if (( host < critical || pressure )); then
