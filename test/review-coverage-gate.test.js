@@ -4,7 +4,256 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { runReviewGate } = require('../package/gitguardex/src/finish/review-gate');
-const { runPrReview } = require('../package/gitguardex/src/review/pull-request');
+const {
+  evaluateReviewGate,
+  runPrReview
+} = require('../package/gitguardex/src/review/pull-request');
+const {
+  combineBugHunterBatches,
+  combineReviewBatches,
+  runReviewBatches,
+  splitDiffForReview
+} = require('../package/gitguardex/src/review/review-batches');
+
+const fileDiff = (name, body) =>
+  `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1 @@\n-old\n+${body}\n`;
+
+test('complete review batches preserve file boundaries, order and every byte', () => {
+  const first = fileDiff('first.js', 'a'.repeat(100));
+  const second = fileDiff('second.js', 'diff --git a/not-a-boundary b/not-a-boundary');
+  const third = fileDiff('last.js', 'ƒ'.repeat(100));
+  const diff = first + second + third;
+  const budget = first.length + second.length;
+  assert.deepEqual(splitDiffForReview(diff, budget), [first + second, third]);
+  assert.equal(splitDiffForReview(diff, budget).join(''), diff);
+});
+
+test('a complete review will not slice an oversized file or accept a missing diff header', () => {
+  const valid = fileDiff('first.js', 'ok');
+  const oversized = fileDiff('last.js', 'a'.repeat(300));
+  assert.equal(splitDiffForReview(valid + oversized, 200), null);
+  assert.equal(splitDiffForReview('partial diff\n' + valid, 200), null);
+});
+
+test('batch execution returns every verdict, including findings from the last batch', () => {
+  const first = fileDiff('first.js', 'known body');
+  const last = fileDiff('last.js', 'unreviewed tail');
+  const blockingFinding = { path: 'last.js', line: 1, severity: 'high' };
+  const visited = [];
+  const reviews = runReviewBatches([first, last], 1_000, (diff, batch) => {
+    visited.push(diff);
+    assert.deepEqual([batch.number, batch.total], [visited.length, 2]);
+    return { findings: diff === last ? [blockingFinding] : [] };
+  });
+  assert.deepEqual(visited, [first, last]);
+  assert.deepEqual(
+    reviews.flatMap(({ findings }) => findings),
+    [blockingFinding]
+  );
+});
+
+test('batch execution never returns a partial set when the next review fails', () => {
+  const chunks = ['batch one', 'batch two', 'batch three'];
+  const visited = [];
+  assert.throws(
+    () =>
+      runReviewBatches(chunks, 1_000, (diff) => {
+        visited.push(diff);
+        if (diff === chunks[1]) throw new Error('provider returned no output');
+        return { findings: [] };
+      }),
+    /provider returned no output/
+  );
+  assert.deepEqual(visited, chunks.slice(0, 2));
+  assert.throws(
+    () =>
+      runReviewBatches(chunks, 1_000, (diff) =>
+        diff === chunks[0] ? { findings: [] } : undefined
+      ),
+    /batch 2\/3 returned no verdict/
+  );
+});
+
+test('batch execution stops when the shared deadline expires', (t) => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  assert.throws(
+    () =>
+      runReviewBatches(['first', 'last'], 100, (_diff, batch) => {
+        assert.equal(batch.timeoutMs, batch.number === 1 ? 100 : 40);
+        now += 60;
+        return { findings: [] };
+      }),
+    /timed out in batch 2\/2/
+  );
+});
+
+test('collating complete batches preserves late blockers, improvements and scoped evidence', () => {
+  const chunks = ['one.js', 'two.js', 'last.js'].map((name) => fileDiff(name, 'change'));
+  const prior = [{ id: 'existing', label: 'Keep an existing check' }];
+  const evidence = (path) => ({ path, line: 1 });
+  const benefit = (path, magnitude) => ({
+    area: 'product',
+    impact: 'benefit',
+    magnitude,
+    reason: 'Supports users',
+    evidence: evidence(path)
+  });
+  const high = { ...evidence('last.js'), message: 'A failing path', severity: 'high' };
+  const reviews = [
+    {
+      findings: [],
+      value: { drivers: [benefit('one.js', 50)], improvements: ['Add a setup test'] },
+      followUp: [
+        { id: 'existing', status: 'addressed', observation: 'Added', evidence: evidence('one.js') }
+      ]
+    },
+    {
+      findings: [],
+      value: { drivers: [benefit('last.js', 99)], improvements: ['No valid evidence'] }
+    },
+    {
+      findings: [high],
+      value: { drivers: [benefit('last.js', 60)], improvements: ['Add a teardown test'] },
+      followUp: [
+        {
+          id: 'existing',
+          status: 'still-applies',
+          observation: 'Another path omits it',
+          evidence: evidence('last.js')
+        }
+      ]
+    }
+  ];
+  assert.throws(() => combineReviewBatches(chunks, reviews.slice(0, 2), prior), /every diff batch/);
+  const combined = combineReviewBatches(chunks, reviews, prior);
+  assert.deepEqual(combined.findings, [high]);
+  assert.deepEqual(combined.value.improvements, ['Add a setup test', 'Add a teardown test']);
+  assert.equal(combined.value.impactScore, 60);
+  // Batches that disagree leave the requirement open, with no claim either way.
+  assert.equal(combined.followUp[0].status, 'unverified');
+  assert.equal(combined.followUp[0].evidence, undefined);
+  assert.equal(evaluateReviewGate(combined.findings).clean, false);
+});
+
+test('a large batched review keeps its improvement record within the per-review limit', () => {
+  const chunks = Array.from({ length: 9 }, (_, i) => fileDiff(`batch-${i}.js`, 'changed'));
+  const reviews = chunks.map((_, i) => ({
+    findings: [],
+    value: {
+      drivers: [
+        {
+          area: 'product',
+          impact: 'benefit',
+          magnitude: 30,
+          reason: 'Useful change',
+          evidence: { path: `batch-${i}.js`, line: 1 }
+        }
+      ],
+      improvements: [`Test startup ${i}`, `Test shutdown ${i}`]
+    }
+  }));
+  const { value } = combineReviewBatches(chunks, reviews, []);
+  assert.equal(value.improvements.length, 16);
+  assert.deepEqual(value.improvements.slice(0, 2), ['Test startup 0', 'Test shutdown 0']);
+});
+
+test('a late BugHunter finding or an unavailable batch never becomes clean', () => {
+  const finding = { path: 'last.js', line: 1, severity: 'low', message: 'Wrong behavior' };
+  const clean = { status: 'clean', findings: [] };
+  const withFinding = { status: 'findings', findings: [finding] };
+  const partial = { status: 'partial', findings: [] };
+  const unavailable = { status: 'unavailable', reason: 'provider timed out', findings: [] };
+  assert.deepEqual(combineBugHunterBatches([clean, clean]), clean);
+  assert.deepEqual(combineBugHunterBatches([clean, withFinding]), withFinding);
+  assert.deepEqual(combineBugHunterBatches([clean, partial]), partial);
+  const failed = combineBugHunterBatches([withFinding, unavailable]);
+  assert.deepEqual(failed, { ...unavailable, findings: [finding] });
+  assert.equal(evaluateReviewGate([], { bugHunter: failed }).clean, false);
+});
+
+function completePrFixture({ finishLast, moveBase = false }) {
+  const head = 'a'.repeat(40);
+  const base = 'b'.repeat(40);
+  const chunks = [
+    fileDiff('first.js', 'a'.repeat(115_000)),
+    fileDiff('last.js', 'b'.repeat(115_000))
+  ];
+  const seen = [];
+  const posts = [];
+  const run = () =>
+    runPrReview(
+      {
+        pr: 42,
+        expectedHeadSha: head,
+        expectedBaseSha: base,
+        post: true,
+        requireCompleteDiff: true,
+        prLens: false,
+        abide: false,
+        provider: 'claude'
+      },
+      {
+        env: {},
+        run(_cmd, args, settings) {
+          if (settings?.input) {
+            const promptDiff = settings.input.split('\nPR diff:\n')[1];
+            assert.ok(chunks.includes(promptDiff), 'provider receives an exact whole-file batch');
+            seen.push(promptDiff);
+            const payload = promptDiff === chunks[0] ? { findings: [] } : finishLast();
+            return { status: 0, stdout: JSON.stringify(payload) };
+          }
+          if (args[1] === 'diff') return { status: 0, stdout: chunks.join('') };
+          if (args[0] === 'pr' && args[1] === 'view') {
+            const baseRefOid = moveBase && seen.length === 2 ? 'c'.repeat(40) : base;
+            const stdout = args.includes('baseRefOid,headRefOid')
+              ? JSON.stringify({ baseRefOid, headRefOid: head })
+              : head;
+            return { status: 0, stdout };
+          }
+          if (args[0] === 'auth') return { status: 0 };
+          if (args[0] === 'repo') return { status: 0, stdout: 'fixture/repo' };
+          if (args.includes('--paginate')) return { status: 0, stdout: '' };
+          if (args[0] === 'api' && args.includes('--input')) {
+            assert.deepEqual(seen, chunks, 'no batch can be skipped or posted early');
+            posts.push(JSON.parse(fs.readFileSync(args[args.indexOf('--input') + 1], 'utf8')));
+            return { status: 0, stdout: '{}' };
+          }
+          assert.fail(`unexpected invocation: ${args.slice(0, 3).join(' ')}`);
+        }
+      }
+    );
+  return { run, head, seen, posts };
+}
+
+test('gated PR review posts one exact-head verdict including a high finding from the last batch', () => {
+  const finding = {
+    path: 'last.js',
+    line: 1,
+    severity: 'high',
+    message: 'A regression in the tail'
+  };
+  const { run, head, posts } = completePrFixture({ finishLast: () => ({ findings: [finding] }) });
+  const result = run();
+  assert.equal(result.posted, true);
+  assert.equal(result.truncated, false);
+  assert.equal(evaluateReviewGate(result.findings).clean, false);
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].commit_id, head);
+  assert.equal(posts[0].comments[0].path, finding.path);
+});
+
+test('gated PR review posts no review if a batch has no verdict or the base moves', () => {
+  const invalid = completePrFixture({ finishLast: () => ({}) });
+  assert.throws(invalid.run, /findings|no verdict/i);
+  assert.ok(invalid.seen.length >= 2);
+  assert.deepEqual(invalid.posts, []);
+
+  const stale = completePrFixture({ finishLast: () => ({ findings: [] }), moveBase: true });
+  assert.throws(stale.run, /changed before posting/i);
+  assert.equal(stale.seen.length, 2);
+  assert.deepEqual(stale.posts, []);
+});
 
 test('the merge gate rejects an oversized diff before launching the provider or waiting for CI', () => {
   const calls = [];
@@ -85,4 +334,81 @@ test('a standalone review still labels a truncated diff as partial', (t) => {
     artifact,
     /100\/100|A claimed benefit|What would make this PR better|Test subscription cancellation/
   );
+});
+
+test('collated batches keep distinct drivers, the strongest of each kind, and at most three', () => {
+  const chunks = [fileDiff('a.js', 'a'), fileDiff('b.js', 'b')];
+  const driver = (path, impact, label, magnitude) => ({
+    area: 'reliability', impact, magnitude, likelihood: impact === 'trade-off' ? 'likely' : null, label, reason: 'why',
+    evidence: { path, line: 1 },
+    ...(impact === 'trade-off' ? { suggestedFix: null, doneWhen: null } : {})
+  });
+  const review = (path, drivers) => ({ findings: [], value: { drivers, improvements: [], opportunities: [] } });
+  const { value } = combineReviewBatches(chunks, [
+    review('a.js', [driver('a.js', 'benefit', 'Faster finish', 40), driver('a.js', 'trade-off', 'More RAM', 20)]),
+    review('b.js', [driver('b.js', 'benefit', 'Fewer stalls', 60), driver('b.js', 'benefit', 'Clearer logs', 10)])
+  ], []);
+  assert.deepEqual(value.drivers.map((item) => item.label), ['Fewer stalls', 'Faster finish', 'More RAM']);
+  assert.equal(value.impactScore, 60);
+  assert.equal(value.riskScore, 20);
+});
+
+test('batched BugHunter keeps earlier findings when a later batch fails or the budget runs out', () => {
+  const { huntBatches } = require('../package/gitguardex/src/review/pull-request');
+  const finding = { path: 'a.js', line: 1, severity: 'medium', message: 'bug' };
+  const limits = [];
+  const thrown = huntBatches(['a', 'b'], undefined, 60_000, (chunk, limitMs) => {
+    limits.push(limitMs);
+    if (chunk === 'b') throw new Error('provider crashed');
+    return { status: 'findings', findings: [finding] };
+  });
+  assert.equal(thrown.status, 'unavailable');
+  assert.deepEqual(thrown.findings, [finding]);
+  assert.ok(limits.every((limit) => limit > 0 && limit <= 60_000));
+
+  const perBatch = [];
+  huntBatches(['a', 'b', 'c'], 1_000, 3_000, (_chunk, limitMs) => {
+    perBatch.push(limitMs);
+    return { status: 'clean', findings: [] };
+  });
+  assert.ok(perBatch.every((limit) => limit > 0 && limit <= 1_000), 'each batch gets one run of time');
+
+  const spent = huntBatches(['a', 'b'], undefined, 0, () => assert.fail('no budget left'));
+  assert.equal(spent.status, 'unavailable');
+});
+
+test('collated batches without a diff-backed driver have no value record, as an unbatched review', () => {
+  const chunks = [fileDiff('a.js', 'a'), fileDiff('b.js', 'b')];
+  const labels = Array.from({ length: 20 }, (_, index) => `Requirement ${index}`);
+  const noDrivers = { findings: [], value: { drivers: [], improvements: labels, opportunities: [] } };
+  assert.equal(combineReviewBatches(chunks, [noDrivers, noDrivers], []).value, null);
+});
+
+test('a complete review of a single file over the limit is refused before the provider runs', () => {
+  const head = 'a'.repeat(40);
+  const diff = fileDiff('huge.js', 'x'.repeat(230_000));
+  const calls = [];
+  assert.throws(
+    () =>
+      runPrReview(
+        { pr: 42, post: false, requireCompleteDiff: true, prLens: false, abide: false, provider: 'claude' },
+        {
+          env: {},
+          run(_cmd, args, settings) {
+            calls.push(args.slice(0, 2).join(' '));
+            if (settings?.input) assert.fail('the provider must not run on an unsplittable diff');
+            if (args[1] === 'diff') return { status: 0, stdout: diff };
+            if (args[0] === 'pr' && args[1] === 'view') {
+              const stdout = args.includes('baseRefOid,headRefOid')
+                ? JSON.stringify({ baseRefOid: 'b'.repeat(40), headRefOid: head })
+                : head;
+              return { status: 0, stdout };
+            }
+            return { status: 0, stdout: '' };
+          }
+        }
+      ),
+    /exceeds the 220000 character limit/
+  );
+  assert.ok(calls.includes('pr diff'));
 });
