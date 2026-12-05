@@ -45,8 +45,8 @@ function ghAuthStatus() {
   };
 }
 
-function ghJson(repoRoot, args) {
-  const result = run(_ctx.GH_BIN, args, { cwd: repoRoot, allowFailure: true });
+function ghJson(repoRoot, args, runner = run) {
+  const result = runner(_ctx.GH_BIN, args, { cwd: repoRoot, allowFailure: true });
   if (result.status !== 0) {
     return { ok: false, error: (result.stderr || result.stdout || '').trim(), data: null };
   }
@@ -393,7 +393,7 @@ function openPullRequest(options) {
  * Fetch the live status of the PR for `branch`. Returns null when no open PR
  * exists. Status checks are summarized.
  */
-function getPullRequestStatus(repoRoot, branch) {
+function getPullRequestStatus(repoRoot, branch, checkNames) {
   const pr = findOpenPrForBranch(repoRoot, branch);
   if (!pr) return null;
 
@@ -403,7 +403,10 @@ function getPullRequestStatus(repoRoot, branch) {
     return matchingCheckRunId(check, checkRuns);
   };
 
-  const rollup = summarizeStatusCheckRollup(pr.statusCheckRollup, {
+  const checks = pr.statusCheckRollup;
+  const rollup = summarizeStatusCheckRollup(checkNames && Array.isArray(checks) ? checks.filter(
+    (check) => checkNames.has(String(check?.name || check?.context || '').trim()),
+  ) : checks, {
     isWaived: (check) => isBillingBlockedCheckRun(repoRoot, check, expectedCheckRunId(check)),
   });
 
@@ -423,11 +426,49 @@ function getPullRequestStatus(repoRoot, branch) {
     headSha: pr.headRefOid || '',
     base: pr.baseRefName,
     checks: rollup.summary,
+    ...(checkNames ? { hasAnyChecks: Boolean(checks?.length) } : {}),
     failedNames: rollup.failedNames,
     successNames: rollup.successNames,
     billingWaivedNames: rollup.waivedNames,
     supersededChecks: rollup.supersededCount,
   };
+}
+
+/** Verify successes on GitHub's test merge commit for this exact base and head. */
+function hasPassingMergeChecks(repoRoot, prNumber, baseSha, headSha, checkNames, runner = run) {
+  const result = ghJson(repoRoot, [
+    'api', 'graphql', '-F', 'owner={owner}', '-F', 'repo={repo}', '-F', `number=${prNumber}`,
+    '-f', `query=query($owner: String!, $repo: String!, $number: Int!) {
+      repository(owner: $owner, name: $repo) {
+        pullRequest(number: $number) {
+          potentialMergeCommit {
+            parents(first: 2) { totalCount nodes { oid } }
+            statusCheckRollup {
+              contexts(first: 100) {
+                totalCount
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion startedAt completedAt detailsUrl }
+                  ... on StatusContext { context state createdAt }
+                }
+              }
+            }
+          }
+        }
+      }
+    }`,
+  ], runner);
+  const commit = result.data?.data?.repository?.pullRequest?.potentialMergeCommit;
+  const parents = commit?.parents;
+  const contexts = commit?.statusCheckRollup?.contexts;
+  if (!result.ok || result.data?.errors?.length || parents?.totalCount !== 2 ||
+      parents.nodes?.[0]?.oid !== baseSha || parents.nodes?.[1]?.oid !== headSha ||
+      !Array.isArray(contexts?.nodes) || contexts.totalCount !== contexts.nodes.length) return false;
+
+  const named = new Set(checkNames);
+  const checks = contexts.nodes.filter((check) => named.has(String(check?.name || check?.context || '').trim()));
+  const { summary, successNames } = summarizeStatusCheckRollup(checks);
+  return summary.success === summary.total && checkNames.every((name) => successNames.includes(name));
 }
 
 /**
@@ -669,6 +710,7 @@ module.exports = {
   pushBranch,
   openPullRequest,
   getPullRequestStatus,
+  hasPassingMergeChecks,
   getPrHeadOid,
   githubActionsWorkflowsDisabled,
   githubActionsJobId,
