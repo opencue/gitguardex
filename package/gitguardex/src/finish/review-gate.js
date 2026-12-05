@@ -936,8 +936,100 @@ function failUnlessGreen(ci, { prNumber, baseBranch, options = {}, progress, pus
   }
 }
 
+/**
+ * Named pull-request CI checks in place of the local preflight: push, open or
+ * reuse the PR, mark it ready, and wait, fail-closed, for green checks and a
+ * mergeable state. No AI review. The local preflight is skipped only when every
+ * check in `options.ciChecks` passed on the pushed head and the base did not
+ * move while CI ran; otherwise the result asks for the local preflight.
+ */
+function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {}, progress }, deps = {}) {
+  const openPullRequest = deps.openPullRequest || pr.openPullRequest;
+  const markReady = deps.markPullRequestReady || pr.markPullRequestReady;
+  const waitGreen = deps.waitForGreenCi || waitForGreenCi;
+  const readBaseline = deps.baselineFailures || pr.baselineFailures;
+  const headSha = deps.readHeadSha || readHeadSha;
+  const baseSha = deps.readBaseSha || readBaseSha;
+  const waitHead = deps.waitForPullRequestHead || waitForPullRequestHead;
+  const cwd = worktreePath || resolveWorktreeForBranch(repoRoot, branch);
+  const ciChecks = [...new Set((options.ciChecks || []).map((name) => String(name).trim()).filter(Boolean))];
+  if (ciChecks.length === 0) throw new Error('CI gate: no named CI checks configured.');
+
+  reportProgress(progress, 'start', 'pr', 'pushing branch and opening or reusing a PR');
+  let opened;
+  try {
+    opened = openPullRequest({ repoRoot, branch, base: baseBranch, push: true });
+  } catch (error) {
+    reportProgress(progress, 'fail', 'pr', error.message);
+    throw error;
+  }
+  const prNumber = opened.pr.number;
+  const pushedHeadSha = headSha(cwd);
+  if (!pushedHeadSha) throw new Error('CI gate: cannot resolve the pushed commit. Refusing to merge.');
+  const testedBaseSha = baseSha(cwd, baseBranch);
+  if (!testedBaseSha) throw new Error('CI gate: cannot resolve the remote base commit. Refusing to merge.');
+  if (opened.pr.headRefOid !== pushedHeadSha) {
+    const sync = waitHead(repoRoot, branch, pushedHeadSha, {
+      timeoutSeconds: options.gateHeadTimeoutSeconds,
+      pollSeconds: options.gateHeadPollSeconds
+    });
+    if (sync.status !== 'current') {
+      const seen = sync.pr?.headSha || 'unknown';
+      reportProgress(progress, 'fail', 'pr', `PR head is still ${seen}`);
+      throw new Error(`CI gate: PR #${prNumber} still reports head ${seen}, not ${pushedHeadSha}. Refusing to merge.`);
+    }
+  }
+  reportProgress(progress, 'complete', 'pr', `PR #${prNumber}`);
+  reportProgress(progress, 'skip', 'review', 'named CI checks replace the local preflight; no AI review requested');
+  reportProgress(progress, 'skip', 'autofix', 'no AI review requested');
+  if (opened.pr.isDraft !== false) {
+    requireGhAction(
+      markReady(repoRoot, prNumber),
+      `CI gate: could not mark PR #${prNumber} ready so its checks run. Refusing to merge.`
+    );
+  }
+
+  let baselineFailures = new Set();
+  if (options.gateBaseline) baselineFailures = readBaseline(repoRoot, baseBranch).failing;
+  reportProgress(progress, 'start', 'ci', `waiting for ${ciChecks.join(', ')}`);
+  let ci;
+  try {
+    ci = waitGreen(repoRoot, branch, {
+      timeoutSeconds: options.gateTimeoutSeconds,
+      pollSeconds: options.gatePollSeconds,
+      requireChecks: true,
+      baselineFailures,
+      expectHeadSha: pushedHeadSha
+    });
+  } catch (error) {
+    reportProgress(progress, 'fail', 'ci', error.message);
+    throw error;
+  }
+  failUnlessGreen(ci, { prNumber, baseBranch, options, progress, pushedHeadSha });
+  const reviewedBaseSha = baseSha(cwd, baseBranch);
+  if (!reviewedBaseSha) throw new Error('CI gate: cannot resolve the remote base commit. Refusing to merge.');
+  const revision = { prNumber, reviewedHeadSha: pushedHeadSha, reviewedBaseSha };
+  const passed = new Set(Array.isArray(ci.pr?.successNames) ? ci.pr.successNames : []);
+  const missing = ciChecks.filter((name) => !passed.has(name));
+  const waived = Array.isArray(ci.billingWaivedNames) ? ci.billingWaivedNames : [];
+  let fallback = '';
+  if (waived.length > 0 || ci.requiresLocalPreflight) fallback = 'GitHub checks did not run';
+  else if (missing.length > 0) fallback = `named check(s) did not pass: ${missing.join(', ')}`;
+  else if (reviewedBaseSha !== testedBaseSha) fallback = `'${baseBranch}' moved while CI ran`;
+  if (fallback) {
+    reportProgress(progress, 'complete', 'ci', `${fallback}; local preflight required`);
+    if (!options.agentQuiet) gateLog(`PR #${prNumber}: ${fallback}; running the local preflight`);
+    return { ...revision, requiresLocalPreflight: true };
+  }
+  const mss = ci.pr && ci.pr.mergeStateStatus;
+  reportProgress(progress, 'complete', 'ci', `${ciChecks.join(', ')} green${mss ? `, mergeStateStatus=${mss}` : ''}`);
+  if (!options.agentQuiet) gateLog(`PR #${prNumber}: ${ciChecks.join(', ')} green; merging without the local preflight`);
+  return revision;
+}
+
 module.exports = {
   runReviewGate,
+  enforceCiGate,
   resolveCarriedFindings,
   waitForGreenCi,
   waitForPullRequestHead,

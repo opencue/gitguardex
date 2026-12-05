@@ -18,7 +18,7 @@ const {
   runPackageAsset,
   invokePackageAsset,
 } = require('../../core/runtime');
-const { runReviewGate } = require('../../finish/review-gate');
+const { runReviewGate, enforceCiGate } = require('../../finish/review-gate');
 const { branchPreflightDuringCi } = require('../../finish/preflight');
 const { createFinishProgress, summarizeFinishRun } = require('../../finish/progress');
 const { autoCommitWorktreeForFinish } = require('../../finish');
@@ -56,6 +56,9 @@ VERIFICATION
   --review-timeout-ms <n>     Positive review timeout in milliseconds
   --no-preflight              Skip the repository preflight script
   --preflight                 Run the repository preflight script
+                              Without either flag, a PR finish waits for the checks named in
+                              GUARDEX_FINISH_CI_CHECKS or git config multiagent.finish.ciChecks
+                              (comma-separated) and skips the preflight when all passed
   --no-context                Skip OpenViking context write-back for this finish
   --agent-quiet               Compact output; retain warnings and gate failures
 
@@ -64,6 +67,29 @@ COMMIT
   --commit-message <message>  Message for the automatic finish commit
 
   -h, --help                  Show this help without touching the repository`);
+}
+
+/**
+ * The pull-request CI checks that stand in for the local preflight on a PR
+ * finish: `GUARDEX_FINISH_CI_CHECKS` or `git config multiagent.finish.ciChecks`,
+ * comma-separated. Empty (the default) keeps the local preflight. An explicit
+ * --preflight / --no-preflight or GUARDEX_FINISH_PREFLIGHT also keeps it.
+ */
+function finishCiChecks(repoRoot, scriptArgs, env = process.env, readConfig = readGitConfig) {
+  if (String(env.GUARDEX_FINISH_PREFLIGHT || '').trim()) return [];
+  if (scriptArgs.some((arg) => arg === '--preflight' || arg === '--no-preflight')) return [];
+  const mode = readFlagValue(scriptArgs, '--mode');
+  const prFinish = scriptArgs.includes('--via-pr') || mode === 'pr';
+  if (!prFinish || scriptArgs.includes('--direct-only') || scriptArgs.includes('--no-push') || (mode && mode !== 'pr')) {
+    return [];
+  }
+  const raw = env.GUARDEX_FINISH_CI_CHECKS ?? readConfig(repoRoot, 'multiagent.finish.ciChecks');
+  return [...new Set(String(raw || '').split(',').map((name) => name.trim()).filter(Boolean))];
+}
+
+function readGitConfig(repoRoot, key) {
+  const result = run('git', ['-C', repoRoot, 'config', '--get', key], { cwd: repoRoot, allowFailure: true });
+  return result?.status === 0 ? String(result.stdout || '').trim() : '';
 }
 
 function isBranchFinishHelpRequest(args) {
@@ -370,6 +396,7 @@ function branch(rawArgs) {
     // GitHub will not merge. Throwing here means the script never runs, so
     // the merge never happens.
     let gateResult;
+    const ciChecks = gateReview ? [] : finishCiChecks(repoRoot, scriptArgs);
     if (gateReview) {
       gateResult = progress.trackFailure(() => runReviewGate({
         repoRoot,
@@ -395,6 +422,19 @@ function branch(rawArgs) {
         progress,
         preflight: branchPreflightDuringCi(repoRoot, scriptArgs, { activeCwd, agentQuiet, progress }),
       }));
+    } else if (ciChecks.length > 0) {
+      // The named pull-request checks run the repository's suite on GitHub, so
+      // wait for them instead of running the full preflight on this machine.
+      gateResult = progress.trackFailure(() => enforceCiGate({
+        repoRoot,
+        worktreePath: finishWorktree,
+        branch: finishBranch,
+        baseBranch: finishBase,
+        // Block only on checks this branch turns red, as the local preflight would.
+        options: { gateBaseline: true, ciChecks, agentQuiet },
+        progress,
+      }));
+      if (!gateResult.requiresLocalPreflight) scriptArgs.push('--no-preflight');
     } else {
       progress.skip('review', 'review gate disabled');
       progress.skip('autofix', 'review gate disabled');
@@ -553,6 +593,7 @@ function worktree(rawArgs) {
 
 module.exports = {
   splitGateReviewFlags,
+  finishCiChecks,
   branch,
   pivot,
   ship,

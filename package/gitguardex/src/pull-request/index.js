@@ -424,6 +424,7 @@ function getPullRequestStatus(repoRoot, branch) {
     base: pr.baseRefName,
     checks: rollup.summary,
     failedNames: rollup.failedNames,
+    successNames: rollup.successNames,
     billingWaivedNames: rollup.waivedNames,
     supersededChecks: rollup.supersededCount,
   };
