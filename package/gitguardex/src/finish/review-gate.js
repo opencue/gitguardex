@@ -844,6 +844,44 @@ function enforceReviewGate(
     reportProgress(progress, 'fail', 'ci', error.message);
     throw error;
   }
+  failUnlessGreen(ci, { prNumber, baseBranch, options, progress, pushedHeadSha });
+
+  assertReviewedRevision();
+  if (readPending(pushedHeadSha)?.length !== 0) {
+    throw new Error('review gate: required PR improvement history changed or is unavailable. Rerun before merging.');
+  }
+  if (reusable && getReceipt(pushedHeadSha)?.read()?.id !== reusable.id) {
+    throw new Error('review gate: the saved Codex review changed during CI. Rerun before merging.');
+  }
+  const mss = ci.pr && ci.pr.mergeStateStatus;
+  const billingChecksWaived = Array.isArray(ci.billingWaivedNames) ? ci.billingWaivedNames : [];
+  if (billingChecksWaived.length > 0) {
+    reportProgress(
+      progress,
+      'complete',
+      'ci',
+      `${billingChecksWaived.length} GitHub billing-blocked check(s) waived; local preflight required`
+    );
+    gateLog(
+      `PR #${prNumber}: review clean; GitHub billing prevented [${billingChecksWaived.join(', ')}] from starting. ` +
+        'Proceeding only with mandatory repository preflight.'
+    );
+    return { prNumber, ...revision, billingChecksWaived, requiresLocalPreflight: true };
+  }
+  if (ci.requiresLocalPreflight) {
+    reportProgress(progress, 'complete', 'ci', 'GitHub Actions workflows disabled; local preflight required');
+    gateLog(`PR #${prNumber}: review clean; GitHub confirms workflows are disabled. Proceeding only with mandatory repository preflight.`);
+    return { prNumber, ...revision, requiresLocalPreflight: true };
+  }
+  reportProgress(progress, 'complete', 'ci', `green${mss ? `, mergeStateStatus=${mss}` : ''}`);
+  logProgress(
+    `PR #${prNumber}: review clean + CI green${mss ? ` + mergeStateStatus=${mss}` : ''} — proceeding to merge`
+  );
+  return { prNumber, ...revision };
+}
+
+/** Throw a fail-closed block unless waitForGreenCi settled green. */
+function failUnlessGreen(ci, { prNumber, baseBranch, options = {}, progress, pushedHeadSha }) {
   if (ci.status === 'checks-failed') {
     reportProgress(progress, 'fail', 'ci', 'checks failed or were cancelled');
     const novel =
@@ -896,43 +934,92 @@ function enforceReviewGate(
     reportProgress(progress, 'fail', 'ci', ci.status);
     throw new Error(`review gate: PR #${prNumber} not in a mergeable state (${ci.status}).`);
   }
+}
 
-  assertReviewedRevision();
-  if (readPending(pushedHeadSha)?.length !== 0) {
-    throw new Error('review gate: required PR improvement history changed or is unavailable. Rerun before merging.');
+/**
+ * CI in place of the local preflight: push, open or reuse the PR, mark it
+ * ready, and wait — fail-closed — for green checks and a mergeable state. No
+ * AI review. The returned revision pins the merge to the head CI verified.
+ * The base is read after CI settles, because on a busy repository it moves
+ * while CI runs; GitHub merges onto the current base under its own rules.
+ */
+function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {}, progress }, deps = {}) {
+  const openPullRequest = deps.openPullRequest || pr.openPullRequest;
+  const markReady = deps.markPullRequestReady || pr.markPullRequestReady;
+  const waitGreen = deps.waitForGreenCi || waitForGreenCi;
+  const readBaseline = deps.baselineFailures || pr.baselineFailures;
+  const headSha = deps.readHeadSha || readHeadSha;
+  const baseSha = deps.readBaseSha || readBaseSha;
+  const waitHead = deps.waitForPullRequestHead || waitForPullRequestHead;
+  const cwd = worktreePath || resolveWorktreeForBranch(repoRoot, branch);
+
+  reportProgress(progress, 'start', 'pr', 'pushing branch and opening or reusing a PR');
+  let opened;
+  try {
+    opened = openPullRequest({ repoRoot, branch, base: baseBranch, push: true });
+  } catch (error) {
+    reportProgress(progress, 'fail', 'pr', error.message);
+    throw error;
   }
-  if (reusable && getReceipt(pushedHeadSha)?.read()?.id !== reusable.id) {
-    throw new Error('review gate: the saved Codex review changed during CI. Rerun before merging.');
+  const prNumber = opened.pr.number;
+  const pushedHeadSha = headSha(cwd);
+  if (!pushedHeadSha) throw new Error('CI gate: cannot resolve the pushed commit. Refusing to merge.');
+  if (opened.pr.headRefOid !== pushedHeadSha) {
+    const sync = waitHead(repoRoot, branch, pushedHeadSha, {
+      timeoutSeconds: options.gateHeadTimeoutSeconds,
+      pollSeconds: options.gateHeadPollSeconds
+    });
+    if (sync.status !== 'current') {
+      const seen = sync.pr?.headSha || 'unknown';
+      reportProgress(progress, 'fail', 'pr', `PR head is still ${seen}`);
+      throw new Error(`CI gate: PR #${prNumber} still reports head ${seen}, not ${pushedHeadSha}. Refusing to merge.`);
+    }
+  }
+  reportProgress(progress, 'complete', 'pr', `PR #${prNumber}`);
+  reportProgress(progress, 'skip', 'review', 'CI replaces the local preflight; no AI review requested');
+  reportProgress(progress, 'skip', 'autofix', 'no AI review requested');
+  if (opened.pr.isDraft !== false) {
+    requireGhAction(
+      markReady(repoRoot, prNumber),
+      `CI gate: could not mark PR #${prNumber} ready so its checks run. Refusing to merge.`
+    );
+  }
+
+  let baselineFailures = new Set();
+  if (options.gateBaseline) baselineFailures = readBaseline(repoRoot, baseBranch).failing;
+  reportProgress(progress, 'start', 'ci', 'waiting for GitHub checks in place of the local preflight');
+  let ci;
+  try {
+    ci = waitGreen(repoRoot, branch, {
+      timeoutSeconds: options.gateTimeoutSeconds,
+      pollSeconds: options.gatePollSeconds,
+      requireChecks: !options.allowNoChecks,
+      baselineFailures,
+      expectHeadSha: pushedHeadSha
+    });
+  } catch (error) {
+    reportProgress(progress, 'fail', 'ci', error.message);
+    throw error;
+  }
+  failUnlessGreen(ci, { prNumber, baseBranch, options, progress, pushedHeadSha });
+  const reviewedBaseSha = baseSha(cwd, baseBranch);
+  if (!reviewedBaseSha) throw new Error('CI gate: cannot resolve the remote base commit. Refusing to merge.');
+  const revision = { prNumber, reviewedHeadSha: pushedHeadSha, reviewedBaseSha };
+  const waived = Array.isArray(ci.billingWaivedNames) ? ci.billingWaivedNames : [];
+  if (waived.length > 0 || ci.requiresLocalPreflight) {
+    // GitHub could not run the checks, so the local preflight is the only verification.
+    reportProgress(progress, 'complete', 'ci', 'GitHub checks did not run; local preflight required');
+    return { ...revision, requiresLocalPreflight: true };
   }
   const mss = ci.pr && ci.pr.mergeStateStatus;
-  const billingChecksWaived = Array.isArray(ci.billingWaivedNames) ? ci.billingWaivedNames : [];
-  if (billingChecksWaived.length > 0) {
-    reportProgress(
-      progress,
-      'complete',
-      'ci',
-      `${billingChecksWaived.length} GitHub billing-blocked check(s) waived; local preflight required`
-    );
-    gateLog(
-      `PR #${prNumber}: review clean; GitHub billing prevented [${billingChecksWaived.join(', ')}] from starting. ` +
-        'Proceeding only with mandatory repository preflight.'
-    );
-    return { prNumber, ...revision, billingChecksWaived, requiresLocalPreflight: true };
-  }
-  if (ci.requiresLocalPreflight) {
-    reportProgress(progress, 'complete', 'ci', 'GitHub Actions workflows disabled; local preflight required');
-    gateLog(`PR #${prNumber}: review clean; GitHub confirms workflows are disabled. Proceeding only with mandatory repository preflight.`);
-    return { prNumber, ...revision, requiresLocalPreflight: true };
-  }
   reportProgress(progress, 'complete', 'ci', `green${mss ? `, mergeStateStatus=${mss}` : ''}`);
-  logProgress(
-    `PR #${prNumber}: review clean + CI green${mss ? ` + mergeStateStatus=${mss}` : ''} — proceeding to merge`
-  );
-  return { prNumber, ...revision };
+  if (!options.agentQuiet) gateLog(`PR #${prNumber}: CI green — merging without the local preflight`);
+  return revision;
 }
 
 module.exports = {
   runReviewGate,
+  enforceCiGate,
   resolveCarriedFindings,
   waitForGreenCi,
   waitForPullRequestHead,
