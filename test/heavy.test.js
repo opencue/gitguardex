@@ -664,6 +664,15 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   assert.match(inlineRun.stdout, /^Top RAM: pid 9001300 8000 node node$/m);
   assert.doesNotMatch(inlineRun.stdout, /secret_code/);
 
+  // Watch variants of package scripts and targets are watchers, not jobs.
+  const watchers = [
+    [9000100, 1, 900, 'claude', 'claude'],
+    [9001400, 1, 900, 'npm', 'npm run build:watch'],
+    [9001410, 1, 900, 'pnpm', 'pnpm run test-watch'],
+    [9001420, 1, 900, 'nx', 'nx run app:build-watch'],
+  ];
+  assert.match(guard(watchers, 1000).stdout, /no build\/test\/Codex tree to stop/);
+
   // (sd-pam) stays protected, and inline code never becomes a script label.
   const misc = [
     [9000100, 1, 900, 'claude', 'claude'],

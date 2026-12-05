@@ -101,7 +101,7 @@ alarm() { # alarm <urgency> <min-interval-s> <title> <body>
     { printf '%s\n' "$now" > "$state_dir/notify-$1-$2"; } 2>/dev/null || true # best effort
   fi
   command -v notify-send >/dev/null &&
-    notify-send -u "$1" -a 'GitGuardex memory guard' -i dialog-warning "$3" "$4" 2>/dev/null || true
+    timeout 5 notify-send -u "$1" -a 'GitGuardex memory guard' -i dialog-warning "$3" "$4" 2>/dev/null || true
   if [[ "$1" == critical ]] && command -v canberra-gtk-play >/dev/null; then
     # In the foreground: systemd ends a oneshot's leftover children when it exits.
     timeout 5 canberra-gtk-play -i dialog-warning >/dev/null 2>&1 || true
@@ -167,10 +167,10 @@ classified() {
     if (b ~ /^(turbo|nx)$/) {
       if (w[i] ~ /^(run|run-many|affected)$/) i++
       for (; i <= n && w[i] ~ /^-/; i++) {
-        if (w[i] ~ /^(-t|--target|--targets)$/) return w[i+1] ~ /(^|[:,])(test|build|typecheck|e2e)([:_,-]|$)/
+        if (w[i] ~ /^(-t|--target|--targets)$/) return w[i+1] ~ /(^|[:,])(test|build|typecheck|e2e)([:_,-]|$)/ && w[i+1] !~ /(watch|dev|serve)/
         if (w[i] ~ /^(--filter|-F)$/) i++
       }
-      return w[i] ~ /(^|:)(test|build|typecheck|e2e)([:_-]|$)/
+      return w[i] ~ /(^|:)(test|build|typecheck|e2e)([:_-]|$)/ && w[i] !~ /(watch|dev|serve)/
     }
     if (b ~ /^(next|vite|astro|nuxt|svelte-kit)$/) return w[i] == "build"
     if (b == "go") return w[i] ~ /^(build|test)$/
@@ -178,7 +178,8 @@ classified() {
     if (b ~ /^(npm|pnpm|yarn|bun|npx)$/) {
       for (; i <= n && w[i] ~ /^-/; i++) if (w[i] ~ /^(--filter|-F|-C|--dir|--prefix|--workspace)$/ || (w[i] == "-w" && b == "npm")) i++
       if (w[i] ~ /^(test|t|build|typecheck)$/) return 1
-      return w[i] ~ /^(run|run-script)$/ && w[i+1] ~ /^(test|build|typecheck|e2e)([:_-]|$)/
+      # A watch or dev variant (build:watch, test-watch) is a long-running watcher, not a job.
+      return w[i] ~ /^(run|run-script)$/ && w[i+1] ~ /^(test|build|typecheck|e2e)([:_-]|$)/ && w[i+1] !~ /(watch|dev|serve)/
     }
     return 0
   }
