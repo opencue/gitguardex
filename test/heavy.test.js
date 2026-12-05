@@ -726,8 +726,8 @@ test('memory guard stops a growing runaway process and logs it', { skip: !linux 
   guard(app(9000), 6000, 32000, []);
   assert.doesNotMatch(guard(app(9800), 6000, 32000, []).stdout, /RUNAWAY/);
   // With RAM to spare, growth alone is not a reason to stop anything.
-  guard(leak(9500), 20000, 32000);
-  assert.doesNotMatch(guard(leak(10500), 20000, 32000).stdout, /RUNAWAY/);
+  guard(leak(9500), 20000, 32000, []);
+  assert.doesNotMatch(guard(leak(10500), 20000, 32000, []).stdout, /RUNAWAY/);
   // Under pressure the largest processes are named in the journal.
   assert.match(guard(base, 4000, 32000).stdout, /^Top RAM: pid 9000600 12000 chrome chrome$/m);
   assert.deepEqual(guardLogTail(5, path.join(path.dirname(log), 'missing.log')).lines, []);
