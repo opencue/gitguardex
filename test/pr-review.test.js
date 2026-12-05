@@ -656,6 +656,7 @@ test('default PR review uses Codex, falling back to Claude only when Codex canno
   ]) {
     runCase({ status: 1, ...response }, undefined, ['exec', '--safe-mode']);
   }
+  runCase({ status: 1, stdout: 'ERROR: insufficient_quota' }, 'codex', ['exec'], /usage limit reached \(ERROR: insufficient_quota\)/);
   // A real failure stays a failure even when the echoed diff talks about rate limits.
   runCase(
     { status: 1, stderr: '+ handle rate_limit_exceeded and 429 Too Many Requests\nERROR: config.toml is invalid' },
@@ -671,7 +672,7 @@ test('default PR review uses Codex, falling back to Claude only when Codex canno
     runCase({ status: 1, stderr }, undefined, ['exec'], /codex review failed/);
   }
   runCase({ status: 1, stderr: 'ERROR: request failed with HTTP 429' }, undefined, ['exec', '--safe-mode']);
-  runCase({ status: 1, stderr: 'ERROR: usage limit reached, resets at 11:04' }, 'codex', ['exec'], /usage limit reached\nERROR: usage limit reached, resets at 11:04/);
+  runCase({ status: 1, stderr: 'ERROR: usage limit reached, resets at 11:04' }, 'codex', ['exec'], /usage limit reached \(ERROR: usage limit reached, resets at 11:04\)/);
   runCase({ status: 1, stderr: 'ERROR: usage limit reached' }, undefined, ['exec', '--safe-mode'], /claude review failed/, {
     status: 1,
     stderr: 'ERROR: usage limit reached',
