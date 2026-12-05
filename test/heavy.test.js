@@ -49,6 +49,7 @@ gib = impl["GIB"]
 impl["queue_dir"] = lambda: root / "slots"
 impl["worker_slice"] = lambda: None
 impl["cpu_count"] = lambda: 32
+impl["host_mem_total"] = lambda: 0  # fixtures size the guard reserve from their own total
 def snapshot(active):
     available = int((root / "ram").read_text()) * gib
     return {"availableBytes": available, **ns["policy"](8 * gib, available, active)}
@@ -76,6 +77,10 @@ if sys.argv[3] == "policy":
     os.environ["GX_BUILD_GUARD_AVAILABLE_MIB"] = "1024"
     assert ns["policy"](32*gib, 8*gib, 0)["admissibleJobs"] == 2
     del os.environ["GX_BUILD_GUARD_AVAILABLE_MIB"]
+    # A cgroup-limited total still gets the guard's host-sized reserve.
+    impl["host_mem_total"] = lambda: 32*gib
+    assert ns["policy"](8*gib, 8*gib, 0)["reserveBytes"] == 7*gib
+    impl["host_mem_total"] = lambda: 0
     os.environ["GUARDEX_HEAVY_MAX_JOBS"] = "2"
     assert ns["policy"](32*gib, 32*gib, 2)["admissibleJobs"] == 0
     del os.environ["GUARDEX_HEAVY_MAX_JOBS"]
