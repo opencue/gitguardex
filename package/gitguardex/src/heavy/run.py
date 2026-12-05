@@ -96,6 +96,17 @@ def cpu_count():
         return os.cpu_count() or 1
 
 
+def guard_reserve(total):
+    # The host memory guard (gx mem-doctor --install-guard) SIGTERMs heavy
+    # scopes once available RAM drops below min(7 GiB, 22% of RAM), whatever
+    # their size. Admitting a job below that line only starts it to be
+    # stopped seconds later (exit 143), so the queue keeps the same reserve.
+    override = os.environ.get("GX_BUILD_GUARD_AVAILABLE_MIB", "")
+    if override.isdigit():
+        return int(override) * MIB
+    return min(7168, (total // MIB) * 22 // 100) * MIB
+
+
 def policy(total, available, active):
     # ponytail: one conservative estimate per job; add job-specific weights only
     # if measured workloads consistently need different admission thresholds.
@@ -106,7 +117,7 @@ def policy(total, available, active):
     # can saturate the host. Admit one job per 4 cores and split the CPU between them.
     cpus = cpu_count()
     max_jobs = min(configured_slots, max(1, total // (8 * GIB)), max(1, cpus // 4)) if total else 0
-    reserve = max(total // 8, min(512 * MIB, total // 4))
+    reserve = max(total // 8, min(512 * MIB, total // 4), guard_reserve(total))
     job = min(2 * GIB, total // 4)
     additional = min(max_jobs - active, (available - reserve) // max(1, job) - active)
     high = min(4 * GIB, total // 2)

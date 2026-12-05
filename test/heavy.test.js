@@ -68,7 +68,14 @@ if sys.argv[3] == "policy":
     del os.environ["GUARDEX_HEAVY_CPU_PERCENT"]
     impl["cpu_count"] = lambda: 32
     assert ns["policy"](32*gib, 3*gib, 0)["admissibleJobs"] == 0
-    assert ns["policy"](32*gib, 8*gib, 1)["admissibleJobs"] == 1
+    assert ns["policy"](32*gib, 12*gib, 1)["admissibleJobs"] == 1
+    # Below the memory guard's 7 GiB reserve plus one job nothing starts:
+    # the guard would SIGTERM it within seconds.
+    assert ns["policy"](32*gib, 8*gib, 0)["admissibleJobs"] == 0
+    assert ns["policy"](32*gib, 8*gib, 0)["reserveBytes"] == 7*gib
+    os.environ["GX_BUILD_GUARD_AVAILABLE_MIB"] = "1024"
+    assert ns["policy"](32*gib, 8*gib, 0)["admissibleJobs"] == 2
+    del os.environ["GX_BUILD_GUARD_AVAILABLE_MIB"]
     os.environ["GUARDEX_HEAVY_MAX_JOBS"] = "2"
     assert ns["policy"](32*gib, 32*gib, 2)["admissibleJobs"] == 0
     del os.environ["GUARDEX_HEAVY_MAX_JOBS"]
@@ -301,7 +308,7 @@ test(
     const exhausted = execute(...command);
     assert.equal(exhausted.status, 75, exhausted.stderr);
     assert.match(exhausted.stderr, /not started/);
-    assert.match(exhausted.stderr, /1\.0 GiB more available RAM/);
+    assert.match(exhausted.stderr, /1\.8 GiB more available RAM/);
     assert.ok(!existsSync(marker));
 
     const child = start(command, '5');
