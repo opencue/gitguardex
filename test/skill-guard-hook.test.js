@@ -48,6 +48,7 @@ function invokeHook(cwd, payload, env = {}) {
     'GUARDEX_PROTECTED_BRANCHES',
     'GUARDEX_WORKTREE_MODE',
     'GUARDEX_ADAPTIVE_SESSION_LEASE_SEC',
+    'GUARDEX_HEAVY_REQUIRE_SCOPE',
     'GUARDEX_ON',
   ]) {
     delete cleaned[key];
@@ -70,6 +71,7 @@ function invokeHookAsync(cwd, payload, env = {}) {
     'GUARDEX_PROTECTED_BRANCHES',
     'GUARDEX_WORKTREE_MODE',
     'GUARDEX_ADAPTIVE_SESSION_LEASE_SEC',
+    'GUARDEX_HEAVY_REQUIRE_SCOPE',
     'GUARDEX_ON',
   ]) {
     delete cleaned[key];
@@ -99,6 +101,317 @@ function bashPayload(cmd, cwd, sessionId = 'skill-guard-test') {
     tool_input: { command: cmd },
   };
 }
+
+test('heavy shell work must enter the queue when strict mode is configured', { skip: process.platform !== 'linux' }, (t) => {
+  const cwd = makeRepoOn('agent/codex/heavy-guard');
+  t.after(() => fs.rmSync(cwd, { force: true, recursive: true }));
+  const env = { GUARDEX_HEAVY_REQUIRE_SCOPE: '1' };
+  for (const cmd of [
+    'NODE_ENV=test npx jest', 'pnpm --filter api typecheck', 'npm run test:unit',
+    'node --test', 'node scripts/build-site.mjs', 'pnpm exec next dev',
+    'bash -lc "cd . && pnpm build"', 'true\npnpm build',
+    'gx run-heavy -- pnpm test && pnpm build',
+  ]) {
+    const response = invokeHook(cwd, bashPayload(cmd, cwd), env);
+    assert.equal(response.status, 2, cmd);
+    assert.match(response.stderr, /gx run-heavy --/, cmd);
+  }
+  for (const cmd of [
+    'gx run-heavy -- bash -c "pnpm test && pnpm build"',
+    'rg "pnpm test" README.md', 'node --version',
+  ]) {
+    const response = invokeHook(cwd, bashPayload(cmd, cwd), env);
+    assert.equal(response.status, 0, response.stderr);
+  }
+});
+
+test('heavy shell guard respects command and argument boundaries', { skip: process.platform !== 'linux' }, () => {
+  const cases = [
+    ['true # comment\npnpm build', 2],
+    ['true # pnpm build\ntrue', 0],
+    ['printf "%s" ";" pnpm build', 0],
+    ['printf "%s" \\; pnpm build', 0],
+    ['printf "%s" ok; pnpm build', 2],
+    ['bash script.sh -c "pnpm build"', 0],
+    ['bash -c "true" -c "pnpm build"', 0],
+    ['bash -- script.sh -c "pnpm build"', 0],
+    ['bash -o errexit -lc "pnpm build"', 2],
+    ['bash -c -e "pnpm build"', 2],
+    ['bash -nc "pnpm build"', 0],
+    ['bash -c -o noexec "pnpm build"', 0],
+    ['bash -nc +n "pnpm build"', 2],
+    ['bash -c -o errexit -- "pnpm test"', 2],
+    ['bash -c -eo errexit "true" "pnpm build"', 0],
+    ['bash -c -eo errexit "pnpm build"', 2],
+    ['bash -coO errexit extglob "pnpm build"', 2],
+    [String.raw`bash -c "echo \"\$(pnpm build)\""`, 2],
+    ['bash -c "echo \\`pnpm build\\`"', 2],
+    [String.raw`bash -c "echo \"\\\$(pnpm build)\""`, 0],
+    ['npm run build -- --help', 2],
+    ['npm run build --help', 0],
+    ['npm t', 2],
+    ['npm tst', 2],
+    ['npm install-test', 2],
+    ['npm it', 2],
+    ['npm install-ci-test', 2],
+    ['npm cit', 2],
+    ['pnpm t', 2],
+    ['pnpm tst', 2],
+    ['pnpm run test --version', 2],
+    ['pnpm run test -- --version', 2],
+    ['npm --help run build', 0],
+    ['node script.js --test scripts/build-site.mjs', 0],
+    ['node --require scripts/build-site.mjs script.js', 0],
+    ['node --require setup.js --test test.js', 2],
+    ['node --inspect --inspect-port 9230 --test', 2],
+    ['node --cpu-prof --cpu-prof-dir /tmp --test example.js', 2],
+    ['node --cpu-prof --cpu-prof-name output.cpuprofile scripts/build-site.mjs', 2],
+    ['node --cpu-prof-name scripts/build-site.mjs script.js', 0],
+    ['node --heap-prof-dir /tmp --test example.js', 2],
+    ['node -- scripts/build-site.mjs --help', 2],
+    ['node --check scripts/build-site.mjs', 0],
+    ['node -c scripts/build-site.mjs', 0],
+    ['npm --cache /tmp/cache run build', 2],
+    ['npm --cache /tmp/cache run lint', 0],
+    ['npm exec --package vitest -- vitest', 2],
+    ['npm exec --call "vitest run"', 2],
+    ['npm exec --call="vite build"', 2],
+    ['npm x --package vitest -c "vitest run"', 2],
+    ['npm exec -c "echo build"', 0],
+    ['npm exec -- echo -c "vitest run"', 0],
+    ['npx -c "vitest run"', 2],
+    ['npx --call="echo build"', 0],
+    ['npm x --package vitest -- vitest', 2],
+    ['npm x -- vitest --help', 0],
+    ['pnpm recursive run build', 2],
+    ['pnpm recursive --filter api run lint', 0],
+    ['pnpm recursive --filter api run typecheck', 2],
+    ['npx -p vitest vitest', 2],
+    ['pnpm run --filter api build', 2],
+    ['pnpm --filter-prod api build', 2],
+    ['pnpm recursive --filter-prod api run typecheck', 2],
+    ['pnpm --filter-prod build list', 0],
+    ['pnpm -w build', 2],
+    ['true # comment\npnpm -w build', 2],
+    ['pnpm -w list', 0],
+    ['npm -w shop run build', 2],
+    ['env -u NODE_OPTIONS pnpm build', 2],
+    ['env -iu NODE_OPTIONS pnpm build', 2],
+    ['env --unset=NODE_OPTIONS -- pnpm list', 0],
+    ['/usr/bin/time -o /tmp/time.log pnpm build', 2],
+    ['/usr/bin/time -o /tmp/time.log pnpm list', 0],
+    ['command -pv tsc', 0],
+    ['command -pV tsc', 0],
+    ['command -p tsc', 2],
+    ["cat <<'EOF'\npnpm build\nEOF", 0],
+    ["cat <<'EOF'\n'\nEOF\npnpm build", 2],
+    ['cat <<"end\\$"\npnpm test\nend$\npnpm build', 2],
+    ['cat <<"end\\$"\npnpm test\nend$\ntrue', 0],
+    ['cat <<"end\\q"\npnpm test\nend\\q\npnpm build', 2],
+    ["cat <<A <<-'B'\npnpm build\nA\n\tpnpm test\n\tB\ntrue", 0],
+    ['args=(pnpm build)', 0],
+    ['declare -a args+=(\npnpm build\n); pnpm test', 2],
+    ['declare -a args+=(\npnpm build\n); true', 0],
+    ['args=(\npnpm build\n); true', 0],
+    ['args=($(pnpm build))', 2],
+    ['printf "%s" $(( tsc ))', 0],
+    ['(( tsc ))', 0],
+    ['(( tsc )); pnpm build', 2],
+    ['printf "%s" "$(( $(pnpm build) + 1 ))"', 2],
+    ['case x in (tsc|vitest) true ;; esac', 0],
+    ['case x in tsc) pnpm build ;; *) true ;; esac', 2],
+    ['case x in tsc) true ;; vitest) true ;; esac; pnpm build', 2],
+    ['printf "%s" $(true) tsc', 0],
+    ['printf "%s" $(pnpm build) tsc', 2],
+    ['printf "%s" "$(case x in x) true ;; esac)" tsc', 0],
+    ['printf "%s" "before $(pnpm test) after"', 2],
+    ['task() { pnpm build; }; printf "%s" "$(task)"', 2],
+    ['task() { pnpm build; }; printf "%s" "`task`"', 2],
+    ['task() { pnpm build; }; cat <<EOF\n$(task)\nEOF', 2],
+    ['printf "%s" "$(task)"; task() { pnpm build; }', 0],
+    ['pnpm build & wait', 0],
+    ['(pnpm build) & wait', 0],
+    ['{ pnpm build; } & wait', 0],
+    ['pnpm build | cat & wait', 0],
+    ['true && pnpm build & wait', 0],
+    ['pnpm build |\ncat & wait', 0],
+    ['pnpm build && [[ x == x ]]\necho ok & wait', 2],
+    ['cat <<EOF |\n$(pnpm build)\nEOF\ncat', 2],
+    ['cat <<EOF &\n$(pnpm build)\nEOF\nwait', 0],
+    ['cat <<EOF; true &\n$(pnpm build)\nEOF\nwait', 2],
+    ['{ cat <<EOF; } &\n$(pnpm build)\nEOF\nwait', 0],
+    ['if pnpm build; then true; fi & wait', 0],
+    ['pnpm test; { pnpm build; } & wait', 2],
+    ['(pnpm build & wait)', 0],
+    ['{ (pnpm build) & wait; pnpm test; }', 2],
+    ['pnpm build & pnpm test', 2],
+    ['printf "%s" "before $(printf "%s" "$(pnpm test)") after"', 2],
+    ['printf "%s" "before \\$(pnpm test) after"', 0],
+    ["printf '%s' '$(pnpm test)'", 0],
+    ['printf "%s" `pnpm test`', 2],
+    ['printf "%s" "`pnpm test`"', 2],
+    ['cat <<EOF\n"$(pnpm test)"\nEOF', 2],
+    ['cat <<EOF\n`pnpm test`\nEOF', 2],
+    ['cat <<EOF\n\\$(pnpm test)\nEOF', 0],
+    ["cat <<'EOF'\n$(pnpm test)\nEOF", 0],
+    ['cat <<$(echo x)\n$(pnpm test)\n$(echo x)', 2],
+    ['(pnpm build)', 2],
+    ['(tsc() { true; }; tsc); tsc', 2],
+    ['tsc() { true; }; (tsc)', 0],
+    ['tsc() { true; }; (tsc() { pnpm build; }); tsc', 0],
+    ['tsc() (true)', 0],
+    ['vitest ( ) { true; }', 0],
+    ['tsc() (pnpm build)', 0],
+    ['tsc() (pnpm build); tsc', 2],
+    ['tsc() (true); tsc', 0],
+    ['if false; then tsc() { true; }; fi; tsc', 2],
+    ['false && tsc() { true; }; tsc', 2],
+    ['tsc() { true; }; unset -f tsc; tsc', 2],
+    ['tsc() { pnpm build; }; if false; then unset -f tsc; fi; tsc', 2],
+    ['{ tsc() { true; }; }; tsc', 0],
+    ['{ tsc() { true; }; } & tsc', 2],
+    ['tsc() { true; } | cat; tsc', 2],
+    ['tsc() (true); command tsc', 2],
+    ['tsc() (true); time -p tsc', 0],
+    ['tsc() (true); "time" -p tsc', 2],
+    ['task() { pnpm build; }; time -- task', 2],
+    ['vue-tsc() { pnpm build; }; true', 0],
+    ['task() { echo "$(pnpm build)"; }; true', 0],
+    ['task() { echo "$(pnpm build)"; }; task', 2],
+    ['function task { pnpm build; }; true', 0],
+    ['function task { pnpm build; }; task', 2],
+    ['function task() { { pnpm build; }; }; task', 2],
+    ['task() { true; } >"$(pnpm build)"', 0],
+    ['task() { true; } >"$(pnpm build)"; task', 2],
+    ['task() { true; } >"$(output)"; output() { pnpm build; }; task', 2],
+    ['task() { cat; } <<EOF\n$(pnpm build)\nEOF\ntrue', 0],
+    ['task() { cat; } <<EOF\n$(output)\nEOF\noutput() { pnpm build; }; task', 2],
+    ["task() { cat; } <<'EOF'\n$(pnpm build)\nEOF\ntask", 0],
+    ['printf "%s" ${val:-x;pnpm build;}', 0],
+    ['printf "%s" pre${val:-${other:-x;pnpm build;}}post', 0],
+    ['printf "%s" ${val:-x;$(pnpm build);}', 2],
+    ['printf "%s" ${val:-x;pnpm build;}; pnpm test', 2],
+    ['[[ x == y || tsc == tsc ]]', 0],
+    ['[[ ( x < y ) && vitest == vitest ]]', 0],
+    ['if [[ ( x < y ) && vitest == vitest ]]; then pnpm build; fi', 2],
+    ['[[ x == y || $(pnpm test) == tsc ]]', 2],
+    ["$'tsc'", 2],
+    ["$'t\\x73'c", 2],
+    ["pnpm $'bui\\154d'", 2],
+    ["pnpm $'build\\'notes'", 0],
+    ["pnpm '$build'", 0],
+    ["cat <<$'END\\x21'\n$(pnpm test)\nEND!\ntrue", 0],
+    ["cat <<$'END\\x21'\npnpm test\nEND!\npnpm build", 2],
+    ['tsc -h', 0],
+    ['tsc -v', 0],
+    ['tsc -b -v', 2],
+    ['tsc -B -v', 2],
+    ['node node_modules/typescript/bin/tsc --version', 0],
+    ['node node_modules/typescript/bin/tsc -b -v', 2],
+    ['node node_modules/typescript/lib/tsc.js --version', 0],
+    ['node node_modules/vitest/vitest.mjs run --help', 0],
+    ['node node_modules/vitest/vitest.mjs run -- --help', 2],
+    ['vite build -h', 0],
+    ['vite -v', 0],
+    ['vite build -- -h', 2],
+    ['vitest run -h', 0],
+    ['vitest -v', 0],
+    ['node --test -v', 0],
+    ['node --title -h --test', 2],
+    ['bun test --help', 0],
+    ['bun test example --help', 0],
+    ['bun test --bail --help', 0],
+    ['bun test --test-name-pattern --help', 2],
+    ['bun test -ut --help', 2],
+    ['bun test -- --help', 2],
+    ['bun build --help', 0],
+    ['next -h', 0],
+    ['next build -h', 0],
+    ['nx reset', 0],
+    ['nx show projects', 0],
+    ['nx report', 0],
+    ['turbo bin', 0],
+    ['turbo ls', 0],
+    ['nx run api:build', 2],
+    ['turbo run build', 2],
+    ['bun run test --help', 2],
+    ['pnpm \\\nbuild', 2],
+    ["printf '%s' 'literal\\\npnpm build'", 0],
+    ['! pnpm test', 2],
+    ['if pnpm test; then true; fi', 2],
+    ['if true; then pnpm build; fi', 2],
+    ['for item in x; do pnpm typecheck; done', 2],
+    ["'if' pnpm build", 0],
+    ['>/tmp/log pnpm build', 2],
+    ['pnpm 2>&1 test', 2],
+    ['pnpm build 2>/dev/null', 2],
+    ['pnpm list >/tmp/build', 0],
+    ['printf "%s" ">" pnpm build', 0],
+    ['node --run build', 2],
+    ['node --env-file=.env --run=test:unit --help', 2],
+    ['node --run typecheck', 2],
+    ['node --run dev', 2],
+    ['node --run lint', 0],
+    ['node script.js --run build', 0],
+    ['yarn workspace api build', 2],
+    ['yarn workspace api run test:unit', 2],
+    ['yarn workspace api exec tsc', 2],
+    ['yarn workspace build lint', 0],
+    ['yarn workspaces run test --ci', 2],
+    ['yarn workspaces foreach -A -p run build', 2],
+    ['yarn workspaces foreach -R --from api -j 2 run test:unit', 2],
+    ['yarn workspaces foreach -A -n run build', 0],
+    ['yarn workspaces foreach -A --dry-run run build', 0],
+    ['yarn workspaces foreach -A run lint', 0],
+    ['yarn workspaces info --json', 0],
+    ['gx run-heavy -- yarn workspaces foreach -A -p run build', 0],
+  ];
+  const failures = [];
+  for (const [command, expected] of cases) {
+    const response = cp.spawnSync('python3', [hookPath, '--heavy-only'], {
+      input: JSON.stringify(bashPayload(command, repoRoot)),
+      encoding: 'utf8',
+    });
+    if (response.status !== expected) {
+      failures.push({ command, expected, actual: response.status, error: response.stderr });
+    }
+  }
+  assert.deepEqual(failures, []);
+});
+
+test('heavy-only --rewrite queues Claude Bash work instead of rejecting it', { skip: process.platform !== 'linux' }, (t) => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-guard-gx-'));
+  t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
+  fs.writeFileSync(path.join(bin, 'gx'), '#!/bin/sh\n', { mode: 0o700 });
+  const python = cp.execFileSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).trim();
+  const hook = (payload, env = {}) => cp.spawnSync(python, [hookPath, '--heavy-only', '--rewrite'], {
+    input: JSON.stringify(payload),
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...env },
+  });
+
+  const command = "cd app && node --test 'a b.test.mjs' | tail -5";
+  const queued = hook({ ...bashPayload(command, repoRoot), tool_input: { command, timeout: 600000 } });
+  assert.equal(queued.status, 0, queued.stderr);
+  const { updatedInput } = JSON.parse(queued.stdout).hookSpecificOutput;
+  assert.equal(updatedInput.timeout, 600000);
+  assert.equal(
+    updatedInput.command,
+    `${path.join(bin, 'gx')} run-heavy -- bash -c 'cd app && node --test '"'"'a b.test.mjs'"'"' | tail -5'`,
+  );
+  // The rewritten command is already queued, so the hook leaves it alone.
+  const again = hook(bashPayload(updatedInput.command, repoRoot));
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.stdout, '');
+
+  assert.equal(hook(bashPayload('git status', repoRoot)).stdout, '');
+  const background = hook({ ...bashPayload('pnpm test', repoRoot), tool_input: { command: 'pnpm test', run_in_background: true } });
+  assert.equal(background.status, 2);
+  const codex = hook({ ...bashPayload('pnpm test', repoRoot), tool_name: 'exec_command', tool_input: { cmd: 'pnpm test' } });
+  assert.equal(codex.status, 2);
+  const noGx = hook(bashPayload('pnpm test', repoRoot), { PATH: '/nonexistent' });
+  assert.equal(noGx.status, 2);
+});
 
 function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {
   return {

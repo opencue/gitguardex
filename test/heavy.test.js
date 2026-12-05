@@ -48,6 +48,7 @@ root = Path(sys.argv[2])
 gib = impl["GIB"]
 impl["queue_dir"] = lambda: root / "slots"
 impl["worker_slice"] = lambda: None
+impl["cpu_count"] = lambda: 32
 def snapshot(active):
     available = int((root / "ram").read_text()) * gib
     return {"availableBytes": available, **ns["policy"](8 * gib, available, active)}
@@ -55,8 +56,22 @@ impl["snapshot"] = snapshot
 if sys.argv[3] == "policy":
     assert ns["policy"](8*gib, 8*gib, 0)["maxJobs"] == 1
     assert ns["policy"](32*gib, 32*gib, 0)["maxJobs"] == 4
+    assert ns["policy"](32*gib, 32*gib, 0)["cpuQuotaPercent"] == 800
+    impl["cpu_count"] = lambda: 8
+    assert ns["policy"](32*gib, 32*gib, 0)["maxJobs"] == 2
+    assert ns["policy"](32*gib, 32*gib, 0)["cpuQuotaPercent"] == 400
+    impl["cpu_count"] = lambda: 2
+    assert ns["policy"](32*gib, 32*gib, 0)["maxJobs"] == 1
+    assert ns["policy"](32*gib, 32*gib, 0)["cpuQuotaPercent"] == 200
+    os.environ["GUARDEX_HEAVY_CPU_PERCENT"] = "150"
+    assert ns["policy"](32*gib, 32*gib, 0)["cpuQuotaPercent"] == 150
+    del os.environ["GUARDEX_HEAVY_CPU_PERCENT"]
+    impl["cpu_count"] = lambda: 32
     assert ns["policy"](32*gib, 3*gib, 0)["admissibleJobs"] == 0
     assert ns["policy"](32*gib, 8*gib, 1)["admissibleJobs"] == 1
+    os.environ["GUARDEX_HEAVY_MAX_JOBS"] = "2"
+    assert ns["policy"](32*gib, 32*gib, 2)["admissibleJobs"] == 0
+    del os.environ["GUARDEX_HEAVY_MAX_JOBS"]
     impl["CGROUP"] = root
     impl["read"] = lambda path: "0::/limited/child\\n" if path == "/proc/self/cgroup" else ns["read"](path)
     (root / "limited" / "child").mkdir(parents=True)
@@ -102,10 +117,41 @@ elif sys.argv[3] == "sigpipe":
     assert status == -signal.SIGPIPE, status
 else:
     args = sys.argv[3:]
-    if args[0] == "scope":
+    if args[0] in ("scope", "strict-scope"):
         impl["worker_slice"] = lambda: Path("app-gxheavy.slice")
         os.environ["PATH"] = f"{root}:{os.environ['PATH']}"
+        if args[0] == "strict-scope":
+            os.environ["GUARDEX_HEAVY_REQUIRE_SCOPE"] = "1"
         args = args[1:]
+    elif args[0] in ("strict", "strict-disabled", "strict-nested"):
+        os.environ["GUARDEX_HEAVY_REQUIRE_SCOPE"] = "1"
+        if args[0] == "strict-disabled":
+            os.environ["GUARDEX_HEAVY_QUEUE"] = "0"
+        if args[0] == "strict-nested":
+            os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
+        impl["CGROUP"] = root
+        args = args[1:]
+    elif args[0] in ("strict-scope-member", "scoped-worker"):
+        scoped_worker = args[0] == "scoped-worker"
+        if not scoped_worker:
+            os.environ["GUARDEX_HEAVY_REQUIRE_SCOPE"] = "1"
+            os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
+        impl["CGROUP"] = root
+        slice_name, limit, swap, member = args[1:5]
+        scope = ns["user_manager_group"]() / "app.slice" / slice_name / "worker.scope"
+        group = scope / member
+        group.mkdir(parents=True, exist_ok=True)
+        (scope / "memory.max").write_text(limit)
+        if swap:
+            (scope / "memory.swap.max").write_text(swap)
+        if group != scope:
+            (group / "memory.max").write_text(str(gib))
+        impl["read"] = lambda path: (
+            f"0::/{group.relative_to(root)}\\n" if path == "/proc/self/cgroup" else ns["read"](path)
+        )
+        args = args[5:]
+        if scoped_worker:
+            sys.exit(ns["main"](args))
     sys.exit(ns["main"](args if args[0] == "--run-timeout" else ["--", *args]))
 `;
 
@@ -116,6 +162,10 @@ function sandbox(t) {
   writeFileSync(ram, '8');
   const env = { ...process.env, GUARDEX_HEAVY_QUEUE: '1', GUARDEX_HEAVY_WAIT_SECONDS: '0' };
   delete env.GUARDEX_HEAVY_ACTIVE;
+  delete env.GUARDEX_HEAVY_REQUIRE_SCOPE;
+  delete env.GUARDEX_HEAVY_MAX_JOBS;
+  delete env.GUARDEX_HEAVY_MEMORY_MAX_BYTES;
+  delete env.GUARDEX_HEAVY_SWAP_MAX_BYTES;
   const start = (args, wait = '0') =>
     spawn('python3', ['-c', fixture, runner, cwd, ...args], {
       cwd,
@@ -129,7 +179,7 @@ function sandbox(t) {
       encoding: 'utf8',
       timeout: 5000
     });
-  return { cwd, ram, start, execute };
+  return { cwd, ram, env, start, execute };
 }
 
 for (const [name, kind] of [
@@ -168,6 +218,67 @@ test(
     assert.equal(readFileSync(calls, 'utf8'), 'xxxx', 'scope setup failure must fall back');
   }
 );
+
+test('scope startup preserves memory limits when supported and keeps MemoryHigh on optional fallback', { skip: !linux }, (t) => {
+  const { cwd, env, execute } = sandbox(t);
+  writeFileSync(
+    path.join(cwd, 'systemd-run'),
+    `#!/bin/sh
+printf '%s\\n' "$*" >> attempts
+for arg do
+  case "$arg" in
+    OOMPolicy=kill) echo 'Unknown assignment: OOMPolicy=kill' >&2; exit 1 ;;
+    MemoryMax=*|MemorySwapMax=*)
+      if [ -f reject ] && [ "\${arg%%=*}" = "$(cat reject)" ]; then
+        echo "Rejected $arg" >&2
+        exit 1
+      fi ;;
+    --) break ;;
+  esac
+done
+while [ "$1" != -- ]; do shift; done
+shift
+export IN_TEST_SCOPE=1
+exec "$@"
+`,
+    { mode: 0o700 }
+  );
+  env.NODE_OPTIONS = '--enable-source-maps';
+  const command = ['sh', '-c', 'echo "${IN_TEST_SCOPE:-unscoped}:$NODE_OPTIONS"'];
+  const runScoped = () => {
+    const result = execute('scope', ...command);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '1:--enable-source-maps --max-old-space-size=4096\n');
+  };
+  runScoped();
+  env.GUARDEX_HEAVY_MEMORY_MAX_BYTES = String(8 * 1024 ** 3);
+  env.GUARDEX_HEAVY_SWAP_MAX_BYTES = '0';
+  runScoped();
+  for (const property of ['MemoryMax', 'MemorySwapMax']) {
+    writeFileSync(path.join(cwd, 'reject'), property);
+    runScoped();
+  }
+  const denied = execute('strict-scope', ...command);
+  assert.equal(denied.status, 75, denied.stderr);
+  assert.equal(denied.stdout, '');
+  assert.match(denied.stderr, /Rejected MemorySwapMax/);
+
+  const attempts = readFileSync(path.join(cwd, 'attempts'), 'utf8').trim().split('\n');
+  assert.equal(attempts.length, 12);
+  for (const [index, attempt] of attempts.entries()) {
+    assert.match(attempt, /MemoryHigh=4294967296\b/);
+    assert.match(attempt, /CPUQuota=\d+% /);
+    if ([6, 9].includes(index)) {
+      assert.doesNotMatch(attempt, /Memory(?:Swap)?Max=/);
+    } else {
+      const max = index < 2 ? 6442450944 : 8589934592;
+      const swap = index < 2 ? 1073741824 : 0;
+      assert.ok(attempt.includes(`MemoryMax=${max} `), attempt);
+      assert.ok(attempt.includes(`MemorySwapMax=${swap} `), attempt);
+    }
+    assert.equal(attempt.includes('OOMPolicy=kill'), [0, 2, 4, 7, 10].includes(index));
+  }
+});
 
 function firstOutput(stream, finished) {
   return Promise.race([
@@ -278,6 +389,68 @@ test(
   }
 );
 
+test('strict scope does not launch a job if containment is unavailable', { skip: !linux }, (t) => {
+  const { cwd, execute } = sandbox(t);
+  for (const kind of ['strict', 'strict-disabled', 'strict-nested']) {
+    const result = execute(kind, 'sh', '-c', 'echo launched');
+    assert.equal(result.status, 75, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /not started.*memory scope/i);
+  }
+  writeFileSync(path.join(cwd, 'systemd-run'), '#!/bin/sh\nprintf "%s\\n" "$@" >&2\nexit 1\n', { mode: 0o700 });
+  const failedScope = execute('strict-scope', 'sh', '-c', 'echo launched');
+  assert.equal(failedScope.status, 75, failedScope.stderr);
+  assert.equal(failedScope.stdout, '');
+  assert.match(failedScope.stderr, /MemoryHigh=4294967296\b/);
+  assert.match(failedScope.stderr, /MemoryMax=6442450944\b/);
+  assert.match(failedScope.stderr, /MemorySwapMax=1073741824\b/);
+  assert.match(failedScope.stderr, /OOMPolicy=kill\b/);
+});
+
+test('strict nested jobs inherit the heavy scope RAM and swap limits', { skip: !linux }, (t) => {
+  const { execute } = sandbox(t);
+  for (const [slice, limit, swap, member, status] of [
+    ['session-gxheavy.slice', '1073741824', '', 'missing-swap', 75],
+    ['app-gxheavy.slice', '1073741824', '1073741824', '', 42],
+    ['app-gxheavy.slice', '1073741824', 'max', 'unlimited-swap', 75],
+    ['app-gxheavy.slice', '1073741824', '0', 'one/two', 42],
+    ['app-gxheavy.slice', 'max', '0', 'other/child', 75],
+    ['unrelated.slice', '1073741824', '0', 'child', 75],
+  ]) {
+    const result = execute('strict-scope-member', slice, limit, swap, member, 'sh', '-c', 'exit 42');
+    assert.equal(result.status, status, result.stderr);
+  }
+});
+
+test('fresh strict scopes attest the applied limits before launching', { skip: !linux }, (t) => {
+  const { cwd, env, execute } = sandbox(t);
+  writeFileSync(path.join(cwd, 'fixture.py'), fixture);
+  writeFileSync(path.join(cwd, 'systemd-run'), `#!/bin/sh
+while [ "$1" != -- ]; do
+  case "$1" in
+    MemoryMax=*) memory=\${1#*=} ;;
+    MemorySwapMax=*) swap=\${1#*=} ;;
+  esac
+  shift
+done
+shift
+python=$1 runner=$2
+shift 2
+exec "$python" fixture.py "$runner" "$PWD" scoped-worker app-gxheavy.slice "$memory" "\${FIXTURE_SWAP_LIMIT:-$swap}" "" "$@"
+`, { mode: 0o700 });
+  const command = ['sh', '-c', 'echo launched; exit 42'];
+  const accepted = execute('strict-scope', ...command);
+  assert.equal(accepted.status, 42, accepted.stderr);
+  assert.equal(accepted.stdout, 'launched\n');
+
+  env.FIXTURE_SWAP_LIMIT = 'max';
+  const refused = execute('strict-scope', ...command);
+  assert.equal(refused.status, 75, refused.stderr);
+  assert.equal(refused.stdout, '');
+  assert.match(refused.stderr, /not started.*memory scope/i);
+  assert.doesNotMatch(refused.stderr, /Traceback|FileExistsError/);
+});
+
 test('scoped jobs keep a Node heap ceiling equal to MemoryHigh', { skip: !linux }, () => {
   const probe = (current, high) =>
     spawnSync('python3', ['-c', `
@@ -290,4 +463,56 @@ print(repr(m.node_heap_options(sys.argv[2] or None, int(sys.argv[3]) if len(sys.
   assert.equal(probe('--max-old-space-size=8192'), 'None');
   assert.equal(probe('--max_old_space_size=512'), 'None');
   assert.equal(probe('', 512 * 1024 ** 2), "'--max-old-space-size=512'");
+});
+
+test('install-hooks registers the heavy guard in every Claude and Codex config once', (t) => {
+  const { installHeavyHooks } = require('../package/gitguardex/src/heavy');
+  const { mkdirSync } = require('node:fs');
+  const home = mkdtempSync(path.join(tmpdir(), 'gx-heavy-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const write = (file, value) => {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+  };
+  const other = { type: 'command', command: 'other-hook' };
+  const claude = path.join(home, '.config/cue/runtime/core/claude/settings.json');
+  const legacy = path.join(home, '.config/cue/runtime/core@claude4/claude/settings.json');
+  const codex = path.join(home, '.config/cue/runtime/core/codex/hooks.json');
+  const broken = path.join(home, '.claude/settings.json');
+  write(claude, { model: 'x', hooks: { PreToolUse: [{ matcher: 'Read', hooks: [other] }] } });
+  write(legacy, {
+    hooks: {
+      PreToolUse: [
+        { matcher: 'Bash', hooks: [{ type: 'command', command: '/usr/bin/python3 /old/skill_guard.py --heavy-only' }] },
+      ],
+    },
+  });
+  write(codex, { hooks: {} });
+  mkdirSync(path.dirname(broken), { recursive: true });
+  writeFileSync(broken, '{not json');
+  const source = path.join(home, 'skill_guard.py');
+  writeFileSync(source, '# guard\n');
+
+  const first = installHeavyHooks({ home, env: {}, source });
+  const status = Object.fromEntries(first.results.map(({ file, status }) => [file, status]));
+  assert.equal(status[claude], 'updated');
+  assert.equal(status[legacy], 'updated');
+  assert.equal(status[codex], 'updated');
+  assert.equal(status[broken], 'skipped');
+  assert.equal(readFileSync(first.hook, 'utf8'), '# guard\n');
+
+  const read = (file) => JSON.parse(readFileSync(file, 'utf8'));
+  const guards = (file) =>
+    read(file).hooks.PreToolUse.flatMap((group) => group.hooks).filter((hook) => /--heavy-only/.test(hook.command));
+  assert.equal(read(claude).model, 'x');
+  assert.deepEqual(read(claude).hooks.PreToolUse[1], { matcher: 'Read', hooks: [other] });
+  for (const file of [claude, legacy]) {
+    assert.equal(guards(file).length, 1);
+    assert.match(guards(file)[0].command, /--heavy-only --rewrite$/);
+  }
+  assert.equal(read(legacy).hooks.PreToolUse.length, 1);
+  assert.match(guards(codex)[0].command, /--heavy-only$/);
+
+  const second = installHeavyHooks({ home, env: {}, source });
+  assert.ok(second.results.filter(({ file }) => file !== broken).every(({ status }) => status === 'unchanged'));
 });

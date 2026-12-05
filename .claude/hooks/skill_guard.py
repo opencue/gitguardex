@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -1165,6 +1166,690 @@ def extract_shell_command(tool_input: dict) -> str:
     return ""
 
 
+HEAVY_JS_TOOLS = {"jest", "vitest", "tsc", "tsgo", "vue-tsc", "nx", "turbo"}
+HEAVY_JS_SCRIPTS = re.compile(r"^(?:build|test|typecheck|type-check|dev)(?:[:.-]|$)")
+HEAVY_NODE_ENTRY = re.compile(r"(?:^|/)(?:(jest|vitest|tsc)\.[cm]?js|bin/(tsc)|build-[^/]+\.[cm]?js)$")
+# Keep shell syntax distinct from words until shlex removes quotes and escapes.
+HEAVY_ANSI_QUOTE = r"\$'(?:\\[\s\S]|[^'\\])*'"
+HEAVY_SHELL_WORD_PART = re.compile(
+    rf"""(?:{HEAVY_ANSI_QUOTE}|\\[\s\S]|'[^']*'|\$(?![('{{])|[^ \t\r\n|&;()<>'"`\\$])+"""
+)
+HEAVY_SHELL_TOKEN = re.compile(
+    r"(?P<comment>#[^\n]*)|(?P<continuation>\\\n)|(?P<newline>\n)|"
+    r"(?P<redirect><<<|<<-?|<>|<&|&>>?|>>|>&|>\||[<>])|(?P<separator>;;&|;;|;&|&&|\|\||\|&|[|&;()])|"
+    r"[ \t\r]+"
+)
+HEAVY_SHELL_PREFIXES = {"!", "{", "if", "elif", "then", "else", "while", "until", "do"}
+HEAVY_SHELL_ESCAPES = re.compile(rf"""{HEAVY_ANSI_QUOTE}|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]""")
+HEAVY_FUNCTION_PARENS = r"\((?:[ \t\r]|\\\n)*\)"
+HEAVY_FUNCTION_HEADER = re.compile(
+    rf"(?:function[ \t]+(?P<keyword>[\w.-]+)[ \t]*(?:{HEAVY_FUNCTION_PARENS})?"
+    rf"|(?P<posix>[\w.-]+)[ \t]*{HEAVY_FUNCTION_PARENS})"
+    r"(?:\s|\\\n)*(?P<body>\{(?=[\s;()<>|&])|\()"
+)
+HEAVY_ANSI_ESCAPE = re.compile(
+    r"\\([0-7]{1,3}|x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|c[\x20-\x7e]|[\s\S])"
+)
+HEAVY_ANSI_ESCAPES = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+    "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"',
+}
+HEAVY_BACKTICKS = re.compile(r"`((?:\\[\s\S]|[^`\\])*)`")
+HEAVY_EXPANSION_WORD = "__gx_expansion__"
+PACKAGE_VALUE_OPTIONS = {
+    "--cache", "--config", "--cwd", "--dir", "--filter", "--globalconfig",
+    "--include", "--location", "--loglevel", "--omit", "--package", "--prefix",
+    "--registry", "--reporter", "--script-shell", "--store-dir", "--tag",
+    "--userconfig", "--workspace", "-C", "-F", "-w",
+}
+NODE_VALUE_OPTIONS = {
+    "-C", "-e", "-p", "-r", "--conditions", "--cpu-prof-dir", "--cpu-prof-interval",
+    "--cpu-prof-name", "--env-file", "--env-file-if-exists", "--eval",
+    "--debug-port", "--experimental-loader", "--heap-prof-dir", "--heap-prof-interval",
+    "--heap-prof-name", "--import", "--input-type", "--inspect-port", "--loader",
+    "--max-old-space-size", "--print", "--require", "--test-concurrency",
+    "--test-name-pattern", "--test-reporter", "--test-reporter-destination",
+    "--test-shard", "--test-skip-pattern", "--test-timeout", "--title",
+}
+BUN_TEST_VALUE_OPTIONS = {
+    "--changed", "--conditions", "--config",
+    "--coverage-dir", "--coverage-reporter", "--cwd", "--env-file", "--import",
+    "--max-concurrency", "--parallel-delay", "--path-ignore-patterns",
+    "--preload", "--reporter", "--reporter-outfile", "--require", "--rerun-each",
+    "--retry", "--seed", "--shard", "--test-name-pattern", "--timeout",
+}
+HELP_VERSION_OPTIONS = {"--help", "--version"}
+
+
+class HeavyFunction:
+    def __init__(self, body: str, heredocs: list[str] | None = None):
+        self.body = body
+        self.heredocs = [] if heredocs is None else heredocs
+
+
+class HeavyJob:
+    def __init__(self, parent: "HeavyJob | None" = None):
+        self.parent = parent
+        self.background = False
+
+    def foreground(self) -> bool:
+        job = self
+        while job is not None:
+            if job.background:
+                return False
+            job = job.parent
+        return True
+
+
+def heavy_shell_word(raw: str) -> str:
+    def decode_ansi_escape(match: re.Match[str]) -> str:
+        escape = match[1]
+        if escape[0] in "01234567":
+            return chr(int(escape, 8) & 0xFF)
+        if len(escape) > 1:
+            if escape.startswith("c"):
+                return "\x7f" if escape[1] == "?" else chr(ord(escape[1].upper()) & 0x1F)
+            codepoint = int(escape[1:], 16)
+            return chr(codepoint) if codepoint <= 0x10FFFF else match[0]
+        return HEAVY_ANSI_ESCAPES.get(escape, match[0])
+
+    def normalize_quote(part: re.Match[str]) -> str:
+        value = part[0]
+        if value.startswith("$'"):
+            decoded = HEAVY_ANSI_ESCAPE.sub(decode_ansi_escape, value[2:-1]).partition("\0")[0]
+            return "'" + decoded.replace("'", r"'\''") + "'"
+        if value.startswith('"'):
+            # shlex handles \" and \\ in double quotes, but leaves \$ and \`.
+            return re.sub(r"\\([\s\S])", lambda escape: (
+                "" if escape[1] == "\n" else escape[1] if escape[1] in "$`" else escape[0]
+            ), value)
+        return "" if value == "\\\n" else value
+
+    return HEAVY_SHELL_ESCAPES.sub(normalize_quote, raw)
+
+
+def heavy_heredoc_delimiter(raw: str) -> str:
+    def unquote(part: re.Match[str]) -> str:
+        value = part[0]
+        if value.startswith('"'):
+            return re.sub(r'\\([$`"\\])', r'\1', value[1:-1])
+        return value[1:-1] if value.startswith("'") else value[1:]
+
+    return HEAVY_SHELL_ESCAPES.sub(unquote, raw)
+
+
+def heavy_heredoc(command: str, position: int, delimiter: str, strip_tabs: bool, quoted: bool) -> tuple[str, int]:
+    lines = []
+    continued = ""
+    while position < len(command):
+        end = command.find("\n", position)
+        if end == -1:
+            end = len(command)
+        line = continued + command[position:end]
+        position = min(end + 1, len(command))
+        if not quoted and end < len(command) and re.search(r"(?<!\\)(?:\\\\)*\\$", line):
+            continued = line[:-1]
+            continue
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+            break
+        if not quoted:
+            lines.append(line)
+        continued = ""
+    return "\n".join(lines), position
+
+
+def heavy_shell_expansion(command: str, position: int, depth: int, functions: dict[str, HeavyFunction]) -> tuple[bool, int]:
+    if command.startswith("$((", position):
+        return heavy_shell_arithmetic(command, position + 3, depth, functions)
+    if command[position] == "`":
+        match = HEAVY_BACKTICKS.match(command, position)
+        if not match:
+            raise ValueError("unclosed backtick substitution")
+        source = re.sub(r"\\([$`\\\n])", lambda escape: escape[1].strip("\n"), match[1])
+        return scan_heavy_shell(source, 0, depth + 1, functions=functions)[0], match.end()
+    return scan_heavy_shell(command, position + 2, depth + 1, stop=")", functions=functions)
+
+
+def heavy_shell_arithmetic(command: str, position: int, depth: int, functions: dict[str, HeavyFunction]) -> tuple[bool, int]:
+    nesting = 0
+    heavy = False
+    while position < len(command):
+        char = command[position]
+        if command.startswith("$(", position) or char == "`":
+            found, position = heavy_shell_expansion(command, position, depth, functions)
+            heavy |= found
+            continue
+        if char == "(":
+            nesting += 1
+        elif char == ")":
+            if not nesting and command.startswith("))", position):
+                return heavy, position + 2
+            nesting -= 1
+        position += 2 if char == "\\" else 1
+    raise ValueError("unclosed arithmetic expression")
+
+
+def heavy_expansion_text(
+    command: str, position: int, depth: int, functions: dict[str, HeavyFunction], *,
+    double_quoted: bool, parameter: bool = False,
+) -> tuple[str, bool, int]:
+    """Scan expansions in quotes, parameter defaults, or an expanding heredoc."""
+    parts = []
+    heavy = False
+    start = position
+    while position < len(command):
+        char = command[position]
+        if parameter and char == "}":
+            return "", heavy, position + 1
+        if double_quoted and not parameter and char == '"':
+            parts.append(command[start:position])
+            return "".join(parts), heavy, position + 1
+        if char == "\\":
+            position += 2
+            continue
+        if parameter and char == '"':
+            _, found, position = heavy_expansion_text(command, position + 1, depth, functions, double_quoted=True)
+            heavy |= found
+            continue
+        if parameter and not double_quoted and char == "'":
+            end = command.find("'", position + 1)
+            if end == -1:
+                raise ValueError("unclosed single quote in parameter expansion")
+            position = end + 1
+            continue
+        braced = (double_quoted or parameter) and command.startswith("${", position)
+        if braced or command.startswith("$(", position) or char == "`":
+            if double_quoted and not parameter:
+                parts.extend((command[start:position], HEAVY_EXPANSION_WORD))
+            if braced:
+                _, found, position = heavy_expansion_text(
+                    command, position + 2, depth, functions, double_quoted=double_quoted, parameter=True,
+                )
+            else:
+                found, position = heavy_shell_expansion(command, position, depth, functions)
+            heavy |= found
+            start = position
+            continue
+        position += 1
+    if parameter:
+        raise ValueError("unclosed parameter expansion")
+    if double_quoted:
+        raise ValueError("unclosed double quote")
+    return "", heavy, position
+
+
+def read_heavy_shell_word(command: str, position: int, depth: int, functions: dict[str, HeavyFunction]) -> tuple[str, bool, int]:
+    parts = []
+    heavy = False
+    while position < len(command):
+        part = HEAVY_SHELL_WORD_PART.match(command, position)
+        if part:
+            parts.append(part[0])
+            position = part.end()
+        elif command[position] == '"':
+            content, found, position = heavy_expansion_text(command, position + 1, depth, functions, double_quoted=True)
+            parts.append(f'"{content}"')
+            heavy |= found
+        elif command.startswith("${", position):
+            _, found, position = heavy_expansion_text(
+                command, position + 2, depth, functions, double_quoted=False, parameter=True,
+            )
+            parts.append(HEAVY_EXPANSION_WORD)
+            heavy |= found
+        elif command[position] == "`" or command.startswith(("$(", "<(", ">("), position):
+            found, position = heavy_shell_expansion(command, position, depth, functions)
+            parts.append(HEAVY_EXPANSION_WORD)
+            heavy |= found
+        else:
+            break
+    if not parts:
+        raise ValueError("invalid shell word")
+    return heavy_shell_word("".join(parts)), heavy, position
+
+
+def unqueued_heavy_command(command: str, depth: int = 0) -> bool:
+    """Recognize common literal foreground build/test/dev commands, not arbitrary shell code."""
+    if not command or depth > 3:
+        return False
+    try:
+        return scan_heavy_shell(command, 0, depth)[0]
+    except (ValueError, RecursionError):
+        return False
+
+
+def scan_heavy_shell(
+    command: str, position: int, depth: int, *, stop: str = "", parse_only: bool = False,
+    functions: dict[str, HeavyFunction] | None = None,
+) -> tuple[bool, int]:
+    functions = {} if functions is None else functions.copy()
+    groups: list[
+        tuple[str, bool, bool, dict[str, HeavyFunction] | None, dict[str, HeavyFunction], bool, HeavyJob]
+    ] = []
+    functions_before_job = functions.copy()
+    pipeline = False
+    segment: list[str] = []
+    job = HeavyJob()
+    heredocs: list[tuple[str, bool, bool, HeavyJob, HeavyFunction | None]] = []
+    redirect = ""
+    defined: HeavyFunction | None = None
+    descriptor_end = -1
+    array_depth = 0
+    in_conditional = False
+    cases: list[str] = []
+    pattern_depth = 0
+    pattern_start = False
+    heavy = False
+    pending = False
+    continuation = False
+    conditional_next = False
+
+    def conditional() -> bool:
+        return conditional_next or any(end in {"fi", "done", "esac"} for end, *_ in groups)
+
+    def open_group(end: str) -> None:
+        nonlocal heavy, pending, functions, functions_before_job, pipeline, job
+        # A subshell has its own function definitions; a brace group does not.
+        restore_functions = functions if end == ")" else None
+        groups.append((end, heavy, pending, restore_functions, functions_before_job, pipeline, job))
+        job = HeavyJob(parent=job)
+        if restore_functions is not None:
+            functions = functions.copy()
+        heavy = pending = False
+        functions_before_job = functions.copy()
+        pipeline = False
+
+    def close_group() -> None:
+        nonlocal heavy, pending, functions, functions_before_job, pipeline, job
+        _, outer_heavy, outer_pending, restore_functions, functions_before_job, pipeline, job = groups.pop()
+        pending = outer_pending or heavy or pending
+        heavy = outer_heavy
+        if restore_functions is not None:
+            functions = restore_functions
+
+    def heavy_segment(words: list[str]) -> bool:
+        # Only the unquoted shell keyword preserves function lookup.
+        while words[:1] == ["time"]:
+            words = words[1:]
+            for prefix in ("-p", "--", "!"):
+                if words[:1] == [prefix]:
+                    words = words[1:]
+        if depth > 3 or parse_only:
+            return False
+        arguments = shlex.split(" ".join(words))
+        if words[:2] == ["unset", "-f"]:
+            for name in arguments[2:]:
+                if name in functions:
+                    if conditional():
+                        current = functions[name]
+                        functions[name] = HeavyFunction(f"command {shlex.quote(name)}; {current.body}", current.heredocs)
+                    else:
+                        del functions[name]
+        return heavy_shell_segment(arguments, depth, functions)
+
+    while position < len(command):
+        in_pattern = bool(cases and cases[-1] == "pattern")
+        if (command.startswith("((", position) and not in_pattern
+                and not in_conditional and segment in ([], ["for"])):
+            continuation = False
+            found, position = heavy_shell_arithmetic(command, position + 2, depth, functions)
+            pending |= found
+            continue
+        token = None if command.startswith(("<(", ">("), position) else HEAVY_SHELL_TOKEN.match(command, position)
+        if token is None:
+            continuation = False
+            if not (segment or redirect or array_depth or in_conditional or cases and cases[-1] != "body"):
+                declaration = HEAVY_FUNCTION_HEADER.match(command, position)
+                if declaration:
+                    name = declaration["keyword"] or declaration["posix"]
+                    body_start = declaration.end()
+                    closing = "}" if declaration["body"] == "{" else ")"
+                    _, position = scan_heavy_shell(command, body_start, depth, stop=closing, parse_only=True)
+                    body = command[body_start:position - 1]
+                    defined = HeavyFunction(body)
+                    if conditional():
+                        # The definition might not run. Consider the external
+                        # command and any previous definition as well.
+                        previous = functions.get(name)
+                        defined.body = f"command {shlex.quote(name)}; {previous.body if previous else ''}\n{body}"
+                        if previous:
+                            defined.heredocs.extend(previous.heredocs)
+                    functions[name] = defined
+                    continue
+            start = position
+            raw, found, position = read_heavy_shell_word(command, position, depth, functions)
+            if redirect in {"<<", "<<-"}:
+                # The delimiter itself is subject to quote removal only.
+                raw = heavy_shell_word(command[start:position])
+                delimiter = heavy_heredoc_delimiter(raw)
+                heredocs.append((delimiter, redirect == "<<-", raw != delimiter, job, defined))
+                redirect = ""
+                continue
+            if redirect and defined is not None:
+                # The shell evaluates an attached redirection when the function runs.
+                defined.body = f": {redirect} {command[start:position]}\n" + defined.body
+            else:
+                pending |= found
+            if in_conditional:
+                in_conditional = raw != "]]"
+            elif redirect:
+                redirect = ""
+            elif array_depth:
+                continue
+            elif cases and cases[-1] == "subject":
+                cases[-1] = "in"
+            elif cases and cases[-1] == "in" and raw == "in":
+                cases[-1] = "pattern"
+                pattern_start = True
+            elif cases and raw == "esac" and (pattern_start if in_pattern else not segment):
+                cases.pop()
+                pattern_start = False
+                if groups and groups[-1][0] == "esac":
+                    close_group()
+            elif in_pattern:
+                pattern_start = False
+            elif not segment and raw == "case":
+                cases.append("subject")
+                open_group("esac")
+            elif not segment and raw == "[[":
+                in_conditional = True
+            elif not segment and groups and raw == groups[-1][0]:
+                close_group()
+            elif not segment and raw == stop == "}":
+                break
+            elif not segment and raw in {"{", "if", "while", "until", "for", "select"}:
+                open_group({"{": "}", "if": "fi"}.get(raw, "done"))
+                if raw in {"for", "select"}:
+                    segment.append(raw)
+            elif segment or raw not in HEAVY_SHELL_PREFIXES:
+                segment.append(raw)
+                descriptor_end = position if re.fullmatch(r"[0-9]+", raw) else -1
+                if command.startswith("(", position) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\+?=", raw):
+                    array_depth = 1
+                    position += 1
+            continue
+        position = token.end()
+        if in_conditional:
+            continue
+        if array_depth:
+            if token[0] == "(":
+                array_depth += 1
+            elif token[0] == ")":
+                array_depth -= 1
+            continue
+        if in_pattern:
+            if token[0] == "(":
+                if not pattern_start:
+                    pattern_depth += 1
+                pattern_start = False
+            elif token[0] == ")":
+                if pattern_depth:
+                    pattern_depth -= 1
+                else:
+                    cases[-1] = "body"
+                    pattern_start = False
+            continue
+        if token.lastgroup in {"separator", "newline"}:
+            if token.lastgroup == "newline":
+                for delimiter, strip_tabs, quoted, owner_job, owner_function in heredocs:
+                    body, position = heavy_heredoc(command, position, delimiter, strip_tabs, quoted)
+                    if not body or parse_only:
+                        continue
+                    if owner_function is not None:
+                        owner_function.heredocs.append(body)
+                    elif owner_job.foreground():
+                        _, found, _ = heavy_expansion_text(body, 0, depth, functions, double_quoted=False)
+                        heavy |= found
+                heredocs.clear()
+            if token.lastgroup == "newline" and continuation and not segment:
+                continue
+            pending |= heavy_segment(segment)
+            segment = []
+            descriptor_end = -1
+            redirect = ""
+            defined = None
+            if token[0] == "(":
+                open_group(")")
+            elif token[0] == ")":
+                if groups and groups[-1][0] == ")":
+                    close_group()
+                elif stop == ")":
+                    break
+            elif token[0] in {"|", "|&"}:
+                # Shell functions declared by pipeline stages do not normally
+                # persist in the caller's shell.
+                functions = functions_before_job.copy()
+                pipeline = True
+            elif token[0] not in {"&&", "||"}:
+                if token[0] != "&":
+                    heavy |= pending
+                else:
+                    job.background = True
+                job = HeavyJob(parent=job.parent)
+                if token[0] == "&" or pipeline:
+                    functions = functions_before_job.copy()
+                functions_before_job = functions.copy()
+                pipeline = False
+                pending = False
+                if token[0] in {";;", ";&", ";;&"} and cases and cases[-1] == "body":
+                    cases[-1] = "pattern"
+                    pattern_start = True
+            continuation = token[0] in {"&&", "||", "|", "|&"}
+            conditional_next = token[0] in {"&&", "||"}
+        elif token.lastgroup == "redirect":
+            continuation = False
+            if token.start() == descriptor_end and token[0][0] != "&":
+                segment.pop()
+            redirect = token[0]
+            descriptor_end = -1
+    else:
+        if stop:
+            raise ValueError("unclosed shell group")
+    if parse_only:
+        return False, position
+    return heavy or pending or heavy_segment(segment), position
+
+
+def leading_heavy_options(
+    args: list[str], value_options: set[str], short_value_options: str | None = None,
+    *, stop_at: tuple[str, ...] = (),
+) -> tuple[set[str], list[str]]:
+    options: set[str] = set()
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            return options, args[index + 1:]
+        if not arg.startswith("-") or arg == "-":
+            break
+        option, equals, value = arg.partition("=")
+        options.add(option)
+        if option in stop_at:
+            return options, [value, *args[index + 1:]] if equals else args[index + 1:]
+        if short_value_options is not None and re.fullmatch(r"-[a-zA-Z]+", option):
+            # A short option that takes a value consumes the rest of the bundle.
+            for position, letter in enumerate(option[1:], start=1):
+                options.add(f"-{letter}")
+                if letter in short_value_options:
+                    if position == len(option) - 1:
+                        index += 1
+                    break
+        elif option in value_options and not equals:
+            index += 1
+        index += 1
+    return options, args[index:]
+
+
+def heavy_shell_source(args: list[str]) -> str:
+    index = 0
+    command_string = False
+    noexec = False
+    while index < len(args):
+        arg = args[index]
+        if arg in {"--", "-"}:
+            index += 1
+            break
+        if arg in {"--help", "--version"}:
+            return ""
+        if not arg.startswith(("-", "+")):
+            break
+        if arg in {"--rcfile", "--init-file"}:
+            index += 2
+            continue
+        if re.fullmatch(r"[+-][a-zA-Z]+", arg):
+            if arg.startswith("-") and "c" in arg:
+                command_string = True
+            for flag in arg[1:]:
+                if flag == "n" or (flag == "o" and args[index + 1:index + 2] == ["noexec"]):
+                    noexec = arg.startswith("-")
+                if flag in {"o", "O"}:
+                    index += 1
+        index += 1
+    return args[index] if command_string and not noexec and index < len(args) else ""
+
+
+def bun_test_help(args: list[str]) -> bool:
+    remaining = iter(args)
+    for arg in remaining:
+        if arg == "--":
+            break
+        if arg == "--help":
+            return True
+        if arg in BUN_TEST_VALUE_OPTIONS or re.fullmatch(r"-[a-zA-Z]*[crt]", arg):
+            if next(remaining, None) == "--":
+                break
+    return False
+
+
+def heavy_shell_segment(words: list[str], depth: int, functions: dict[str, HeavyFunction] | None = None) -> bool:
+    while words:
+        head, *args = words
+        name = os.path.basename(head)
+        if re.match(r"^[A-Za-z_]\w*=", head):
+            words = args
+            continue
+        if functions is not None and head in functions:
+            function = functions[head]
+            return depth < 3 and (
+                any(heavy_expansion_text(doc, 0, depth + 1, functions, double_quoted=False)[1]
+                    for doc in function.heredocs)
+                or scan_heavy_shell(function.body, 0, depth + 1, functions=functions)[0]
+            )
+        functions = None  # Wrapper commands resolve external commands.
+        if name == "env":
+            if args[:1] == ["-"]:
+                args = args[1:]
+            options, words = leading_heavy_options(args, {"--unset", "--chdir"}, "uC")
+        elif name == "time":
+            options, words = leading_heavy_options(args, {"--format", "--output"}, "fo")
+            if options & {"-h", "-V"}:
+                return False
+        elif name in {"command", "exec"}:
+            options, words = leading_heavy_options(args, set(), "a" if name == "exec" else "")
+            if name == "command" and options & {"-v", "-V"}:
+                return False
+        else:
+            break
+        if options & HELP_VERSION_OPTIONS:
+            return False
+    else:
+        return False
+
+    if name == "gx" and args[:2] == ["run-heavy", "--"]:
+        return False
+    if name in {"bash", "sh", "zsh", "dash"}:
+        return unqueued_heavy_command(heavy_shell_source(args), depth + 1)
+    if name == "node":
+        options, operands = leading_heavy_options(args, NODE_VALUE_OPTIONS, stop_at=("--run",))
+        if options & (HELP_VERSION_OPTIONS | {"-h", "-v", "-c", "--check"}):
+            return False
+        if "--test" in options:
+            return True
+        if "--run" in options:
+            return bool(operands and HEAVY_JS_SCRIPTS.match(operands[0]))
+        if not operands or options & {"-e", "-p", "--eval", "--print"}:
+            return False
+        entry = HEAVY_NODE_ENTRY.search(operands[0])
+        if not entry:
+            return False
+        cli = entry[1] or entry[2]
+        return heavy_shell_segment([cli, *operands[1:]], depth) if cli else True
+    before_separator = args[:args.index("--")] if "--" in args else args
+    has_help_or_version = bool(HELP_VERSION_OPTIONS.intersection(before_separator))
+    if name in {"npm", "npx", "pnpm", "yarn", "bun", "bunx"}:
+        # npm accepts its own help/version flags after a script name until "--".
+        if name == "npm" and has_help_or_version:
+            return False
+        value_options = PACKAGE_VALUE_OPTIONS | {"-p"} if name == "npx" else PACKAGE_VALUE_OPTIONS
+        if name == "pnpm":
+            # pnpm -w is the workspace-root flag.
+            value_options = (value_options - {"-w"}) | {"--filter-prod"}
+        call_flags = ("-c", "--call")
+        options, args = leading_heavy_options(args, value_options, stop_at=call_flags if name == "npx" else ())
+        if options & HELP_VERSION_OPTIONS or not args:
+            return False
+        if name == "npx" and options.intersection(call_flags):
+            return unqueued_heavy_command(args[0], depth + 1)
+        if name == "yarn" and args[0] == "workspace":
+            options, args = leading_heavy_options(args[2:], value_options)
+            if options & HELP_VERSION_OPTIONS or not args:
+                return False
+        if name == "yarn" and args[:2] == ["workspaces", "foreach"]:
+            options, args = leading_heavy_options(
+                args[2:], {"--from", "--include", "--exclude", "--jobs"}, "j",
+            )
+            if options & (HELP_VERSION_OPTIONS | {"-n", "--dry-run"}) or not args:
+                return False
+        elif name == "yarn" and args[:2] == ["workspaces", "run"]:
+            args = args[1:]
+        if name == "pnpm" and args[0] == "recursive":
+            options, args = leading_heavy_options(args[1:], value_options)
+            if options & HELP_VERSION_OPTIONS or not args:
+                return False
+        action = args[0]
+        if name == "npm" and action == "x":
+            action = "exec"
+        if name in {"npm", "pnpm"} and action in {"t", "tst"}:
+            return True
+        if name == "npm" and action in {
+            "install-test", "it", "install-ci-test", "clean-install-test", "cit", "sit",
+        }:
+            return True
+        if name == "bun" and action == "test" and bun_test_help(args[1:]):
+            return False
+        if name == "bun" and action == "build" and has_help_or_version:
+            return False
+        if action in {"run", "run-script", "exec", "dlx"}:
+            npm_exec = name == "npm" and action == "exec"
+            options, args = leading_heavy_options(args[1:], value_options, stop_at=call_flags if npm_exec else ())
+            if options & HELP_VERSION_OPTIONS or not args:
+                return False
+            if npm_exec and options.intersection(call_flags):
+                return unqueued_heavy_command(args[0], depth + 1)
+            if action in {"run", "run-script"}:
+                return bool(HEAVY_JS_SCRIPTS.match(args[0]) or heavy_shell_segment(args[:1], depth))
+            return heavy_shell_segment(args, depth)
+        return bool(HEAVY_JS_SCRIPTS.match(args[0]) or heavy_shell_segment(args, depth))
+    if has_help_or_version:
+        return False
+    if name in {"tsc", "vite", "vitest", "next"} and "-h" in before_separator:
+        return False
+    # In TypeScript build mode, -v is verbose rather than version.
+    if (name == "tsc" and "-v" in before_separator
+            and not any(arg.lower() in {"-b", "--build"} for arg in before_separator)):
+        return False
+    if name in {"vite", "vitest"} and args == ["-v"]:
+        return False
+    if name == "nx" and (args[:2] == ["show", "projects"] or args[:1] in (["report"], ["reset"])):
+        return False
+    if name == "turbo" and args[:1] in (["bin"], ["ls"]):
+        return False
+    if name in HEAVY_JS_TOOLS:
+        return True
+    if name in {"vite", "next", "astro"}:
+        return not args or args[0] not in {"preview", "start", "telemetry", "info"}
+    return False
+
+
 def normalize_shell_segment(segment: str) -> str:
     trimmed = segment.strip()
     if not trimmed:
@@ -1626,6 +2311,17 @@ def ensure_main_rs_lock(file_path: str, session_id: str) -> str | None:
     )
 
 
+def queued_heavy_tool_input(tool_input: dict, shell_command: str) -> "dict | None":
+    """Claude Code Bash input rewritten to run the whole command in the heavy queue."""
+    if not isinstance(tool_input.get("command"), str) or tool_input.get("run_in_background"):
+        # A background shell would hold a slot for its whole lifetime; make the agent decide.
+        return None
+    gx = shutil.which("gx")
+    if not gx:
+        return None
+    return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- bash -c {shlex.quote(shell_command)}"}
+
+
 def main() -> None:
     if len(sys.argv) == 6 and sys.argv[1] == "--adaptive-command-lock":
         run_with_adaptive_command_lock(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
@@ -1637,13 +2333,26 @@ def main() -> None:
 
     session_id = input_data.get("session_id", "unknown")
     tool_input = input_data.get("tool_input", {})
+    heavy_rewrite = sys.argv[1:] == ["--heavy-only", "--rewrite"]
+    heavy_only = heavy_rewrite or sys.argv[1:] == ["--heavy-only"]
+    shell_command = extract_shell_command(tool_input)
+    if (sys.platform.startswith("linux") and (heavy_only or os.environ.get("GUARDEX_HEAVY_REQUIRE_SCOPE") == "1")
+            and input_data.get("tool_name") in {"Bash", "exec_command", "shell_command", "local_shell", "shell", "Shell"}
+            and unqueued_heavy_command(shell_command)):
+        queued = queued_heavy_tool_input(tool_input, shell_command) if heavy_rewrite else None
+        if queued is not None and input_data.get("tool_name") == "Bash":
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": queued}}))
+            sys.exit(0)
+        print("[gx] Run this build, test, or dev server with gx run-heavy -- <command>.", file=sys.stderr)
+        sys.exit(2)
+    if heavy_only:
+        sys.exit(0)
     file_path = tool_input.get("file_path", "")
     cwd = input_data.get("cwd", "")
     repo_root = resolve_repo_root(file_path, cwd)
     if not guardex_repo_is_enabled(repo_root):
         sys.exit(0)
 
-    shell_command = extract_shell_command(tool_input)
     shell_command_error = ensure_non_agent_shell_command_allowed(
         repo_root,
         shell_command,
