@@ -3,6 +3,7 @@ const { fs, path, os, GH_BIN } = require('../context');
 const { run } = require('../core/runtime');
 const { repoApiPath, repoNameWithOwner } = require('../github/api');
 const { codexReviewEffort, resolveProviderBin, withProviderStderr } = require('./provider-binary');
+const { codexQuotaStatus, describeQuota } = require('./codex-quota');
 const { partitionByAnchor } = require('./diff');
 const {
   combineBugHunterBatches,
@@ -1323,6 +1324,21 @@ function runPrReview(options, deps = {}) {
       reviewChunk(chunk, batch.timeoutMs));
     return combineReviewBatches(batches, reviews, previousImpact);
   };
+  // Ask Codex's quota before spending a run on it: an exhausted account goes
+  // straight to Claude. Only the default provider switches; an explicit
+  // --provider codex is honoured. Unknown quota keeps Codex (fail-open), and the
+  // error-time fallback below still applies.
+  if (!options.provider && provider === 'codex') {
+    // An injected runner means a test or harness: skip the real network check
+    // unless it also injects deps.codexQuota.
+    const quotaCheck = deps.codexQuota || (deps.run ? null : codexQuotaStatus);
+    const quota = quotaCheck ? quotaCheck({ env }) : null;
+    if (quota && quota.exhausted) {
+      console.log(`${TOOL_PREFIX} ${describeQuota(quota)}; reviewing with Claude`);
+      provider = 'claude';
+      model = null;
+    }
+  }
   let review;
   try {
     review = reviewWithProvider();

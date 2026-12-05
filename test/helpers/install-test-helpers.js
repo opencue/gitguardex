@@ -30,6 +30,8 @@ function withGuardexHome(extraEnv = {}, options = {}) {
     GIT_CONFIG_NOSYSTEM: '1',
     GUARDEX_HOME_DIR:
       extraEnv.GUARDEX_HOME_DIR || options.guardexHomeDir || createGuardexHomeDir(),
+    // Never ask the real ChatGPT backend for the developer's Codex quota in tests.
+    GX_CODEX_QUOTA_CHECK: '0',
     ...extraEnv,
   };
 }
@@ -142,6 +144,7 @@ function runCmd(cmd, args, cwd, options = {}) {
       GIT_CONFIG_NOSYSTEM: '1',
       GUARDEX_CLI_ENTRY: cliPath,
       GUARDEX_NODE_BIN: process.execPath,
+      GX_CODEX_QUOTA_CHECK: '0',
       ...pushBypassEnv,
       ...overrideEnv,
     },
