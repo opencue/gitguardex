@@ -258,7 +258,7 @@ function memDoctor(args) {
     `Memory pressure (10s): some ${report.pressureAvg10.some ?? 'n/a'}%, full ${report.pressureAvg10.full ?? 'n/a'}%`
   );
   console.log(
-    `Host memory guard: ${report.memoryGuard}${report.memoryGuard === 'active' ? '' : ' (run gx mem-doctor --install-guard)'}`
+    `Host memory guard: ${report.memoryGuard}${['active', 'unsupported'].includes(report.memoryGuard) ? '' : ' (run gx mem-doctor --install-guard)'}`
   );
   const recent = guardLogTail();
   if (recent.lines.length) {

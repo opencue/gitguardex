@@ -73,6 +73,10 @@ stalled() { # true only for a well-formed "full" row over the limits
       split($2,a,"="); split($3,b,"="); hit=(a[2]>=35 && b[2]>=20); exit
     } END {exit !hit}' "$psi" 2>/dev/null
 }
+mark_stop() { # remember a stop: PSI averages lag it by up to a minute
+  [[ -z "$state_dir" ]] || { date +%s > "$state_dir/last-stop"; } 2>/dev/null || true
+}
+
 short_of_ram() { # short_of_ram <limit-MiB>: a fresh MemAvailable reading below the limit
   # PSI averages (10-60 s windows) still show the stall a SIGTERM already ended,
   # so escalation to SIGKILL looks at memory alone.
@@ -121,15 +125,19 @@ classified() {
     if (w[i] ~ /^(app-server|mcp-server|mcp|login|logout|proto|completion|sandbox|debug|apply|cloud|features)$/) return -1
     return 3 # resume, fork or an initial prompt: an interactive session
   }
-  function watching(w, n, i,   k) {
-    for (k = i; k <= n; k++) if (w[k] ~ /^(--service|--service=.*|--serve|--watch|--watch=true|-w|--ui)$/) return 1
+  function watching(w, n, i, b,   k) {
+    for (k = i; k <= n; k++) {
+      if (w[k] ~ /^(--service|--service=.*|--serve|--watch|--watch=true|--ui)$/) return 1
+      if (w[k] == "-w" && b ~ /^(tsc|webpack|rollup|esbuild|vitest|mocha)$/) return 1 # elsewhere -w is not watch
+    }
     return w[i] ~ /^(dev|serve|server|watch|preview|s)$/
   }
   function tier(c, a,   w, n, i, b, s, k) {
     if (c ~ protected && !(c ~ /^chrom/ && a ~ /(^| )--user-data-dir=\/tmp\/playwright/)) return -1
     if (c ~ /^chrom/) return (a ~ /(^| )--user-data-dir=\/tmp\/playwright/) ? 1 : -1
     n = split(a, w, " "); b = base(w[1]); i = 2; script = ""
-    if (b ~ /^(node|nodejs|deno|tsx|python3?)$/) {
+    if (b == "deno") return w[i] ~ /^(test|bench|compile)$/
+    if (b ~ /^(node|nodejs|tsx|python3?)$/) {
       for (; i <= n && w[i] ~ /^-/; i++) {
         if (w[i] ~ /^--test(=.*)?$/) return 1
         if (w[i] == "-m") return (w[i+1] == "pytest") ? 1 : 0
@@ -145,11 +153,14 @@ classified() {
     if (b ~ /^cue(-upstream)?$/ && w[i] == "launch" && w[i+1] == "codex") return codex_tier(w, n, i + 2)
     if (b == "codex-companion") return 2
     if (b == "cargo") { if (w[i] ~ /^\+/) i++; return w[i] ~ /^(build|b|check|c|test|t|bench|clippy|rustc)$/ }
-    if (b ~ /^(rustc|cc1|cc1plus|ld|ld\.lld|mold|tsc|jest|mocha|pytest|webpack|esbuild|rollup|ninja|make|gradle|vitest)$/) return !watching(w, n, i)
+    if (b ~ /^(rustc|cc1|cc1plus|ld|ld\.lld|mold|tsc|jest|mocha|pytest|webpack|esbuild|rollup|ninja|make|gradle|vitest)$/) return !watching(w, n, i, b)
     if (b == "playwright") return w[i] == "test"
     if (b ~ /^(turbo|nx)$/) {
-      if (w[i] ~ /^(run|run-many)$/) i++
-      for (; i <= n && w[i] ~ /^-/; i++) if (w[i] ~ /^(-t|--target|--targets|--filter|-F)$/) i++
+      if (w[i] ~ /^(run|run-many|affected)$/) i++
+      for (; i <= n && w[i] ~ /^-/; i++) {
+        if (w[i] ~ /^(-t|--target|--targets)$/) return w[i+1] ~ /(^|[:,])(test|build|typecheck|e2e)([:_,-]|$)/
+        if (w[i] ~ /^(--filter|-F)$/) i++
+      }
       return w[i] ~ /(^|:)(test|build|typecheck|e2e)([:_-]|$)/
     }
     if (b ~ /^(next|vite|astro|nuxt|svelte-kit)$/) return w[i] == "build"
@@ -223,6 +234,12 @@ if ! host="$(host_available_mib)"; then
 fi
 pressure=0
 stalled && pressure=1
+# The 10-60 s PSI averages still show a stall a recent stop already ended:
+# for a minute after one, act on MemAvailable alone.
+if (( pressure )) && [[ -n "$state_dir" ]] && read -r last_stop < "$state_dir/last-stop" 2>/dev/null &&
+  [[ "$last_stop" =~ ^[0-9]+$ ]] && (( $(date +%s) - last_stop < 60 )); then
+  pressure=0
+fi
 
 # Leave evidence: under pressure, name the largest processes (name and script only).
 if (( host < notify_below || pressure )); then
@@ -259,6 +276,7 @@ if (( runaway_mib > 0 )); then
       say 'Memory guard: could not signal runaway pid %s (it exited or was replaced).' "$big_pid"
       exit 0
     fi
+    mark_stop
     alarm critical 0 "Runaway process stopped: ${big_mib} MiB" "${big_comm} pid ${big_pid} grew past ${runaway_mib} MiB."
     sleep 3
     if short_of_ram "$critical"; then signal_members KILL "$members" >/dev/null; fi
@@ -296,6 +314,7 @@ while read -r bytes target_available target_cgroup; do
     continue
   fi
   say 'Memory guard: %s accepted SIGTERM.' "$target"
+  mark_stop
   alarm critical 0 "Low RAM: ${target_available} MiB free" "Stopping GitGuardex heavy job ${target} ($((bytes/1024/1024)) MiB)."
   sleep 2
   # Escalate only the scope that accepted SIGTERM, and only while RAM is still short.
@@ -318,6 +337,7 @@ if (( host < critical || pressure )); then
       say 'Memory guard: could not signal %s tree pid %s (it exited or was replaced).' "${label[$rtier]}" "$rpid"
       exit 0
     fi
+    mark_stop
     alarm critical 0 "Low RAM: ${host} MiB free" "Stopped ${label[$rtier]} pid ${rpid} (${rmib} MiB)."
     sleep 3
     # Escalate only while RAM is still short; a job that exits on SIGTERM frees it.

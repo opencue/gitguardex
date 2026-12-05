@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
-const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
@@ -591,7 +591,7 @@ function guardHarness(t) {
         GX_GUARD_LOG: log,
         GX_GUARD_PROC: path.join(dir, 'proc'),
         GX_GUARD_MEMINFO: path.join(dir, 'meminfo'),
-        GX_GUARD_PRESSURE: path.join(dir, 'none'),
+        GX_GUARD_PRESSURE: path.join(dir, 'pressure'),
         GX_GUARD_CGROUP_MANAGER: path.join(dir, 'cg'),
       },
     });
@@ -600,7 +600,7 @@ function guardHarness(t) {
 }
 
 test('memory guard stops the largest build/test tree first and never an agent CLI', { skip: !linux }, (t) => {
-  const { guard } = guardHarness(t);
+  const { dir, guard } = guardHarness(t);
   const rows = [
     [9000100, 1, 900, 'claude', '/usr/bin/claude --append-system-prompt npm run test build'],
     [9000200, 9000100, 5, 'bash', 'bash -c npm test'],
@@ -649,6 +649,15 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   assert.doesNotMatch(miscRun.stdout + miscRun.stderr, /import_secret_token|escape sequence/);
 
   assert.equal(guard(rows, 20000).stdout, '');
+
+  // Memory stalls stop a job even with RAM free, but not within a minute of a
+  // stop: the PSI averages still show the stall that stop ended.
+  writeFileSync(path.join(dir, 'pressure'), 'some avg10=60.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=50.00 avg60=30.00 avg300=5.00 total=1\n');
+  assert.match(guard(rows, 20000).stdout, /stopping build\/test tree pid 9000210/);
+  mkdirSync(path.join(dir, 'gx-memory-guard'), { recursive: true });
+  writeFileSync(path.join(dir, 'gx-memory-guard/last-stop'), `${Math.floor(Date.now() / 1000)}\n`);
+  assert.equal(guard(rows, 20000).stdout, '');
+  rmSync(path.join(dir, 'pressure'));
   // Thresholds scale with RAM: 3 GiB free on a 6 GiB host is healthy, not critical.
   assert.equal(guard(rows, 3000, 6000).stdout, '');
 });
