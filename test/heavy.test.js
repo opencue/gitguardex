@@ -519,7 +519,7 @@ test('install-hooks registers the heavy guard in every Claude and Codex config o
 
 test('install-guard writes the memory guard and its timer once and enables it', { skip: !linux }, (t) => {
   const { installMemoryGuard } = require('../package/gitguardex/src/heavy');
-  const home = mkdtempSync(path.join(tmpdir(), 'gx-guard-home-'));
+  const home = mkdtempSync(path.join(tmpdir(), 'gx guard %h-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const calls = [];
   const systemctl = (...args) => {
@@ -530,17 +530,21 @@ test('install-guard writes the memory guard and its timer once and enables it', 
   writeFileSync(unavailable, 'echo "pidfd probe failed"; exit 2\n');
   assert.throws(() => installMemoryGuard({ home, systemctl, source: unavailable }), /pidfd probe failed/);
   assert.deepEqual(calls, []);
-  const first = installMemoryGuard({ home, systemctl });
+  const first = installMemoryGuard({ home, env: {}, systemctl });
   assert.deepEqual(first.results.map(({ status }) => status), ['created', 'created', 'created']);
   assert.deepEqual(calls, ['daemon-reload', 'enable --now gx-build-memory-guard.timer']);
   const service = readFileSync(path.join(home, '.config/systemd/user/gx-build-memory-guard.service'), 'utf8');
-  assert.ok(service.includes(`ExecStart=/usr/bin/env bash ${JSON.stringify(first.script)}`));
+  assert.ok(service.includes(`ExecStart=/usr/bin/env bash ${JSON.stringify(first.script.replace('%h', '%%h'))}`));
   assert.doesNotMatch(service, /^Nice=-/m);
   assert.match(readFileSync(path.join(home, '.config/systemd/user/gx-build-memory-guard.timer'), 'utf8'), /OnUnitInactiveSec=5s/);
-  const second = installMemoryGuard({ home, systemctl });
+  const second = installMemoryGuard({ home, env: {}, systemctl });
   assert.ok(second.results.every(({ status }) => status === 'unchanged'));
+  const configHome = path.join(home, 'alternate config');
+  const alternate = installMemoryGuard({ home, env: { XDG_CONFIG_HOME: configHome }, systemctl });
+  assert.deepEqual(alternate.results.map(({ status }) => status), ['unchanged', 'created', 'created']);
+  assert.ok(existsSync(path.join(configHome, 'systemd/user/gx-build-memory-guard.timer')));
   assert.throws(
-    () => installMemoryGuard({ home, systemctl: () => ({ status: 1, stderr: 'no user bus' }) }),
+    () => installMemoryGuard({ home, env: {}, systemctl: () => ({ status: 1, stderr: 'no user bus' }) }),
     /daemon-reload failed: no user bus/
   );
 });
@@ -604,6 +608,9 @@ test('memory guard ranks eligible unqueued trees by tier then size and keeps arg
   proc(220, 210, 40, 'node', ['node', 'scripts/site.test.mjs']);
   proc(230, 225, 70, 'esbuild', ['esbuild', 'site.ts', '--bundle']);
   proc(240, 1, 160, 'node', ['node', 'node_modules/.bin/vitest', 'run', 'site.test.mjs']);
+  proc(245, 240, 2000, 'node', ['node', 'dev-server.js']);
+  proc(246, 240, 2000, 'codex', ['codex', '--enable', 'feature', 'mcp-server']);
+  proc(247, 240, 2000, 'codex', ['codex', 'exec']);
   proc(300, 1, 1500, 'node', ['node', '/usr/bin/codex', '--yolo']);
   proc(310, 1, 80, 'codex', ['codex', '-c', 'key=value', 'exec']);
   proc(400, 210, 3000, 'postgres', ['postgres: writer']);
@@ -635,6 +642,7 @@ test('memory guard ranks eligible unqueued trees by tier then size and keeps arg
   const stalled = guard(20000);
   assert.match(stalled, /stopping build\/test tree pid 210 \(170 MiB\)/);
   assert.doesNotMatch(stalled, /private-value|scripts\/site|run-small\.scope/);
+  rmSync(path.join(env.GX_GUARD_PROC, '247'), { recursive: true });
   for (const pid of [210, 220, 230]) rmSync(path.join(env.GX_GUARD_PROC, String(pid)), { recursive: true });
   assert.match(guard(20000), /stopping build\/test tree pid 240 \(160 MiB\)/);
   rmSync(path.join(env.GX_GUARD_PROC, '240'), { recursive: true });
@@ -651,56 +659,89 @@ test('memory guard ranks eligible unqueued trees by tier then size and keeps arg
   assert.match(guard(20000, ['--dry-run'], 1), /unqueued scan failed/);
 });
 
-test('memory guard tracks late children, rejects reused PIDs and skips failed root signals', { skip: !linux }, () => {
+test('memory guard retries failed roots and signals only observed, eligible job members under pressure', { skip: !linux }, () => {
   const result = spawnSync('python3', ['-c', String.raw`
 import contextlib
 import io
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-source = Path(sys.argv[1]).read_text().split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+script = Path(sys.argv[1]).read_text()
+source = script.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
 sys.argv[1] = "0"
 guard = {}
 exec(source, guard)
 guard["original_probe"] = guard["probe_signaling"]
+guard["original_read_process"] = guard["read_process"]
+guard["original_pressure"] = guard["under_pressure"]
 process = guard["Process"]
-denied = process(9, 1, 9, 1000, 1, 1, 1)
-root = process(10, 1, 10, 60, 1, 10, 1)
-wrapper = process(13, 10, 11, 5000, None, 10, 1)
-old = process(11, 13, 11, 50, 0, 10, 1)
-reused = process(11, 1, 14, 50, 0, 1, 1)
-late = process(12, 1, 13, 30, 0, 10, 1)
-unrelated = process(14, 1, 15, 30, 0, 1, 1)
+parent = process(9, 1, 9, 1000, 1)
+root = process(10, 9, 10, 60, 1)
+wrapper = process(13, 10, 11, 5000, None)
+old = process(11, 13, 11, 50, 1)
+reused = process(11, 1, 14, 50, 1)
+late = process(12, 13, 13, 30, 1)
+sibling = process(14, 9, 15, 30, 1)
+server = process(15, 10, 16, 3000, 0)
+codex = process(16, 1, 17, 1000, 2)
 
-def check(fail_kill):
-    initial = {9: denied, 10: root, 11: old, 13: wrapper}
-    current = {9: denied, 11: reused, 12: late, 14: unrelated}
-    snapshots = iter([
-        (initial, guard["defaultdict"](list, {10: [wrapper], 13: [old]})),
-        (current, guard["defaultdict"](list)),
-    ])
+def check(fail_kill=False, parent_exits=False, pressure=True):
+    current = {p.pid: p for p in (parent, root, wrapper, old, sibling, server, codex)}
     events = []
+
+    def snapshot():
+        children = guard["defaultdict"](list)
+        for item in current.values():
+            children[item.parent].append(item)
+        return current.copy(), children
 
     def send(fd, sig):
         events.append((fd, sig))
-        if fd == 9 or (fd == 12 and (sig == 15 or fail_kill)):
+        if fd == 9 and parent_exits:
+            del current[9]
+            raise ProcessLookupError()
+        if fd == 9 or (fd == 12 and sig == 9 and fail_kill):
             raise PermissionError()
 
     def sleep(_):
-        initial.clear()
-        initial.update(current)
+        current.pop(10, None)
+        current.update({11: reused, 12: late})
 
-    guard.update(snapshot=lambda: next(snapshots), read_process=initial.get, probe_signaling=lambda: True)
+    guard.update(snapshot=snapshot, read_process=current.get, probe_signaling=lambda: True,
+                 under_pressure=lambda: pressure)
     with patch("os.pidfd_open", side_effect=lambda pid: pid, create=True), patch("os.close"), \
          patch("signal.pidfd_send_signal", side_effect=send, create=True), patch("time.sleep", side_effect=sleep), \
          patch("time.monotonic", side_effect=[0, 0, 3]), contextlib.redirect_stdout(io.StringIO()) as output:
         assert guard["main"]() == (4 if fail_kill else 0)
-    assert events == [(9, 15), (10, 15), (11, 15), (12, 15), (12, 9)], events
+    expected = [(9, 15), (10, 15), (11, 15)]
+    if pressure:
+        expected += [(12, 15), (12, 9)]
+    assert events == expected, events
     assert output.getvalue().startswith("incomplete stop for tree pid 10" if fail_kill else "10 "), output.getvalue()
 
-check(False)
-check(True)
+check()
+check(fail_kill=True)
+check(parent_exits=True)
+check(pressure=False)
+with patch.object(Path, "read_text", side_effect=PermissionError()):
+    assert guard["original_read_process"](99) is None
+
+with TemporaryDirectory() as directory:
+    meminfo, psi = Path(directory) / "meminfo", Path(directory) / "pressure"
+    helpers = script[script.index("host_available_mib()"):script.index("alarm()")]
+    sys.argv[2:] = [helpers + 'meminfo="$1" psi="$2" critical="$3"\nunqueued_pressure',
+                    str(meminfo), str(psi), "3584"]
+    for available, stalls, expected in [
+        ("MemAvailable: 1024000 kB", "", True),
+        ("MemAvailable: 20480000 kB", "", False),
+        ("MemAvailable: 20480000 kB", "full avg10=35.00 avg60=20.00", True),
+        ("MemAvailable: invalid kB", "full avg10=35.00 avg60=20.00", False),
+    ]:
+        meminfo.write_text(available + "\n")
+        psi.write_text(stalls + "\n")
+        assert guard["original_pressure"]() is expected
 with patch.dict(guard, {"os": object(), "probe_signaling": guard["original_probe"]}), contextlib.redirect_stdout(io.StringIO()) as output:
     assert guard["main"]() == 2
 assert "Python lacks pidfd" in output.getvalue()
@@ -716,6 +757,7 @@ assert "pidfd probe failed" in output.getvalue()
 test('memory guard stops the largest labeled scope and notifies on each stop', { skip: !linux }, (t) => {
   const { dir, env, guard, stub, mkdirSync } = guardFixture(t);
   const { guardLogTail } = require('../package/gitguardex/src/heavy');
+  env.HOME = path.join(dir, 'home');
   const slice = path.join(env.GX_GUARD_CGROUP_MANAGER, 'app.slice/app-gxheavy.slice');
   for (const [name, mib] of [['a-small', 600], ['b-largest', 900], ['c-unrelated', 1400]]) {
     const scope = path.join(slice, 'run-' + name + '.scope');
@@ -747,8 +789,9 @@ test('memory guard stops the largest labeled scope and notifies on each stop', {
   ]);
   assert.equal(calls.filter((line) => line.startsWith('notice ')).length, 2);
   const { lines } = guardLogTail(5, env.GX_GUARD_LOG);
-  assert.equal(lines.length, 2);
+  assert.equal(lines.length, 4);
   assert.match(lines[0], /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d Memory warning:.*run-b-largest\.scope/);
+  assert.match(lines[1], /sent SIGTERM to queued scope run-b-largest\.scope/);
   assert.deepEqual(guardLogTail(5, path.join(dir, 'missing.log')).lines, []);
 
   env.GX_GUARD_LOG = 'guard.log';
@@ -758,7 +801,17 @@ test('memory guard stops the largest labeled scope and notifies on each stop', {
     assert.match(guard(invalid, []), /no valid MemAvailable reading/);
   }
   assert.equal(readFileSync(env.FIXTURE_CALLS, 'utf8'), '');
-  assert.match(readFileSync(path.join(dir, 'guard.log'), 'utf8'), /no valid MemAvailable reading/);
+  const log = path.join(dir, 'guard.log');
+  assert.match(readFileSync(log, 'utf8'), /no valid MemAvailable reading/);
+  const home = process.env.HOME;
+  process.env.HOME = env.HOME;
+  try {
+    const recorded = guardLogTail();
+    assert.equal(recorded.file, log);
+    assert.match(recorded.lines.at(-1), /no valid MemAvailable reading/);
+  } finally {
+    process.env.HOME = home;
+  }
 
   // Recreate the large scope and fail its TERM. The smaller scope should still
   // escalate even when the notification timestamp cannot be written.
@@ -778,6 +831,9 @@ test('memory guard stops the largest labeled scope and notifies on each stop', {
     'esac\n',
   ].join('\n'));
   assert.match(guard(4500, []), /SIGTERM failed for run-b-largest\.scope/);
+  const stopRecords = guardLogTail(5, log).lines.filter((line) => line.includes('sent SIGTERM to queued scope'));
+  assert.equal(stopRecords.length, 1);
+  assert.match(stopRecords[0], /sent SIGTERM to queued scope run-a-small\.scope/);
   assert.match(readFileSync(env.FIXTURE_CALLS, 'utf8'), /SIGKILL run-a-small\.scope/);
 
   env.XDG_RUNTIME_DIR = blockedRuntime + '/gx-memory-guard/notify-critical/file';

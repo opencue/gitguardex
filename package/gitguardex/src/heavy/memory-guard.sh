@@ -18,8 +18,11 @@ dry_run=0
 [[ "${1:-}" != --dry-run ]] || dry_run=1
 
 log_file="${GX_GUARD_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/gitguardex/memory-guard.log}"
+[[ "$log_file" = /* ]] || log_file="$PWD/$log_file"
+# mem-doctor needs the service's resolved path, including any unit override.
+log_path_file="$HOME/.local/state/gitguardex/memory-guard.log-path"
 say() { # say <printf-format> [args...]: journal line + timestamped log file entry
-  local line
+  local line recorded_path temporary
   # shellcheck disable=SC2059
   line="$(printf "$@")"
   printf '%s\n' "$line"
@@ -28,7 +31,15 @@ say() { # say <printf-format> [args...]: journal line + timestamped log file ent
   if [[ -f "$log_file" ]] && (( $(stat -c %s "$log_file" 2>/dev/null || echo 0) > 5242880 )); then
     mv -f "$log_file" "$log_file.1" 2>/dev/null || true
   fi
-  printf '%s %s\n' "$(date '+%F %T')" "$line" >> "$log_file" 2>/dev/null || true
+  printf '%s %s\n' "$(date '+%F %T')" "$line" >> "$log_file" 2>/dev/null || return 0
+  IFS= read -r recorded_path 2>/dev/null < "$log_path_file" || recorded_path=
+  if [[ "$recorded_path" != "$log_file" ]]; then
+    mkdir -p -- "${log_path_file%/*}" 2>/dev/null || return 0
+    temporary="$(mktemp -- "${log_path_file}.XXXXXX" 2>/dev/null)" || return 0
+    if ! { printf '%s\n' "$log_file" > "$temporary" && mv -f -- "$temporary" "$log_path_file"; } 2>/dev/null; then
+      rm -f -- "$temporary" 2>/dev/null || true
+    fi
+  fi
 }
 
 host_available_mib() {
@@ -61,6 +72,12 @@ stalled() {
     awk '/^full / && $2 ~ /^avg10=[0-9]+(\.[0-9]+)?$/ && $3 ~ /^avg60=[0-9]+(\.[0-9]+)?$/ {
       split($2,a,"="); split($3,b,"="); stalled=(a[2]>=35 && b[2]>=20); exit
     } END { exit !stalled }' "$psi"
+}
+
+unqueued_pressure() {
+  local host
+  host="$(host_available_mib)" || return 1
+  (( host < critical )) || stalled
 }
 
 alarm() { # alarm <urgency> <min-interval-s> <title> <body>
@@ -122,10 +139,13 @@ tree_pids() {
 }
 
 pick_build() {
-  python3 - "${1:-$dry_run}" <<'PY'
+  python3 - "${1:-$dry_run}" "$(declare -f host_available_mib stalled unqueued_pressure)
+meminfo=\$1 psi=\$2 critical=\$3
+unqueued_pressure" "$meminfo" "$psi" "$critical" <<'PY'
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 from collections import defaultdict, namedtuple
@@ -135,7 +155,7 @@ dry_run = sys.argv[1] == "1"
 proc = Path(os.environ.get("GX_GUARD_PROC", "/proc") if dry_run else "/proc")
 uid = os.geteuid()
 page_kib = os.sysconf("SC_PAGE_SIZE") // 1024
-Process = namedtuple("Process", "pid parent start rss tier group session")
+Process = namedtuple("Process", "pid parent start rss tier")
 protected = re.compile(
     r"^(claude|gnome-|gdm|Xwayland|Xorg|systemd|dbus|pipewire|wireplumber|"
     r"postgres|mysqld|redis|containerd|dockerd|docker-proxy|tmux|screen|"
@@ -248,7 +268,10 @@ def classify(name, argv):
     if codex.fullmatch(command):
         args = position(args, {"-c": True, "--config": True, "-p": True, "--profile": True,
                                "-C": True, "--cd": True, "--yolo": False,
-                               "--full-auto": False, "--oss": False})
+                               "--full-auto": False, "--oss": False, "--strict-config": False,
+                               "--enable": True, "--disable": True})
+        if args[:1] == ["mcp-server"]:
+            return None
         return 2 if args[:1] in (["exec"], ["e"]) else 3
     return 0
 
@@ -268,9 +291,8 @@ def read_process(pid):
             return None
         argv = os.fsdecode((directory / "cmdline").read_bytes()).rstrip("\0").split("\0")
         tier = classify(name, argv)
-        return Process(pid, int(fields[1]), int(fields[19]), int(fields[21]) * page_kib,
-                       tier, int(fields[2]), int(fields[3]))
-    except (FileNotFoundError, ProcessLookupError):
+        return Process(pid, int(fields[1]), int(fields[19]), int(fields[21]) * page_kib, tier)
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
         pass
     return None
 
@@ -285,12 +307,13 @@ def snapshot():
     return processes, children
 
 
-def tree(roots, children):
+def tree(roots, children, tier):
     seen = {root.pid: root for root in roots}
     members = list(seen.values())
     for parent in members:
         for child in children[parent.pid]:
-            if child.pid not in seen and child.start >= parent.start:
+            if (child.pid not in seen and child.start >= parent.start
+                    and child.tier in (None, 0, tier)):
                 seen[child.pid] = child
                 members.append(child)
     return members
@@ -298,7 +321,7 @@ def tree(roots, children):
 
 def live(process):
     current = read_process(process.pid)
-    return current is not None and current.start == process.start and current.tier is not None
+    return current is not None and current.start == process.start and current.tier == process.tier
 
 
 def send(process, fd, sig):
@@ -313,24 +336,27 @@ def send(process, fd, sig):
         return False
 
 
+def under_pressure():
+    command, *args = sys.argv[2:]
+    return subprocess.run(["bash", "-c", command, "gx-memory-guard", *args],
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
 def stop(root, members):
     handles = {}
     unopened = {}
-    groups = {}
     tracked = {}
 
     def terminate(process):
         key = (process.pid, process.start)
         tracked[key] = process
-        if process.tier is None:
+        if process.tier != root.tier:
             return True
         if key in handles:
             return True
         if not live(process):
             unopened.pop(key, None)
             return False
-        if process.pid == process.group:
-            groups[process.group] = process
         try:
             # Keep the kernel identity across the grace period, even if the PID is reused.
             fd = os.pidfd_open(process.pid)
@@ -349,27 +375,23 @@ def stop(root, members):
         deadline = time.monotonic() + 3
         while True:
             time.sleep(max(0, min(0.25, deadline - time.monotonic())))
+            if not under_pressure():
+                return True
             processes, children = snapshot()
             # Keep tracking observed children when their original parent exits.
             anchors = []
             for process in tracked.values():
                 current = processes.get(process.pid)
-                if current is not None and current.start == process.start:
+                if (current is not None and current.start == process.start
+                        and current.tier in (None, 0, root.tier)):
                     anchors.append(current)
-            # A dedicated process group survives its leader and can retain children
-            # forked during TERM. Shared shell/session groups are never swept.
-            for group, leader in list(groups.items()):
-                current = processes.get(group)
-                if current is not None and current.start != leader.start:
-                    del groups[group]
-            for member in processes.values():
-                leader = groups.get(member.group)
-                if leader and member.session == leader.session and member.start >= leader.start:
-                    anchors.append(member)
-            for member in tree(anchors, children):
+            # Group membership cannot distinguish an orphan from a pipeline sibling.
+            for member in tree(anchors, children, root.tier):
                 terminate(member)
             if time.monotonic() >= deadline:
                 break
+        if not under_pressure():
+            return True
         failed = [process.pid for process in unopened.values() if live(process)]
         for process, fd in handles.values():
             if send(process, fd, signal.SIGKILL) is False and live(process):
@@ -411,28 +433,39 @@ def main():
         return 3
 
 
-def select_and_stop():
-    processes, children = snapshot()
+def candidates_for(processes, children, failed):
     candidates = []
     for process in processes.values():
-        if not process.tier:
+        if not process.tier or (process.pid, process.start) in failed:
             continue
         parent = processes.get(process.parent)
-        while parent and parent.tier is None and parent.start <= process.start:
+        while parent and not parent.tier and parent.start <= process.start:
             parent = processes.get(parent.parent)
-        if parent and parent.tier == process.tier and parent.start <= process.start:
+        if (parent and parent.tier == process.tier and parent.start <= process.start
+                and (parent.pid, parent.start) not in failed):
             continue
-        members = tree([process], children)
-        rss = sum(member.rss for member in members if member.tier is not None)
+        members = tree([process], children, process.tier)
+        rss = sum(member.rss for member in members if member.tier == process.tier)
         candidates.append((process, rss, members))
-    for process, rss, members in sorted(candidates, key=lambda job: (job[0].tier, -job[1], job[0].pid)):
+    return candidates
+
+
+def select_and_stop():
+    failed = set()
+    while True:
+        processes, children = snapshot()
+        candidates = candidates_for(processes, children, failed)
+        if not candidates:
+            break
+        process, rss, members = min(candidates, key=lambda job: (job[0].tier, -job[1], job[0].pid))
         stopped = True if dry_run else stop(process, members)
         if stopped:
             print(process.pid, rss // 1024, labels[process.tier])
             return 0
         if stopped is None:
             return 4
-    if candidates:
+        failed.add((process.pid, process.start))
+    if failed:
         print("SIGTERM failed or the job exited for every eligible root")
         return 4
     return 0
@@ -503,6 +536,7 @@ while read -r largest index; do
     say 'Memory guard: SIGTERM failed for %s.' "$target"
     continue
   fi
+  say 'Memory guard: sent SIGTERM to queued scope %s.' "$target"
   alarm critical 0 "Low RAM: ${target_available} MiB free" "Stopping GitGuardex heavy job ${target} ($((largest/1024/1024)) MiB)."
   sleep 2
   if systemctl --user is-active --quiet "$target"; then
@@ -528,8 +562,12 @@ if (( host < critical || pressure )); then
   esac
   read -r rpid rmib label <<< "$selection" || true
   if [[ -n "${rpid:-}" ]]; then
-    say 'CRITICAL: %s MiB host headroom; stopping %s tree pid %s (%s MiB).' "$host" "$label" "$rpid" "$rmib"
-    alarm critical 0 "Low RAM: ${host} MiB free" "Stopped ${label} tree pid ${rpid} (${rmib} MiB)."
+    if (( dry_run )); then
+      say 'CRITICAL: %s MiB host headroom; stopping %s tree pid %s (%s MiB).' "$host" "$label" "$rpid" "$rmib"
+    else
+      say 'CRITICAL: %s MiB host headroom; sent SIGTERM to %s tree pid %s (%s MiB).' "$host" "$label" "$rpid" "$rmib"
+      alarm critical 0 "Low RAM: ${host} MiB free" "Sent SIGTERM to ${label} tree pid ${rpid} (${rmib} MiB)."
+    fi
     exit 0
   fi
   say 'CRITICAL: %s MiB host headroom; no build/test/Codex tree to stop.' "$host"

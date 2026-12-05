@@ -131,7 +131,7 @@ function guardUnits(script) {
       '',
       '[Service]',
       'Type=oneshot',
-      `ExecStart=/usr/bin/env bash ${JSON.stringify(script)}`,
+      `ExecStart=/usr/bin/env bash ${JSON.stringify(script.replaceAll('%', '%%'))}`,
       '',
     ].join('\n'),
     timer: [
@@ -170,14 +170,15 @@ const systemctlUser = (...args) =>
   spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8', timeout: 10000 });
 
 /** Install the host memory guard as a systemd user timer (replaces an older gx-build-memory-guard). */
-function installMemoryGuard({ home = homedir(), systemctl = systemctlUser, source = guardScript } = {}) {
+function installMemoryGuard({ home = homedir(), env = process.env, systemctl = systemctlUser, source = guardScript } = {}) {
   const probe = spawnSync('bash', [source, '--check-signaling'], { encoding: 'utf8', timeout: 10000 });
   if (probe.status !== 0) {
     const detail = (probe.stdout || probe.stderr || probe.error?.message || '').trim();
     throw new Error(`Host memory guard requires Python 3 and working pidfd signaling${detail ? `: ${detail}` : ''}`);
   }
   const script = path.join(home, '.local', 'share', 'gitguardex', 'memory-guard.sh');
-  const unitDir = path.join(home, '.config', 'systemd', 'user');
+  const configHome = path.isAbsolute(env.XDG_CONFIG_HOME || '') ? env.XDG_CONFIG_HOME : path.join(home, '.config');
+  const unitDir = path.join(configHome, 'systemd', 'user');
   const units = guardUnits(script);
   const results = [
     [script, writeIfChanged(script, fs.readFileSync(source, 'utf8'), 0o755)],
@@ -196,6 +197,13 @@ function installMemoryGuard({ home = homedir(), systemctl = systemctlUser, sourc
 }
 
 function guardLogFile(env = process.env, home = homedir()) {
+  try {
+    const recorded = fs.readFileSync(path.join(home, '.local', 'state', 'gitguardex', 'memory-guard.log-path'), 'utf8');
+    const file = recorded.replace(/\n$/, '');
+    if (path.isAbsolute(file)) return file;
+  } catch (_error) {
+    // The guard has not recorded a log path yet.
+  }
   return (
     env.GX_GUARD_LOG ||
     path.join(env.XDG_STATE_HOME || path.join(home, '.local', 'state'), 'gitguardex', 'memory-guard.log')
