@@ -660,9 +660,10 @@ test('memory guard stops the largest build/test tree first and never an agent CL
 
   // A combined inline-code flag (-pe, -uc) never names its code as a script; a bad override is ignored.
   const inline = [[9000100, 1, 900, 'claude', 'claude'], [9001300, 1, 8000, 'node', 'node -pe secret_code']];
+  inline.push([9001310, 1, 7000, 'python3', 'python3 -cimport_os secret_two'], [9001320, 1, 6000, 'node', 'node --eval=x secret_three']);
   const inlineRun = guard(inline, 1000, 0, ['--dry-run']);
   assert.match(inlineRun.stdout, /^Top RAM: pid 9001300 8000 node node$/m);
-  assert.doesNotMatch(inlineRun.stdout, /secret_code/);
+  assert.doesNotMatch(inlineRun.stdout, /secret_code|secret_two|secret_three|import_os/);
 
   // Watch variants of package scripts and targets are watchers, not jobs.
   const watchers = [

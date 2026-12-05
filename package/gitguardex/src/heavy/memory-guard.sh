@@ -16,7 +16,7 @@ total_mib="${total_mib:-0}"
 # reserve 7 GiB/22%, notify 5 GiB/16%, critical 3.5 GiB/11% (above earlyoom's 10%).
 scaled() { local cap="$1" percent="$2" share; share=$(( total_mib * percent / 100 )); (( total_mib == 0 || share > cap )) && echo "$cap" || echo "$share"; }
 mib() { # mib <override> <default>: a whole-MiB override, else the default
-  if [[ "$1" =~ ^[0-9]+$ ]]; then echo "$1"; else
+  if [[ "$1" =~ ^[0-9]+$ ]]; then echo "$(( 10#$1 ))"; else # base 10: "08" is 8, not octal
     [[ -z "$1" ]] || echo "Memory guard: ignoring non-numeric MiB value '$1'." >&2
     echo "$2"; fi
 }
@@ -150,7 +150,8 @@ classified() {
       for (; i <= n && w[i] ~ /^-/; i++) {
         if (w[i] ~ /^--test(=.*)?$/) return 1
         if (w[i] == "-m") return (w[i+1] == "pytest") ? 1 : 0
-        if (w[i] ~ /^(--eval|--print)$/ || w[i] ~ /^-[A-Za-z]*[cep]$/) return 0 # inline code (-c, -pe, -uc): no script to name
+        # Inline code (-c, -pe, -uc, -cCODE, --eval=CODE): no script to name.
+        if (w[i] ~ /^--(eval|print)(=.*)?$/ || w[i] ~ /^-[A-Za-z]*[cep]/) return 0
         if (w[i] ~ /^(-r|--require|--import|--loader|--experimental-loader|-W|-X)$/) i++
       }
       if (i > n) return 0
