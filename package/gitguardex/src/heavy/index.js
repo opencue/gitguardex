@@ -191,6 +191,22 @@ function installMemoryGuard({ home = homedir(), systemctl = systemctlUser, sourc
   return { script, results };
 }
 
+function guardLogFile(env = process.env, home = homedir()) {
+  return (
+    env.GX_GUARD_LOG ||
+    path.join(env.XDG_STATE_HOME || path.join(home, '.local', 'state'), 'gitguardex', 'memory-guard.log')
+  );
+}
+
+/** Last stops and pressure snapshots the host memory guard recorded. */
+function guardLogTail(count = 5, file = guardLogFile()) {
+  try {
+    return { file, lines: fs.readFileSync(file, 'utf8').trimEnd().split('\n').slice(-count) };
+  } catch (_error) {
+    return { file, lines: [] };
+  }
+}
+
 function memoryGuardStatus(systemctl = systemctlUser) {
   if (process.platform !== 'linux') return 'unsupported';
   const result = systemctl('is-active', `${GUARD_UNIT}.timer`);
@@ -244,6 +260,11 @@ function memDoctor(args) {
   console.log(
     `Host memory guard: ${report.memoryGuard}${report.memoryGuard === 'active' ? '' : ' (run gx mem-doctor --install-guard)'}`
   );
+  const recent = guardLogTail();
+  if (recent.lines.length) {
+    console.log(`Guard log (${recent.file}), latest:`);
+    for (const line of recent.lines) console.log(`  ${line}`);
+  }
   console.log(
     `systemd worker scope: ${report.scopeAvailable ? `available, MemoryHigh ${gib(report.memoryHighBytes)}, MemoryMax ${gib(report.memoryMaxBytes)}, MemorySwapMax ${gib(report.memorySwapMaxBytes)} per job` : 'unavailable'} (${report.scopeRequired ? 'required' : 'optional'})`
   );
@@ -299,6 +320,7 @@ module.exports = {
   installHeavyHooks,
   installMemoryGuard,
   memoryGuardStatus,
+  guardLogTail,
   memDoctor,
   runHeavy,
   heavyInvocation,

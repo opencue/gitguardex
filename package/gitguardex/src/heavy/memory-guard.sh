@@ -17,6 +17,20 @@ manager="${GX_GUARD_CGROUP_MANAGER:-/sys/fs/cgroup/user.slice/user-$(id -u).slic
 dry_run=0
 [[ "${1:-}" != --dry-run ]] || dry_run=1
 
+log_file="${GX_GUARD_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/gitguardex/memory-guard.log}"
+say() { # say <printf-format> [args...]: journal line + timestamped log file entry
+  local line
+  # shellcheck disable=SC2059
+  line="$(printf "$@")"
+  printf '%s\n' "$line"
+  (( ! dry_run )) || return 0
+  mkdir -p "${log_file%/*}" 2>/dev/null || return 0
+  if [[ -f "$log_file" ]] && (( $(stat -c %s "$log_file" 2>/dev/null || echo 0) > 5242880 )); then
+    mv -f "$log_file" "$log_file.1" 2>/dev/null || true
+  fi
+  printf '%s %s\n' "$(date '+%F %T')" "$line" >> "$log_file" 2>/dev/null || true
+}
+
 host_available_mib() {
   awk '/^MemAvailable:/ {print int($2/1024); exit}' "$meminfo"
 }
@@ -95,9 +109,41 @@ tree_pids() {
   ps -eo pid=,ppid= | awk -v root="$1" '{k[$2]=k[$2]" "$1} END{q[1]=root;n=1;i=1;while(i<=n){p=q[i++];print p;m=split(k[p],c," ");for(j=1;j<=m;j++)q[++n]=c[j]}}'
 }
 
+# Print "<pid> <rss-MiB> <comm> <args>" for the N largest processes (all, or
+# only those an agent may stop when the second argument is "stoppable").
+top_processes() {
+  ps -eo pid=,rss=,comm=,args= --sort=-rss | awk -v n="$1" -v only="${2:-}" -v self="$$" '
+    $1 == self { next }
+    only == "stoppable" && $3 ~ /^(claude|gnome-|gdm|Xwayland|Xorg|systemd|dbus|pipewire|wireplumber|postgres|mysqld|redis|containerd|dockerd|tmux|screen|bash|sh|dash|fish|zsh|sudo|earlyoom|kitty|ghostty|alacritty|wezterm|chrome|firefox)/ { next }
+    { a=$0; sub(/^ *[0-9]+ +[0-9]+ +[^ ]+ +/, "", a); printf "%s %d %s %s\n", $1, $2/1024, $3, substr(a,1,200); if (++k >= n) exit }'
+}
+
 host="$(host_available_mib)"
 pressure=0
 stalled && pressure=1
+
+# Stage 0: one runaway process (default: a quarter of RAM) is stopped while it
+# grows, before it drains RAM and the kernel or earlyoom picks a browser tab.
+total_mib="$(awk '/^MemTotal:/ {print int($2/1024); exit}' "$meminfo")"
+runaway_mib="${GX_GUARD_RUNAWAY_MIB:-$(( ${total_mib:-0} / 4 ))}"
+if (( runaway_mib > 0 )); then
+  read -r big_pid big_mib big_comm big_args < <(top_processes 1 stoppable) || true
+  if [[ -n "${big_pid:-}" ]] && (( big_mib >= runaway_mib )); then
+    say 'RUNAWAY: pid %s %s uses %s MiB (limit %s MiB, %s MiB free): %s' "$big_pid" "$big_comm" "$big_mib" "$runaway_mib" "$host" "$big_args"
+    (( ! dry_run )) || exit 0
+    mapfile -t pids < <(tree_pids "$big_pid")
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    alarm critical 0 "Runaway process stopped: ${big_mib} MiB" "${big_comm} pid ${big_pid}: ${big_args:0:120}"
+    sleep 3
+    kill -KILL "${pids[@]}" 2>/dev/null || true
+    exit 0
+  fi
+fi
+
+# Leave evidence: under pressure, name the largest processes in the journal.
+if (( host < notify_below || pressure )); then
+  while IFS= read -r line; do say 'Top RAM: pid %s' "$line"; done < <(top_processes 3)
+fi
 
 # Stage 1: transient, memory-limited GitGuardex workers only.
 shopt -s nullglob
@@ -123,7 +169,7 @@ if [[ -n "$target" ]]; then
   if (( target_available >= threshold )); then
     reason='sustained memory stalls (PSI full avg10 ≥35%, avg60 ≥20%)'
   fi
-  printf 'Memory warning: %s MiB effective headroom (%s); %s uses %s MiB.\n' "$target_available" "$reason" "$target" "$((largest/1024/1024))"
+  say 'Memory warning: %s MiB effective headroom (%s); %s uses %s MiB.' "$target_available" "$reason" "$target" "$((largest/1024/1024))"
   (( ! dry_run )) || exit 0
   alarm critical 30 "Low RAM: ${target_available} MiB free" "Stopping GitGuardex heavy job ${target} ($((largest/1024/1024)) MiB)."
   systemctl --user kill --kill-whom=all --signal=SIGTERM "$target" || exit 0
@@ -140,7 +186,7 @@ if (( host < critical || pressure )); then
   read -r rpid rtier rmib rargs < <(pick_runaway) || true
   if [[ -n "${rpid:-}" ]]; then
     label=('' 'build/test' 'Codex worker' 'interactive Codex')
-    printf 'CRITICAL: %s MiB host headroom; stopping %s tree pid %s (%s MiB): %s\n' "$host" "${label[$rtier]}" "$rpid" "$rmib" "$rargs"
+    say 'CRITICAL: %s MiB host headroom; stopping %s tree pid %s (%s MiB): %s' "$host" "${label[$rtier]}" "$rpid" "$rmib" "$rargs"
     (( ! dry_run )) || exit 0
     mapfile -t pids < <(tree_pids "$rpid")
     kill -TERM "${pids[@]}" 2>/dev/null || true
@@ -149,7 +195,7 @@ if (( host < critical || pressure )); then
     kill -KILL "${pids[@]}" 2>/dev/null || true
     exit 0
   fi
-  printf 'CRITICAL: %s MiB host headroom; no build/test/Codex tree to stop.\n' "$host"
+  say 'CRITICAL: %s MiB host headroom; no build/test/Codex tree to stop.' "$host"
   alarm critical 30 "Low RAM: ${host} MiB free" 'No build, test or Codex job to stop. Close something now.'
 elif (( host < threshold )); then
   printf 'Memory warning: %s MiB host headroom; no eligible GitGuardex build/test to stop.\n' "$host"

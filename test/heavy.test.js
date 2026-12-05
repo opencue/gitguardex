@@ -547,11 +547,15 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   mkdirSync(path.join(dir, 'bin'));
   const table = (rows) =>
     rows.map(([pid, ppid, rssMiB, comm, args]) => `${pid} ${ppid} ${rssMiB * 1024} ${comm} ${args}`).join('\n');
-  const guard = (rows, availableMiB) => {
+  const guard = (rows, availableMiB, totalMiB = 0) => {
     writeFileSync(path.join(dir, 'ps.txt'), `${table(rows)}\n`);
-    writeFileSync(path.join(dir, 'bin/ps'), `#!/bin/sh\ncase "$*" in *args=*) cat ${JSON.stringify(path.join(dir, 'ps.txt'))};; *) awk '{print $1, $2}' ${JSON.stringify(path.join(dir, 'ps.txt'))};; esac\n`);
+    const txt = JSON.stringify(path.join(dir, 'ps.txt'));
+    writeFileSync(
+      path.join(dir, 'bin/ps'),
+      `#!/bin/sh\ncase "$*" in *--sort*) sort -k3,3nr ${txt} | cut -d' ' -f1,3-;; *args=*) cat ${txt};; *) awk '{print $1, $2}' ${txt};; esac\n`
+    );
     chmodSync(path.join(dir, 'bin/ps'), 0o755);
-    writeFileSync(path.join(dir, 'meminfo'), `MemAvailable: ${availableMiB * 1024} kB\n`);
+    writeFileSync(path.join(dir, 'meminfo'), `MemTotal: ${totalMiB * 1024} kB\nMemAvailable: ${availableMiB * 1024} kB\n`);
     return spawnSync('bash', [path.join(root, 'package/gitguardex/src/heavy/memory-guard.sh'), '--dry-run'], {
       encoding: 'utf8',
       env: {
@@ -574,7 +578,7 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   ];
   const critical = guard(rows, 1000);
   assert.equal(critical.status, 0, critical.stderr);
-  assert.match(critical.stdout, /^CRITICAL: 1000 MiB host headroom; stopping build\/test tree pid 210 \(1160 MiB\): node --test/);
+  assert.match(critical.stdout, /^CRITICAL: 1000 MiB host headroom; stopping build\/test tree pid 210 \(1160 MiB\): node --test/m);
 
   const codexOnly = guard(rows.filter(([pid]) => pid < 200 || pid >= 300), 1000);
   assert.match(codexOnly.stdout, /stopping interactive Codex tree pid 300 \(1500 MiB\)/);
@@ -584,4 +588,52 @@ test('memory guard stops the largest build/test tree first and never an agent CL
 
   const healthy = guard(rows, 20000);
   assert.equal(healthy.stdout, '');
+
+  // One process past a quarter of RAM is stopped while RAM is still plentiful;
+  // a browser or an agent CLI of that size is left alone.
+  const runaway = [...rows, [500, 1, 9000, 'node', 'node leak.js'], [600, 1, 12000, 'chrome', 'chrome --type=renderer']];
+  const grown = guard(runaway, 20000, 32000);
+  assert.match(grown.stdout, /^RUNAWAY: pid 500 node uses 9000 MiB \(limit 8000 MiB, 20000 MiB free\): node leak\.js/);
+  assert.equal(guard(rows, 20000, 32000).stdout, '');
+
+  // Under pressure the largest processes are named in the journal.
+  assert.match(guard(rows, 4000, 32000).stdout, /^Top RAM: pid 400 3000 postgres postgres: writer$/m);
+});
+
+test('memory guard records stops in a log file that mem-doctor shows', { skip: !linux }, (t) => {
+  const { guardLogTail } = require('../package/gitguardex/src/heavy');
+  const dir = mkdtempSync(path.join(tmpdir(), 'gx-guard-log-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { mkdirSync, chmodSync } = require('node:fs');
+  mkdirSync(path.join(dir, 'bin'));
+  // A runaway process that ignores nothing: kill succeeds on a pid that no longer exists.
+  writeFileSync(path.join(dir, 'ps.txt'), '999999 1 9437184 node node leak.js\n');
+  const txt = JSON.stringify(path.join(dir, 'ps.txt'));
+  writeFileSync(
+    path.join(dir, 'bin/ps'),
+    `#!/bin/sh\ncase "$*" in *--sort*) cut -d' ' -f1,3- ${txt};; *args=*) cat ${txt};; *) awk '{print $1, $2}' ${txt};; esac\n`
+  );
+  writeFileSync(path.join(dir, 'bin/sleep'), '#!/bin/sh\nexit 0\n');
+  writeFileSync(path.join(dir, 'bin/notify-send'), '#!/bin/sh\nexit 0\n');
+  for (const tool of ['ps', 'sleep', 'notify-send']) chmodSync(path.join(dir, 'bin', tool), 0o755);
+  writeFileSync(path.join(dir, 'meminfo'), `MemTotal: ${32000 * 1024} kB\nMemAvailable: ${20000 * 1024} kB\n`);
+  const log = path.join(dir, 'state/guard.log');
+  const result = spawnSync('bash', [path.join(root, 'package/gitguardex/src/heavy/memory-guard.sh')], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
+      XDG_RUNTIME_DIR: dir,
+      GX_GUARD_LOG: log,
+      GX_GUARD_MEMINFO: path.join(dir, 'meminfo'),
+      GX_GUARD_PRESSURE: path.join(dir, 'none'),
+      GX_GUARD_CGROUP_MANAGER: path.join(dir, 'none'),
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^RUNAWAY: pid 999999 node uses 9216 MiB/);
+  const { lines } = guardLogTail(5, log);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d RUNAWAY: pid 999999 node uses 9216 MiB .*node leak\.js$/);
+  assert.deepEqual(guardLogTail(5, path.join(dir, 'missing.log')).lines, []);
 });
