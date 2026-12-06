@@ -89,7 +89,7 @@ test('BugHunter keeps partial results visible and opens only the first finding',
   assert.match(report, /<strong>Location:<\/strong> <code>src\/boards\/queue\.js:1/);
 });
 
-function mockedReview({ provider, enabled = true, failCodexLaunch = false, hunterResponse, timeoutMs, hunterTimeout } = {}) {
+function mockedReview({ provider, enabled = true, failCodexLaunch = false, hunterResponse, timeoutMs, hunterTimeout, diff = DIFF } = {}) {
   const calls = [];
   let posted;
   const result = runPrReview(
@@ -112,7 +112,7 @@ function mockedReview({ provider, enabled = true, failCodexLaunch = false, hunte
         if (args[0] === 'repo') return { status: 0, stdout: 'owner/repo' };
         if (args[0] === 'auth') return { status: 0 };
         if (args[1] === 'view') return { status: 0, stdout: 'current-sha' };
-        if (args[1] === 'diff') return { status: 0, stdout: DIFF };
+        if (args[1] === 'diff') return { status: 0, stdout: diff };
         if (args.includes('--paginate')) return { status: 0, stdout: '' };
         assert.equal(args[0], 'api');
         posted = JSON.parse(fs.readFileSync(args[args.indexOf('--input') + 1], 'utf8'));
@@ -291,4 +291,12 @@ test('a receipt from a disabled or failed BugHunter pass cannot skip the enabled
   assert.equal(receipt(true).read(), null);
   receipt(true).write({ ...review, bugHunter: { status: 'clean' } });
   assert.deepEqual(receipt(true).read(), { id: 1, count: 0 });
+});
+
+test('BugHunter gets more time for a large diff, capped by the review timeout', () => {
+  const large = `${DIFF}\n${Array.from({ length: 3000 }, (_, i) => `+line ${i}`).join('\n')}`;
+  const hunterTimeout = (options) => mockedReview({ provider: 'claude', diff: large, ...options }).calls[1].timeout;
+  assert.equal(mockedReview({ provider: 'claude' }).calls[1].timeout, 120_000);
+  assert.equal(hunterTimeout(), 300_000);
+  assert.equal(hunterTimeout({ timeoutMs: 200_000 }), 200_000);
 });

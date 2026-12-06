@@ -1004,6 +1004,12 @@ function providerQuotaError(result) {
   return '';
 }
 
+/** BugHunter's default limit: 2 minutes, plus 1 minute per 1000 diff lines. */
+function bugHunterBudgetMs(diff) {
+  const lines = String(diff || '').split('\n').length;
+  return DEFAULT_BUG_HUNTER_TIMEOUT_MS + Math.floor(lines / 1000) * 60_000;
+}
+
 function bugHunterUnavailable(reason) {
   return { status: 'unavailable', findings: [], reason };
 }
@@ -1048,7 +1054,7 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
   const providerCommand = resolveProviderCommand(command.cmd, repoRoot);
   const bounded = settings.graphRepair || settings.bugHunter;
   const limitMs = settings.bugHunter
-    ? settings.bugHunterTimeoutMs ?? Math.min(resolveReviewTimeoutMs(timeoutMs), DEFAULT_BUG_HUNTER_TIMEOUT_MS)
+    ? settings.bugHunterTimeoutMs ?? Math.min(resolveReviewTimeoutMs(timeoutMs), bugHunterBudgetMs(diff))
     : Math.min(resolveReviewTimeoutMs(timeoutMs), settings.graphRepair ? 60_000 : Infinity);
   const attempts = bounded ? 1 : 2;
   const stage = settings.graphRepair ? 'graph repair' : settings.bugHunter ? 'BugHunter' : 'review';
