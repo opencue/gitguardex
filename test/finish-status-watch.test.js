@@ -227,6 +227,27 @@ test(
   }
 );
 
+test(
+  'Linux watch marks journal inactive when EPERM from kill and EACCES from /proc/<pid>/fd',
+  { skip: process.platform !== 'linux' },
+  async (t) => {
+    // PID 1 (init/systemd) is owned by root; kill(1, 0) throws EPERM for non-root users.
+    // The readdirSync mock simulates /proc/1/fd returning EACCES (expected for root-owned PIDs).
+    // The journal must be treated as inactive (not our writer), not as scanLimited.
+    const { root, now, emit } = fixture(t, 1);
+    emit({}, false); // keepOpen=false: write without holding an fd (PID 1 won't hold one)
+    const readdirSync = fs.readdirSync;
+    t.mock.method(fs, 'readdirSync', (directory, ...args) => {
+      if (directory === '/proc/1/fd') {
+        throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+      }
+      return readdirSync(directory, ...args);
+    });
+    // No active writer found (journal inactive) => null, not scanLimited.
+    assert.equal(await createFinishStatusReader(root)(now), null);
+  }
+);
+
 test('watch reports an incomplete scan when the event directory cannot be listed', async (t) => {
   const { root, file, now } = fixture(t);
   const readdirSync = fs.readdirSync;

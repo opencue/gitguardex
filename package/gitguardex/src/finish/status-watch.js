@@ -24,16 +24,26 @@ const STOPPED_PREFLIGHT = Symbol('stoppedPreflight');
 const FAILURE_OFFSET = Symbol('failureOffset');
 
 async function ownsJournal({ pid, file, stat }, signal) {
+  let eperm = false;
   try {
     process.kill(pid, 0);
   } catch (error) {
     if (error.code !== 'EPERM') return false;
+    eperm = true;
   }
   if (process.platform === 'linux') {
     // The writer holds the journal open for its lifetime.
     const descriptors = `/proc/${pid}/fd`;
-    // Missing descriptors after a successful PID check leave ownership unverified.
-    const entries = fs.readdirSync(descriptors);
+    // When kill(pid, 0) returned EPERM the PID is owned by another user and cannot be our
+    // writer. EACCES from /proc/<pid>/fd confirms this: return false so the probe loop marks
+    // the journal inactive instead of leaving it perpetually unscanned (scanLimited forever).
+    let entries;
+    try {
+      entries = fs.readdirSync(descriptors);
+    } catch (error) {
+      if (error.code === 'EACCES' && eperm) return false;
+      throw error;
+    }
     let probeError;
     for (const fd of entries) {
       try {
