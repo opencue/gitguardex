@@ -180,6 +180,37 @@ defineSpawnSuite('agent-worktree-prune — precious ignored files (Fix 3)', () =
     );
   });
 
+  test('agent hook state and an unignored .codegraph index do not keep a merged worktree', () => {
+    // Field 2026-12-06: every merged lane was kept because Claude/Codex hooks
+    // write .claude/hooks/state/ and the codegraph index is untracked.
+    const repoDir = initRepo({ branch: 'main' });
+    seedCommit(repoDir);
+    const branch = 'agent/test/hook-state';
+    const wt = makeWorktree(repoDir, branch);
+    // Real repos track .claude/hooks/*.py, so git lists the state dir itself.
+    fs.mkdirSync(path.join(wt, '.claude', 'hooks'), { recursive: true });
+    fs.writeFileSync(path.join(wt, '.claude', 'hooks', 'tracker.py'), '\n');
+    assert.equal(runHumanCmd('git', ['add', '.claude/hooks/tracker.py'], wt).status, 0);
+    addGitignore(wt, '.claude/hooks/state/');
+    for (const dir of ['.claude/hooks/state', '.codex/hooks/state', '.codegraph']) {
+      fs.mkdirSync(path.join(wt, dir), { recursive: true });
+      fs.writeFileSync(path.join(wt, dir, 'data.json'), '{}\n');
+    }
+    assert.equal(
+      runHumanCmd('git', ['merge', '--no-ff', '--no-verify', branch], repoDir).status,
+      0
+    );
+
+    const { fakeBin } = fakeGhNoProjects();
+    const res = runWorktreePrune(['--base', 'main', '--delete-branches'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.ok(!fs.existsSync(wt), `hook-state-only worktree must be removed, stdout: ${res.stdout}`);
+  });
+
   test('temporary-worktree removal is NOT blocked by precious ignored files', () => {
     // __agent_integrate-* worktrees are scratch; the ignored-file guard must
     // not apply to them (they would never have precious content, and blocking

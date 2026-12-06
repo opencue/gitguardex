@@ -4,6 +4,8 @@ The GitGuardex Codex launcher auto-finishes a branch only when the codex CLI exi
 
 `scripts/agent-stalled-report.sh` is a quiet wrapper around `scripts/agent-autofinish-watch.sh --once --dry-run` that surfaces stalled worktrees. It is wired as a `SessionStart` hook in `.claude/settings.json`, so each Claude Code session begins with a one-line summary per stalled branch (and is silent when nothing is stalled).
 
+Before reporting, the hook removes merged lanes on its own (worktrunk-style, no prompt): it runs `agent-autofinish-watch.sh --once --auto-merge`, which delegates to `gx worktree prune`. Prune still keeps worktrees with uncommitted changes, precious ignored files, or a live process; only those are left in the report. Agent hook state (`.claude/hooks/state/`, `.codex/hooks/state/`) and the `.codegraph/` index count as disposable. Set `GUARDEX_AUTO_REAP_MERGED=0` for report-only.
+
 `scripts/agent-claude-stop-finish.sh` is wired as a Claude `Stop` hook. When Claude stops inside an `agent/*` worktree and there is committed or dirty work, it delegates to `gx branch finish --branch <branch> --base <base> --via-pr --wait-for-merge --cleanup`. Set `GUARDEX_CLAUDE_STOP_FINISH=clean` to only finish already-committed lanes, or `GUARDEX_CLAUDE_STOP_FINISH=off` to disable the stop-time handoff.
 
 To act on the report:
