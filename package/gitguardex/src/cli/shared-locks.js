@@ -1,8 +1,10 @@
 'use strict';
 
-const { TOOL_NAME } = require('../context');
+const { performance } = require('node:perf_hooks');
+const { cp, fs, path, TOOL_NAME } = require('../context');
 const { resolveRepoRoot } = require('../git');
-const { run, extractTargetedArgs, runPackageAsset } = require('../core/runtime');
+const { run, extractTargetedArgs, packageAssetPath, runPackageAsset } = require('../core/runtime');
+const { resolveGuardexRepoToggle } = require('./shared/repo-env');
 const sharedGitState = require('../git/shared-state');
 
 function writeCommandResult(result) {
@@ -259,8 +261,16 @@ function sharedStatus(repoRoot, args, parsed) {
 
 function locks(rawArgs) {
   const { target, passthrough } = extractTargetedArgs(rawArgs);
-  const repoRoot = resolveRepoRoot(target);
   const [command, ...rest] = passthrough;
+  if (command === 'session-end') {
+    // This command discovers the hook's checkout and also inspects sibling worktrees.
+    const localEnv = run('git', ['rev-parse', '--local-env-vars']);
+    if (localEnv.status !== 0 || !localEnv.stdout.trim()) {
+      throw new Error('Cannot identify Git repository overrides for session-end cleanup');
+    }
+    for (const name of localEnv.stdout.trim().split(/\s+/)) delete process.env[name];
+  }
+  const repoRoot = resolveRepoRoot(target);
   const ownerHandoff =
     ['handoff-request', 'handoff-ack', 'handoff-approve'].includes(command) ||
     (command === 'handoffs' && rest.includes('--mine'));
@@ -298,6 +308,45 @@ function locks(rawArgs) {
   }
 
   const state = sharedGitState.settings(repoRoot);
+  if (command === 'session-end') {
+    if (!state.enabled && resolveGuardexRepoToggle(repoRoot).enabled) {
+      const cleanupArgs = [...passthrough, '--cutoff', String(performance.timeOrigin / 1000)];
+      const log = run('git', ['rev-parse', '--git-path', 'guardex-session-end.log'], { cwd: repoRoot });
+      if (log.status !== 0 || !log.stdout.trim()) {
+        throw new Error('Cannot locate the session-end cleanup log');
+      }
+      const logPath = path.resolve(repoRoot, log.stdout.trim());
+      const logFd = fs.openSync(logPath, 'a', 0o600);
+      let cleanup;
+      try {
+        cleanup = cp.spawn('python3', [packageAssetPath('lockTool'), ...cleanupArgs], {
+          cwd: repoRoot,
+          detached: true,
+          stdio: ['inherit', 'ignore', logFd]
+        });
+      } finally {
+        fs.closeSync(logFd);
+      }
+      // Bound the hook's wait while allowing cleanup to finish under contention.
+      const deadline = setTimeout(() => {
+        process.stderr.write(`[${TOOL_NAME}] Session-end cleanup is still running. See ${logPath} for errors.\n`);
+        cleanup.unref();
+      }, 2000);
+      cleanup.once('exit', (status) => {
+        clearTimeout(deadline);
+        process.exitCode = status ?? 1;
+        if (process.exitCode !== 0) {
+          process.stderr.write(`[${TOOL_NAME}] Session-end cleanup failed. See ${logPath} for errors.\n`);
+        }
+      });
+      cleanup.once('error', (error) => {
+        clearTimeout(deadline);
+        process.stderr.write(`[${TOOL_NAME}] Session-end cleanup failed: ${error.message}\n`);
+        process.exitCode = 1;
+      });
+    }
+    return;
+  }
   if (state.enabled && (ownerHandoff || command === 'handoffs')) {
     throw new Error('Lock handoffs are only supported for local worktrees, not shared Git locks.');
   }

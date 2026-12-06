@@ -31,6 +31,13 @@ current and writable, its title gets an `[I63 R21]`-style prefix.
 
 ## Agent handoffs
 
+Install with `gx codex install` (accept the hook in `/hooks`) or
+`gx claude install`. On `SessionEnd`, not at turn end, clean local claims owned
+by that session become reclaimable. Guardex rechecks source worktrees during
+acquisition but cannot serialize external edits. Dirty files, directories
+(including submodules), pending handoffs, shared Git locks, and ambiguous owners
+stay locked. Use normal lock maintenance if the close hook never runs.
+
 - Request a contested file with `gx locks handoff-request -- <path>`. The owner
   sees it in `gx agents inbox`, or can run `gx locks handoffs --mine` without a
   registered agent session. The request stays visible across session restarts
