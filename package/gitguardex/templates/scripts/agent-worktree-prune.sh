@@ -1937,8 +1937,9 @@ fi
 # Safety contract (fail closed):
 # - gh must be reachable; skip the whole pass if unavailable or if the open-PR
 #   list is truncated (we cannot safely distinguish open from non-existent).
-# - Protected names are never deleted: main, master, dev, develop, gh-pages,
-#   release/*, and the current base branch.
+# - Protected names are never deleted: main, master, trunk, dev, develop,
+#   staging, stage, production, prod, stable, gh-pages, release(s)/*, and the
+#   current base branch.
 # - A branch checked out in any local worktree is never deleted.
 # - Only delete when headRefOid from gh exactly equals the current remote sha;
 #   if origin advanced after the merge the branch is preserved.
@@ -1952,7 +1953,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 ]]; then
   else
     _rmp_open_raw=""
     if _rmp_open_raw="$(
-      "$GH_BIN" pr list --state open --limit "$OPEN_PR_LOOKUP_LIMIT" \
+      cd "$repo_root" && "$GH_BIN" pr list --state open --limit "$OPEN_PR_LOOKUP_LIMIT" \
         --json headRefName --jq '.[].headRefName' 2>/dev/null
     )"; then
       _rmp_open_count=0
@@ -1979,7 +1980,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 ]]; then
     declare -A _rmp_merged_shas=()
     _rmp_merged_raw=""
     if _rmp_merged_raw="$(
-      "$GH_BIN" pr list --state merged \
+      cd "$repo_root" && "$GH_BIN" pr list --state merged \
         --limit "$MERGED_PR_LOOKUP_LIMIT" \
         --json headRefName,headRefOid \
         --jq '.[] | "\(.headRefName) \(.headRefOid)"' 2>/dev/null
@@ -2011,7 +2012,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 ]]; then
       fi
       # Protected names: never delete.
       case "$_rmp_b" in
-        main|master|dev|develop|gh-pages|release/*) continue ;;
+        main|master|trunk|dev|develop|staging|stage|production|prod|stable|gh-pages|release/*|releases/*) continue ;;
       esac
       [[ "$_rmp_b" == "$BASE_BRANCH" ]] && continue
       # agent/* and work/* are handled by the DELETE_BRANCHES loop above;
