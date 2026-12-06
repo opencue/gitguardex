@@ -6,7 +6,7 @@
 // Covered cases:
 //   (a) merged non-agent branch on origin with matching sha → remote deleted
 //   (b) same branch but origin advanced after merge → preserved
-//   (c) protected names (main, dev, release/*) never deleted
+//   (c) protected names (main, dev, staging, release/*) never deleted
 //   (d) branch checked out in a local worktree → kept
 //   (e) open PR → kept
 //   (f) --keep-remote (no --delete-remote-branches) / --dry-run → nothing deleted
@@ -198,7 +198,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent bran
   // -------------------------------------------------------------------------
   // (c) Protected names never deleted
   // -------------------------------------------------------------------------
-  test('(c) protected branch names (main, dev, release/*) are never deleted', () => {
+  test('(c) protected branch names (main, dev, staging, release/*) are never deleted', () => {
     const baseBranch = 'main';
     // We test that the prune script skips protected names by pushing them to
     // origin and ensuring they survive even when gh marks them as "merged".
@@ -450,7 +450,11 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent bran
     });
     assert.equal(res.status, 0, `prune must exit 0:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
 
-    const local = runHumanCmd('git', ['rev-parse', '--verify', `refs/heads/${extraBranch}`], repoDir);
+    const local = runHumanCmd(
+      'git',
+      ['rev-parse', '--verify', `refs/heads/${extraBranch}`],
+      repoDir
+    );
     assert.equal(local.status, 0, 'local branch with unpushed commits must be kept');
     assert.equal(local.stdout.trim(), localTip, 'local tip must be unchanged');
   });
