@@ -124,7 +124,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent bran
       mergedSha: branchSha
     });
 
-    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches', '--include-pr-merged'], repoDir, {
       GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
       GUARDEX_PRUNE_NOW_EPOCH: '0'
     });
@@ -174,7 +174,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent bran
       mergedSha: branchSha
     });
 
-    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches', '--include-pr-merged'], repoDir, {
       GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
       GUARDEX_PRUNE_NOW_EPOCH: '0'
     });
@@ -225,7 +225,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent bran
     const devSha = runHumanCmd('git', ['rev-parse', 'origin/dev'], repoDir).stdout.trim();
     const { fakeBin } = makeFakeGh({ mergedBranch: 'dev', mergedSha: devSha });
 
-    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches', '--include-pr-merged'], repoDir, {
       GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
       GUARDEX_PRUNE_NOW_EPOCH: '0'
     });
@@ -271,7 +271,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent bran
       mergedSha: branchSha
     });
 
-    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches', '--include-pr-merged'], repoDir, {
       GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
       GUARDEX_PRUNE_NOW_EPOCH: '0'
     });
@@ -307,7 +307,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent bran
       openBranch: extraBranch
     });
 
-    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches', '--include-pr-merged'], repoDir, {
       GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
       GUARDEX_PRUNE_NOW_EPOCH: '0'
     });
@@ -346,7 +346,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent bran
     });
 
     const res = runWorktreePrune(
-      ['--base', baseBranch, '--delete-remote-branches', '--dry-run'],
+      ['--base', baseBranch, '--delete-remote-branches', '--dry-run', '--include-pr-merged'],
       repoDir,
       { GUARDEX_GH_BIN: path.join(fakeBin, 'gh'), GUARDEX_PRUNE_NOW_EPOCH: '0' }
     );
@@ -409,7 +409,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent bran
 
     const { fakeBin } = fakeGhUnavailable();
 
-    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches', '--include-pr-merged'], repoDir, {
       GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
       GUARDEX_PRUNE_NOW_EPOCH: '0'
     });
@@ -444,7 +444,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent bran
     assert.equal(runHumanCmd('git', ['checkout', baseBranch], repoDir).status, 0);
 
     const { fakeBin } = makeFakeGh({ mergedBranch: extraBranch, mergedSha: branchSha });
-    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches', '--include-pr-merged'], repoDir, {
       GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
       GUARDEX_PRUNE_NOW_EPOCH: '0'
     });

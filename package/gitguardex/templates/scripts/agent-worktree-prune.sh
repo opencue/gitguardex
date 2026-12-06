@@ -1945,7 +1945,9 @@ fi
 #   if origin advanced after the merge the branch is preserved.
 # - Respects --dry-run, --max-branches, and --branch.
 # - agent/* and work/* are already handled by the DELETE_BRANCHES loop above.
-if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 ]]; then
+# Merged-PR detection is opt-out (--no-include-pr-merged): without it the pass
+# has nothing to judge by, so it does not run.
+if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   _rmp_pass_ok=0
   declare -A _rmp_open_pr_set=()
   if ! command -v "$GH_BIN" >/dev/null 2>&1; then
