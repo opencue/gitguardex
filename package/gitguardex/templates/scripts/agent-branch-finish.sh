@@ -28,6 +28,7 @@ PREFLIGHT_ENABLED_RAW="${GUARDEX_FINISH_PREFLIGHT:-true}"
 PREFLIGHT_SCRIPT_RAW="${GUARDEX_FINISH_PREFLIGHT_SCRIPT:-scripts/agent-preflight.sh}"
 PREFLIGHT_REQUIRED_RAW="${GUARDEX_FINISH_REQUIRE_PREFLIGHT:-false}"
 PREFLIGHT_CACHE_ENABLED_RAW="${GUARDEX_FINISH_PREFLIGHT_CACHE:-true}"
+PREFLIGHT_LOCK_TIMEOUT_S="${GUARDEX_FINISH_PREFLIGHT_LOCK_TIMEOUT_S:-1800}"
 # This invocation's mode must not leak into tests or any nested finish command.
 PREFLIGHT_ONLY="${GUARDEX_FINISH_PREFLIGHT_ONLY:-0}"
 unset GUARDEX_FINISH_PREFLIGHT_ONLY
@@ -1165,11 +1166,16 @@ run_preflight() (
               finish_progress running preflight "waiting for concurrent preflight"
               echo "[agent-branch-finish] Waiting for concurrent preflight on ${SOURCE_BRANCH}." >&2
               lock_status=0
-              preflight_lock 1800 "$lock_fd" || lock_status=$?
+              preflight_lock "$PREFLIGHT_LOCK_TIMEOUT_S" "$lock_fd" || lock_status=$?
               if [[ "$lock_status" -ne 0 ]]; then
-                finish_progress failed preflight "could not acquire the preflight lock"
-                echo "[agent-branch-finish] Could not acquire the preflight lock; refusing push." >&2
-                return 1
+                # Lock wait timed out — fall back to an independent run so a
+                # long-running peer does not block this finish indefinitely.
+                # No shared receipt is read or written; the push still requires
+                # a passing preflight (fail-closed).
+                echo "[agent-branch-finish] Preflight lock wait timed out; running independently without shared cache." >&2
+                cache_receipt_path=""
+                receipt_input_key=""
+                waited=0
               fi
             fi
           fi

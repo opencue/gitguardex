@@ -1207,6 +1207,39 @@ test('overlapping preflight verifies only the pinned revision and never publishe
       fs.renameSync(`${receipts}.saved`, receipts);
     }
   });
+
+  await t.test('a preflight lock timeout falls back to an independent run without shared cache', () => {
+    // GUARDEX_FINISH_PREFLIGHT_LOCK_TIMEOUT_S makes the wait configurable; a small
+    // value here keeps the test fast when a real holder holds the lock.  We simulate
+    // a timeout by overriding preflight_lock to return 200 (busy) on every call so
+    // the waiter path immediately falls through to the independent-run fallback.
+    fs.writeFileSync(env.PREFLIGHT_COUNTER, '');
+    const revision = git('rev-parse', 'HEAD');
+    const receiptsDir = path.join(repoDir, '.git', 'guardex', 'preflight-cache');
+    const receiptCount = () =>
+      fs.existsSync(receiptsDir) ? fs.readdirSync(receiptsDir).filter(f => f.endsWith('.receipt')).length : 0;
+    const before = receiptCount();
+    const result = cp.spawnSync('bash', ['-c', [
+      extractPreflightFunctions(),
+      'finish_progress() { :; }',
+      'PREFLIGHT_ENABLED=1 PREFLIGHT_REQUIRED=0 PREFLIGHT_CACHE_ENABLED=1',
+      'PREFLIGHT_LOCK_TIMEOUT_S=1',
+      `SOURCE_BRANCH=agent/overlap start_ref=main PREFLIGHT_SCRIPT_RAW="${preflightPath}"`,
+      '# Simulate: initial try-lock returns 200 (busy), timed wait also returns 200 (timeout)',
+      'preflight_lock() { return 200; }',
+      `run_preflight "${repoDir}"`
+    ].join('\n')], {
+      env: { ...env, GUARDEX_FINISH_REVIEWED_HEAD: revision },
+      encoding: 'utf8'
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /timed out.*independent/i,
+      'must print the timeout+fallback notice');
+    assert.doesNotMatch(result.stderr, /reusing cached successful result/i,
+      'timeout path must not reuse the shared receipt');
+    assert.equal(receiptCount(), before,
+      'timeout path must not write a new receipt');
+  });
 });
 
 test('a cached preflight rechecks its key after the final repository scan', (t) => {
