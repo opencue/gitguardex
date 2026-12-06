@@ -195,3 +195,58 @@ test('default PR review goes straight to Claude when the Codex quota is exhauste
     'explicit --provider codex is honoured'
   );
 });
+
+test('a Codex failure with uncaptured stderr falls back to Claude only when a fresh quota check says exhausted', (t) => {
+  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-review-quota-exit-'));
+  t.after(() => fs.rmSync(target, { recursive: true, force: true }));
+  const diff = 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-old\n+new';
+  const exhausted = quota.quotaFromUsage(usage(100, 50), NOW);
+  const available = quota.quotaFromUsage(usage(60, 50), NOW);
+  // Non-quiet runs inherit stderr, so the quota error line never reaches gx.
+  const runCase = (answers, provider) => {
+    const calls = [];
+    const probes = [];
+    const options = parsePrReviewArgs(['--pr', '42']);
+    const run = () =>
+      prReview.runPrReview(
+        { ...options, ...(provider ? { provider } : {}), target, artifact: 'review.md', prLens: false, abide: false },
+        {
+          codexQuota: (opts) => {
+            probes.push(Boolean(opts.fresh));
+            return answers[probes.length - 1];
+          },
+          run(_cmd, args) {
+            calls.push(args[0]);
+            if (args[0] === 'pr') return { status: 0, stdout: diff };
+            if (args[0] === 'exec') return { status: 1, stdout: '' };
+            return { status: 0, stdout: '{"findings":[]}' };
+          }
+        }
+      );
+    try {
+      return { provider: run().provider, calls, probes };
+    } catch (error) {
+      return { error: error.message.split('\n')[0], calls, probes };
+    }
+  };
+  assert.deepEqual(runCase([available, exhausted]), {
+    provider: 'claude',
+    calls: ['pr', 'exec', '--safe-mode'],
+    probes: [false, true]
+  });
+  assert.deepEqual(
+    runCase([available, available]),
+    { error: 'codex review failed', calls: ['pr', 'exec'], probes: [false, true] },
+    'a Codex failure with quota left stays fail-closed'
+  );
+  assert.deepEqual(
+    runCase([null, null]),
+    { error: 'codex review failed', calls: ['pr', 'exec'], probes: [false, true] },
+    'unknown quota stays fail-closed'
+  );
+  assert.deepEqual(
+    runCase([exhausted, exhausted], 'codex'),
+    { error: 'codex review failed', calls: ['pr', 'exec'], probes: [] },
+    'explicit --provider codex never falls back'
+  );
+});

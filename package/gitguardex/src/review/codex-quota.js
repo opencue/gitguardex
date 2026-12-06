@@ -121,7 +121,7 @@ function codexQuotaStatus(deps = {}) {
   if (env.GX_CODEX_QUOTA_CHECK === '0') return null;
   const now = deps.nowMs || Date.now();
   const useCache = !deps.fetchUsage && !deps.auth;
-  if (useCache && cached && now - cached.at < CACHE_MS) return cached.status;
+  if (useCache && !deps.fresh && cached && now - cached.at < CACHE_MS) return cached.status;
   const auth = (deps.auth || codexAuth)(env);
   const status = auth
     ? quotaFromUsage((deps.fetchUsage || fetchUsage)(auth, { env, timeoutMs: deps.timeoutMs }), now)

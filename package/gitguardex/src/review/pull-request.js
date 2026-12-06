@@ -1116,7 +1116,11 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
         if (quotaError) {
           throw new ReviewProviderUnavailable(`${provider} review unavailable: usage limit reached (${quotaError.trim()})`);
         }
-        throw new Error(`${provider} review failed${detail ? `\n${detail}` : ''}`);
+        const failure = new Error(`${provider} review failed${detail ? `\n${detail}` : ''}`);
+        // Lets the caller ask the quota API when the error text was not captured
+        // (inherited stderr in non-quiet runs).
+        failure.providerExited = provider;
+        throw failure;
       }
       // A compliant provider always emits the findings JSON object (empty array
       // when nothing is wrong). Empty stdout means the review did NOT run — fail
@@ -1368,8 +1372,18 @@ function runPrReview(options, deps = {}) {
   try {
     review = reviewWithProvider();
   } catch (error) {
-    if (options.provider || !(error instanceof ReviewProviderUnavailable)) throw error;
-    console.log(`${TOOL_PREFIX} ${error.message}; falling back to Claude`);
+    if (options.provider) throw error;
+    let reason = error instanceof ReviewProviderUnavailable ? error.message : '';
+    if (!reason && error.providerExited === 'codex') {
+      // Out of quota, Codex exits non-zero; in a non-quiet run its error line went
+      // to the terminal, not to us. Ask the quota API afresh (bypassing the
+      // pre-check's cache); unknown or available quota still fails closed.
+      const quotaCheck = deps.codexQuota || (deps.run ? null : codexQuotaStatus);
+      const quota = quotaCheck ? quotaCheck({ env, fresh: true }) : null;
+      if (quota && quota.exhausted) reason = `codex review unavailable: ${describeQuota(quota)}`;
+    }
+    if (!reason) throw error;
+    console.log(`${TOOL_PREFIX} ${reason}; falling back to Claude`);
     provider = 'claude';
     model = null;
     review = reviewWithProvider();
