@@ -3,6 +3,7 @@ const { fs, path, os, GH_BIN } = require('../context');
 const { run } = require('../core/runtime');
 const { repoApiPath, repoNameWithOwner } = require('../github/api');
 const { codexReviewEffort, resolveProviderBin, withProviderStderr } = require('./provider-binary');
+const { codexQuotaStatus, describeQuota } = require('./codex-quota');
 const { partitionByAnchor } = require('./diff');
 const {
   METHODOLOGY: BUG_HUNTER_METHODOLOGY,
@@ -978,6 +979,24 @@ function runProviderReview(provider, diff, repoRoot, timeoutMs, runner = run, se
 }
 
 class ReviewProviderUnavailable extends Error {}
+// Only the provider's own error lines count: the prompt and transcript are
+// echoed too, and a diff that mentions rate limits must not mask a real crash.
+const PROVIDER_ERROR_LINE = /^(?:error|fatal)\s*:/i;
+const PROVIDER_QUOTA_PATTERN =
+  /usage limit|hit your (?:usage |rate )?limit|quota (?:exceeded|exhausted)|insufficient_quota|rate[_ ]limit(?:ed|[_ ](?:exceeded|reached))|too many requests|(?:http|status)[ :]*429\b/i;
+
+/**
+ * The provider's terminating error line when it reports exhausted quota, or ''.
+ * Only the last error line counts: an earlier retried or echoed error does not
+ * explain why the process finally failed.
+ */
+function providerQuotaError(result) {
+  for (const stream of [result.stderr, result.stdout]) {
+    const last = String(stream || '').split('\n').filter((line) => PROVIDER_ERROR_LINE.test(line)).at(-1);
+    if (last) return PROVIDER_QUOTA_PATTERN.test(last) ? last : '';
+  }
+  return '';
+}
 
 function bugHunterUnavailable(reason) {
   return { status: 'unavailable', findings: [], reason };
@@ -1060,6 +1079,12 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
       if (result.status !== 0) {
         if (settings.bugHunter) return bugHunterUnavailable('provider exited unsuccessfully');
         const detail = String(result.stderr || '').trim();
+        // A provider out of quota never reviewed anything; let the caller switch
+        // reviewers instead of stalling every finish until the quota resets.
+        const quotaError = provider === 'claude' ? '' : providerQuotaError(result);
+        if (quotaError) {
+          throw new ReviewProviderUnavailable(`${provider} review unavailable: usage limit reached (${quotaError.trim()})`);
+        }
         throw new Error(`${provider} review failed${detail ? `\n${detail}` : ''}`);
       }
       // A compliant provider always emits the findings JSON object (empty array
@@ -1279,6 +1304,21 @@ function runPrReview(options, deps = {}) {
       prLens: Boolean(lensContext),
       truncated
     });
+  // Ask Codex's quota before spending a run on it: an exhausted account goes
+  // straight to Claude. Only the default provider switches; an explicit
+  // --provider codex is honoured. Unknown quota keeps Codex (fail-open), and the
+  // error-time fallback below still applies.
+  if (!options.provider && provider === 'codex') {
+    // An injected runner means a test or harness: skip the real network check
+    // unless it also injects deps.codexQuota.
+    const quotaCheck = deps.codexQuota || (deps.run ? null : codexQuotaStatus);
+    const quota = quotaCheck ? quotaCheck({ env }) : null;
+    if (quota && quota.exhausted) {
+      console.log(`${TOOL_PREFIX} ${describeQuota(quota)}; reviewing with Claude`);
+      provider = 'claude';
+      model = null;
+    }
+  }
   let review;
   try {
     review = reviewWithProvider();
