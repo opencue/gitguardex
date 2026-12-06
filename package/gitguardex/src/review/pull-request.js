@@ -1389,8 +1389,9 @@ function runPrReview(options, deps = {}) {
       configuredTimeout > 0 && configuredTimeout <= DEFAULT_REVIEW_TIMEOUT_MS
       ? configuredTimeout : undefined;
     try {
-      const timeoutMs = bugHunterTimeoutMs ??
-        Math.min(resolveReviewTimeoutMs(options.timeoutMs), DEFAULT_BUG_HUNTER_TIMEOUT_MS);
+      // Size-scaled per chunk, so the batched (largest) diffs get the extra time too.
+      const chunkLimitMs = (chunk) =>
+        bugHunterTimeoutMs ?? Math.min(resolveReviewTimeoutMs(options.timeoutMs), bugHunterBudgetMs(chunk));
       const hunt = (chunk, limitMs = bugHunterTimeoutMs) =>
         runProviderReviewPayload(provider, chunk, repoRoot, options.timeoutMs, runner, {
           model,
@@ -1399,7 +1400,14 @@ function runPrReview(options, deps = {}) {
           bugHunterTimeoutMs: limitMs
         });
       // Each batch gets the time one unbatched run would, under one overall deadline.
-      bugHunter = batches ? huntBatches(batches, timeoutMs, timeoutMs * batches.length, hunt) : hunt(diff);
+      bugHunter = batches
+        ? huntBatches(
+            batches,
+            Math.max(...batches.map(chunkLimitMs)),
+            batches.reduce((total, chunk) => total + chunkLimitMs(chunk), 0),
+            hunt
+          )
+        : hunt(diff);
     } catch {
       // Never publish raw secondary-provider errors, which could echo prompt data.
       bugHunter = bugHunterUnavailable('unexpected review error');

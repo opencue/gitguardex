@@ -300,3 +300,36 @@ test('BugHunter gets more time for a large diff, capped by the review timeout', 
   assert.equal(hunterTimeout(), 300_000);
   assert.equal(hunterTimeout({ timeoutMs: 200_000 }), 200_000);
 });
+
+test('BugHunter scales each batch of an oversized diff by that batch size', () => {
+  // Two ~150K-char files: over the 220K single-pass limit, so the diff is batched.
+  const file = (name) =>
+    [`diff --git a/${name} b/${name}`, `--- a/${name}`, `+++ b/${name}`, '@@ -0,0 +1,5000 @@',
+      ...Array.from({ length: 5000 }, (_, i) => `+const line${i} = '${'x'.repeat(16)}';`), ''].join('\n');
+  const head = 'a'.repeat(40);
+  const hunts = [];
+  runPrReview(
+    { pr: 42, expectedHeadSha: head, expectedBaseSha: 'b'.repeat(40), post: true, requireCompleteDiff: true, prLens: false,
+      abide: false, agentQuiet: true, provider: 'claude' },
+    {
+      env: { GUARDEX_REVIEW_BUG_HUNTER: '1' },
+      run(_cmd, args, settings) {
+        if (settings?.input) {
+          if (settings.input.startsWith('You are the independent')) hunts.push(settings.timeout);
+          return { status: 0, stdout: '{"findings":[]}' };
+        }
+        if (args[1] === 'diff') return { status: 0, stdout: file('a.js') + file('b.js') };
+        if (args[0] === 'pr' && args[1] === 'view') {
+          return { status: 0, stdout: args.includes('baseRefOid,headRefOid')
+            ? JSON.stringify({ baseRefOid: 'b'.repeat(40), headRefOid: head }) : head };
+        }
+        if (args[0] === 'auth') return { status: 0 };
+        if (args[0] === 'repo') return { status: 0, stdout: 'owner/repo' };
+        return { status: 0, stdout: '' };
+      }
+    }
+  );
+  assert.equal(hunts.length, 2, 'oversized diff must be hunted in batches');
+  // ~5005 lines per batch: 2 min + 5 x 1 min each, not the flat 2 minutes.
+  assert.deepEqual(hunts, [420_000, 420_000]);
+});
