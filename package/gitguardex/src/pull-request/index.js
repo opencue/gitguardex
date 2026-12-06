@@ -45,8 +45,8 @@ function ghAuthStatus() {
   };
 }
 
-function ghJson(repoRoot, args) {
-  const result = run(_ctx.GH_BIN, args, { cwd: repoRoot, allowFailure: true });
+function ghJson(repoRoot, args, runner = run) {
+  const result = runner(_ctx.GH_BIN, args, { cwd: repoRoot, allowFailure: true });
   if (result.status !== 0) {
     return { ok: false, error: (result.stderr || result.stdout || '').trim(), data: null };
   }
@@ -393,7 +393,7 @@ function openPullRequest(options) {
  * Fetch the live status of the PR for `branch`. Returns null when no open PR
  * exists. Status checks are summarized.
  */
-function getPullRequestStatus(repoRoot, branch) {
+function getPullRequestStatus(repoRoot, branch, checkNames) {
   const pr = findOpenPrForBranch(repoRoot, branch);
   if (!pr) return null;
 
@@ -403,7 +403,10 @@ function getPullRequestStatus(repoRoot, branch) {
     return matchingCheckRunId(check, checkRuns);
   };
 
-  const rollup = summarizeStatusCheckRollup(pr.statusCheckRollup, {
+  const checks = pr.statusCheckRollup;
+  const rollup = summarizeStatusCheckRollup(checkNames && Array.isArray(checks) ? checks.filter(
+    (check) => checkNames.has(String(check?.name || check?.context || '').trim()),
+  ) : checks, {
     isWaived: (check) => isBillingBlockedCheckRun(repoRoot, check, expectedCheckRunId(check)),
   });
 
@@ -423,29 +426,78 @@ function getPullRequestStatus(repoRoot, branch) {
     headSha: pr.headRefOid || '',
     base: pr.baseRefName,
     checks: rollup.summary,
+    ...(checkNames ? { hasAnyChecks: Boolean(checks?.length), skippedNames: rollup.skippedNames } : {}),
     failedNames: rollup.failedNames,
+    successNames: rollup.successNames,
     billingWaivedNames: rollup.waivedNames,
     supersededChecks: rollup.supersededCount,
   };
 }
 
+/** Read the named check verdict on the test merge commit for this exact base and head. */
+function mergeCheckStatus(repoRoot, prNumber, baseSha, headSha, checkNames, runner = run) {
+  const result = ghJson(repoRoot, [
+    'api', 'graphql', '--paginate', '--slurp',
+    '-F', 'owner={owner}', '-F', 'repo={repo}', '-F', `number=${prNumber}`,
+    '-f', `query=query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+      repository(owner: $owner, name: $repo) {
+        pullRequest(number: $number) {
+          potentialMergeCommit {
+            oid
+            parents(first: 2) { totalCount nodes { oid } }
+            statusCheckRollup {
+              contexts(first: 100, after: $endCursor) {
+                pageInfo { hasNextPage endCursor }
+                totalCount
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion startedAt completedAt detailsUrl }
+                  ... on StatusContext { context state createdAt }
+                }
+              }
+            }
+          }
+        }
+      }
+    }`,
+  ], runner);
+  const pages = result.data;
+  if (!result.ok || !Array.isArray(pages) || !pages.length) return 'unverified';
+  const commits = pages.map((page) => page?.data?.repository?.pullRequest?.potentialMergeCommit);
+  const contexts = commits.map((commit) => commit?.statusCheckRollup?.contexts);
+  const oid = commits[0]?.oid;
+  if (!oid || commits.some((commit, index) => {
+    const parents = commit?.parents;
+    return pages[index]?.errors?.length || commit?.oid !== oid || parents?.totalCount !== 2 ||
+      parents.nodes?.[0]?.oid !== baseSha || parents.nodes?.[1]?.oid !== headSha ||
+      !Array.isArray(contexts[index]?.nodes) ||
+      contexts[index].pageInfo?.hasNextPage !== (index < pages.length - 1);
+  })) return 'unverified';
+  const nodes = contexts.flatMap((page) => page.nodes);
+  if (!contexts.every((page) => page.totalCount === nodes.length)) return 'unverified';
+
+  const named = new Set(checkNames);
+  const checks = nodes.filter((check) => named.has(String(check?.name || check?.context || '').trim()));
+  const { summary, successNames } = summarizeStatusCheckRollup(checks);
+  if (summary.pending > 0) return 'pending';
+  return summary.success === summary.total && checkNames.every((name) => successNames.includes(name))
+    ? 'passed'
+    : 'unverified';
+}
+
 /**
- * Lightweight poll: fetch only the open PR's headRefOid for `branch`.
- * Used when only the head SHA is needed (e.g. waiting for a push to propagate)
- * and fetching the full statusCheckRollup would be wasteful.
- *
- * Returns `{ headSha }` when an open PR exists, or `null` otherwise.
+ * Lightweight poll for the open PR's head and base, without a check rollup.
  */
 function getPrHeadOid(repoRoot, branch) {
   const result = ghJson(repoRoot, [
     'pr', 'list',
     '--head', branch,
     '--state', 'open',
-    '--json', 'headRefOid',
+    '--json', 'headRefOid,baseRefName',
     '--limit', '1',
   ]);
   if (!result.ok || !Array.isArray(result.data) || !result.data.length) return null;
-  return { headSha: result.data[0].headRefOid || '' };
+  return { headSha: result.data[0].headRefOid || '', base: result.data[0].baseRefName };
 }
 
 /**
@@ -668,6 +720,7 @@ module.exports = {
   pushBranch,
   openPullRequest,
   getPullRequestStatus,
+  mergeCheckStatus,
   getPrHeadOid,
   githubActionsWorkflowsDisabled,
   githubActionsJobId,

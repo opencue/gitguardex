@@ -126,8 +126,7 @@ function waitForPullRequestHead(repoRoot, branch, expectedHeadSha, options = {})
   const pollSeconds = options.pollSeconds || DEFAULT_PR_HEAD_POLL_SECONDS;
   const sleep = options.sleep || ((seconds) => run('sleep', [String(seconds)], { cwd: repoRoot }));
   const now = options.now || (() => Date.now());
-  // Only headSha is needed here; use the lightweight query to avoid fetching
-  // the full statusCheckRollup on every 2-second poll.
+  // Avoid fetching the full statusCheckRollup on every 2-second poll.
   const getStatus = options.getStatus || ((r, b) => pr.getPrHeadOid(r, b));
   const deadline = now() + timeoutSeconds * 1000;
   let snapshot;
@@ -135,6 +134,9 @@ function waitForPullRequestHead(repoRoot, branch, expectedHeadSha, options = {})
   // eslint-disable-next-line no-constant-condition
   while (true) {
     snapshot = getStatus(repoRoot, branch);
+    if (snapshot && options.expectBase && snapshot.base !== options.expectBase) {
+      return { status: 'wrong-base', pr: snapshot };
+    }
     if (snapshot?.headSha === expected) return { status: 'current', pr: snapshot };
     if (now() >= deadline) {
       return snapshot ? { status: 'stale-head', pr: snapshot } : { status: 'no-pr' };
@@ -149,7 +151,11 @@ function waitForPullRequestHead(repoRoot, branch, expectedHeadSha, options = {})
  * turns into a block. A just-promoted PR whose checks have not registered yet
  * keeps polling rather than being misread as check-less.
  *
- * Fail-closed semantics:
+ * With checkNames, wait for the configured names and accept GitHub's
+ * mergeable UNSTABLE verdict. Wait for pending test merge checks and accept
+ * their success directly when GitHub reports the PR is mergeable.
+ *
+ * Default fail-closed semantics:
  *  - any failed OR cancelled check blocks (a cancelled required check is NOT a pass);
  *  - GitHub's mergeStateStatus is authoritative — BLOCKED/DIRTY/BEHIND/UNSTABLE block;
  *  - when GitHub gives no verdict (mss absent/UNKNOWN) we require EVERY check to be an
@@ -157,7 +163,7 @@ function waitForPullRequestHead(repoRoot, branch, expectedHeadSha, options = {})
  *  - a check-less PR is only declared `no-checks` after a grace window, so a freshly
  *    promoted PR whose checks have not registered yet is not misread.
  *
- * @returns {{status: 'green'|'checks-failed'|'merge-blocked'|'no-checks'|'stale-head'|'timeout'|'no-pr', pr?: object}}
+ * @returns {{status: 'green'|'checks-failed'|'merge-blocked'|'no-checks'|'stale-head'|'wrong-base'|'timeout'|'no-pr', pr?: object, mergeChecksPassed?: boolean}}
  */
 function waitForGreenCi(repoRoot, branch, options = {}) {
   const timeoutSeconds = options.timeoutSeconds || DEFAULT_GATE_TIMEOUT_SECONDS;
@@ -166,25 +172,26 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
   const graceSeconds = options.noChecksGraceSeconds || DEFAULT_NO_CHECKS_GRACE_SECONDS;
   const sleep = options.sleep || ((seconds) => run('sleep', [String(seconds)], { cwd: repoRoot }));
   const now = options.now || (() => Date.now());
-  const getStatus = options.getStatus || ((r, b) => pr.getPullRequestStatus(r, b));
+  const checkNames = options.checkNames?.length ? new Set(options.checkNames) : null;
+  const getStatus = options.getStatus || ((r, b) => pr.getPullRequestStatus(r, b, checkNames));
   // Commit this wait is allowed to judge. Set when the run itself pushed (an
   // auto-fix round), where the checks GitHub reports can still belong to the
   // commit that push replaced.
   const expectHeadSha = String(options.expectHeadSha || '').trim();
+  const expectBase = options.expectBase;
   // Checks already failing on the base branch. Empty (the default) reproduces
   // the original absolute-green behavior exactly.
   const baseline = options.baselineFailures instanceof Set ? options.baselineFailures : new Set();
   const baselineMode = baseline.size > 0;
-  // Loop-invariant, so build them once. In baseline mode UNSTABLE moves from
-  // "blocked" to "trusted": it is exactly what GitHub reports for a red
-  // non-required check, and those failures are cleared as pre-existing below.
+  // In baseline and named-check modes, UNSTABLE can describe an optional
+  // check outside the gate's scope. GitHub still enforces required checks.
   // BLOCKED is only trusted when all failed checks are known baseline failures
   // and GitHub still says the branch is mergeable; DIRTY/BEHIND stay blocking
   // either way.
-  const blockedStates = baselineMode
+  const blockedStates = baselineMode || checkNames
     ? new Set([...BLOCKED_STATES].filter((state) => state !== 'UNSTABLE'))
     : BLOCKED_STATES;
-  const trustedStates = baselineMode
+  const trustedStates = baselineMode || checkNames
     ? new Set([...MERGEABLE_STATES, 'UNSTABLE'])
     : MERGEABLE_STATES;
 
@@ -208,6 +215,23 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
       sleep(pollSeconds);
       // eslint-disable-next-line no-continue
       continue;
+    }
+    if (expectBase && snap.base !== expectBase) return { status: 'wrong-base', pr: snap };
+    const mss = snap.mergeStateStatus;
+    const mergeable = !snap.isDraft && snap.mergeable === 'MERGEABLE';
+    // The test merge commit can have a different rollup from the PR head.
+    if (options.verifyMergeChecks && !snap.isDraft && snap.mergeable !== 'CONFLICTING' &&
+        mss !== 'DIRTY' && mss !== 'BEHIND') {
+      const mergeChecks = options.verifyMergeChecks();
+      if (mergeChecks === 'pending') {
+        if (now() >= deadline) return { status: 'timeout', pr: snap };
+        sleep(pollSeconds);
+        // eslint-disable-next-line no-continue
+        continue;
+      }
+      if (mergeChecks === 'passed' && mergeable && (!mss || trustedStates.has(mss))) {
+        return { status: 'green', pr: snap, mergeChecksPassed: true };
+      }
     }
     const c = snap.checks;
     // A failed or cancelled check is terminal and never a pass — UNLESS it is
@@ -235,13 +259,19 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
       }
     }
 
-    const mss = snap.mergeStateStatus;
-    const mergeable = !snap.isDraft && snap.mergeable === 'MERGEABLE';
+    const accountedNames = checkNames && new Set([
+      ...(snap.successNames || []),
+      ...(snap.skippedNames || []),
+      ...billingWaivedNames,
+      ...(onlyBaselineFailures ? failedNames : [])
+    ]);
+    const namedReady = !checkNames || options.checkNames.every((name) => accountedNames.has(name));
     // In baseline mode GitHub can still call the PR BLOCKED solely because a
     // known-red, non-required check failed. If every failure is already in the
     // base baseline and GitHub still says the branch is mergeable, that state is
     // the same "no new failures" verdict as UNSTABLE.
-    const baselineBlockedByKnownChecks = mss === 'BLOCKED' && mergeable && onlyBaselineFailures;
+    const baselineBlockedByKnownChecks =
+      !checkNames && mss === 'BLOCKED' && mergeable && onlyBaselineFailures;
     const unstableOnlyBecauseBillingChecksWereWaived =
       mss === 'UNSTABLE' &&
       namedWaivers &&
@@ -262,6 +292,7 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
       mss &&
       blockedStates.has(mss) &&
       settled &&
+      namedReady &&
       !baselineBlockedByKnownChecks &&
       !unstableOnlyBecauseBillingChecksWereWaived
     ) {
@@ -290,12 +321,12 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
         unstableOnlyBecauseBillingChecksWereWaived ||
         (mss ? trustedStates.has(mss) : allAccountedFor));
 
-    if (settled && mergeable && hasChecks && trusted) {
+    if (settled && namedReady && mergeable && hasChecks && trusted) {
       const result = { status: 'green', pr: snap };
       if (namedWaivers) result.billingWaivedNames = billingWaivedNames;
       return result;
     }
-    if (settled && mergeable && !hasChecks && (mss ? MERGEABLE_STATES.has(mss) : true)) {
+    if (settled && mergeable && !(snap.hasAnyChecks ?? hasChecks) && (mss ? MERGEABLE_STATES.has(mss) : true)) {
       if (!requireChecks) return { status: 'green', pr: snap };
       // No checks yet — give CI a grace window to create check runs before
       // concluding the PR is genuinely check-less (avoids the promote->merge race).
@@ -926,6 +957,11 @@ function failUnlessGreen(ci, { prNumber, baseBranch, options = {}, progress, pus
         'commit that push replaced, so their green says nothing about the code being merged.'
     );
   }
+  if (ci.status === 'wrong-base') {
+    const seen = ci.pr?.base || 'unknown';
+    reportProgress(progress, 'fail', 'ci', `unexpected PR base ${seen}`);
+    throw new Error(`CI gate: PR #${prNumber} targets '${seen}', expected '${baseBranch}'. Refusing to merge.`);
+  }
   if (ci.status === 'timeout') {
     reportProgress(progress, 'fail', 'ci', 'timed out');
     throw new Error(`review gate: timed out waiting for CI to go green on PR #${prNumber}.`);
@@ -936,8 +972,117 @@ function failUnlessGreen(ci, { prNumber, baseBranch, options = {}, progress, pus
   }
 }
 
+/**
+ * Named pull-request CI checks in place of the local preflight: push, open or
+ * reuse the PR, mark it ready, and wait, fail-closed, for green checks and a
+ * mergeable state. No AI review. The local preflight is skipped only when every
+ * check in `options.ciChecks` passed on the test merge commit for this head
+ * and base; otherwise the result asks for the local preflight.
+ */
+function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {}, progress }, deps = {}) {
+  const openPullRequest = deps.openPullRequest || pr.openPullRequest;
+  const markReady = deps.markPullRequestReady || pr.markPullRequestReady;
+  const waitGreen = deps.waitForGreenCi || waitForGreenCi;
+  const readBaseline = deps.baselineFailures || pr.baselineFailures;
+  const headSha = deps.readHeadSha || readHeadSha;
+  const baseSha = deps.readBaseSha || readBaseSha;
+  const mergeCheckStatus = deps.mergeCheckStatus || pr.mergeCheckStatus;
+  const waitHead = deps.waitForPullRequestHead || waitForPullRequestHead;
+  const cwd = worktreePath || resolveWorktreeForBranch(repoRoot, branch);
+  const ciChecks = [...new Set((options.ciChecks || []).map((name) => String(name).trim()).filter(Boolean))];
+  if (ciChecks.length === 0) throw new Error('CI gate: no named CI checks configured.');
+
+  reportProgress(progress, 'start', 'pr', 'pushing branch and opening or reusing a PR');
+  let opened;
+  try {
+    opened = openPullRequest({ repoRoot, branch, base: baseBranch, push: true });
+  } catch (error) {
+    reportProgress(progress, 'fail', 'pr', error.message);
+    throw error;
+  }
+  const prNumber = opened.pr.number;
+  const pushedHeadSha = headSha(cwd);
+  if (!pushedHeadSha) throw new Error('CI gate: cannot resolve the pushed commit. Refusing to merge.');
+  const needsPromotion = opened.pr.isDraft !== false;
+  if (needsPromotion || opened.pr.headRefOid !== pushedHeadSha) {
+    const sync = waitHead(repoRoot, branch, pushedHeadSha, {
+      timeoutSeconds: options.gateHeadTimeoutSeconds,
+      pollSeconds: options.gateHeadPollSeconds,
+      expectBase: baseBranch
+    });
+    if (sync.status === 'wrong-base') {
+      const seen = sync.pr?.base || 'unknown';
+      reportProgress(progress, 'fail', 'pr', `unexpected PR base ${seen}`);
+      throw new Error(`CI gate: PR #${prNumber} targets '${seen}', expected '${baseBranch}'. Refusing to merge.`);
+    }
+    if (sync.status !== 'current') {
+      const seen = sync.pr?.headSha || 'unknown';
+      reportProgress(progress, 'fail', 'pr', `PR head is still ${seen}`);
+      throw new Error(`CI gate: PR #${prNumber} still reports head ${seen}, not ${pushedHeadSha}. Refusing to merge.`);
+    }
+  }
+  reportProgress(progress, 'complete', 'pr', `PR #${prNumber}`);
+  reportProgress(progress, 'skip', 'review', 'named CI checks replace the local preflight; no AI review requested');
+  reportProgress(progress, 'skip', 'autofix', 'no AI review requested');
+  if (needsPromotion) {
+    requireGhAction(
+      markReady(repoRoot, prNumber),
+      `CI gate: could not mark PR #${prNumber} ready so its checks run. Refusing to merge.`
+    );
+  }
+
+  let baselineFailures = new Set();
+  if (options.gateBaseline) baselineFailures = readBaseline(repoRoot, baseBranch).failing;
+  reportProgress(progress, 'start', 'ci', `waiting for ${ciChecks.join(', ')}`);
+  let testedBaseSha;
+  let ci;
+  try {
+    ci = waitGreen(repoRoot, branch, {
+      timeoutSeconds: options.gateTimeoutSeconds,
+      pollSeconds: options.gatePollSeconds,
+      requireChecks: true,
+      baselineFailures,
+      checkNames: ciChecks,
+      expectHeadSha: pushedHeadSha,
+      expectBase: baseBranch,
+      verifyMergeChecks: () => {
+        testedBaseSha = baseSha(cwd, baseBranch);
+        if (!testedBaseSha) throw new Error('CI gate: cannot resolve the remote base commit. Refusing to merge.');
+        return mergeCheckStatus(repoRoot, prNumber, testedBaseSha, pushedHeadSha, ciChecks);
+      }
+    });
+  } catch (error) {
+    reportProgress(progress, 'fail', 'ci', error.message);
+    throw error;
+  }
+  failUnlessGreen(ci, { prNumber, baseBranch, options, progress, pushedHeadSha });
+  const reviewedBaseSha = baseSha(cwd, baseBranch);
+  if (!reviewedBaseSha) throw new Error('CI gate: cannot resolve the remote base commit. Refusing to merge.');
+  const revision = { prNumber, reviewedHeadSha: pushedHeadSha, reviewedBaseSha };
+  const passed = new Set(Array.isArray(ci.pr?.successNames) ? ci.pr.successNames : []);
+  const missing = ciChecks.filter((name) => !passed.has(name));
+  const waived = Array.isArray(ci.billingWaivedNames) ? ci.billingWaivedNames : [];
+  let fallback = '';
+  if (testedBaseSha && reviewedBaseSha !== testedBaseSha) fallback = `'${baseBranch}' moved while CI ran`;
+  else if (!ci.mergeChecksPassed) {
+    if (waived.length > 0 || ci.requiresLocalPreflight) fallback = 'GitHub checks did not run';
+    else if (missing.length > 0) fallback = `named check(s) did not pass: ${missing.join(', ')}`;
+    else fallback = 'named checks did not verify the current test merge commit';
+  }
+  if (fallback) {
+    reportProgress(progress, 'complete', 'ci', `${fallback}; local preflight required`);
+    if (!options.agentQuiet) gateLog(`PR #${prNumber}: ${fallback}; running the local preflight`);
+    return { ...revision, requiresLocalPreflight: true };
+  }
+  const mss = ci.pr && ci.pr.mergeStateStatus;
+  reportProgress(progress, 'complete', 'ci', `${ciChecks.join(', ')} green${mss ? `, mergeStateStatus=${mss}` : ''}`);
+  if (!options.agentQuiet) gateLog(`PR #${prNumber}: ${ciChecks.join(', ')} green; merging without the local preflight`);
+  return revision;
+}
+
 module.exports = {
   runReviewGate,
+  enforceCiGate,
   resolveCarriedFindings,
   waitForGreenCi,
   waitForPullRequestHead,
