@@ -115,3 +115,68 @@ defineSpawnSuite('agent-autofinish-watch', () => {
     assert.match(res.stdout, /scanned=1 stalled=0 merged=0/);
   });
 });
+
+// The SessionStart shim reaps merged lanes itself (no "may I delete this?"
+// round-trip through the agent) and reports only lanes that still need a human.
+const TEMPLATE_SCRIPTS = path.resolve(__dirname, '..', 'package', 'gitguardex', 'templates', 'scripts');
+
+function runReport(repoDir, ghBin, env = {}) {
+  fs.cpSync(TEMPLATE_SCRIPTS, path.join(repoDir, 'scripts'), { recursive: true });
+  // Pin the prune primitive to this checkout's script, not a global gx install.
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-report-bin-'));
+  fs.writeFileSync(
+    path.join(binDir, 'gx'),
+    `#!/usr/bin/env bash\n[[ "$1 $2" == "worktree prune" ]] || exit 1\nshift 2\nexec bash "${repoDir}/scripts/agent-worktree-prune.sh" "$@"\n`,
+    { mode: 0o755 },
+  );
+  return cp.spawnSync('bash', [path.join(repoDir, 'scripts', 'agent-stalled-report.sh')], {
+    cwd: repoDir,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH}`,
+      GUARDEX_GH_BIN: ghBin,
+      GUARDEX_BASE_BRANCH: 'main',
+      GUARDEX_AUTOFINISH_IDLE_MINUTES: '0',
+      // What the real `gx` sets: the lifecycle runner that pre-remove needs.
+      GUARDEX_CLI_ENTRY: path.resolve(__dirname, '..', 'package', 'gitguardex', 'bin', 'multiagent-safety.js'),
+      ...env,
+    },
+  });
+}
+
+defineSpawnSuite('agent-stalled-report auto-reap', () => {
+  test('removes a clean merged lane without asking and reports nothing stalled', () => {
+    const repoDir = initRepo({ branch: 'main' });
+    seedCommit(repoDir);
+    const wt = makeLane(repoDir, 'agent/test/merged');
+
+    const res = runReport(repoDir, fakeGh('agent/test/merged'));
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(!fs.existsSync(wt), `merged clean lane must be reaped:\n${res.stdout}\n${res.stderr}`);
+    assert.match(res.stdout, /Auto-removed 1 merged agent worktree/);
+    assert.doesNotMatch(res.stdout, /Stalled agent worktrees/);
+  });
+
+  test('keeps a dirty merged lane and still reports it', () => {
+    const repoDir = initRepo({ branch: 'main' });
+    seedCommit(repoDir);
+    const wt = makeLane(repoDir, 'agent/test/merged', { dirty: true });
+
+    const res = runReport(repoDir, fakeGh('agent/test/merged'));
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(fs.existsSync(path.join(wt, 'dirty.txt')), 'dirty work must survive');
+    assert.match(res.stdout, /agent\/test\/merged: merged PR, worktree retained -> prunable/);
+  });
+
+  test('GUARDEX_AUTO_REAP_MERGED=0 restores report-only behavior', () => {
+    const repoDir = initRepo({ branch: 'main' });
+    seedCommit(repoDir);
+    const wt = makeLane(repoDir, 'agent/test/merged');
+
+    const res = runReport(repoDir, fakeGh('agent/test/merged'), { GUARDEX_AUTO_REAP_MERGED: '0' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(fs.existsSync(wt));
+    assert.match(res.stdout, /merged PR, worktree retained -> prunable/);
+  });
+});
