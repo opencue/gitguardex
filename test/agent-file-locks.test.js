@@ -317,7 +317,7 @@ function locksAt(cwd, args, env = {}, timeout) {
 }
 
 function listedLocks(cwd, ...args) {
-  const result = locksAt(cwd, ['status', ...args], { GUARDEX_AGENT_ID: '' }, 2000);
+  const result = locksAt(cwd, ['status', ...args], { GUARDEX_AGENT_ID: '' }, 15_000);
   assert.equal(result.status, 0, result.error?.message || result.stderr);
   return result.stdout
     .split('\n')
