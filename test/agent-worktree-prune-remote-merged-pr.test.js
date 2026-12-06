@@ -450,7 +450,11 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent bran
     });
     assert.equal(res.status, 0, `prune must exit 0:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
 
-    const local = runHumanCmd('git', ['rev-parse', '--verify', `refs/heads/${extraBranch}`], repoDir);
+    const local = runHumanCmd(
+      'git',
+      ['rev-parse', '--verify', `refs/heads/${extraBranch}`],
+      repoDir
+    );
     assert.equal(local.status, 0, 'local branch with unpushed commits must be kept');
     assert.equal(local.stdout.trim(), localTip, 'local tip must be unchanged');
   });
