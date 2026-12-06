@@ -1,0 +1,457 @@
+// Tests for the remote merged-PR branch cleanup pass introduced to delete
+// remote branches of merged PRs for ANY branch name (not just agent/* or
+// work/*).  The pass runs when --delete-remote-branches is active (the default
+// for `gx cleanup`; `--keep-remote` skips it).
+//
+// Covered cases:
+//   (a) merged non-agent branch on origin with matching sha → remote deleted
+//   (b) same branch but origin advanced after merge → preserved
+//   (c) protected names (main, dev, release/*) never deleted
+//   (d) branch checked out in a local worktree → kept
+//   (e) open PR → kept
+//   (f) --keep-remote (no --delete-remote-branches) / --dry-run → nothing deleted
+
+const {
+  test,
+  assert,
+  fs,
+  path,
+  initRepo,
+  seedCommit,
+  runHumanCmd,
+  runWorktreePrune,
+  createFakeGhScript,
+  attachOriginRemoteForBranch,
+  defineSpawnSuite
+} = require('./helpers/install-test-helpers');
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// Set up a repo with a bare origin that has a pushed branch.
+// Returns { repoDir, originPath, branchSha }.
+function makeRepoWithRemoteBranch(baseBranch, extraBranch) {
+  const repoDir = initRepo({ branch: baseBranch });
+  seedCommit(repoDir);
+
+  // Create and push the base branch to a bare origin.
+  const originPath = attachOriginRemoteForBranch(repoDir, baseBranch);
+
+  // Create the extra branch from HEAD and push it.
+  assert.equal(
+    runHumanCmd('git', ['checkout', '-b', extraBranch], repoDir).status,
+    0,
+    `create branch ${extraBranch}`
+  );
+  // Add a commit so the branch tip is distinct from the base.
+  fs.writeFileSync(path.join(repoDir, 'feature.txt'), `work on ${extraBranch}\n`);
+  assert.equal(runHumanCmd('git', ['add', 'feature.txt'], repoDir).status, 0);
+  assert.equal(
+    runHumanCmd('git', ['commit', '--no-verify', '-m', `add feature for ${extraBranch}`], repoDir)
+      .status,
+    0,
+    'commit feature'
+  );
+  assert.equal(
+    runHumanCmd('git', ['push', 'origin', extraBranch], repoDir).status,
+    0,
+    `push ${extraBranch} to origin`
+  );
+
+  // Record the sha that was pushed.
+  const branchSha = runHumanCmd('git', ['rev-parse', 'HEAD'], repoDir).stdout.trim();
+
+  // Return to base branch.
+  assert.equal(runHumanCmd('git', ['checkout', baseBranch], repoDir).status, 0);
+
+  return { repoDir, originPath, branchSha };
+}
+
+// A fake gh that:
+// - reports `mergedBranch` as MERGED with sha `mergedSha` in merged list
+// - reports `openBranch` (optional) as open in open list
+// - reports no open PRs for everything else
+function makeFakeGh({ mergedBranch = '', mergedSha = '', openBranch = '' } = {}) {
+  const openLine = openBranch ? `echo '${openBranch}'` : 'true';
+  const mergedLine = mergedBranch ? `echo '${mergedBranch} ${mergedSha}'` : 'true';
+  return createFakeGhScript(
+    'PREV=""\n' +
+      'HAS_MERGED=""\n' +
+      'HAS_OPEN=""\n' +
+      'for arg; do\n' +
+      '  if [[ "$PREV" == "--state" && "$arg" == "merged" ]]; then HAS_MERGED=1; fi\n' +
+      '  if [[ "$PREV" == "--state" && "$arg" == "open" ]];   then HAS_OPEN=1;   fi\n' +
+      '  PREV="$arg"\n' +
+      'done\n' +
+      'if [[ -n "${HAS_OPEN:-}" ]]; then\n' +
+      `  ${openLine}\n` +
+      '  exit 0\n' +
+      'fi\n' +
+      'if [[ -n "${HAS_MERGED:-}" ]]; then\n' +
+      `  ${mergedLine}\n` +
+      '  exit 0\n' +
+      'fi\n' +
+      'echo ""\n'
+  );
+}
+
+// A fake gh that always fails (simulates gh unavailable).
+function fakeGhUnavailable() {
+  return createFakeGhScript('exit 1\n');
+}
+
+// A fake gh that reports no open or merged PRs.
+function fakeGhEmpty() {
+  return makeFakeGh();
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent branches)', () => {
+  // -------------------------------------------------------------------------
+  // (a) Merged non-agent branch on origin with matching sha → deleted
+  // -------------------------------------------------------------------------
+  test('(a) merged non-agent remote branch with matching sha is deleted', () => {
+    const baseBranch = 'main';
+    const extraBranch = 'perf/swarm-20261206';
+    const { repoDir, branchSha } = makeRepoWithRemoteBranch(baseBranch, extraBranch);
+
+    const { fakeBin } = makeFakeGh({
+      mergedBranch: extraBranch,
+      mergedSha: branchSha
+    });
+
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+
+    assert.equal(res.status, 0, `prune must exit 0:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    assert.match(
+      res.stdout,
+      /Deleted remote merged-PR branch.*perf\/swarm-20261206/i,
+      `should report deletion: ${res.stdout}`
+    );
+
+    // Verify the remote branch is gone.
+    const lsRemote = runHumanCmd('git', ['ls-remote', '--heads', 'origin', extraBranch], repoDir);
+    assert.equal(
+      lsRemote.stdout.trim(),
+      '',
+      `remote branch ${extraBranch} must be gone after deletion`
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // (b) Origin advanced after merge → preserved
+  // -------------------------------------------------------------------------
+  test('(b) origin advanced after merge → remote branch preserved', () => {
+    const baseBranch = 'main';
+    const extraBranch = 'perf/swarm-be-api';
+    const { repoDir, branchSha } = makeRepoWithRemoteBranch(baseBranch, extraBranch);
+
+    // Simulate origin advancing: push a new commit to the branch.
+    assert.equal(runHumanCmd('git', ['checkout', extraBranch], repoDir).status, 0);
+    fs.writeFileSync(path.join(repoDir, 'extra.txt'), 'more work\n');
+    assert.equal(runHumanCmd('git', ['add', 'extra.txt'], repoDir).status, 0);
+    assert.equal(
+      runHumanCmd('git', ['commit', '--no-verify', '-m', 'extra work after merge'], repoDir).status,
+      0
+    );
+    assert.equal(
+      runHumanCmd('git', ['push', 'origin', extraBranch], repoDir).status,
+      0,
+      'push advanced commit to origin'
+    );
+    assert.equal(runHumanCmd('git', ['checkout', baseBranch], repoDir).status, 0);
+
+    // gh reports the OLD sha as merged — but origin is now ahead.
+    const { fakeBin } = makeFakeGh({
+      mergedBranch: extraBranch,
+      mergedSha: branchSha
+    });
+
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+
+    assert.equal(res.status, 0, `prune must exit 0:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    // Deletion must NOT be reported.
+    assert.doesNotMatch(
+      res.stdout,
+      /Deleted remote merged-PR branch.*perf\/swarm-be-api/i,
+      `advanced branch must NOT be deleted: ${res.stdout}`
+    );
+
+    // Verify the remote branch still exists.
+    const lsRemote = runHumanCmd('git', ['ls-remote', '--heads', 'origin', extraBranch], repoDir);
+    assert.ok(
+      lsRemote.stdout.includes(extraBranch),
+      `remote branch ${extraBranch} must still exist when origin advanced`
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // (c) Protected names never deleted
+  // -------------------------------------------------------------------------
+  test('(c) protected branch names (main, dev, release/*) are never deleted', () => {
+    const baseBranch = 'main';
+    // We test that the prune script skips protected names by pushing them to
+    // origin and ensuring they survive even when gh marks them as "merged".
+    const repoDir = initRepo({ branch: baseBranch });
+    seedCommit(repoDir);
+    const originPath = attachOriginRemoteForBranch(repoDir, baseBranch);
+
+    // Push a dev branch and a release branch.
+    for (const protectedBranch of ['dev', 'develop', 'release/1.0']) {
+      assert.equal(runHumanCmd('git', ['checkout', '-b', protectedBranch], repoDir).status, 0);
+      fs.writeFileSync(path.join(repoDir, `${protectedBranch.replace('/', '-')}.txt`), 'x\n');
+      assert.equal(runHumanCmd('git', ['add', '.'], repoDir).status, 0);
+      assert.equal(
+        runHumanCmd('git', ['commit', '--no-verify', '-m', `add ${protectedBranch}`], repoDir)
+          .status,
+        0
+      );
+      assert.equal(runHumanCmd('git', ['push', 'origin', protectedBranch], repoDir).status, 0);
+      assert.equal(runHumanCmd('git', ['checkout', baseBranch], repoDir).status, 0);
+    }
+
+    // Build a fake gh that marks dev as merged (but script must refuse because
+    // "dev" is a protected name).
+    const devSha = runHumanCmd('git', ['rev-parse', 'origin/dev'], repoDir).stdout.trim();
+    const { fakeBin } = makeFakeGh({ mergedBranch: 'dev', mergedSha: devSha });
+
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+
+    assert.equal(res.status, 0, `prune must exit 0:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+
+    // All protected branches must still exist on origin.
+    for (const protectedBranch of ['dev', 'develop', 'release/1.0']) {
+      const lsRemote = runHumanCmd(
+        'git',
+        ['ls-remote', '--heads', 'origin', protectedBranch],
+        repoDir
+      );
+      assert.ok(
+        lsRemote.stdout.includes(protectedBranch),
+        `protected branch ${protectedBranch} must NOT be deleted`
+      );
+    }
+    // main (the base branch) must also survive.
+    const mainLs = runHumanCmd('git', ['ls-remote', '--heads', 'origin', 'main'], repoDir);
+    assert.ok(mainLs.stdout.includes('main'), 'base branch main must not be deleted');
+    void originPath;
+  });
+
+  // -------------------------------------------------------------------------
+  // (d) Branch checked out in a local worktree → kept
+  // -------------------------------------------------------------------------
+  test('(d) branch checked out in a local worktree is preserved', () => {
+    const baseBranch = 'main';
+    const extraBranch = 'feat/active-work';
+    const { repoDir, branchSha } = makeRepoWithRemoteBranch(baseBranch, extraBranch);
+
+    // Create a local worktree that checks out the branch.
+    const wtPath = path.join(path.dirname(repoDir), 'active-wt');
+    assert.equal(
+      runHumanCmd('git', ['worktree', 'add', wtPath, extraBranch], repoDir).status,
+      0,
+      'create local worktree'
+    );
+
+    const { fakeBin } = makeFakeGh({
+      mergedBranch: extraBranch,
+      mergedSha: branchSha
+    });
+
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+
+    assert.equal(res.status, 0, `prune must exit 0:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    assert.doesNotMatch(
+      res.stdout,
+      /Deleted remote merged-PR branch.*feat\/active-work/i,
+      `branch in a worktree must NOT be deleted: ${res.stdout}`
+    );
+
+    // Remote branch must still exist.
+    const lsRemote = runHumanCmd('git', ['ls-remote', '--heads', 'origin', extraBranch], repoDir);
+    assert.ok(
+      lsRemote.stdout.includes(extraBranch),
+      `remote branch ${extraBranch} must still exist when checked out in a worktree`
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // (e) Open PR → kept
+  // -------------------------------------------------------------------------
+  test('(e) branch with an open PR is preserved', () => {
+    const baseBranch = 'main';
+    const extraBranch = 'fix/open-work';
+    const { repoDir, branchSha } = makeRepoWithRemoteBranch(baseBranch, extraBranch);
+
+    // gh reports this branch as BOTH open AND merged (simulates edge case /
+    // open PR → open wins, branch preserved).
+    const { fakeBin } = makeFakeGh({
+      mergedBranch: extraBranch,
+      mergedSha: branchSha,
+      openBranch: extraBranch
+    });
+
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+
+    assert.equal(res.status, 0, `prune must exit 0:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    assert.doesNotMatch(
+      res.stdout,
+      /Deleted remote merged-PR branch.*fix\/open-work/i,
+      `branch with open PR must NOT be deleted: ${res.stdout}`
+    );
+    assert.match(
+      res.stdout,
+      /open.?PR.*fix\/open-work|fix\/open-work.*open.?PR/i,
+      `should log open-PR skip: ${res.stdout}`
+    );
+
+    // Remote branch must still exist.
+    const lsRemote = runHumanCmd('git', ['ls-remote', '--heads', 'origin', extraBranch], repoDir);
+    assert.ok(
+      lsRemote.stdout.includes(extraBranch),
+      `remote branch ${extraBranch} must still exist when it has an open PR`
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // (f-1) --dry-run: nothing deleted
+  // -------------------------------------------------------------------------
+  test('(f) --dry-run prints intent but does not delete the remote branch', () => {
+    const baseBranch = 'main';
+    const extraBranch = 'chore/dry-run-test';
+    const { repoDir, branchSha } = makeRepoWithRemoteBranch(baseBranch, extraBranch);
+
+    const { fakeBin } = makeFakeGh({
+      mergedBranch: extraBranch,
+      mergedSha: branchSha
+    });
+
+    const res = runWorktreePrune(
+      ['--base', baseBranch, '--delete-remote-branches', '--dry-run'],
+      repoDir,
+      { GUARDEX_GH_BIN: path.join(fakeBin, 'gh'), GUARDEX_PRUNE_NOW_EPOCH: '0' }
+    );
+
+    assert.equal(res.status, 0, `prune must exit 0:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    assert.match(
+      res.stdout,
+      /dry.run.*delete.*merged-PR.*chore\/dry-run-test|would delete.*chore\/dry-run-test/i,
+      `dry-run must print intent: ${res.stdout}`
+    );
+
+    // Remote branch must still exist.
+    const lsRemote = runHumanCmd('git', ['ls-remote', '--heads', 'origin', extraBranch], repoDir);
+    assert.ok(
+      lsRemote.stdout.includes(extraBranch),
+      `remote branch ${extraBranch} must NOT be deleted in dry-run mode`
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // (f-2) Without --delete-remote-branches: nothing deleted
+  // -------------------------------------------------------------------------
+  test('(f) without --delete-remote-branches the pass does not run', () => {
+    const baseBranch = 'main';
+    const extraBranch = 'chore/keep-remote-test';
+    const { repoDir, branchSha } = makeRepoWithRemoteBranch(baseBranch, extraBranch);
+
+    const { fakeBin } = makeFakeGh({
+      mergedBranch: extraBranch,
+      mergedSha: branchSha
+    });
+
+    // Run WITHOUT --delete-remote-branches (--keep-remote equivalent).
+    const res = runWorktreePrune(['--base', baseBranch], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+
+    assert.equal(res.status, 0, `prune must exit 0:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    assert.doesNotMatch(
+      res.stdout,
+      /Deleted remote merged-PR branch.*chore\/keep-remote-test/i,
+      `remote branch must not be deleted when --delete-remote-branches is absent: ${res.stdout}`
+    );
+
+    const lsRemote = runHumanCmd('git', ['ls-remote', '--heads', 'origin', extraBranch], repoDir);
+    assert.ok(
+      lsRemote.stdout.includes(extraBranch),
+      `remote branch ${extraBranch} must still exist when --delete-remote-branches is not set`
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // Also verify: gh unavailable → pass skips entirely (fail closed)
+  // -------------------------------------------------------------------------
+  test('gh unavailable → remote pass is skipped, no deletion', () => {
+    const baseBranch = 'main';
+    const extraBranch = 'feat/no-gh';
+    const { repoDir } = makeRepoWithRemoteBranch(baseBranch, extraBranch);
+
+    const { fakeBin } = fakeGhUnavailable();
+
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+
+    assert.equal(res.status, 0, `prune must exit 0:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    assert.doesNotMatch(
+      res.stdout,
+      /Deleted remote merged-PR branch/i,
+      `no branch must be deleted when gh is unavailable: ${res.stdout}`
+    );
+
+    const lsRemote = runHumanCmd('git', ['ls-remote', '--heads', 'origin', extraBranch], repoDir);
+    assert.ok(
+      lsRemote.stdout.includes(extraBranch),
+      `remote branch ${extraBranch} must still exist when gh is unavailable`
+    );
+  });
+  test('local branch with unpushed commits survives remote merged-PR deletion', () => {
+    const baseBranch = 'main';
+    const extraBranch = 'fix/local-ahead';
+    const { repoDir, branchSha } = makeRepoWithRemoteBranch(baseBranch, extraBranch);
+
+    // Add a local-only commit on top of the merged head (never pushed).
+    assert.equal(runHumanCmd('git', ['checkout', extraBranch], repoDir).status, 0);
+    fs.writeFileSync(path.join(repoDir, 'unpushed.txt'), 'local only\n');
+    assert.equal(runHumanCmd('git', ['add', 'unpushed.txt'], repoDir).status, 0);
+    assert.equal(
+      runHumanCmd('git', ['commit', '--no-verify', '-m', 'unpushed work'], repoDir).status,
+      0
+    );
+    const localTip = runHumanCmd('git', ['rev-parse', 'HEAD'], repoDir).stdout.trim();
+    assert.equal(runHumanCmd('git', ['checkout', baseBranch], repoDir).status, 0);
+
+    const { fakeBin } = makeFakeGh({ mergedBranch: extraBranch, mergedSha: branchSha });
+    const res = runWorktreePrune(['--base', baseBranch, '--delete-remote-branches'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+    assert.equal(res.status, 0, `prune must exit 0:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+
+    const local = runHumanCmd('git', ['rev-parse', '--verify', `refs/heads/${extraBranch}`], repoDir);
+    assert.equal(local.status, 0, 'local branch with unpushed commits must be kept');
+    assert.equal(local.stdout.trim(), localTip, 'local tip must be unchanged');
+  });
+});
