@@ -152,6 +152,11 @@ Three knobs for how long the gate takes without removing a gate:
 - Codex review and fix agents default to bounded `medium` reasoning effort instead
   of inheriting an interactive session's potentially slow `xhigh`; set
   `GUARDEX_REVIEW_CODEX_EFFORT=low|medium|high|xhigh` to override it.
+- Before a default (Codex) review, gx reads the signed-in Codex account's quota
+  from the same `wham/usage` endpoint as Codex `/status`; when a window is at
+  100% the review runs on Claude straight away. Unknown quota keeps Codex, and an
+  explicit `--provider codex` is honoured. `GX_CODEX_QUOTA_CHECK=0` turns the
+  check off.
 - `--review-model <name>` (or `GUARDEX_REVIEW_MODEL`) picks the review model, and
   `GUARDEX_REVIEW_CLAUDE_BIN` / `GUARDEX_REVIEW_CODEX_BIN` name the binary to run
   — useful when the provider's name on PATH resolves to a launcher whose startup
