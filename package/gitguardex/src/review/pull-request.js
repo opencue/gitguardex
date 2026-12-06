@@ -1004,6 +1004,12 @@ function providerQuotaError(result) {
   return '';
 }
 
+/** BugHunter's default limit: 2 minutes, plus 1 minute per 1000 diff lines. */
+function bugHunterBudgetMs(diff) {
+  const lines = String(diff || '').split('\n').length;
+  return DEFAULT_BUG_HUNTER_TIMEOUT_MS + Math.floor(lines / 1000) * 60_000;
+}
+
 function bugHunterUnavailable(reason) {
   return { status: 'unavailable', findings: [], reason };
 }
@@ -1048,7 +1054,7 @@ function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, s
   const providerCommand = resolveProviderCommand(command.cmd, repoRoot);
   const bounded = settings.graphRepair || settings.bugHunter;
   const limitMs = settings.bugHunter
-    ? settings.bugHunterTimeoutMs ?? Math.min(resolveReviewTimeoutMs(timeoutMs), DEFAULT_BUG_HUNTER_TIMEOUT_MS)
+    ? settings.bugHunterTimeoutMs ?? Math.min(resolveReviewTimeoutMs(timeoutMs), bugHunterBudgetMs(diff))
     : Math.min(resolveReviewTimeoutMs(timeoutMs), settings.graphRepair ? 60_000 : Infinity);
   const attempts = bounded ? 1 : 2;
   const stage = settings.graphRepair ? 'graph repair' : settings.bugHunter ? 'BugHunter' : 'review';
@@ -1383,8 +1389,9 @@ function runPrReview(options, deps = {}) {
       configuredTimeout > 0 && configuredTimeout <= DEFAULT_REVIEW_TIMEOUT_MS
       ? configuredTimeout : undefined;
     try {
-      const timeoutMs = bugHunterTimeoutMs ??
-        Math.min(resolveReviewTimeoutMs(options.timeoutMs), DEFAULT_BUG_HUNTER_TIMEOUT_MS);
+      // Size-scaled per chunk, so the batched (largest) diffs get the extra time too.
+      const chunkLimitMs = (chunk) =>
+        bugHunterTimeoutMs ?? Math.min(resolveReviewTimeoutMs(options.timeoutMs), bugHunterBudgetMs(chunk));
       const hunt = (chunk, limitMs = bugHunterTimeoutMs) =>
         runProviderReviewPayload(provider, chunk, repoRoot, options.timeoutMs, runner, {
           model,
@@ -1393,7 +1400,14 @@ function runPrReview(options, deps = {}) {
           bugHunterTimeoutMs: limitMs
         });
       // Each batch gets the time one unbatched run would, under one overall deadline.
-      bugHunter = batches ? huntBatches(batches, timeoutMs, timeoutMs * batches.length, hunt) : hunt(diff);
+      bugHunter = batches
+        ? huntBatches(
+            batches,
+            Math.max(...batches.map(chunkLimitMs)),
+            batches.reduce((total, chunk) => total + chunkLimitMs(chunk), 0),
+            hunt
+          )
+        : hunt(diff);
     } catch {
       // Never publish raw secondary-provider errors, which could echo prompt data.
       bugHunter = bugHunterUnavailable('unexpected review error');
