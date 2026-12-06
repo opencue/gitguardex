@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Features
+
+* **cleanup:** delete remote branches of merged PRs for any branch name, not just agent/*/work/* (`gx cleanup` / `--delete-remote-branches`); agents instructed to run `gx cleanup` after out-of-band merges
+
+
 ## [8.4.0](https://github.com/opencue/gitguardex/compare/v8.3.0...v8.4.0) (2026-09-01)
 
 

@@ -196,6 +196,8 @@ If blocked, append a `BLOCKED:` note and stop. Do not half-finish.
 
 Use the finish flow instead of standalone `git push` / `gh pr` commands. The finish flow owns commit, push, PR creation/update, merge wait, and sandbox cleanup; standalone fallbacks strand PR / merge / cleanup state.
 
+**Finishing means the GitHub branch is also deleted.** `gx branch finish --cleanup` (the default) deletes the remote branch after merge. If a PR was merged another way (e.g. via `gh pr merge` or the GitHub UI), run `gx cleanup` immediately after — it deletes remote branches of merged PRs for any branch name. Do not ask the user; run it automatically.
+
 ### External approval boundary
 
 GitGuardex cannot bypass Codex host approval prompts or external-remote policy decisions. When the host blocks a publish or finish command, request approval for the narrow `gx branch finish ...` command, or for the exact session wrapper that invokes it, and continue after approval. Do not replace the finish flow with repeated standalone `git push` / `gh pr` attempts — that increases approval churn and can strand state.

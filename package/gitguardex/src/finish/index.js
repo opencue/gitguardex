@@ -321,7 +321,7 @@ OPTIONS
   --dry-run                Preview cleanup actions and estimated sizes in KiB
   --deps-only              Preview idle worktree node_modules (requires --dry-run)
   --force-dirty            Allow cleanup of dirty worktrees
-  --keep-remote            Keep remote agent branches
+  --keep-remote            Keep remote branches (agent/* and merged-PR branches of any name)
   --prune-clean-worktrees  Explicitly prune clean, unmerged agent worktrees
   --keep-clean-worktrees   Preserve clean, unmerged agent worktrees (default)
   --include-clean-linked-worktrees

@@ -1927,6 +1927,160 @@ if [[ "$DELETE_BRANCHES" -eq 1 ]]; then
   done < <(git -C "$repo_root" for-each-ref --format='%(refname:short)' refs/heads)
 fi
 
+# ── Remote merged-PR branch cleanup (all non-agent branch names) ─────────────
+# Deletes remote branches whose merged-PR headRefOid exactly matches the
+# current remote sha — for ANY branch name, not just agent/* or work/*.
+# Examples that were previously missed: perf/*, feat/*, fix/*, chore/*.
+# Active when --delete-remote-branches is set (the default; --keep-remote in
+# `gx cleanup` omits that flag).
+#
+# Safety contract (fail closed):
+# - gh must be reachable; skip the whole pass if unavailable or if the open-PR
+#   list is truncated (we cannot safely distinguish open from non-existent).
+# - Protected names are never deleted: main, master, dev, develop, gh-pages,
+#   release/*, and the current base branch.
+# - A branch checked out in any local worktree is never deleted.
+# - Only delete when headRefOid from gh exactly equals the current remote sha;
+#   if origin advanced after the merge the branch is preserved.
+# - Respects --dry-run, --max-branches, and --branch.
+# - agent/* and work/* are already handled by the DELETE_BRANCHES loop above.
+if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 ]]; then
+  _rmp_pass_ok=0
+  declare -A _rmp_open_pr_set=()
+  if ! command -v "$GH_BIN" >/dev/null 2>&1; then
+    echo "[agent-worktree-prune] Remote merged-PR pass: gh unavailable, skipping." >&2
+  else
+    _rmp_open_raw=""
+    if _rmp_open_raw="$(
+      "$GH_BIN" pr list --state open --limit "$OPEN_PR_LOOKUP_LIMIT" \
+        --json headRefName --jq '.[].headRefName' 2>/dev/null
+    )"; then
+      _rmp_open_count=0
+      if [[ -n "$_rmp_open_raw" ]]; then
+        while IFS= read -r _rmp_ob; do
+          [[ -z "$_rmp_ob" ]] && continue
+          _rmp_open_pr_set["$_rmp_ob"]=1
+          _rmp_open_count=$((_rmp_open_count + 1))
+        done <<< "$_rmp_open_raw"
+      fi
+      if (( _rmp_open_count >= OPEN_PR_LOOKUP_LIMIT )); then
+        echo "[agent-worktree-prune] Remote merged-PR pass: open-PR list may be truncated, skipping pass." >&2
+      else
+        _rmp_pass_ok=1
+      fi
+    else
+      echo "[agent-worktree-prune] Remote merged-PR pass: open-PR lookup failed, skipping." >&2
+    fi
+  fi
+
+  if [[ "$_rmp_pass_ok" -eq 1 ]]; then
+    # Batch fetch: all merged PRs (no --base filter — catches merges to any
+    # target branch).  One gh call for the entire run.
+    declare -A _rmp_merged_shas=()
+    _rmp_merged_raw=""
+    if _rmp_merged_raw="$(
+      "$GH_BIN" pr list --state merged \
+        --limit "$MERGED_PR_LOOKUP_LIMIT" \
+        --json headRefName,headRefOid \
+        --jq '.[] | "\(.headRefName) \(.headRefOid)"' 2>/dev/null
+    )"; then
+      if [[ -n "$_rmp_merged_raw" ]]; then
+        while IFS=' ' read -r _rmp_mb _rmp_moid; do
+          [[ -z "$_rmp_mb" || -z "$_rmp_moid" ]] && continue
+          # Build a space-separated list with boundary spaces so membership
+          # checks work safely: " sha1 sha2 ".
+          _rmp_merged_shas["$_rmp_mb"]="${_rmp_merged_shas[$_rmp_mb]:-} ${_rmp_moid} "
+        done <<< "$_rmp_merged_raw"
+      fi
+    fi
+
+    # Batch fetch: current remote branch SHAs from one ls-remote call.
+    declare -A _rmp_remote_shas=()
+    while IFS=$'\t' read -r _rmp_sha _rmp_ref; do
+      _rmp_rb="${_rmp_ref#refs/heads/}"
+      [[ -n "$_rmp_rb" && -n "$_rmp_sha" ]] && _rmp_remote_shas["$_rmp_rb"]="$_rmp_sha"
+    done < <(git -C "$repo_root" ls-remote --heads origin 2>/dev/null || true)
+
+    # Process each remote branch.
+    for _rmp_b in "${!_rmp_remote_shas[@]}"; do
+      [[ -z "$_rmp_b" ]] && continue
+      # Respect --branch filter (agent/* only due to existing validation, but
+      # applied here so a targeted run is consistent across all passes).
+      if [[ -n "$TARGET_BRANCH" && "$_rmp_b" != "$TARGET_BRANCH" ]]; then
+        continue
+      fi
+      # Protected names: never delete.
+      case "$_rmp_b" in
+        main|master|dev|develop|gh-pages|release/*) continue ;;
+      esac
+      [[ "$_rmp_b" == "$BASE_BRANCH" ]] && continue
+      # agent/* and work/* are handled by the DELETE_BRANCHES loop above;
+      # don't double-process them here.
+      [[ "$_rmp_b" == agent/* || "$_rmp_b" == work/* ]] && continue
+      # Branch checked out in a local worktree → preserve.
+      if branch_has_worktree "$_rmp_b"; then
+        continue
+      fi
+      # Open PR → preserve (skipped_open_pr already counts agent/* skips above;
+      # count non-agent ones here too).
+      if [[ -n "${_rmp_open_pr_set[$_rmp_b]:-}" ]]; then
+        skipped_open_pr=$((skipped_open_pr + 1))
+        echo "[agent-worktree-prune] Skipping open-PR remote branch: ${_rmp_b}"
+        continue
+      fi
+      # Only delete when merged-PR headRefOid exactly equals the remote sha.
+      # A branch that received new commits after the PR merged is preserved.
+      _rmp_remote_sha="${_rmp_remote_shas[$_rmp_b]}"
+      [[ -n "$_rmp_remote_sha" ]] || continue
+      _rmp_oids="${_rmp_merged_shas[$_rmp_b]:-}"
+      [[ -n "${_rmp_oids// /}" ]] || continue
+      _rmp_found=0
+      for _rmp_oid in ${_rmp_oids}; do
+        [[ "$_rmp_oid" =~ ^[0-9a-f]{40}$ ]] || continue
+        if [[ "$_rmp_remote_sha" == "$_rmp_oid" ]]; then
+          _rmp_found=1
+          break
+        fi
+      done
+      if [[ "$_rmp_found" -ne 1 ]]; then
+        # Remote sha advanced past the merged PR head → preserve.
+        continue
+      fi
+      # Respect --max-branches.
+      if ! reserve_branch_slot "$_rmp_b"; then
+        echo "[agent-worktree-prune] Skipping branch limit: ${_rmp_b}"
+        continue
+      fi
+      # Dry-run: report without acting.
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        echo "[agent-worktree-prune] [dry-run] Would delete remote merged-PR branch: ${_rmp_b}"
+        continue
+      fi
+      # Delete remote with force-with-lease so a concurrent push since the
+      # merge is detected and the branch is preserved rather than deleted.
+      if git -C "$repo_root" push \
+          --force-with-lease="refs/heads/${_rmp_b}:${_rmp_remote_sha}" \
+          origin --delete "$_rmp_b" >/dev/null 2>&1; then
+        removed_branches=$((removed_branches + 1))
+        echo "[agent-worktree-prune] Deleted remote merged-PR branch: ${_rmp_b}"
+        # Also prune the local counterpart when it exists and has no worktree.
+        # Safe-delete first. Force-delete only when the local tip IS the merged
+        # PR head (squash merge): a local branch with unpushed commits is kept.
+        _rmp_local_tip="$(branch_tip "$_rmp_b")"
+        if [[ -n "$_rmp_local_tip" ]] && ! branch_has_worktree "$_rmp_b"; then
+          if git -C "$repo_root" branch -d "$_rmp_b" >/dev/null 2>&1 || \
+             { [[ "$_rmp_local_tip" == "$_rmp_remote_sha" ]] && \
+               git -C "$repo_root" update-ref -d "refs/heads/${_rmp_b}" "$_rmp_local_tip" >/dev/null 2>&1; }; then
+            echo "[agent-worktree-prune] Deleted local merged-PR branch: ${_rmp_b}"
+          fi
+        fi
+      else
+        echo "[agent-worktree-prune] Preserved advanced remote branch: ${_rmp_b}" >&2
+      fi
+    done
+  fi
+fi
+
 run_cmd git -C "$repo_root" worktree prune
 
 # ── Dependency snapshot retention ────────────────────────────────────────────
