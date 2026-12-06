@@ -15,7 +15,7 @@
     "verify": "npm run build && npm run typecheck && npm run lint"
   },
   "dependencies": {
-    "express": "4.22.2",
+    "express": "4.22.3",
     "next": "16.4.6",
     "react": "19.0.3",
     "react-dom": "19.0.3"
