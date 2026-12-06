@@ -552,12 +552,13 @@ const CLI_COMMAND_HELP = {
     usage: 'gx status [options]',
     summary: 'Report CLI + service health. Read-only — never modifies files.',
     flags: [
+      ['--watch', 'Watch finish phase, elapsed time, last heartbeat, and wait reason'],
       ['--strict', 'Run the stricter scan instead of the health summary'],
       ['--verbose', 'Include per-check detail'],
       ['--target <path>', 'Act on another repo instead of the current directory'],
       ['--json', 'Machine-readable result'],
     ],
-    examples: ['gx status', 'gx status --json'],
+    examples: ['gx status', 'gx status --watch', 'gx status --watch --json'],
     notes: ['`gx` with no arguments opens the cockpit on a TTY and falls back to this on a pipe.'],
   },
 
