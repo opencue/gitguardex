@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
-const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
@@ -527,4 +527,300 @@ test('install-hooks registers the heavy guard in every Claude and Codex config o
 
   const second = installHeavyHooks({ home, env: {}, source });
   assert.ok(second.results.filter(({ file }) => file !== broken).every(({ status }) => status === 'unchanged'));
+});
+
+test('install-guard writes the memory guard and its timer once and enables it', (t) => {
+  const { installMemoryGuard } = require('../package/gitguardex/src/heavy');
+  const home = mkdtempSync(path.join(tmpdir(), 'gx-guard-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const calls = [];
+  const systemctl = (...args) => {
+    calls.push(args.join(' '));
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const first = installMemoryGuard({ home, env: {}, systemctl });
+  assert.deepEqual(first.results.map(({ status }) => status), ['created', 'created', 'created']);
+  assert.deepEqual(calls, ['daemon-reload', 'enable --now gx-build-memory-guard.timer']);
+  const service = readFileSync(path.join(home, '.config/systemd/user/gx-build-memory-guard.service'), 'utf8');
+  assert.ok(service.includes(`ExecStart=/usr/bin/env bash ${JSON.stringify(first.script)}`));
+  assert.match(readFileSync(path.join(home, '.config/systemd/user/gx-build-memory-guard.timer'), 'utf8'), /OnUnitInactiveSec=5s/);
+  const second = installMemoryGuard({ home, env: {}, systemctl });
+  assert.ok(second.results.every(({ status }) => status === 'unchanged'));
+  // The unit pins the log path mem-doctor reads.
+  assert.ok(service.includes(`Environment="GX_GUARD_LOG=${path.join(home, '.local/state/gitguardex/memory-guard.log')}"`), service);
+  // Units follow XDG_CONFIG_HOME, and systemd specifiers in the path are escaped.
+  const odd = path.join(home, 'odd %h $X');
+  installMemoryGuard({ home: odd, env: { XDG_CONFIG_HOME: path.join(odd, 'cfg') }, systemctl });
+  const oddService = readFileSync(path.join(odd, 'cfg/systemd/user/gx-build-memory-guard.service'), 'utf8');
+  assert.ok(oddService.includes('odd %%h $$X/'), oddService);
+  assert.throws(
+    () => installMemoryGuard({ home, env: {}, systemctl: () => ({ status: 1, stderr: 'no user bus' }) }),
+    /daemon-reload failed: no user bus/
+  );
+});
+
+function guardHarness(t) {
+  const { mkdirSync, chmodSync } = require('node:fs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'gx-guard-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, 'bin'));
+  for (const [tool, body] of [
+    // ps stub: the snapshot, or the lstart of one PID ("-o lstart= -p PID").
+    [
+      'ps',
+      // Process names come from a call of their own (names.txt: "pid name").
+      `case "$*" in *lstart=\\ -p*|*"-p "*) for p; do :; done; awk -v p="$p" '$1 == p {print $5, $6, $7, $8, $9}' ${JSON.stringify(path.join(dir, 'ps.txt'))};; *comm=*) cat ${JSON.stringify(path.join(dir, 'names.txt'))};; *) cat ${JSON.stringify(path.join(dir, 'ps.txt'))};; esac`,
+    ],
+    ['sleep', 'exit 0'],
+    ['notify-send', 'exit 0'],
+    ['canberra-gtk-play', 'exit 0'],
+    // systemctl stub: logs calls; "show" reads <unit>.desc, "kill" fails for units in
+    // fail-term, "is-active" succeeds for units in active.
+    [
+      'systemctl',
+      [
+        `d=${JSON.stringify(dir)}; echo "$*" >> "$d/systemctl.log"; for u; do :; done`,
+        'case "$*" in',
+        '  *show*) cat "$d/$u.desc" 2>/dev/null || exit 1;;',
+        '  *SIGTERM*) ! grep -qx "$u" "$d/fail-term" 2>/dev/null;;',
+        '  *is-active*) grep -qx "$u" "$d/active" 2>/dev/null;;',
+        'esac',
+      ].join('\n'),
+    ],
+  ]) {
+    writeFileSync(path.join(dir, 'bin', tool), `#!/bin/sh\n${body}\n`);
+    chmodSync(path.join(dir, 'bin', tool), 0o755);
+  }
+  const log = path.join(dir, 'state/guard.log');
+  // rows: [pid, ppid, rssMiB, comm, args, cgroup?]
+  const guard = (rows, availableMiB, totalMiB = 0, args = ['--dry-run']) => {
+    const line = ([pid, ppid, rssMiB, , cmd, cgroup = '0::/user.slice/app.slice/tmux.scope']) =>
+      `${pid} ${ppid} ${rssMiB * 1024} ${cgroup} Sat Dec 5 11:05:55 2026 ${cmd}`;
+    writeFileSync(path.join(dir, 'ps.txt'), `${rows.map(line).join('\n')}\n`);
+    writeFileSync(path.join(dir, 'names.txt'), `${rows.map(([pid, , , comm]) => `${pid} ${comm}`).join('\n')}\n`);
+    writeFileSync(path.join(dir, 'meminfo'), `MemTotal: ${totalMiB * 1024} kB\nMemAvailable: ${availableMiB * 1024} kB\n`);
+    return spawnSync('bash', [path.join(root, 'package/gitguardex/src/heavy/memory-guard.sh'), ...args], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
+        XDG_RUNTIME_DIR: dir,
+        GX_GUARD_LOG: log,
+        GX_GUARD_MEMINFO: path.join(dir, 'meminfo'),
+        GX_GUARD_PRESSURE: path.join(dir, 'pressure'),
+        GX_GUARD_CGROUP_MANAGER: path.join(dir, 'cg'),
+      },
+    });
+  };
+  return { dir, log, guard };
+}
+
+test('memory guard stops the largest build/test tree first and never an agent CLI', { skip: !linux }, (t) => {
+  const { dir, guard } = guardHarness(t);
+  const rows = [
+    [9000100, 1, 900, 'claude', '/usr/bin/claude --append-system-prompt npm run test build'],
+    [9000200, 9000100, 5, 'bash', 'bash -c npm test'],
+    [9000210, 9000200, 60, 'node', 'node --test test/'],
+    [9000220, 9000210, 400, 'node', 'node scripts/site.test.mjs'],
+    [9000230, 9000220, 700, 'node', 'node scripts/build-site.mjs /tmp/out'],
+    [9000300, 1, 1500, 'node', 'node /usr/bin/codex --yolo'],
+    [9000400, 1, 3000, 'postgres', 'postgres: writer'],
+  ];
+  const critical = guard(rows, 1000);
+  assert.equal(critical.status, 0, critical.stderr);
+  assert.match(critical.stdout, /^CRITICAL: 1000 MiB host headroom; stopping build\/test tree pid 9000210 \(1160 MiB\): node$/m);
+
+  // A small build/test tree still goes before a large interactive Codex session.
+  const small = guard([...rows.filter(([pid]) => pid < 9000220 || pid >= 9000300)], 1000);
+  assert.match(small.stdout, /stopping build\/test tree pid 9000210 \(60 MiB\)/);
+
+  const codexOnly = guard(rows.filter(([pid]) => pid < 9000200 || pid >= 9000300), 1000);
+  assert.match(codexOnly.stdout, /stopping interactive Codex tree pid 9000300 \(1500 MiB\)/);
+
+  const nothing = guard(rows.filter(([pid]) => pid === 9000100 || pid === 9000400), 1000);
+  assert.match(nothing.stdout, /no build\/test\/Codex tree to stop/);
+
+  // A build queued by gx run-heavy belongs to stage 1, never to the unqueued stop.
+  const queued = '0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gxheavy.slice/run-r1.scope';
+  const inQueue = guard([[9000100, 1, 900, 'claude', 'claude'], [9000500, 1, 2000, 'node', 'node --test', queued]], 1000);
+  assert.match(inQueue.stdout, /no build\/test\/Codex tree to stop/);
+
+  // Codex servers are never jobs, even when an argument looks like a test.
+  const server = [[9000100, 1, 900, 'claude', 'claude'], [9000700, 1, 4000, 'node', 'node /usr/bin/codex app-server --test']];
+  assert.match(guard(server, 1000).stdout, /no build\/test\/Codex tree to stop/);
+
+  // A dev server helper (esbuild --service, vite dev) is not a build.
+  const dev = [[9000100, 1, 900, 'claude', 'claude'], [9000800, 1, 300, 'esbuild', '/x/esbuild --service=0.25.12 --ping'], [9000810, 1, 400, 'node', 'node /x/vite dev']];
+  assert.match(guard(dev, 1000).stdout, /no build\/test\/Codex tree to stop/);
+
+  // A job's tree runs through the shells npm and make start: the work behind them counts and stops.
+  const npm = [
+    [9000100, 1, 900, 'claude', 'claude'],
+    [9001000, 9000100, 50, 'npm', 'npm run build'],
+    [9001010, 9001000, 5, 'sh', 'sh -c node heavy.js'],
+    [9001020, 9001010, 3000, 'node', 'node heavy.js'],
+  ];
+  assert.match(guard(npm, 1000).stdout, /stopping build\/test tree pid 9001000 \(3055 MiB\)/);
+
+  // Names with spaces keep the columns aligned; pnpm -w is a flag, not a workspace name.
+  const spaced = [
+    [9000100, 1, 900, 'claude', 'claude'],
+    [9001100, 1, 5000, 'tmux: server', 'tmux new -s work'],
+    [9001200, 1, 700, 'pnpm', 'pnpm -w build'],
+  ];
+  assert.match(guard(spaced, 1000).stdout, /stopping build\/test tree pid 9001200 \(700 MiB\): pnpm$/m);
+
+  // A combined inline-code flag (-pe, -uc) never names its code as a script; a bad override is ignored.
+  const inline = [[9000100, 1, 900, 'claude', 'claude'], [9001300, 1, 8000, 'node', 'node -pe secret_code']];
+  inline.push([9001310, 1, 7000, 'python3', 'python3 -cimport_os secret_two'], [9001320, 1, 6000, 'node', 'node --eval=x secret_three']);
+  const inlineRun = guard(inline, 1000, 0, ['--dry-run']);
+  assert.match(inlineRun.stdout, /^Top RAM: pid 9001300 8000 node node$/m);
+  assert.doesNotMatch(inlineRun.stdout, /secret_code|secret_two|secret_three|import_os/);
+
+  // Watch variants of package scripts and targets are watchers, not jobs.
+  const watchers = [
+    [9000100, 1, 900, 'claude', 'claude'],
+    [9001400, 1, 900, 'npm', 'npm run build:watch'],
+    [9001410, 1, 900, 'pnpm', 'pnpm run test-watch'],
+    [9001420, 1, 900, 'nx', 'nx run app:build-watch'],
+  ];
+  assert.match(guard(watchers, 1000).stdout, /no build\/test\/Codex tree to stop/);
+
+  // (sd-pam) stays protected, and inline code never becomes a script label.
+  const misc = [
+    [9000100, 1, 900, 'claude', 'claude'],
+    [9000900, 1, 9000, '(sd-pam)', '(sd-pam)'],
+    [9000910, 1, 8000, 'python3', 'python3 -c import_secret_token'],
+  ];
+  const miscRun = guard(misc, 1000);
+  assert.match(miscRun.stdout, /no build\/test\/Codex tree to stop/);
+  assert.match(miscRun.stdout, /^Top RAM: pid 9000910 8000 python3 python3$/m);
+  assert.doesNotMatch(miscRun.stdout + miscRun.stderr, /import_secret_token|escape sequence/);
+
+  assert.equal(guard(rows, 20000).stdout, '');
+
+  // Memory stalls stop a job even with RAM free, but not within a minute of a
+  // stop: the PSI averages still show the stall that stop ended.
+  writeFileSync(path.join(dir, 'pressure'), 'some avg10=60.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=50.00 avg60=30.00 avg300=5.00 total=1\n');
+  assert.match(guard(rows, 20000).stdout, /^Memory stalls \(20000 MiB free\); stopping build\/test tree pid 9000210/m);
+  // Stalls with RAM free and nothing to stop are reported, not raised as low RAM.
+  const stallOnly = guard(rows.filter(([pid]) => pid === 9000100), 20000).stdout;
+  assert.match(stallOnly, /^Memory stalls \(20000 MiB free\); no build\/test\/Codex tree to stop\.$/m);
+  assert.doesNotMatch(stallOnly, /CRITICAL/);
+  mkdirSync(path.join(dir, 'gx-memory-guard'), { recursive: true });
+  writeFileSync(path.join(dir, 'gx-memory-guard/last-stop'), `${Math.floor(Date.now() / 1000)}\n`);
+  assert.equal(guard(rows, 20000).stdout, '');
+  rmSync(path.join(dir, 'pressure'));
+  // Thresholds scale with RAM: 3 GiB free on a 6 GiB host is healthy, not critical.
+  assert.equal(guard(rows, 3000, 6000).stdout, '');
+});
+
+test('memory guard really stops a live job process at critical RAM', { skip: !linux }, async (t) => {
+  const { log, guard } = guardHarness(t);
+  // A real, disposable process stands in for a test runner; the stubbed ps names it.
+  const child = spawn('sleep', ['300'], { stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  const exited = new Promise((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
+  const rows = [
+    [9000100, 1, 900, 'claude', 'claude'],
+    [child.pid, 1, 2000, 'node', 'node --test'],
+  ];
+  const result = guard(rows, 1000, 0, []);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`stopping build/test tree pid ${child.pid} \\(2000 MiB\\)`));
+  assert.ok(['SIGTERM', 'SIGKILL'].includes(await exited));
+  assert.doesNotMatch(readFileSync(log, 'utf8'), /could not signal/);
+});
+
+test('memory guard stops a growing runaway process and logs it', { skip: !linux }, (t) => {
+  const { guardLogTail } = require('../package/gitguardex/src/heavy');
+  const { log, guard } = guardHarness(t);
+  const base = [[9000100, 1, 900, 'claude', 'claude'], [9000600, 1, 12000, 'chrome', 'chrome --type=renderer']];
+  const leak = (mib) => [...base, [9000500, 1, mib, 'node', 'node scripts/leak.test.mjs --secret=hunter2']];
+  // First sighting only records a sample (live ticks; a dry run leaves samples alone); a steady process is never stopped.
+  assert.doesNotMatch(guard(leak(9000), 6000, 32000, []).stdout, /RUNAWAY/);
+  assert.doesNotMatch(guard(leak(9000), 6000, 32000, []).stdout, /RUNAWAY/);
+  // Grown past a quarter of RAM by 200+ MiB in one tick while RAM is short: stopped.
+  const grown = guard(leak(9500), 6000, 32000, []);
+  assert.equal(grown.status, 0, grown.stderr);
+  assert.match(grown.stdout, /^RUNAWAY: pid 9000500 node uses 9500 MiB \(\+500 MiB in one tick; limit 8000 MiB, 6000 MiB free\): node scripts\/leak\.test\.mjs$/m);
+  const logged = guardLogTail(5, log).lines;
+  assert.ok(logged.some((line) => /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d RUNAWAY: pid 9000500 node uses 9500 MiB/.test(line)), logged.join('\n'));
+  // The PID does not exist, so the guard reports that nothing was signalled instead of a stop.
+  assert.match(logged.at(-1), /could not signal runaway pid 9000500/);
+  // Logs carry the executable and script only, never arguments such as credentials.
+  assert.doesNotMatch(readFileSync(log, 'utf8'), /hunter2/);
+  // A large, growing process that is not a job (a dev server, an app) is never a runaway.
+  const app = (mib) => [...base, [9000510, 1, mib, 'node', 'node server.js']];
+  guard(app(9000), 6000, 32000, []);
+  assert.doesNotMatch(guard(app(9800), 6000, 32000, []).stdout, /RUNAWAY/);
+  // With RAM to spare, growth alone is not a reason to stop anything.
+  guard(leak(9500), 20000, 32000, []);
+  assert.doesNotMatch(guard(leak(10500), 20000, 32000, []).stdout, /RUNAWAY/);
+  // Under pressure the largest processes are named in the journal.
+  assert.match(guard(base, 4000, 32000).stdout, /^Top RAM: pid 9000600 12000 chrome chrome$/m);
+  assert.deepEqual(guardLogTail(5, path.join(path.dirname(log), 'missing.log')).lines, []);
+});
+
+test('memory guard takes no action without a valid MemAvailable reading', { skip: !linux }, (t) => {
+  const { dir, guard } = guardHarness(t);
+  const rows = [[9000500, 1, 2000, 'node', 'node --test']];
+  guard(rows, 1000); // writes ps.txt
+  writeFileSync(path.join(dir, 'meminfo'), 'MemTotal: 32768000 kB\nMemAvailable: n/a\n');
+  const result = spawnSync('bash', [path.join(root, 'package/gitguardex/src/heavy/memory-guard.sh'), '--dry-run'], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
+      XDG_RUNTIME_DIR: dir,
+      GX_GUARD_LOG: path.join(dir, 'state/guard.log'),
+      GX_GUARD_MEMINFO: path.join(dir, 'meminfo'),
+      GX_GUARD_PRESSURE: path.join(dir, 'none'),
+      GX_GUARD_CGROUP_MANAGER: path.join(dir, 'cg'),
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /no valid MemAvailable reading; no action/);
+});
+
+test('memory guard stops the largest queued scope that accepts SIGTERM', { skip: !linux }, (t) => {
+  const { mkdirSync } = require('node:fs');
+  const { dir, guard } = guardHarness(t);
+  const scope = (unit, mib, description) => {
+    const cgroup = path.join(dir, 'cg/app.slice/app-gxheavy.slice', unit);
+    mkdirSync(cgroup, { recursive: true });
+    writeFileSync(path.join(cgroup, 'memory.current'), `${mib * 1024 * 1024}\n`);
+    writeFileSync(path.join(cgroup, 'memory.max'), `${6 * 1024 ** 3}\n`);
+    writeFileSync(path.join(dir, `${unit}.desc`), `${description}\n`);
+  };
+  scope('run-big.scope', 5000, 'Some other transient unit');
+  scope('run-a.scope', 3000, 'GitGuardex heavy job');
+  scope('run-b.scope', 1000, 'GitGuardex heavy job');
+  const calls = () => readFileSync(path.join(dir, 'systemctl.log'), 'utf8').trim().split('\n').filter((line) => !/ show /.test(line));
+
+  // The largest labeled scope is chosen; an unrelated larger unit is ignored.
+  assert.match(guard([], 1000).stdout, /run-a\.scope uses 3000 MiB/);
+
+  // A scope that rejects SIGTERM is skipped for the next one, which alone is escalated.
+  writeFileSync(path.join(dir, 'fail-term'), 'run-a.scope\n');
+  writeFileSync(path.join(dir, 'active'), 'run-a.scope\nrun-b.scope\n');
+  const live = guard([], 1000, 0, []);
+  assert.equal(live.status, 0, live.stderr);
+  assert.match(live.stdout, /SIGTERM failed for run-a\.scope; trying the next scope/);
+  assert.match(readFileSync(path.join(dir, 'state/guard.log'), 'utf8'), /Memory guard: run-b\.scope accepted SIGTERM\./);
+  assert.deepEqual(calls(), [
+    '--user kill --kill-whom=all --signal=SIGTERM run-a.scope',
+    '--user kill --kill-whom=all --signal=SIGTERM run-b.scope',
+    '--user is-active --quiet run-b.scope',
+    '--user kill --kill-whom=all --signal=SIGKILL run-b.scope',
+  ]);
+
+  // Once RAM has recovered, the stopped scope is not escalated to SIGKILL.
+  rmSync(path.join(dir, 'systemctl.log'));
+  rmSync(path.join(dir, 'fail-term'));
+  writeFileSync(path.join(dir, 'meminfo'), 'MemTotal: 0 kB\nMemAvailable: 1000 kB\n');
+  writeFileSync(path.join(dir, 'bin/sleep'), `#!/bin/sh\nprintf 'MemTotal: 0 kB\\nMemAvailable: %s kB\\n' ${20000 * 1024} > ${JSON.stringify(path.join(dir, 'meminfo'))}\n`);
+  const recovered = guard([], 1000, 0, []);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.ok(!calls().some((line) => /SIGKILL/.test(line)), calls().join('\n'));
 });
