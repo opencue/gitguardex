@@ -92,6 +92,10 @@ defineSpawnSuite('gx cleanup --discover', () => {
       /cannot be used together/
     );
     assert.throws(
+      () => parseCleanupArgs(['--discover', '--root', '--apply']),
+      /--root requires a directory value/
+    );
+    assert.throws(
       () => parseCleanupArgs(['--discover', '--max-depth', 'x']),
       /--max-depth must be/
     );

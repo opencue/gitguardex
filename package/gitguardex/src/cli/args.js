@@ -1127,7 +1127,7 @@ function parseCleanupArgs(rawArgs) {
     }
     if (arg === '--root') {
       const next = rawArgs[index + 1];
-      if (!next) {
+      if (!next || next.startsWith('--')) {
         throw new Error('--root requires a directory value');
       }
       options.roots.push(next);
