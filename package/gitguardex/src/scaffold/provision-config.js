@@ -39,8 +39,7 @@ const DEPENDENCY_LOCKFILES = [
   'npm-shrinkwrap.json',
   'yarn.lock',
   'bun.lock',
-  'bun.lockb',
-  'package.json'
+  'bun.lockb'
 ];
 const POST_CREATE_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -79,7 +78,7 @@ function readOrNull(file) {
     return fs.readFileSync(file);
   } catch (error) {
     if (error && error.code === 'ENOENT') return null;
-    throw error;
+    return undefined; // unreadable: lockfilesMatch treats it as a mismatch
   }
 }
 
@@ -92,6 +91,7 @@ function lockfilesMatch(repoRoot, worktreePath, rel) {
     for (const name of DEPENDENCY_LOCKFILES) {
       const a = readOrNull(path.join(repoRoot, dir, name));
       const b = readOrNull(path.join(worktreePath, dir, name));
+      if (a === undefined || b === undefined) return false;
       if ((a === null) !== (b === null)) return false;
       if (a !== null && !a.equals(b)) return false;
     }

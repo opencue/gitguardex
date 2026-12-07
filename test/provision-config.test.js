@@ -397,6 +397,13 @@ test('link mode copies when a lockfile differs from the primary checkout', () =>
   assert.equal(fs.lstatSync(path.join(wt, 'api', 'node_modules')).isSymbolicLink(), false);
 });
 
+test('link mode still links when only package.json differs (lockfiles match)', () => {
+  const { repo, wt } = depFixture();
+  write(path.join(wt, 'package.json'), '{"name":"x","version":"9.9.9"}');
+  withDepEnv(undefined, () => provision.applyProvisionConfig(repo, wt, depConfig('link'), {}));
+  assert.ok(fs.lstatSync(path.join(wt, 'node_modules')).isSymbolicLink());
+});
+
 test('GUARDEX_PROVISION_DEPENDENCIES overrides the file setting', () => {
   let fx = depFixture();
   withDepEnv('link', () => provision.applyProvisionConfig(fx.repo, fx.wt, depConfig('copy'), {}));
