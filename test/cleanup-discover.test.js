@@ -1,0 +1,163 @@
+// `gx cleanup --discover`: find every repository with linked worktrees under
+// one or more roots and run the merged + idle prune in each.
+
+const {
+  test,
+  assert,
+  fs,
+  os,
+  path,
+  initRepo,
+  seedCommit,
+  runHumanCmd,
+  runNodeWithEnv,
+  createFakeGhScript,
+  defineSpawnSuite
+} = require('./helpers/install-test-helpers');
+const { discoverReposWithWorktrees } = require('../package/gitguardex/src/finish/discover-repos');
+const { parseCleanupArgs } = require('../package/gitguardex/src/cli/args');
+
+function git(args, cwd) {
+  const res = runHumanCmd('git', args, cwd);
+  assert.equal(res.status, 0, `git ${args.join(' ')}: ${res.stderr || res.stdout}`);
+  return res;
+}
+
+/** A repo at `<root>/<rel>` with one seed commit on main. */
+function makeRepo(root, rel) {
+  const dir = path.join(root, rel);
+  fs.mkdirSync(dir, { recursive: true });
+  git(['init', '-q', '-b', 'main'], dir);
+  git(['config', 'user.email', 'bot@example.com'], dir);
+  git(['config', 'user.name', 'Bot'], dir);
+  fs.writeFileSync(path.join(dir, 'README.md'), 'seed\n');
+  git(['add', '.'], dir);
+  git(['commit', '-q', '--no-verify', '-m', 'seed'], dir);
+  return dir;
+}
+
+function realRoot() {
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-discover-')));
+}
+
+defineSpawnSuite('gx cleanup --discover', () => {
+  test('discovers repos and submodules with linked worktrees, skipping the rest', () => {
+    const root = realRoot();
+    const withWt = makeRepo(root, 'projects/with-wt');
+    git(['worktree', 'add', '-q', '-b', 'feat/a', path.join(root, 'projects/with-wt-a')], withWt);
+    // A second worktree of the same repo must not produce a second result.
+    git(['worktree', 'add', '-q', '-b', 'feat/b', path.join(root, 'elsewhere/with-wt-b')], withWt);
+
+    makeRepo(root, 'projects/no-wt');
+
+    const hidden = makeRepo(root, 'projects/app/node_modules/pkg');
+    git(['worktree', 'add', '-q', '-b', 'feat/x', path.join(root, 'hidden-wt')], hidden);
+
+    // A real submodule whose own repository has a linked worktree.
+    const sub = makeRepo(root, 'sources/sub');
+    const parent = makeRepo(root, 'projects/parent');
+    git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub, 'libs/sub'], parent);
+    const subCheckout = path.join(parent, 'libs/sub');
+    git(['worktree', 'add', '-q', '-b', 'feat/sub', path.join(root, 'sub-wt')], subCheckout);
+
+    const found = discoverReposWithWorktrees([root, root]);
+    assert.deepEqual(found, [subCheckout, withWt].sort());
+  });
+
+  test('max depth limits the search', () => {
+    const root = realRoot();
+    const deep = makeRepo(root, 'a/b/c/deep');
+    git(['worktree', 'add', '-q', '-b', 'feat/d', path.join(root, 'deep-wt')], deep);
+    assert.deepEqual(discoverReposWithWorktrees([root], { maxDepth: 3 }), []);
+    assert.deepEqual(discoverReposWithWorktrees([root], { maxDepth: 4 }), [deep]);
+  });
+
+  test('argument validation', () => {
+    assert.throws(() => parseCleanupArgs(['--apply']), /--apply requires --discover/);
+    assert.throws(() => parseCleanupArgs(['--root', '/tmp']), /--root requires --discover/);
+    assert.throws(
+      () => parseCleanupArgs(['--discover', '--target', '/tmp']),
+      /--target cannot be used with --discover/
+    );
+    assert.throws(
+      () => parseCleanupArgs(['--discover', '--force-dirty']),
+      /--force-dirty cannot be used with --discover/
+    );
+    assert.throws(
+      () => parseCleanupArgs(['--discover', '--watch']),
+      /--watch cannot be used with --discover/
+    );
+    assert.throws(
+      () => parseCleanupArgs(['--discover', '--apply', '--dry-run']),
+      /cannot be used together/
+    );
+    assert.throws(
+      () => parseCleanupArgs(['--discover', '--root', '--apply']),
+      /--root requires a directory value/
+    );
+    assert.throws(
+      () => parseCleanupArgs(['--discover', '--max-depth', 'x']),
+      /--max-depth must be/
+    );
+
+    const defaults = parseCleanupArgs(['--discover']);
+    assert.equal(defaults.idleMinutes, 60);
+    assert.equal(defaults.apply, false);
+    const custom = parseCleanupArgs([
+      '--discover',
+      '--root',
+      '/a',
+      '--root',
+      '/b',
+      '--idle-minutes',
+      '0',
+      '--max-depth',
+      '2'
+    ]);
+    assert.deepEqual(custom.roots, ['/a', '/b']);
+    assert.equal(custom.idleMinutes, 0);
+    assert.equal(custom.maxDepth, 2);
+  });
+
+  test('dry run removes nothing; --apply prunes merged clean lanes and keeps dirty ones', () => {
+    const root = realRoot();
+    const repoDir = initRepo({ branch: 'main' });
+    seedCommit(repoDir);
+    const repo = path.join(root, 'repo');
+    fs.renameSync(repoDir, repo);
+
+    // Merged detached lane (HEAD already in main) → removable.
+    const merged = path.join(root, 'merged-wt');
+    git(['worktree', 'add', '-q', '--detach', merged, 'main'], repo);
+    // Same, but with an uncommitted change → must stay.
+    const dirty = path.join(root, 'dirty-wt');
+    git(['worktree', 'add', '-q', '--detach', dirty, 'main'], repo);
+    fs.writeFileSync(path.join(dirty, 'package.json'), '{"dirty":true}\n');
+
+    const { fakeBin } = createFakeGhScript('exit 0\n');
+    const env = { GUARDEX_GH_BIN: path.join(fakeBin, 'gh') };
+    const base = [
+      'cleanup',
+      '--discover',
+      '--root',
+      root,
+      '--idle-minutes',
+      '0',
+      '--no-include-pr-merged'
+    ];
+
+    const preview = runNodeWithEnv(base, root, env);
+    assert.equal(preview.status, 0, preview.stderr || preview.stdout);
+    assert.match(preview.stdout, /1 repo\(s\) with linked worktrees/);
+    assert.match(preview.stdout, /Summary: repos=1, failed=0, dry run/);
+    assert.match(preview.stdout, /cleanup --discover --apply/);
+    assert.ok(fs.existsSync(merged), 'dry run must not remove anything');
+    assert.ok(fs.existsSync(dirty));
+
+    const applied = runNodeWithEnv([...base, '--apply'], root, env);
+    assert.equal(applied.status, 0, applied.stderr || applied.stdout);
+    assert.ok(!fs.existsSync(merged), `merged clean lane should be pruned:\n${applied.stdout}`);
+    assert.ok(fs.existsSync(dirty), 'dirty lane must be kept');
+    assert.doesNotMatch(applied.stdout, /remote merged-PR branch/);
+  });
+});

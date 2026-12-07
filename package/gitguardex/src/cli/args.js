@@ -1100,6 +1100,11 @@ function parseCleanupArgs(rawArgs) {
     intervalSeconds: 60,
     once: false,
     maxBranches: 0,
+    // Machine-wide mode: find every repo with linked worktrees under the roots.
+    discover: false,
+    roots: [],
+    maxDepth: 6,
+    apply: false,
     // How many consecutive prune failures trigger a non-zero exit in watch mode.
     // Overridable via --max-failures or GUARDEX_CLEANUP_WATCH_MAX_FAILURES env var.
     maxFailures:
@@ -1108,8 +1113,37 @@ function parseCleanupArgs(rawArgs) {
         : CLEANUP_WATCH_MAX_FAILURES_DEFAULT,
   };
 
+  const seen = new Set();
   for (let index = 0; index < rawArgs.length; index += 1) {
     const arg = rawArgs[index];
+    if (arg.startsWith('--')) seen.add(arg);
+    if (arg === '--discover') {
+      options.discover = true;
+      continue;
+    }
+    if (arg === '--apply') {
+      options.apply = true;
+      continue;
+    }
+    if (arg === '--root') {
+      const next = rawArgs[index + 1];
+      if (!next || next.startsWith('--')) {
+        throw new Error('--root requires a directory value');
+      }
+      options.roots.push(next);
+      index += 1;
+      continue;
+    }
+    if (arg === '--max-depth') {
+      const next = rawArgs[index + 1];
+      const parsed = Number.parseInt(next || '', 10);
+      if (!Number.isInteger(parsed) || parsed < 0 || String(parsed) !== next) {
+        throw new Error('--max-depth must be an integer >= 0');
+      }
+      options.maxDepth = parsed;
+      index += 1;
+      continue;
+    }
     if (arg === '--target') {
       const next = rawArgs[index + 1];
       if (!next) {
@@ -1234,6 +1268,26 @@ function parseCleanupArgs(rawArgs) {
       continue;
     }
     throw new Error(`Unknown option: ${arg}`);
+  }
+
+  if (options.discover) {
+    for (const flag of ['--target', '--branch', '--watch', '--once', '--interval', '--force-dirty']) {
+      if (seen.has(flag)) {
+        throw new Error(`${flag} cannot be used with --discover`);
+      }
+    }
+    if (options.apply && options.dryRun) {
+      throw new Error('--apply and --dry-run cannot be used together');
+    }
+    if (!seen.has('--idle-minutes')) {
+      options.idleMinutes = DEFAULT_SHADOW_CLEANUP_IDLE_MINUTES;
+    }
+  } else {
+    for (const flag of ['--apply', '--root', '--max-depth']) {
+      if (seen.has(flag)) {
+        throw new Error(`${flag} requires --discover`);
+      }
+    }
   }
 
   if (options.watch && options.idleMinutes === 0) {
