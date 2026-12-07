@@ -39,7 +39,10 @@ test('minimal/docs provisioning skips dependencies and hooks without granting ap
     assert.equal(fs.existsSync(path.join(wt, 'node_modules')), false);
   }
   assert.throws(() => provision.provisionFromConfig(repo, wt, { mode: 'typo' }), /mode/);
-  const full = provision.provisionFromConfig(repo, wt, { mode: 'full', hasApproval: () => false });
+  const full = provision.provisionFromConfig(repo, wt, {
+    mode: 'full',
+    hasApproval: () => false
+  });
   assert.ok(full.some((op) => op.code === 'HOOK_APPROVAL_REQUIRED'));
   fs.rmSync(repo, { recursive: true, force: true });
   fs.rmSync(wt, { recursive: true, force: true });
@@ -306,4 +309,103 @@ test('an in-repo symlink cannot escape the repo on copy or symlink', () => {
   fs.rmSync(outside, { recursive: true, force: true });
   fs.rmSync(repo, { recursive: true, force: true });
   fs.rmSync(wt, { recursive: true, force: true });
+});
+
+function depFixture() {
+  const repo = mkTmp();
+  const wt = mkTmp();
+  for (const dir of ['.', 'api']) {
+    write(path.join(repo, dir, 'node_modules', 'marker'), 'dep');
+    write(path.join(repo, dir, 'pnpm-lock.yaml'), 'lock-a');
+    write(path.join(wt, dir, 'pnpm-lock.yaml'), 'lock-a');
+  }
+  write(path.join(repo, '.venv', 'marker'), 'py');
+  return { repo, wt };
+}
+const depConfig = (dependencies) => ({
+  files: { copy: [], symlink: ['node_modules', 'api/node_modules', '.venv'] },
+  dependencies,
+  postCreate: []
+});
+function withDepEnv(value, fn) {
+  const prev = process.env.GUARDEX_PROVISION_DEPENDENCIES;
+  if (value === undefined) delete process.env.GUARDEX_PROVISION_DEPENDENCIES;
+  else process.env.GUARDEX_PROVISION_DEPENDENCIES = value;
+  try {
+    return fn();
+  } finally {
+    if (prev === undefined) delete process.env.GUARDEX_PROVISION_DEPENDENCIES;
+    else process.env.GUARDEX_PROVISION_DEPENDENCIES = prev;
+  }
+}
+
+test('dependencies default to copy and invalid values normalize to copy', () => {
+  const { repo, wt } = depFixture();
+  write(path.join(repo, '.guardex.json'), '{"provision":{"dependencies":"bogus"}}');
+  assert.equal(provision.loadProvisionConfig(repo).dependencies, 'copy');
+  withDepEnv(undefined, () =>
+    provision.applyProvisionConfig(repo, wt, depConfig('copy'), {
+      storeDir: path.join(wt, '.s')
+    })
+  );
+  assert.equal(fs.lstatSync(path.join(wt, 'node_modules')).isSymbolicLink(), false);
+  assert.equal(fs.readFileSync(path.join(wt, 'node_modules', 'marker'), 'utf8'), 'dep');
+});
+
+test('link mode symlinks node_modules (root and nested) but never .venv', () => {
+  const { repo, wt } = depFixture();
+  const ops = withDepEnv(undefined, () =>
+    provision.applyProvisionConfig(repo, wt, depConfig('link'), {})
+  );
+  for (const rel of ['node_modules', 'api/node_modules']) {
+    const dest = path.join(wt, rel);
+    assert.ok(fs.lstatSync(dest).isSymbolicLink());
+    assert.equal(fs.readlinkSync(dest), fs.realpathSync(path.join(repo, rel)));
+    assert.ok(
+      ops.some(
+        (o) =>
+          o.status === 'linked' &&
+          o.file === rel &&
+          o.note === 'shared with primary checkout (link mode)'
+      )
+    );
+  }
+  assert.equal(
+    fs.existsSync(path.join(wt, '.venv')) && fs.lstatSync(path.join(wt, '.venv')).isSymbolicLink(),
+    false
+  );
+});
+
+test('link mode copies when a lockfile differs from the primary checkout', () => {
+  const { repo, wt } = depFixture();
+  write(path.join(wt, 'pnpm-lock.yaml'), 'lock-b');
+  const ops = withDepEnv(undefined, () =>
+    provision.applyProvisionConfig(repo, wt, depConfig('link'), {
+      storeDir: path.join(wt, '.s')
+    })
+  );
+  assert.equal(fs.lstatSync(path.join(wt, 'node_modules')).isSymbolicLink(), false);
+  assert.ok(
+    ops.some(
+      (o) =>
+        o.status === 'copied' &&
+        o.file === 'node_modules' &&
+        o.note === 'lockfile differs from primary checkout; copied instead of linked'
+    )
+  );
+  // Root lockfiles gate every path, so the nested one is copied too.
+  assert.equal(fs.lstatSync(path.join(wt, 'api', 'node_modules')).isSymbolicLink(), false);
+});
+
+test('GUARDEX_PROVISION_DEPENDENCIES overrides the file setting', () => {
+  let fx = depFixture();
+  withDepEnv('link', () => provision.applyProvisionConfig(fx.repo, fx.wt, depConfig('copy'), {}));
+  assert.ok(fs.lstatSync(path.join(fx.wt, 'node_modules')).isSymbolicLink());
+  fx = depFixture();
+  withDepEnv('copy', () =>
+    provision.applyProvisionConfig(fx.repo, fx.wt, depConfig('link'), {
+      storeDir: path.join(fx.wt, '.s')
+    })
+  );
+  assert.equal(fs.lstatSync(path.join(fx.wt, 'node_modules')).isSymbolicLink(), false);
 });
