@@ -10,8 +10,9 @@
 //     "provision": {
 //       "files": {
 //         "copy":    [".env", "apps/*/.env"],   // per-worktree copies
-//         "symlink": ["node_modules"]  // dependencies are isolated copies, not links
+//         "symlink": ["node_modules"]  // dependencies are isolated copies by default
 //       },
+//       "dependencies": "copy",   // or "link": symlink node_modules to the primary checkout
 //       "postCreate": ["pnpm install --offline"]
 //     }
 //   }
@@ -19,7 +20,10 @@
 // Parsed with jsonc-parser (comments allowed) — no new dependency. copy/symlink
 // are pure filesystem ops. postCreate requires separate local approval of the
 // exact command list; a committed config alone is not consent to execute it.
-// GUARDEX_PROVISION_HOOKS=0 disables even approved hooks. Provisioning is best-effort.
+// "dependencies": "link" (or GUARDEX_PROVISION_DEPENDENCIES=link, which wins) links
+// node_modules instead of copying when lockfiles match the primary checkout; trade-off:
+// an install inside the worktree then writes into the primary checkout's node_modules.
+// .venv/venv are never linked. GUARDEX_PROVISION_HOOKS=0 disables even approved hooks. Provisioning is best-effort.
 
 const fs = require('fs');
 const path = require('path');
@@ -29,6 +33,14 @@ const { hasApproval } = require('./provision-approvals');
 const { provisionDependency } = require('./dependency-store');
 
 const CONFIG_BASENAME = '.guardex.json';
+const DEPENDENCY_LOCKFILES = [
+  'pnpm-lock.yaml',
+  'package-lock.json',
+  'npm-shrinkwrap.json',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb'
+];
 const POST_CREATE_TIMEOUT_MS = 10 * 60 * 1000;
 
 function provisioningMode(deps = {}) {
@@ -40,6 +52,109 @@ function provisioningMode(deps = {}) {
 
 function isDependencyPath(rel) {
   return rel.split(/[\\/]/).some((part) => ['node_modules', '.venv', 'venv'].includes(part));
+}
+
+function normalizeDependenciesMode(value) {
+  return value === 'link' ? 'link' : 'copy';
+}
+
+function resolveDependenciesMode(config) {
+  const env = String(process.env.GUARDEX_PROVISION_DEPENDENCIES || '')
+    .trim()
+    .toLowerCase();
+  if (env === 'copy' || env === 'link') return env;
+  return normalizeDependenciesMode(config && config.dependencies);
+}
+
+function isLinkableDependency(rel) {
+  const parts = rel.split(/[\\/]/);
+  return (
+    parts.includes('node_modules') && !parts.some((part) => part === '.venv' || part === 'venv')
+  );
+}
+
+function readOrNull(file) {
+  try {
+    return fs.readFileSync(file);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    return undefined; // unreadable: lockfilesMatch treats it as a mismatch
+  }
+}
+
+// Every lockfile (repo root and the path's package dir) must be byte-identical
+// between the primary checkout and the worktree; missing on both counts as equal.
+function lockfilesMatch(repoRoot, worktreePath, rel) {
+  const segments = rel.split('/');
+  const packageDir = segments.slice(0, segments.indexOf('node_modules')).join('/') || '.';
+  for (const dir of new Set(['.', packageDir])) {
+    for (const name of DEPENDENCY_LOCKFILES) {
+      const a = readOrNull(path.join(repoRoot, dir, name));
+      const b = readOrNull(path.join(worktreePath, dir, name));
+      if (a === undefined || b === undefined) return false;
+      if ((a === null) !== (b === null)) return false;
+      if (a !== null && !a.equals(b)) return false;
+    }
+  }
+  return true;
+}
+
+function applyDependencyLink(repoRoot, worktreePath, rels, deps = {}) {
+  const operations = [];
+  const repoReal = safeRealpath(repoRoot);
+  const worktreeReal = safeRealpath(worktreePath);
+  for (const rel of rels) {
+    const src = path.join(repoRoot, rel);
+    const dest = path.join(worktreePath, rel);
+    try {
+      if (!withinReal(src, repoReal)) {
+        operations.push({
+          status: 'skipped',
+          file: rel,
+          note: 'resolves outside repo root'
+        });
+        continue;
+      }
+      if (targetAlreadyPresent(dest)) {
+        operations.push({
+          status: 'unchanged',
+          file: rel,
+          note: 'already present in worktree'
+        });
+        continue;
+      }
+      if (!lockfilesMatch(repoRoot, worktreePath, rel)) {
+        for (const op of applyCopy(repoRoot, worktreePath, [rel], {
+          ...deps,
+          literalPaths: true
+        })) {
+          operations.push(
+            op.status === 'copied'
+              ? {
+                  ...op,
+                  note: 'lockfile differs from primary checkout; copied instead of linked'
+                }
+              : op
+          );
+        }
+        continue;
+      }
+      ensureParentDir(dest, worktreeReal);
+      fs.symlinkSync(fs.realpathSync(src), dest);
+      operations.push({
+        status: 'linked',
+        file: rel,
+        note: 'shared with primary checkout (link mode)'
+      });
+    } catch (error) {
+      operations.push({
+        status: 'failed',
+        file: rel,
+        note: `symlink failed: ${error.message}`
+      });
+    }
+  }
+  return operations;
 }
 
 function toStringArray(value) {
@@ -80,6 +195,7 @@ function loadProvisionConfig(repoRoot, deps = {}) {
       copy: toStringArray(files.copy),
       symlink: toStringArray(files.symlink)
     },
+    dependencies: normalizeDependenciesMode(provision.dependencies),
     postCreate: toStringArray(provision.postCreate)
   };
 }
@@ -240,7 +356,11 @@ function applyCopy(repoRoot, worktreePath, patterns, deps = {}) {
         : [pattern]
       : expandGlob(repoRoot, pattern, deps);
     if (rels.length === 0) {
-      operations.push({ status: 'skipped', file: pattern, note: 'no match in repo root' });
+      operations.push({
+        status: 'skipped',
+        file: pattern,
+        note: 'no match in repo root'
+      });
       continue;
     }
     for (const rel of rels) {
@@ -249,11 +369,19 @@ function applyCopy(repoRoot, worktreePath, patterns, deps = {}) {
       try {
         // Source must resolve inside the repo (block in-repo symlink escapes).
         if (!withinReal(src, repoReal)) {
-          operations.push({ status: 'skipped', file: rel, note: 'resolves outside repo root' });
+          operations.push({
+            status: 'skipped',
+            file: rel,
+            note: 'resolves outside repo root'
+          });
           continue;
         }
         if (targetAlreadyPresent(dest)) {
-          operations.push({ status: 'unchanged', file: rel, note: 'already present in worktree' });
+          operations.push({
+            status: 'unchanged',
+            file: rel,
+            note: 'already present in worktree'
+          });
           continue;
         }
         ensureParentDir(dest, worktreeReal);
@@ -262,7 +390,10 @@ function applyCopy(repoRoot, worktreePath, patterns, deps = {}) {
           if (withinReal(worktreePath, sourceReal))
             throw new Error('copy target is inside source directory');
           if (isDependencyPath(rel))
-            provisionDependency(repoRoot, rel, dest, { ...deps, copyDirectory });
+            provisionDependency(repoRoot, rel, dest, {
+              ...deps,
+              copyDirectory
+            });
           else copyDirectory(src, dest, deps);
         } else {
           if (!fs.statSync(src).isFile()) throw new Error('copy source is not a regular file');
@@ -272,9 +403,17 @@ function applyCopy(repoRoot, worktreePath, patterns, deps = {}) {
             fs.constants.COPYFILE_FICLONE | fs.constants.COPYFILE_EXCL
           );
         }
-        operations.push({ status: 'copied', file: rel, note: 'copied from repo root' });
+        operations.push({
+          status: 'copied',
+          file: rel,
+          note: 'copied from repo root'
+        });
       } catch (error) {
-        operations.push({ status: 'failed', file: rel, note: `copy failed: ${error.message}` });
+        operations.push({
+          status: 'failed',
+          file: rel,
+          note: `copy failed: ${error.message}`
+        });
       }
     }
   }
@@ -288,7 +427,11 @@ function applySymlink(repoRoot, worktreePath, patterns, deps = {}) {
   for (const pattern of patterns) {
     const rels = expandGlob(repoRoot, pattern, deps);
     if (rels.length === 0) {
-      operations.push({ status: 'skipped', file: pattern, note: 'no match in repo root' });
+      operations.push({
+        status: 'skipped',
+        file: pattern,
+        note: 'no match in repo root'
+      });
       continue;
     }
     for (const rel of rels) {
@@ -297,11 +440,19 @@ function applySymlink(repoRoot, worktreePath, patterns, deps = {}) {
       try {
         // The symlink target must resolve inside the repo.
         if (!withinReal(src, repoReal)) {
-          operations.push({ status: 'skipped', file: rel, note: 'resolves outside repo root' });
+          operations.push({
+            status: 'skipped',
+            file: rel,
+            note: 'resolves outside repo root'
+          });
           continue;
         }
         if (targetAlreadyPresent(dest)) {
-          operations.push({ status: 'unchanged', file: rel, note: 'already present in worktree' });
+          operations.push({
+            status: 'unchanged',
+            file: rel,
+            note: 'already present in worktree'
+          });
           continue;
         }
         ensureParentDir(dest, worktreeReal);
@@ -312,7 +463,11 @@ function applySymlink(repoRoot, worktreePath, patterns, deps = {}) {
           note: `→ ${path.relative(worktreePath, src)}`
         });
       } catch (error) {
-        operations.push({ status: 'failed', file: rel, note: `symlink failed: ${error.message}` });
+        operations.push({
+          status: 'failed',
+          file: rel,
+          note: `symlink failed: ${error.message}`
+        });
       }
     }
   }
@@ -354,13 +509,21 @@ function applyPostCreate(repoRoot, worktreePath, commands, deps = {}) {
       }));
 
   const operations = [];
-  const env = { ...process.env, GUARDEX_WORKTREE: worktreePath, GUARDEX_REPO_ROOT: repoRoot };
+  const env = {
+    ...process.env,
+    GUARDEX_WORKTREE: worktreePath,
+    GUARDEX_REPO_ROOT: repoRoot
+  };
   for (const command of commands) {
     let result;
     try {
       result = run(command, worktreePath, env);
     } catch (error) {
-      operations.push({ status: 'failed', file: command, note: `hook error: ${error.message}` });
+      operations.push({
+        status: 'failed',
+        file: command,
+        note: `hook error: ${error.message}`
+      });
       continue;
     }
     const ok = result && (result.status === 0 || result.status === undefined) && !result.error;
@@ -403,9 +566,18 @@ function applyProvisionConfig(repoRoot, worktreePath, config, deps = {}) {
         )
     );
   // A failed explicit copy must never fall back to writable shared dependencies.
+  const dependencyPaths = symlinkPaths.filter(isDependencyPath);
+  const linkMode = resolveDependenciesMode(config) === 'link';
+  const linkPaths = linkMode ? dependencyPaths.filter(isLinkableDependency) : [];
   operations.push(
-    ...applyCopy(repoRoot, worktreePath, symlinkPaths.filter(isDependencyPath), deps)
+    ...applyCopy(
+      repoRoot,
+      worktreePath,
+      dependencyPaths.filter((rel) => !linkPaths.includes(rel)),
+      deps
+    )
   );
+  operations.push(...applyDependencyLink(repoRoot, worktreePath, linkPaths, deps));
   operations.push(
     ...applySymlink(
       repoRoot,

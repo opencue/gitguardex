@@ -23,6 +23,14 @@ gx branch start --new --no-transfer --task-id docs:42 --provision-mode docs \
   to compare preparation modes.
 - Approved `postCreate` commands still require exact-list local consent via
   `gx worktree approve-hooks`. A committed configuration is not consent.
+- `.guardex.json` dependencies listed under `provision.files.symlink` are copied
+  per worktree by default. Set `"provision": {"dependencies": "link"}` (or
+  `GUARDEX_PROVISION_DEPENDENCIES=link`, which wins) to symlink `node_modules`
+  to the primary checkout instead, only when its lockfiles are byte-identical
+  to the worktree's; otherwise it is copied. `.venv`/`venv` are never linked.
+  An install inside a linked worktree writes into the primary checkout's
+  `node_modules`. Ignore it as `node_modules` (no trailing slash): a
+  `node_modules/` pattern matches directories only, not the symlink.
 
 ## Repository admission quotas
 
