@@ -298,6 +298,105 @@ function runCleanupWatchLoop(runCycle, opts) {
 }
 
 /**
+ * Translate parsed cleanup options into `agent-worktree-prune.sh` arguments.
+ *
+ * @param {ReturnType<typeof parseCleanupArgs>} options
+ * @returns {string[]}
+ */
+function buildPruneArgs(options) {
+  const args = [];
+  if (options.base) {
+    args.push('--base', options.base);
+  }
+  if (options.branch) {
+    args.push('--branch', options.branch);
+  }
+  if (options.forceDirty) {
+    args.push('--force-dirty');
+  }
+  if (options.dryRun) {
+    args.push('--dry-run');
+  }
+  if (!options.keepCleanWorktrees) {
+    args.push('--only-dirty-worktrees');
+  }
+  if (options.includeCleanLinkedWorktrees) {
+    args.push('--include-clean-linked-worktrees');
+  }
+  if (options.includeMergedLinkedWorktrees) {
+    args.push('--include-merged-linked-worktrees');
+  }
+  if (options.includePrMerged) {
+    args.push('--include-pr-merged');
+  }
+  if (options.idleMinutes > 0) {
+    args.push('--idle-minutes', String(options.idleMinutes));
+  }
+  if (options.maxBranches > 0) {
+    args.push('--max-branches', String(options.maxBranches));
+  }
+  args.push('--delete-branches');
+  if (!options.keepRemote) {
+    args.push('--delete-remote-branches');
+  }
+  return args;
+}
+
+/**
+ * Machine-wide cleanup: discover every repository with linked worktrees under
+ * the roots and run one merged + idle prune cycle in each. Without `--apply`
+ * every repo runs as a dry run. Remote branches are never deleted here: the
+ * roots can hold third-party clones whose remotes are not ours. One failing
+ * repo does not stop the others.
+ *
+ * @param {ReturnType<typeof parseCleanupArgs>} options
+ * @param {string} activeCwd
+ * @returns {number} Process exit code: 1 when any repo failed.
+ */
+function runDiscoverCleanup(options, activeCwd) {
+  const { discoverReposWithWorktrees } = require('./discover-repos');
+  const roots = options.roots.length > 0 ? options.roots : [require('node:os').homedir()];
+  const dryRun = !options.apply;
+  const args = buildPruneArgs({
+    ...options,
+    dryRun,
+    includeMergedLinkedWorktrees: true,
+    keepRemote: true,
+  });
+
+  const repos = discoverReposWithWorktrees(roots, { maxDepth: options.maxDepth });
+  console.log(
+    `[${SHORT_TOOL_NAME} cleanup --discover] ${repos.length} repo(s) with linked worktrees under ${roots.join(', ')}` +
+      `${dryRun ? ' (dry run)' : ''}; idle >= ${options.idleMinutes} min, merged lanes only, remote branches kept.`
+  );
+
+  const failed = [];
+  for (const repo of repos) {
+    console.log(`\n── ${repo}`);
+    let status = 1;
+    try {
+      status = runPackageAsset('worktreePrune', args, {
+        cwd: repo,
+        stdio: 'inherit',
+        env: { GUARDEX_PRUNE_ACTIVE_CWD: activeCwd },
+      }).status;
+    } catch (error) {
+      console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
+    }
+    if (status !== 0) failed.push(repo);
+  }
+
+  console.log(
+    `\n[${SHORT_TOOL_NAME} cleanup --discover] Summary: repos=${repos.length}, failed=${failed.length}${dryRun ? ', dry run' : ''}`
+  );
+  for (const repo of failed) console.log(`  failed: ${repo}`);
+  if (dryRun && repos.length > 0) {
+    console.log(`Nothing was removed. Run \`${SHORT_TOOL_NAME} cleanup --discover --apply\` (same roots) to prune.`);
+  }
+  return failed.length > 0 ? 1 : 0;
+}
+
+/**
  * Run the worktree-prune sweep with options parsed from `rawArgs`. In watch
  * mode loops until stopped (or until `--once`), printing the cycle header and
  * delegating each cycle to the `worktreePrune` package asset.  Failed cycles
@@ -338,6 +437,12 @@ OPTIONS
   --max-failures <n>       Exit watch non-zero after n consecutive failures
                            (default: 10; also env GUARDEX_CLEANUP_WATCH_MAX_FAILURES)
   --max-branches <n>       Limit branches processed per cycle
+  --discover               Find every repo with linked worktrees under the roots and
+                           clean each (merged lanes idle >= 60 min; dry run unless --apply;
+                           remote branches are never deleted in this mode)
+  --root <dir>             Root to search with --discover (repeatable; default: \$HOME)
+  --max-depth <n>          Directory depth searched below each root (default: 6)
+  --apply                  With --discover, actually prune (default is a dry run)
   -h, --help               Show this help`);
     process.exitCode = 0;
     return;
@@ -361,43 +466,12 @@ OPTIONS
     return;
   }
   const options = parseCleanupArgs(rawArgs);
+  if (options.discover) {
+    process.exitCode = runDiscoverCleanup(options, activeCwd);
+    return;
+  }
   const repoRoot = resolveRepoRoot(options.target);
-
-  const args = [];
-  if (options.base) {
-    args.push('--base', options.base);
-  }
-  if (options.branch) {
-    args.push('--branch', options.branch);
-  }
-  if (options.forceDirty) {
-    args.push('--force-dirty');
-  }
-  if (options.dryRun) {
-    args.push('--dry-run');
-  }
-  if (!options.keepCleanWorktrees) {
-    args.push('--only-dirty-worktrees');
-  }
-  if (options.includeCleanLinkedWorktrees) {
-    args.push('--include-clean-linked-worktrees');
-  }
-  if (options.includeMergedLinkedWorktrees) {
-    args.push('--include-merged-linked-worktrees');
-  }
-  if (options.includePrMerged) {
-    args.push('--include-pr-merged');
-  }
-  if (options.idleMinutes > 0) {
-    args.push('--idle-minutes', String(options.idleMinutes));
-  }
-  if (options.maxBranches > 0) {
-    args.push('--max-branches', String(options.maxBranches));
-  }
-  args.push('--delete-branches');
-  if (!options.keepRemote) {
-    args.push('--delete-remote-branches');
-  }
+  const args = buildPruneArgs(options);
 
   const runCleanupCycle = () => {
     const runResult = runPackageAsset('worktreePrune', args, {

@@ -4,6 +4,7 @@
 
 ### Features
 
+* **cleanup:** `gx cleanup --discover` finds every repository and submodule with linked worktrees under `--root` (default `$HOME`) and prunes merged lanes idle for 60+ minutes in each; dry run unless `--apply`, dirty/active/open-PR worktrees kept, remote branches never deleted in this mode
 * **cleanup:** delete remote branches of merged PRs for any branch name, not just agent/*/work/* (`gx cleanup` / `--delete-remote-branches`); agents instructed to run `gx cleanup` after out-of-band merges
 
 
