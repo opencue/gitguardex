@@ -153,17 +153,6 @@ jobs:
             sleep $((attempt * 60))
           done
           exit 1
-            fi
-            # A publish that went through before the error must not be retried into E403.
-            if npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version >/dev/null 2>&1; then
-              echo "Version is on the registry despite the error; treating as published."
-              exit 0
-            fi
-            [[ $attempt -lt 5 ]] || break
-            echo "::warning::npm publish failed transiently (attempt $attempt/5); retrying in $((attempt * 60))s"
-            sleep $((attempt * 60))
-          done
-          exit 1
 
       - name: Sign tarball and attach GitHub release assets
         # For manually published GitHub releases, keep the signed assets even if npm fails.
