@@ -193,6 +193,7 @@ GitGuardex works with Git, GitHub, and your existing agent CLI. It does not repl
 - **Inspect local agent usage:** `gx usage` reads local logs through [ccusage](https://github.com/ccusage/ccusage); it does not install the backend.
 - **Preview cleanup and storage:** `gx cleanup --dry-run` and the [worktree storage guide](./docs/worktree-storage.md).
 - **Clean leftover worktrees on the whole machine:** `gx cleanup --discover` lists, for every repo with linked worktrees under `$HOME` (or each `--root`), which merged, idle lanes it would remove; add `--apply` to remove them. Dirty, active and open-PR worktrees stay, and no remote branch is deleted.
+- **Do it automatically:** `gx cleanup --install-timer` installs a systemd user timer that runs `gx cleanup --discover --apply` every hour (limit it with `--root <dir>`); `gx cleanup --uninstall-timer` removes it. Logs: `journalctl --user -u gx-worktree-cleanup`.
 - **Configure verification:** [local preflight](./docs/preflight.md), [OpenSpec (opt-in)](./docs/openspec-getting-started.md), or `gx --help`.
 - **Advanced worktrees:** [provisioning, navigation, and lifecycle hooks](https://github.com/opencue/gitguardex/blob/f748d7e02c853b29826bb1e1005127468de407e8/README.md#worktree-provisioning) and [VS Code setup](https://github.com/opencue/gitguardex/blob/f748d7e02c853b29826bb1e1005127468de407e8/README.md#see-every-lane-in-vs-code).
 - **Launch with a Cue profile:** [preview, start, and resume GitGuardex tasks](https://github.com/opencue/cuecards/blob/main/docs/gitguardex-workflows.md).

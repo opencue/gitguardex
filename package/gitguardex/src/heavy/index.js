@@ -324,6 +324,7 @@ module.exports = {
   installHeavyHooks,
   installMemoryGuard,
   memoryGuardStatus,
+  writeIfChanged,
   guardLogTail,
   memDoctor,
   runHeavy,
