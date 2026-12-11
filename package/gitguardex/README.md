@@ -4,9 +4,12 @@ GitGuardex coordinates isolated agent worktrees, file ownership, verification
 and PR-only merges.
 
 ```sh
-npm install -g @imdeadpool/guardex
+npm i -g gitguardex
 gx --help
 ```
+
+Upgrading from the old scoped package? Run `npm uninstall -g @imdeadpool/guardex`
+first, so the two `gx` commands do not conflict.
 
 Run `gx install-agent-skills` once to install the bundled GitGuardex skill
 globally for Codex and Claude Code.
