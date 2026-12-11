@@ -160,4 +160,66 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.ok(fs.existsSync(dirty), 'dirty lane must be kept');
     assert.doesNotMatch(applied.stdout, /remote merged-PR branch/);
   });
+
+  test('--apply keeps a git-locked merged lane instead of failing the repo', () => {
+    const root = realRoot();
+    const repo = makeRepo(root, 'repo');
+    const locked = path.join(root, 'locked-wt');
+    git(['worktree', 'add', '-q', '--detach', locked, 'main'], repo);
+    git(['worktree', 'lock', '--reason', 'claude agent x (pid 999999)', locked], repo);
+
+    const { fakeBin } = createFakeGhScript('exit 0\n');
+    const env = { GUARDEX_GH_BIN: path.join(fakeBin, 'gh') };
+    const args = [
+      'cleanup',
+      '--discover',
+      '--root',
+      root,
+      '--idle-minutes',
+      '0',
+      '--no-include-pr-merged',
+      '--apply'
+    ];
+    const res = runNodeWithEnv(args, root, env);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.match(res.stdout, /Skipping git-locked worktree/);
+    assert.match(res.stdout, /Summary: repos=1, failed=0/);
+    assert.ok(fs.existsSync(locked), 'a locked worktree must be kept');
+  });
+
+  test('a configured base without a local branch falls back to main, or skips the repo', () => {
+    const root = realRoot();
+    const { fakeBin } = createFakeGhScript('exit 0\n');
+    const env = { GUARDEX_GH_BIN: path.join(fakeBin, 'gh') };
+    const args = [
+      'cleanup',
+      '--discover',
+      '--root',
+      root,
+      '--idle-minutes',
+      '0',
+      '--no-include-pr-merged',
+      '--apply'
+    ];
+
+    // Base 'dev' is configured but only main exists locally: merged lanes are judged against main.
+    const withMain = makeRepo(root, 'with-main');
+    git(['config', 'multiagent.baseBranch', 'dev'], withMain);
+    const merged = path.join(root, 'merged-wt');
+    git(['worktree', 'add', '-q', '--detach', merged, 'main'], withMain);
+
+    // No main/master either (only a feature branch is checked out): nothing to judge, skip.
+    const noBase = makeRepo(root, 'no-base');
+    git(['branch', '-m', 'main', 'feat/only'], noBase);
+    git(['config', 'multiagent.baseBranch', 'dev'], noBase);
+    git(['worktree', 'add', '-q', '-b', 'feat/other', path.join(root, 'no-base-wt')], noBase);
+
+    const res = runNodeWithEnv(args, root, env);
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.match(res.stderr + res.stdout, /Base branch 'dev' has no local branch; using 'main'/);
+    assert.match(res.stdout, /Skipping repo: base branch 'dev' has no local branch/);
+    assert.match(res.stdout, /Summary: repos=2, failed=0/);
+    assert.ok(!fs.existsSync(merged), `merged lane should be pruned against main:\n${res.stdout}`);
+    assert.ok(fs.existsSync(path.join(root, 'no-base-wt')));
+  });
 });
