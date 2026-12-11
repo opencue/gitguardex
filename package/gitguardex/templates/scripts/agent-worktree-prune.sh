@@ -572,8 +572,28 @@ if [[ -z "$BASE_BRANCH" ]]; then
 fi
 
 if ! git -C "$repo_root" show-ref --verify --quiet "refs/heads/${BASE_BRANCH}"; then
-  echo "[agent-worktree-prune] Base branch not found: ${BASE_BRANCH}" >&2
-  exit 1
+  # An inferred base (repo config, origin/HEAD, remote-only candidate) can name a branch with
+  # no local ref. Fall back to a local main/master; an explicit --base stays strict.
+  base_fallback=""
+  if [[ "$BASE_BRANCH_EXPLICIT" -eq 0 ]]; then
+    for base_candidate in main master; do
+      if git -C "$repo_root" show-ref --verify --quiet "refs/heads/${base_candidate}"; then
+        base_fallback="$base_candidate"
+        break
+      fi
+    done
+  fi
+  if [[ -n "$base_fallback" ]]; then
+    echo "[agent-worktree-prune] Base branch '${BASE_BRANCH}' has no local branch; using '${base_fallback}'." >&2
+    BASE_BRANCH="$base_fallback"
+  elif [[ "$BASE_BRANCH_EXPLICIT" -eq 0 && "${GUARDEX_PRUNE_DISCOVER:-0}" == 1 ]]; then
+    # Machine-wide sweep: a repo without a local base has nothing we can judge as merged.
+    echo "[agent-worktree-prune] Skipping repo: base branch '${BASE_BRANCH}' has no local branch (pass --base to clean it)."
+    exit 0
+  else
+    echo "[agent-worktree-prune] Base branch not found: ${BASE_BRANCH}" >&2
+    exit 1
+  fi
 fi
 
 IDLE_SECONDS=$((IDLE_MINUTES * 60))
@@ -1456,6 +1476,7 @@ detached_head_is_merged() {
 process_entry() {
   local wt="$1"
   local branch_ref="$2"
+  local locked="${3:-0}"
 
   [[ -z "$wt" ]] && return
   [[ "$wt" == "$repo_root" ]] && return
@@ -1490,6 +1511,13 @@ process_entry() {
   if has_live_process_in_worktree "$wt"; then
     skipped_active=$((skipped_active + 1))
     echo "[agent-worktree-prune] Skipping live process worktree: ${wt}"
+    return
+  fi
+  # `git worktree lock` is the owner's explicit "keep this"; git refuses to remove it anyway.
+  if [[ "$locked" -eq 1 ]]; then
+    skipped_active=$((skipped_active + 1))
+    echo "[agent-worktree-prune] Skipping git-locked worktree (git worktree unlock to release): ${wt}"
+    report_dry_run_storage kept 'git worktree lock' "$wt"
     return
   fi
   # Apply open-PR guard to every named non-protected branch when PRESERVE_OPEN_PRS=1.
@@ -1805,12 +1833,14 @@ finish_interrupted_removals
 
 current_wt=""
 current_branch_ref=""
+current_locked=0
 
 while IFS= read -r line || [[ -n "$line" ]]; do
   if [[ -z "$line" ]]; then
-    process_entry "$current_wt" "$current_branch_ref"
+    process_entry "$current_wt" "$current_branch_ref" "$current_locked"
     current_wt=""
     current_branch_ref=""
+    current_locked=0
     continue
   fi
 
@@ -1821,10 +1851,13 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     branch\ *)
       current_branch_ref="${line#branch }"
       ;;
+    locked|locked\ *)
+      current_locked=1
+      ;;
   esac
   done < <(git -C "$repo_root" worktree list --porcelain)
 
-process_entry "$current_wt" "$current_branch_ref"
+process_entry "$current_wt" "$current_branch_ref" "$current_locked"
 
 if [[ "$DELETE_BRANCHES" -eq 1 ]]; then
   while IFS= read -r branch; do

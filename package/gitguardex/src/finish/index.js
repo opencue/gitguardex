@@ -378,7 +378,7 @@ function runDiscoverCleanup(options, activeCwd) {
       status = runPackageAsset('worktreePrune', args, {
         cwd: repo,
         stdio: 'inherit',
-        env: { GUARDEX_PRUNE_ACTIVE_CWD: activeCwd },
+        env: { GUARDEX_PRUNE_ACTIVE_CWD: activeCwd, GUARDEX_PRUNE_DISCOVER: '1' },
       }).status;
     } catch (error) {
       console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
