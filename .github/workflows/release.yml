@@ -148,7 +148,10 @@ jobs:
               TLOG_CREATE_ENTRY_ERROR|E429|E5[0-9][0-9]|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN) ;;
               *) exit 1 ;;
             esac
-            [[ $attempt -lt 5 ]] || break
+            if [[ $attempt -eq 5 ]]; then
+              on_registry && exit 0
+              break
+            fi
             echo "::warning::npm publish failed with $code (attempt $attempt/5); retrying in $((attempt * 60))s"
             sleep $((attempt * 60))
           done
