@@ -45,7 +45,8 @@ function cleanupUnits({
       'Nice=10',
       'IOSchedulingClass=idle',
       // gh (merged-PR detection) and git must resolve as they do in the shell that installed the timer.
-      `Environment=${unitWord(`PATH=${envPath}`)}`,
+      // Environment= expands specifiers (%) but not $, so only % is escaped here.
+      `Environment=${JSON.stringify(`PATH=${envPath}`).replace(/%/g, '%%')}`,
       `ExecStart=${command.map(unitWord).join(' ')}`,
       ''
     ].join('\n'),

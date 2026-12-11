@@ -76,6 +76,10 @@ test('install-timer escapes systemd specifiers and fails loudly without a user b
   });
   const service = readFileSync(path.join(unitDir, 'gx-worktree-cleanup.service'), 'utf8');
   assert.ok(service.includes('"/a %%h $$X"'), service);
+  // Environment= does not expand $: only % is doubled in PATH.
+  installCleanupTimer({ home, env: { PATH: '/p $D/%h' }, systemctl });
+  const second = readFileSync(path.join(unitDir, 'gx-worktree-cleanup.service'), 'utf8');
+  assert.ok(second.includes('Environment="PATH=/p $D/%%h"'), second);
   assert.throws(
     () =>
       installCleanupTimer({
