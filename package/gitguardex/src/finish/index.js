@@ -443,7 +443,15 @@ OPTIONS
   --root <dir>             Root to search with --discover (repeatable; default: \$HOME)
   --max-depth <n>          Directory depth searched below each root (default: 6)
   --apply                  With --discover, actually prune (default is a dry run)
+  --install-timer          Install a systemd user timer that runs \`cleanup --discover --apply\`
+                           every hour (add --root <dir> to limit it; default: \$HOME)
+  --uninstall-timer        Disable and remove that timer
   -h, --help               Show this help`);
+    process.exitCode = 0;
+    return;
+  }
+
+  if (require('./cleanup-timer').cleanupTimerCommand(rawArgs)) {
     process.exitCode = 0;
     return;
   }
