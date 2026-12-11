@@ -120,7 +120,29 @@ jobs:
         if: steps.source.outputs.eligible == 'true' && steps.pkg.outputs.published == 'false'
         env:
           PACKAGE_PATH: ${{ steps.pack.outputs.package_path }}
-        run: npm publish "$PACKAGE_PATH" --provenance --access public
+          PACKAGE_NAME: ${{ steps.pkg.outputs.name }}
+          PACKAGE_VERSION: ${{ steps.pkg.outputs.version }}
+        # The provenance step talks to the sigstore transparency log, which has 5xx outages
+        # (TLOG_CREATE_ENTRY_ERROR). Retry those with backoff; any other error fails at once.
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3 4 5; do
+            if npm publish "$PACKAGE_PATH" --provenance --access public 2>&1 | tee publish.log; then
+              exit 0
+            fi
+            if ! grep -Eq 'TLOG_CREATE_ENTRY_ERROR|transparency log|E5[0-9][0-9]|ETIMEDOUT|ECONNRESET' publish.log; then
+              exit 1
+            fi
+            # A publish that went through before the error must not be retried into E403.
+            if npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version >/dev/null 2>&1; then
+              echo "Version is on the registry despite the error; treating as published."
+              exit 0
+            fi
+            [[ $attempt -lt 5 ]] || break
+            echo "::warning::npm publish failed transiently (attempt $attempt/5); retrying in $((attempt * 60))s"
+            sleep $((attempt * 60))
+          done
+          exit 1
 
       - name: Sign tarball and attach GitHub release assets
         # For manually published GitHub releases, keep the signed assets even if npm fails.
