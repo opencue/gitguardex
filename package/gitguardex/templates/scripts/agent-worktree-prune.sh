@@ -2033,6 +2033,7 @@ remote_pr_repo() {
 # environment entries can carry HTTPS credentials without putting them in argv.
 remote_pr_git() (
   local n="${GIT_CONFIG_COUNT:-0}" remote_urls name url fetch_count=0 push_count=0
+  local setting hook hook_dir
   [[ "$n" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 1
   # Git applies one longest-prefix URL rewrite. Private, per-run aliases
   # keep a new rewrite of the real URL from changing an in-flight operation.
@@ -2043,9 +2044,25 @@ remote_pr_git() (
   export "GIT_CONFIG_KEY_$n=url.${_rmp_fetch_url}.insteadOf" "GIT_CONFIG_VALUE_$n=${_rmp_remote}-fetch"
   n=$((n + 1))
   export "GIT_CONFIG_KEY_$n=url.${_rmp_push_url}.insteadOf" "GIT_CONFIG_VALUE_$n=${_rmp_remote}-push"
-  if [[ "${_rmp_origin_proxy+x}" ]]; then
-    n=$((n + 1))
-    export "GIT_CONFIG_KEY_$n=remote.${_rmp_remote}.proxy" "GIT_CONFIG_VALUE_$n=$_rmp_origin_proxy"
+  for setting in proxy proxyAuthMethod; do
+    if [[ "${_rmp_origin_http[$setting]+x}" ]]; then
+      n=$((n + 1))
+      export "GIT_CONFIG_KEY_$n=remote.${_rmp_remote}.$setting" "GIT_CONFIG_VALUE_$n=${_rmp_origin_http[$setting]}"
+    fi
+  done
+  if [[ "$1" == push ]]; then
+    hook="$(git -C "$repo_root" rev-parse --path-format=absolute --git-path hooks/pre-push 2>/dev/null)" || return 1
+    if [[ -x "$hook" ]]; then
+      # Retain policies that key off the configured remote name. Git still
+      # supplies the pinned destination and the exact push's ref list/stdin.
+      hook_dir="$(mktemp -d "${TMPDIR:-/tmp}/guardex-prune-hook.XXXXXXXX")" || return 1
+      trap 'rm -f -- "$hook_dir/pre-push"; rmdir -- "$hook_dir"' EXIT
+      printf '%s\n' '#!/bin/sh' 'exec "$GUARDEX_ORIGIN_PRE_PUSH" origin "$2"' > "$hook_dir/pre-push" || return 1
+      chmod u+x -- "$hook_dir/pre-push" || return 1
+      export GUARDEX_ORIGIN_PRE_PUSH="$hook"
+      n=$((n + 1))
+      export "GIT_CONFIG_KEY_$n=core.hooksPath" "GIT_CONFIG_VALUE_$n=$hook_dir"
+    fi
   fi
   export GIT_CONFIG_COUNT=$((n + 1))
   # If conflicting config changes the alias expansion, stop.
@@ -2064,20 +2081,50 @@ remote_pr_git() (
   "${_rmp_git[@]}" "$@"
 )
 
-remote_pr_prune_tracking_ref() {
-  local branch="$1" ref="refs/remotes/origin/$1" sha="${_rmp_tracking_shas[$1]:-}"
-  [[ -n "$sha" ]] || return 0
+remote_pr_prune_tracking_refs() {
+  local source="refs/heads/$1" spec from ref prefix suffix middle sha
   # Match Git's usual tracking-ref cleanup, without attributing another
   # origin's tracking ref (or a custom fetch mapping) to the pinned remote.
   [[ "$(git -C "$repo_root" remote get-url --all origin 2>/dev/null)" == "$_rmp_fetch_url" &&
      "$(git -C "$repo_root" remote get-url --push --all origin 2>/dev/null)" == "$_rmp_push_url" &&
-     "$(git -C "$repo_root" config --get-all remote.origin.fetch 2>/dev/null)" == '+refs/heads/*:refs/remotes/origin/*' ]] || return 0
-  if git -C "$repo_root" symbolic-ref --quiet --no-recurse "$ref" >/dev/null 2>&1; then
-    return 0
-  elif [[ "$?" -ne 1 ]]; then
-    return 0
-  fi
-  git -C "$repo_root" update-ref --no-deref -d "$ref" "$sha" >/dev/null 2>&1 || true
+     "$(git -C "$repo_root" config --get-all remote.origin.fetch 2>/dev/null)" == "$_rmp_fetch_refs" ]] || return 0
+  # Never alter a destination for an excluded source.
+  while IFS= read -r spec; do
+    [[ "$spec" == ^* ]] || continue
+    from="${spec#^}"
+    if [[ "$from" == *\** ]]; then
+      [[ "$source" == "${from%%\**}"*"${from#*\*}" ]] && return 0
+    else
+      [[ "$source" == "$from" ]] && return 0
+    fi
+  done <<< "$_rmp_fetch_refs"
+  while IFS= read -r spec; do
+    [[ "$spec" != ^* && "$spec" == *:* ]] || continue
+    from="${spec%%:*}"
+    from="${from#+}"
+    ref="${spec#*:}"
+    if [[ "$from" == *\** ]]; then
+      prefix="${from%%\**}"
+      suffix="${from#*\*}"
+      [[ "$source" == "$prefix"*"$suffix" && "$ref" == *\** ]] || continue
+      middle="${source#"$prefix"}"
+      middle="${middle%"$suffix"}"
+      ref="${ref%%\**}$middle${ref#*\*}"
+    else
+      [[ "$from" == "$source" ]] || continue
+    fi
+    # Custom tracking namespaces under refs/remotes are safe. Do not write
+    # to local branch/tag namespaces through a fetch mapping.
+    [[ "$ref" == refs/remotes/* ]] || continue
+    sha="${_rmp_tracking_shas[$ref]:-}"
+    [[ -n "$sha" ]] || continue
+    if git -C "$repo_root" symbolic-ref --quiet --no-recurse "$ref" >/dev/null 2>&1; then
+      continue
+    elif [[ "$?" -ne 1 ]]; then
+      continue
+    fi
+    git -C "$repo_root" update-ref --no-deref -d "$ref" "$sha" >/dev/null 2>&1 || true
+  done <<< "$_rmp_fetch_refs"
 }
 
 if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
@@ -2085,9 +2132,12 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   _rmp_fetch_url="$(git -C "$repo_root" remote get-url --all origin 2>/dev/null || true)"
   _rmp_push_url="$(git -C "$repo_root" remote get-url --push --all origin 2>/dev/null || true)"
   _rmp_remote="guardex-prune-${BASHPID}-${RANDOM}"
-  if ! _rmp_origin_proxy="$(git -C "$repo_root" config --get remote.origin.proxy 2>/dev/null)"; then
-    unset _rmp_origin_proxy
-  fi
+  declare -A _rmp_origin_http=()
+  for _rmp_setting in proxy proxyAuthMethod; do
+    if _rmp_value="$(git -C "$repo_root" config --get "remote.origin.$_rmp_setting" 2>/dev/null)"; then
+      _rmp_origin_http["$_rmp_setting"]="$_rmp_value"
+    fi
+  done
   _rmp_git=(git -C "$repo_root")
   _rmp_ssh=0
   if [[ "$_rmp_fetch_url" != https://* || "$_rmp_push_url" != https://* ]]; then
@@ -2116,11 +2166,12 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   else
     # Snapshot ordinary tracking refs before the network queries. Use these
     # exact old values as CAS guards; they may predate the final remote tip.
+    _rmp_fetch_refs="$(git -C "$repo_root" config --get-all remote.origin.fetch 2>/dev/null || true)"
     if _rmp_tracking_raw="$(git -C "$repo_root" for-each-ref \
-      --format='%(objectname) %(refname) %(symref)' refs/remotes/origin 2>/dev/null)"; then
+      --format='%(objectname) %(refname) %(symref)' refs/remotes 2>/dev/null)"; then
       while IFS=' ' read -r _rmp_sha _rmp_tracking_ref _rmp_symref; do
-        if [[ "$_rmp_sha" =~ ^[0-9a-f]{40}$ && "$_rmp_tracking_ref" == refs/remotes/origin/* && -z "$_rmp_symref" ]]; then
-          _rmp_tracking_shas["${_rmp_tracking_ref#refs/remotes/origin/}"]="$_rmp_sha"
+        if [[ "$_rmp_sha" =~ ^[0-9a-f]{40}$ && "$_rmp_tracking_ref" == refs/remotes/* && -z "$_rmp_symref" ]]; then
+          _rmp_tracking_shas["$_rmp_tracking_ref"]="$_rmp_sha"
         fi
       done <<< "$_rmp_tracking_raw"
     fi
@@ -2264,7 +2315,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
           "$_rmp_remote" ":refs/heads/${_rmp_b}" >/dev/null 2>&1; then
         removed_branches=$((removed_branches + 1))
         echo "[agent-worktree-prune] Deleted remote merged-PR branch: ${_rmp_b}"
-        remote_pr_prune_tracking_ref "$_rmp_b"
+        remote_pr_prune_tracking_refs "$_rmp_b"
         # Also prune the local counterpart when it exists and has no worktree.
         # Safe-delete first. Force-delete only when the local tip IS the merged
         # PR head (squash merge): a local branch with unpushed commits is kept.

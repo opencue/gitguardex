@@ -57,11 +57,9 @@ function runWorktreePrune(args, cwd, env, {
     '  [[ "$6" == :refs/heads/* && "$4" == "--force-with-lease=${6#:}:"* ]] || exit 1',
     'fi',
     'if [[ ( "$3" == push || "$3" == ls-remote ) && "$5" == guardex-prune-* ]]; then',
-    ...(lateRewrite ? [
-      `  if [[ "$3" == push ]]; then ${JSON.stringify(gitBin)} "$1" "$2" config ${JSON.stringify(`url.${lateRewrite}.insteadOf`)} 'https://github.com/example/sample.git/' || exit 1; fi`
-    ] : []),
     '  rewrites=0',
     '  proxy=',
+    '  proxy_auth=',
     '  for ((i=0; i<GIT_CONFIG_COUNT; i++)); do',
     '    key=GIT_CONFIG_KEY_$i',
     '    value=GIT_CONFIG_VALUE_$i',
@@ -70,10 +68,15 @@ function runWorktreePrune(args, cwd, env, {
     '      rewrites=$((rewrites + 1))',
     '    elif [[ "${!key}" == "remote.$5.proxy" ]]; then',
     '      proxy=${!value}',
+    '    elif [[ "${!key}" == "remote.$5.proxyAuthMethod" ]]; then',
+    '      proxy_auth=${!value}',
     '    fi',
     '  done',
     '  [[ "$rewrites" -eq 2 ]] || exit 1',
-    ...(requireProxy ? ['  [[ "$proxy" == "http://proxy.example.invalid:8080" ]] || exit 1'] : []),
+    ...(requireProxy ? ['  [[ "$proxy" == "http://proxy.example.invalid:8080" && "$proxy_auth" == "negotiate" ]] || exit 1'] : []),
+    ...(lateRewrite ? [
+      `  if [[ "$3" == push ]]; then ${JSON.stringify(gitBin)} "$1" "$2" config ${JSON.stringify(`url.${lateRewrite}.insteadOf`)} ${JSON.stringify(fixtureOrigin)} || exit 1; fi`
+    ] : []),
     'fi',
     localLookup ?? '',
     `exec ${JSON.stringify(gitBin)} "$@"`
@@ -190,16 +193,38 @@ function fakeGhEmpty() {
 // ---------------------------------------------------------------------------
 
 defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
-  for (const change of ['none', 'stale tracking ref', 'advanced tracking ref', 'replacement origin', 'late URL rewrite', 'configured proxy']) {
+  for (const change of [
+    'none', 'stale tracking ref', 'advanced tracking ref', 'replacement origin', 'late URL rewrite',
+    'configured proxy', 'custom tracking ref', 'excluded tracking ref', 'accepting pre-push', 'rejecting pre-push'
+  ]) {
     test(`pinned cleanup with ${change}: only delete the verified branch and matching tracking ref`, () => {
       const branch = 'perf/finished';
       const { repoDir, originPath, branchSha } = makeRepoWithRemoteBranch('main', branch);
-      const trackingRef = `refs/remotes/origin/${branch}`;
+      const customTracking = change === 'custom tracking ref' || change === 'excluded tracking ref';
+      const trackingRef = `refs/remotes/${customTracking ? 'custom' : 'origin'}/${branch}`;
       const replacement = `${originPath}.replacement`;
       const baseSha = runHumanCmd('git', ['rev-parse', 'main'], repoDir).stdout.trim();
       assert.equal(runHumanCmd('git', ['branch', '-D', branch], repoDir).status, 0);
       assert.equal(runHumanCmd('git', ['update-ref', trackingRef, change === 'stale tracking ref' ? baseSha : branchSha], repoDir).status, 0);
       assert.equal(runHumanCmd('git', ['push', 'origin', `${branchSha}:refs/tags/${branch}`], repoDir).status, 0);
+
+      if (customTracking) {
+        assert.equal(runHumanCmd('git', ['config', '--add', 'remote.origin.fetch', '+refs/heads/perf/*:refs/remotes/custom/perf/*'], repoDir).status, 0);
+        if (change === 'excluded tracking ref') {
+          assert.equal(runHumanCmd('git', ['config', '--add', 'remote.origin.fetch', '^refs/heads/perf/*'], repoDir).status, 0);
+        }
+      }
+      if (change.endsWith('pre-push')) {
+        const hooks = path.join(repoDir, 'local-hooks');
+        fs.mkdirSync(hooks);
+        assert.equal(runHumanCmd('git', ['config', 'core.hooksPath', './local-hooks'], repoDir).status, 0);
+        fs.writeFileSync(path.join(hooks, 'pre-push'), [
+          '#!/bin/sh',
+          'printf "%s\\n" "$1" > hook-remote',
+          'cat > hook-refs',
+          change === 'rejecting pre-push' ? '[ "$1" != origin ]' : '[ "$1" = origin ]'
+        ].join('\n'), { mode: 0o755 });
+      }
 
       let beforeMerged = '';
       if (change === 'advanced tracking ref') {
@@ -209,6 +234,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         if (change === 'replacement origin') beforeMerged = `git remote set-url origin ${JSON.stringify(replacement)} || exit 1`;
       } else if (change === 'configured proxy') {
         assert.equal(runHumanCmd('git', ['config', 'remote.origin.proxy', 'http://proxy.example.invalid:8080'], repoDir).status, 0);
+        assert.equal(runHumanCmd('git', ['config', 'remote.origin.proxyAuthMethod', 'negotiate'], repoDir).status, 0);
       }
       const { fakeBin } = makeFakeGh({ mergedBranch: branch, mergedSha: branchSha, beforeMerged });
       const result = runWorktreePrune(['--base', 'main', '--delete-remote-branches', '--include-pr-merged'], repoDir, {
@@ -220,12 +246,20 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       });
 
       assert.equal(result.status, 0, result.stderr);
-      assert.match(result.stdout, /Deleted remote merged-PR branch/);
+      const rejected = change === 'rejecting pre-push';
+      if (!rejected) assert.match(result.stdout, /Deleted remote merged-PR branch/);
+      if (change.endsWith('pre-push')) {
+        assert.equal(fs.readFileSync(path.join(repoDir, 'hook-remote'), 'utf8').trim(), 'origin');
+        assert.match(fs.readFileSync(path.join(repoDir, 'hook-refs'), 'utf8'), /refs\/heads\/perf\/finished/);
+      }
       const refs = runHumanCmd('git', ['ls-remote', originPath, `refs/heads/${branch}`, `refs/tags/${branch}`], repoDir);
       assert.equal(refs.status, 0, refs.stderr);
-      assert.equal(refs.stdout.trim(), `${branchSha}\trefs/tags/${branch}`);
+      assert.equal(refs.stdout.trim(), [
+        ...(rejected ? [`${branchSha}\trefs/heads/${branch}`] : []),
+        `${branchSha}\trefs/tags/${branch}`
+      ].join('\n'));
       const tracking = runHumanCmd('git', ['rev-parse', '--verify', trackingRef], repoDir);
-      if (change !== 'advanced tracking ref' && change !== 'replacement origin') {
+      if (!rejected && !['advanced tracking ref', 'replacement origin', 'excluded tracking ref'].includes(change)) {
         assert.notEqual(tracking.status, 0);
       } else {
         assert.equal(tracking.status, 0, tracking.stderr);
