@@ -2322,6 +2322,9 @@ def queued_heavy_tool_input(tool_input: dict, shell_command: str) -> "dict | Non
     return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- bash -c {shlex.quote(shell_command)}"}
 
 
+CODEX_SYSTEM_CONFIG = Path("/etc/codex")
+
+
 def queued_codex_heavy_input(tool_input: dict, command: str) -> "dict | None":
     # Prefix a single literal invocation only. A compound or background shell
     # could change semantics or start a process outside the queue.
@@ -2335,7 +2338,7 @@ def queued_codex_heavy_input(tool_input: dict, command: str) -> "dict | None":
     gx = shutil.which("gx")
     if not gx:
         return None
-    return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- {command}"}
+    return {**tool_input, "command": f"{shlex.quote(os.path.abspath(gx))} run-heavy -- {command}"}
 
 
 def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
@@ -2344,11 +2347,11 @@ def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
     if not all(directory and Path(directory).is_absolute() for directory in directories):
         return False
     try:
-        system = Path("/etc/codex")
+        system = CODEX_SYSTEM_CONFIG
         # A managed overlay is not evaluated by the standalone rules checker.
         for config in ("requirements.toml", "managed_config.toml"):
             try:
-                (system / config).stat()
+                (system / config).lstat()
             except FileNotFoundError:
                 continue
             return False
@@ -2359,10 +2362,12 @@ def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
             roots.update(dict.fromkeys(p / ".codex" for p in (*reversed(workdir.parents), workdir)))
         rules = {}
         for root in roots:
+            rules_dir = root / "rules"
             try:
-                entries = sorted((root / "rules").iterdir())
+                rules_dir.lstat()
             except FileNotFoundError:
                 continue
+            entries = sorted(rules_dir.iterdir())
             rules.update(dict.fromkeys(path for path in entries if path.name.endswith(".rules")))
         if not rules:
             return True

@@ -428,6 +428,7 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   const gx = path.join(bin, 'gx');
   fs.writeFileSync(gx, '#!/bin/sh\n', { mode: 0o700 });
   const codexHome = path.join(bin, 'codex-home');
+  const systemHome = path.join(bin, 'codex-system');
   const policyLog = path.join(bin, 'policy-argv');
   const protectedRepo = makeRepoOn('main');
   t.after(() => fs.rmSync(protectedRepo, { force: true, recursive: true }));
@@ -438,11 +439,19 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
     'printf "%s\\n" "$TEST_POLICY_REPORT"',
     '',
   ].join('\n'), { mode: 0o700 });
-  // Force the CLI lookup to use the fixture even when the suite runs under Codex.
-  const driver = 'import os, runpy, sys; os.getppid = lambda: 1; sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name="__main__")';
+  // Isolate both the machine-level policy and the ancestor executable lookup.
+  const driver = [
+    'import os, pathlib, runpy, sys',
+    'os.getppid = lambda: 1',
+    'sys.argv.pop(0)',
+    'main = runpy.run_path(sys.argv[0])["main"]',
+    'main.__globals__["CODEX_SYSTEM_CONFIG"] = pathlib.Path(os.environ["TEST_SYSTEM_HOME"])',
+    'main()',
+  ].join('; ');
   const run = (command, extra = {}, report = '{"matchedRules":[],"decision":"allow"}') => cp.spawnSync('python3', [
     '-c', driver, hookPath, '--heavy-only', '--rewrite-codex',
   ], {
+    cwd: bin,
     input: JSON.stringify({
       ...bashPayload(command, bin),
       hook_event_name: 'PreToolUse',
@@ -451,8 +460,9 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
     encoding: 'utf8',
     env: {
       ...process.env,
-      PATH: `${bin}:${process.env.PATH}`,
+      PATH: `./:${process.env.PATH}`,
       CODEX_HOME: codexHome,
+      TEST_SYSTEM_HOME: systemHome,
       TEST_POLICY_LOG: policyLog,
       TEST_POLICY_REPORT: report,
       ALLOW_BASH_ON_NON_AGENT_BRANCH: '0',
@@ -508,13 +518,28 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
       'execpolicy', 'check', '--rules', rules, '--rules', projectRules, '--', ...command.split(' '),
     ]);
   }
-  assert.equal(run(command, { workdir: 'app' }, '{"matchedRules":[]}').status, 0);
+  const nested = run(command, { workdir: 'app' }, '{"matchedRules":[]}');
+  assert.equal(nested.status, 0, nested.stderr);
+  assert.deepEqual(JSON.parse(nested.stdout).hookSpecificOutput.updatedInput, {
+    command: `${gx} run-heavy -- ${command}`, workdir: 'app',
+  });
   fs.writeFileSync(policyStub, '#!/bin/sh\nexit 1\n');
   assert.match(run(command).stderr, /Codex execution policy/);
   fs.rmSync(rules);
   const protectedCommand = run(command, { workdir: protectedRepo });
   assert.equal(protectedCommand.status, 2, protectedCommand.stderr);
   assert.match(protectedCommand.stderr, /protected branch/);
+  fs.mkdirSync(systemHome);
+  const missing = path.join(systemHome, 'missing');
+  for (const name of ['requirements.toml', 'rules']) {
+    const dangling = path.join(systemHome, name);
+    fs.symlinkSync(missing, dangling);
+    const denied = run(command);
+    assert.equal(denied.status, 2, name);
+    assert.equal(denied.stdout, '');
+    assert.match(denied.stderr, /Codex execution policy/);
+    fs.unlinkSync(dangling);
+  }
 });
 
 test('skill_guard ALLOWS writing a file OUTSIDE the repo on a protected branch (memory writes)', () => {
