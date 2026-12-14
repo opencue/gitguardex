@@ -32,10 +32,13 @@ function runWorktreePrune(args, cwd, env, {
 } = {}) {
   const bin = path.dirname(env.GUARDEX_GH_BIN);
   const gitBin = runHumanCmd('sh', ['-c', 'command -v git'], cwd).stdout.trim();
+  const fixtureOrigin = runHumanCmd('git', ['remote', 'get-url', 'origin'], cwd).stdout.trim();
   fs.writeFileSync(path.join(bin, 'git'), [
     '#!/usr/bin/env bash',
     ...(!localPaths ? [
       'if [[ "$3" == remote && "$4" == get-url && "${@: -1}" == origin ]]; then',
+      `  actual=$(${JSON.stringify(gitBin)} "$@" ) || exit 1`,
+      `  if [[ "$actual" == *.replacement ]]; then echo 'https://github.com/example/replacement.git'; exit 0; fi`,
       `  if [[ "$5" == --push ]]; then echo '${pushUrl ?? 'https://github.com/example/sample.git/'}';`,
       `  else echo '${fetchUrl ?? 'https://github.com/example/sample.git'}'; fi`,
       '  exit 0',
@@ -47,14 +50,18 @@ function runWorktreePrune(args, cwd, env, {
       '     "$GIT_SSH_COMMAND" == *"ProxyCommand=none"* && "$GIT_SSH_COMMAND" == *"StrictHostKeyChecking=yes"* ]] || exit 1',
       'fi'
     ] : []),
-    // Intercept only the verified synthetic remote. The Git config probes
-    // still execute normally against the command-scoped URL settings.
+    // At the transport boundary map the verified synthetic remote to the
+    // disposable repository, never back through the mutable origin alias.
     'if [[ "$3" == push && "$5" == guardex-prune-* ]]; then',
     '  [[ "$6" == :refs/heads/* && "$4" == "--force-with-lease=${6#:}:"* ]] || exit 1',
-    `  exec ${JSON.stringify(gitBin)} "$1" "$2" "$3" "$4" origin "$6"`,
     'fi',
-    'if [[ "$3" == ls-remote && "$5" == guardex-prune-* ]]; then',
-    `  exec ${JSON.stringify(gitBin)} "$1" "$2" "$3" "$4" origin "\${@:6}"`,
+    'if [[ ( "$3" == push || "$3" == ls-remote ) && "$5" == guardex-prune-* ]]; then',
+    '  for ((i=0; i<GIT_CONFIG_COUNT; i++)); do',
+    '    key=GIT_CONFIG_KEY_$i',
+    '    if [[ "${!key}" == "remote.$5.url" || "${!key}" == "remote.$5.pushurl" ]]; then',
+    `      export "GIT_CONFIG_VALUE_$i="${JSON.stringify(fixtureOrigin)}`,
+    '    fi',
+    '  done',
     'fi',
     localLookup ?? '',
     `exec ${JSON.stringify(gitBin)} "$@"`
@@ -117,7 +124,7 @@ function makeRepoWithRemoteBranch(baseBranch, extraBranch) {
 // - reports no open PRs for everything else
 function makeFakeGh({
   mergedBranch = '', mergedSha = '', openBranch = '', openBaseBranch = '', onlyWhenTargeted = false,
-  expectedRepo = '', crossRepo = false
+  expectedRepo = '', crossRepo = false, beforeMerged = ''
 } = {}) {
   const openLine = openBranch ? `echo '${[openBranch, openBaseBranch].filter(Boolean).join(' ')}'` : 'true';
   const mergedLine = mergedBranch ? `echo '${mergedBranch} ${mergedSha}'` : 'true';
@@ -148,6 +155,7 @@ function makeFakeGh({
       'if [[ -n "${HAS_MERGED:-}" ]]; then\n' +
       (onlyWhenTargeted ? `  [[ "$HEAD_FILTER" == '${mergedBranch}' ]] || exit 0\n` : '') +
       (crossRepo ? '  [[ "$JSON_FILTER" == *isCrossRepository* && "$JQ_FILTER" == *"select(.isCrossRepository == false)"* ]] && exit 0\n' : '') +
+      beforeMerged + '\n' +
       `  ${mergedLine}\n` +
       '  exit 0\n' +
       'fi\n' +
@@ -170,6 +178,50 @@ function fakeGhEmpty() {
 // ---------------------------------------------------------------------------
 
 defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
+  for (const change of ['none', 'advanced tracking ref', 'replacement origin']) {
+    test(`pinned cleanup with ${change}: only delete the verified branch and matching tracking ref`, () => {
+      const branch = 'perf/finished';
+      const { repoDir, originPath, branchSha } = makeRepoWithRemoteBranch('main', branch);
+      const trackingRef = `refs/remotes/origin/${branch}`;
+      const replacement = `${originPath}.replacement`;
+      const baseSha = runHumanCmd('git', ['rev-parse', 'main'], repoDir).stdout.trim();
+      assert.equal(runHumanCmd('git', ['branch', '-D', branch], repoDir).status, 0);
+      assert.equal(runHumanCmd('git', ['update-ref', trackingRef, branchSha], repoDir).status, 0);
+      assert.equal(runHumanCmd('git', ['push', 'origin', `${branchSha}:refs/tags/${branch}`], repoDir).status, 0);
+
+      let beforeMerged = '';
+      if (change === 'advanced tracking ref') {
+        beforeMerged = `git update-ref "${trackingRef}" "${baseSha}" || exit 1`;
+      } else if (change === 'replacement origin') {
+        assert.equal(runHumanCmd('git', ['clone', '--bare', originPath, replacement], repoDir).status, 0);
+        beforeMerged = `git remote set-url origin ${JSON.stringify(replacement)} || exit 1`;
+      }
+      const { fakeBin } = makeFakeGh({ mergedBranch: branch, mergedSha: branchSha, beforeMerged });
+      const result = runWorktreePrune(['--base', 'main', '--delete-remote-branches', '--include-pr-merged'], repoDir, {
+        GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+        GUARDEX_PRUNE_NOW_EPOCH: '0'
+      });
+
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /Deleted remote merged-PR branch/);
+      const refs = runHumanCmd('git', ['ls-remote', originPath, `refs/heads/${branch}`, `refs/tags/${branch}`], repoDir);
+      assert.equal(refs.status, 0, refs.stderr);
+      assert.equal(refs.stdout.trim(), `${branchSha}\trefs/tags/${branch}`);
+      const tracking = runHumanCmd('git', ['rev-parse', '--verify', trackingRef], repoDir);
+      if (change === 'none') {
+        assert.notEqual(tracking.status, 0);
+      } else {
+        assert.equal(tracking.status, 0, tracking.stderr);
+        assert.equal(tracking.stdout.trim(), change === 'advanced tracking ref' ? baseSha : branchSha);
+      }
+      if (change === 'replacement origin') {
+        const refs = runHumanCmd('git', ['ls-remote', '--heads', replacement, `refs/heads/${branch}`], repoDir);
+        assert.equal(refs.status, 0, refs.stderr);
+        assert.equal(refs.stdout.trim(), `${branchSha}\trefs/heads/${branch}`);
+      }
+    });
+  }
+
   for (const { prefix, preserve, targeted, localChild, credentialUrl, ssh, defaultPorts } of [
     { prefix: 'agent' },
     { prefix: 'work' },

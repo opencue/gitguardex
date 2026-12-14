@@ -2032,7 +2032,7 @@ remote_pr_repo() {
 # Use the URLs already checked, not the mutable origin alias. Git config
 # environment entries can carry HTTPS credentials without putting them in argv.
 remote_pr_git() (
-  local n="${GIT_CONFIG_COUNT:-0}" fetch push
+  local n="${GIT_CONFIG_COUNT:-0}" remote_urls name url fetch_count=0 push_count=0
   [[ "$n" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 1
   export "GIT_CONFIG_KEY_$n=remote.${_rmp_remote}.url" "GIT_CONFIG_VALUE_$n=$_rmp_fetch_url"
   n=$((n + 1))
@@ -2040,11 +2040,37 @@ remote_pr_git() (
   export GIT_CONFIG_COUNT=$((n + 1))
   # Git can apply URL rewrite rules to the pinned URLs as well. If a
   # second rewrite or a multiple-URL config changes the destination, stop.
-  fetch="$(git -C "$repo_root" remote get-url --all "$_rmp_remote" 2>/dev/null)" || return 1
-  push="$(git -C "$repo_root" remote get-url --push --all "$_rmp_remote" 2>/dev/null)" || return 1
-  [[ "$fetch" == "$_rmp_fetch_url" && "$push" == "$_rmp_push_url" ]] || return 1
+  # remote -v includes command-scoped remotes; remote get-url requires a
+  # persistently configured remote.
+  remote_urls="$(git -C "$repo_root" remote -v 2>/dev/null)" || return 1
+  while IFS=$'\t' read -r name url; do
+    [[ "$name" == "$_rmp_remote" ]] || continue
+    case "$url" in
+      "$_rmp_fetch_url (fetch)") fetch_count=$((fetch_count + 1)) ;;
+      "$_rmp_push_url (push)")   push_count=$((push_count + 1)) ;;
+      *) return 1 ;;
+    esac
+  done <<< "$remote_urls"
+  [[ "$fetch_count" -eq 1 && "$push_count" -eq 1 ]] || return 1
   "${_rmp_git[@]}" "$@"
 )
+
+remote_pr_prune_tracking_ref() {
+  local branch="$1" sha="$2" ref="refs/remotes/origin/$1" current
+  # Match Git's usual tracking-ref cleanup, without attributing another
+  # origin's tracking ref (or a custom fetch mapping) to the pinned remote.
+  [[ "$(git -C "$repo_root" remote get-url --all origin 2>/dev/null)" == "$_rmp_fetch_url" &&
+     "$(git -C "$repo_root" remote get-url --push --all origin 2>/dev/null)" == "$_rmp_push_url" &&
+     "$(git -C "$repo_root" config --get-all remote.origin.fetch 2>/dev/null)" == '+refs/heads/*:refs/remotes/origin/*' ]] || return 0
+  if git -C "$repo_root" symbolic-ref --quiet --no-recurse "$ref" >/dev/null 2>&1; then
+    return 0
+  elif [[ "$?" -ne 1 ]]; then
+    return 0
+  fi
+  current="$(git -C "$repo_root" rev-parse --verify "$ref" 2>/dev/null)" || return 0
+  [[ "$current" == "$sha" ]] || return 0
+  git -C "$repo_root" update-ref --no-deref -d "$ref" "$sha" >/dev/null 2>&1 || true
+}
 
 if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   _rmp_pass_ok=0
@@ -2216,6 +2242,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
           "$_rmp_remote" ":refs/heads/${_rmp_b}" >/dev/null 2>&1; then
         removed_branches=$((removed_branches + 1))
         echo "[agent-worktree-prune] Deleted remote merged-PR branch: ${_rmp_b}"
+        remote_pr_prune_tracking_ref "$_rmp_b" "$_rmp_remote_sha"
         # Also prune the local counterpart when it exists and has no worktree.
         # Safe-delete first. Force-delete only when the local tip IS the merged
         # PR head (squash merge): a local branch with unpushed commits is kept.
