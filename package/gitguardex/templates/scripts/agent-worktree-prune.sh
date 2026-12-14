@@ -2092,17 +2092,21 @@ remote_pr_git() (
   done
   if [[ "$1" == push ]]; then
     hook="$(git -C "$repo_root" rev-parse --path-format=absolute --git-path hooks/pre-push 2>/dev/null)" || return 1
-    if [[ -x "$hook" ]]; then
-      # Retain policies that key off the configured remote name. Git still
-      # supplies the pinned destination and the exact push's ref list/stdin.
-      hook_dir="$(mktemp -d "${TMPDIR:-/tmp}/guardex-prune-hook.XXXXXXXX")" || return 1
-      trap 'rm -f -- "$hook_dir/pre-push"; rmdir -- "$hook_dir"' EXIT
-      hook_path="$(cd "$hook_dir" && pwd -P)" || return 1
-      hook_dir="$hook_path"
-      cat > "$hook_dir/pre-push" <<'HOOK' || return 1
+    # Retain policies that key off the configured remote name. Git still
+    # supplies the pinned destination and the exact push's ref list/stdin.
+    hook_dir="$(mktemp -d "${TMPDIR:-/tmp}/guardex-prune-hook.XXXXXXXX")" || return 1
+    trap 'rm -f -- "$hook_dir/pre-push"; rmdir -- "$hook_dir"' EXIT
+    hook_path="$(cd "$hook_dir" && pwd -P)" || return 1
+    hook_dir="$hook_path"
+    cat > "$hook_dir/pre-push" <<'HOOK' || return 1
 #!/usr/bin/env bash
 [ "$#" -ne 1 ] || { [ "$1" = --guardex-exec-check ]; exit; }
 # Restore the original Git configuration for the hook and its child commands.
+if [[ ${GUARDEX_ORIGIN_CONFIG_PARAMETERS+x} ]]; then
+  export GIT_CONFIG_PARAMETERS="$GUARDEX_ORIGIN_CONFIG_PARAMETERS"
+else
+  unset GIT_CONFIG_PARAMETERS
+fi
 if [ "${GUARDEX_ORIGIN_CONFIG_COUNT+x}" ]; then
   GIT_CONFIG_COUNT=$GUARDEX_ORIGIN_CONFIG_COUNT
   export GIT_CONFIG_COUNT
@@ -2118,31 +2122,44 @@ if [ "${GUARDEX_ORIGIN_PINNED_SSH:-}" = 1 ]; then
     unset GIT_SSH_VARIANT
   fi
 fi
-"$GUARDEX_ORIGIN_PRE_PUSH" origin "$2" || exit $?
+if [[ -n "$GUARDEX_ORIGIN_PRE_PUSH" ]]; then
+  "$GUARDEX_ORIGIN_PRE_PUSH" origin "$2" || exit $?
+fi
 HOOK
-      # The hook may have created or checked out the branch during push.
-      declare -f remote_pr_unowned >> "$hook_dir/pre-push" || return 1
-      echo 'remote_pr_unowned "$GUARDEX_PRUNE_ROOT" "$GUARDEX_PRUNE_BRANCH"' >> "$hook_dir/pre-push" || return 1
-      export GUARDEX_PRUNE_ROOT="$repo_root" GUARDEX_PRUNE_BRANCH="$_rmp_b"
-      chmod u+x -- "$hook_dir/pre-push" || return 1
-      # chmod alone succeeds even on a noexec mount. Do not let Git silently
-      # ignore this wrapper and thereby skip the original policy.
-      "$hook_dir/pre-push" --guardex-exec-check || return 1
-      export GUARDEX_ORIGIN_PRE_PUSH="$hook"
-      export GUARDEX_ORIGIN_PINNED_SSH="$_rmp_ssh"
-      if [[ ${GIT_CONFIG_COUNT+x} ]]; then
-        export GUARDEX_ORIGIN_CONFIG_COUNT="$GIT_CONFIG_COUNT"
-      else
-        unset GUARDEX_ORIGIN_CONFIG_COUNT
-      fi
-      if [[ ${GIT_SSH_VARIANT+x} ]]; then
-        export GUARDEX_ORIGIN_SSH_VARIANT="$GIT_SSH_VARIANT"
-      else
-        unset GUARDEX_ORIGIN_SSH_VARIANT
-      fi
-      n=$((n + 1))
-      export "GIT_CONFIG_KEY_$n=core.hooksPath" "GIT_CONFIG_VALUE_$n=$hook_dir"
+    # Recheck after negotiation and any original hook, with ownership last.
+    declare -f remote_pr_has_no_open_pr remote_pr_unowned >> "$hook_dir/pre-push" || return 1
+    cat >> "$hook_dir/pre-push" <<'HOOK' || return 1
+repo_root="$GUARDEX_PRUNE_ROOT"
+_rmp_origin="$GUARDEX_PRUNE_ORIGIN"
+remote_pr_has_no_open_pr "$GUARDEX_PRUNE_BRANCH" || exit 1
+remote_pr_unowned "$repo_root" "$GUARDEX_PRUNE_BRANCH"
+HOOK
+    export GUARDEX_PRUNE_ROOT="$repo_root" GUARDEX_PRUNE_BRANCH="$_rmp_b"
+    export GUARDEX_PRUNE_ORIGIN="$_rmp_origin" GH_BIN
+    chmod u+x -- "$hook_dir/pre-push" || return 1
+    # chmod alone succeeds even on a noexec mount. Do not let Git silently
+    # ignore this wrapper and thereby skip the original policy.
+    "$hook_dir/pre-push" --guardex-exec-check || return 1
+    [[ -x "$hook" ]] || hook=''
+    export GUARDEX_ORIGIN_PRE_PUSH="$hook"
+    export GUARDEX_ORIGIN_PINNED_SSH="$_rmp_ssh"
+    if [[ ${GIT_CONFIG_COUNT+x} ]]; then
+      export GUARDEX_ORIGIN_CONFIG_COUNT="$GIT_CONFIG_COUNT"
+    else
+      unset GUARDEX_ORIGIN_CONFIG_COUNT
     fi
+    if [[ ${GIT_SSH_VARIANT+x} ]]; then
+      export GUARDEX_ORIGIN_SSH_VARIANT="$GIT_SSH_VARIANT"
+    else
+      unset GUARDEX_ORIGIN_SSH_VARIANT
+    fi
+    if [[ ${GIT_CONFIG_PARAMETERS+x} ]]; then
+      export GUARDEX_ORIGIN_CONFIG_PARAMETERS="$GIT_CONFIG_PARAMETERS"
+    else
+      unset GUARDEX_ORIGIN_CONFIG_PARAMETERS
+    fi
+    # A final -c takes precedence over inherited command-line settings.
+    _rmp_git+=(-c "core.hooksPath=$hook_dir")
   fi
   export GIT_CONFIG_COUNT=$((n + 1))
   # If conflicting config changes the alias expansion, stop.
@@ -2170,6 +2187,7 @@ remote_pr_tracking_ref_unambiguous() {
   while IFS=' ' read -r key spec; do
     [[ "$key" != remote.origin.fetch && "$spec" != ^* && "$spec" == *:* ]] || continue
     dest="${spec#*:}"
+    [[ "$dest" != remotes/* ]] || dest="refs/$dest"
     if [[ "$dest" == *\** ]]; then
       [[ "$ref" != "${dest%%\**}"*"${dest#*\*}" ]] || return 1
     else
@@ -2181,6 +2199,7 @@ remote_pr_tracking_ref_unambiguous() {
     from="${spec%%:*}"
     from="${from#+}"
     dest="${spec#*:}"
+    [[ "$dest" != remotes/* ]] || dest="refs/$dest"
     if [[ "$dest" == *\** ]]; then
       prefix="${dest%%\**}"
       suffix="${dest#*\*}"
