@@ -1981,14 +1981,43 @@ fi
 #   after local-only cleanup (e.g. discover mode) or a merge by another clone.
 # Merged-PR detection is opt-out (--no-include-pr-merged): without it the pass
 # has nothing to judge by, so it does not run.
+remote_pr_direct_ssh() {
+  local host="$1" config status key value actual_host='' actual_user='' actual_port=''
+  [[ ! ${GIT_SSH+x} && ! ${GIT_SSH_COMMAND+x} && ${GIT_SSH_VARIANT:-ssh} == ssh ]] || return 1
+  # Git cannot be allowed to use a different SSH program than the one we inspect.
+  git -C "$repo_root" config --get core.sshCommand >/dev/null 2>&1 && return 1
+  status=$?
+  [[ "$status" -eq 1 ]] || return 1
+  if config="$(git -C "$repo_root" config --get ssh.variant 2>/dev/null)"; then
+    [[ "$config" == ssh ]] || return 1
+  else
+    [[ "$?" -eq 1 ]] || return 1
+  fi
+  config="$(cd "$repo_root" && ssh -G -l git -- "$host" 2>/dev/null)" || return 1
+  while IFS=' ' read -r key value; do
+    case "$key" in
+      hostname) actual_host="$value" ;;
+      user) actual_user="$value" ;;
+      port) actual_port="$value" ;;
+      canonicalizehostname) [[ "$value" == false || "$value" == no ]] || return 1 ;;
+      proxycommand|proxyjump|controlpath|hostkeyalias) [[ "$value" == none ]] || return 1 ;;
+    esac
+  done <<< "$config"
+  [[ "${actual_host,,}" == "${host,,}" && "$actual_user" == git && "$actual_port" == 22 ]]
+}
+
 remote_pr_repo() {
   local url="$1" host repo
   local https='^https://([^/@?#[:space:]]+@)?([a-zA-Z0-9.-]+)/([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)/?$'
-  # Resolve only HTTPS GitHub-shaped origins. SSH aliases, local paths and
-  # query parameters can change the destination, so fail closed on them.
+  local ssh='^(ssh://git@([a-zA-Z0-9.-]+)/|git@([a-zA-Z0-9.-]+):)([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)/?$'
   if [[ "$url" =~ $https ]]; then
     host="${BASH_REMATCH[2]}"
     repo="${BASH_REMATCH[3]}"
+  elif [[ "$url" =~ $ssh ]]; then
+    host="${BASH_REMATCH[2]:-${BASH_REMATCH[3]}}"
+    repo="${BASH_REMATCH[4]}"
+    # A GitHub-shaped SSH URL is not sufficient: OpenSSH can route it elsewhere.
+    remote_pr_direct_ssh "$host" || return 1
   else
     return 1
   fi
@@ -2004,11 +2033,24 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   _rmp_pass_ok=0
   _rmp_origin="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
   _rmp_push_origin="$(git -C "$repo_root" remote get-url --push --all origin 2>/dev/null || true)"
+  _rmp_git=(git -C "$repo_root")
+  _rmp_ssh=0
+  if [[ "$_rmp_origin" != https://* || "$_rmp_push_origin" != https://* ]]; then
+    _rmp_ssh=1
+  fi
   _rmp_same_origin=0
   if _rmp_origin="$(remote_pr_repo "$_rmp_origin")" &&
      _rmp_push_origin="$(remote_pr_repo "$_rmp_push_origin")" &&
      [[ "$_rmp_origin" == "$_rmp_push_origin" ]]; then
     _rmp_same_origin=1
+    if [[ "$_rmp_ssh" -eq 1 ]]; then
+      # Use the verified destination for both Git commands even if an SSH
+      # Match block changes settings for the upload/receive-pack commands.
+      _rmp_host="${_rmp_origin%%/*}"
+      _rmp_git=(env GIT_SSH_VARIANT=ssh
+        "GIT_SSH_COMMAND=ssh -o HostName=$_rmp_host -o User=git -o Port=22 -o CanonicalizeHostname=no -o ProxyCommand=none -o ProxyJump=none -o ControlPath=none -o HostKeyAlias=$_rmp_host -o StrictHostKeyChecking=yes"
+        git -C "$repo_root")
+    fi
   fi
   declare -A _rmp_open_pr_set=()
   if [[ "$_rmp_same_origin" -ne 1 ]]; then
@@ -2073,7 +2115,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
     while IFS=$'\t' read -r _rmp_sha _rmp_ref; do
       _rmp_rb="${_rmp_ref#refs/heads/}"
       [[ -n "$_rmp_rb" && -n "$_rmp_sha" ]] && _rmp_remote_shas["$_rmp_rb"]="$_rmp_sha"
-    done < <(git -C "$repo_root" ls-remote --heads origin 2>/dev/null || true)
+    done < <("${_rmp_git[@]}" ls-remote --heads origin 2>/dev/null || true)
 
     # Process each remote branch.
     for _rmp_b in "${!_rmp_remote_shas[@]}"; do
@@ -2120,6 +2162,12 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       # A surviving local agent branch may have been kept by an idle, lock,
       # or dirty-worktree guard. Preserve it even if the lookup itself fails.
       if [[ "$_rmp_b" == agent/* || "$_rmp_b" == work/* ]]; then
+        # for-each-ref can silently omit a dangling symbolic branch ref.
+        if git -C "$repo_root" symbolic-ref --quiet --no-recurse "refs/heads/${_rmp_b}" >/dev/null 2>&1; then
+          continue
+        elif [[ "$?" -ne 1 ]]; then
+          continue
+        fi
         if ! _rmp_local_refs="$(git -C "$repo_root" for-each-ref --format='%(refname)' "refs/heads/${_rmp_b}" 2>&1)"; then
           continue
         fi
@@ -2145,7 +2193,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       fi
       # Delete remote with force-with-lease so a concurrent push since the
       # merge is detected and the branch is preserved rather than deleted.
-      if git -C "$repo_root" push \
+      if "${_rmp_git[@]}" push \
           --force-with-lease="refs/heads/${_rmp_b}:${_rmp_remote_sha}" \
           origin --delete "$_rmp_b" >/dev/null 2>&1; then
         removed_branches=$((removed_branches + 1))

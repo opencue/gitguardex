@@ -27,7 +27,9 @@ const {
 
 // Exercise the real read/push against a disposable bare remote while
 // presenting explicit GitHub transport URLs to the PR metadata lookup.
-function runWorktreePrune(args, cwd, env, { fetchUrl, pushUrl, localLookup, localPaths = false } = {}) {
+function runWorktreePrune(args, cwd, env, {
+  fetchUrl, pushUrl, localLookup, localPaths = false, sshRoute = '', pinnedSsh = false
+} = {}) {
   const bin = path.dirname(env.GUARDEX_GH_BIN);
   const gitBin = runHumanCmd('sh', ['-c', 'command -v git'], cwd).stdout.trim();
   fs.writeFileSync(path.join(bin, 'git'), [
@@ -39,8 +41,20 @@ function runWorktreePrune(args, cwd, env, { fetchUrl, pushUrl, localLookup, loca
       '  exit 0',
       'fi'
     ] : []),
+    ...(pinnedSsh ? [
+      'if [[ "$3" == ls-remote || "$3" == push ]]; then',
+      '  [[ "$GIT_SSH_VARIANT" == ssh && "$GIT_SSH_COMMAND" == *"HostName=github.com"* &&',
+      '     "$GIT_SSH_COMMAND" == *"ProxyCommand=none"* && "$GIT_SSH_COMMAND" == *"StrictHostKeyChecking=yes"* ]] || exit 1',
+      'fi'
+    ] : []),
     localLookup ?? '',
     `exec ${JSON.stringify(gitBin)} "$@"`
+  ].join('\n'), { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'ssh'), [
+    '#!/usr/bin/env bash',
+    '[[ "$*" == "-G -l git -- github.com" ]] || exit 1',
+    "printf '%s\n' 'user git' 'hostname github.com' 'port 22' 'canonicalizehostname false'",
+    sshRoute ? `printf '%s\n' '${sshRoute}'` : ''
   ].join('\n'), { mode: 0o755 });
   return runPrune(args, cwd, { ...env, PATH: `${bin}${path.delimiter}${process.env.PATH}` });
 }
@@ -105,17 +119,21 @@ function makeFakeGh({
       'HEAD_FILTER=""\n' +
       'REPO_FILTER=""\n' +
       'JQ_FILTER=""\n' +
+      'JSON_FILTER=""\n' +
       'for arg; do\n' +
       '  if [[ "$PREV" == "--state" && "$arg" == "merged" ]]; then HAS_MERGED=1; fi\n' +
       '  if [[ "$PREV" == "--state" && "$arg" == "open" ]];   then HAS_OPEN=1;   fi\n' +
       '  if [[ "$PREV" == "--head" ]]; then HEAD_FILTER="$arg"; fi\n' +
       '  if [[ "$PREV" == "--repo" ]]; then REPO_FILTER="$arg"; fi\n' +
       '  if [[ "$PREV" == "--jq" ]]; then JQ_FILTER="$arg"; fi\n' +
+      '  if [[ "$PREV" == "--json" ]]; then JSON_FILTER="$arg"; fi\n' +
       '  PREV="$arg"\n' +
       'done\n' +
       (expectedRepo ? `[[ "$REPO_FILTER" == '${expectedRepo}' ]] || exit 1\n` : '') +
       'if [[ -n "${HAS_OPEN:-}" ]]; then\n' +
-      `  ${openLine}\n` +
+      (openBaseBranch
+        ? `  if [[ "$JSON_FILTER" == *baseRefName* && "$JQ_FILTER" == *".baseRefName"* ]]; then ${openLine}; else echo '${openBranch}'; fi\n`
+        : `  ${openLine}\n`) +
       '  exit 0\n' +
       'fi\n' +
       'if [[ -n "${HAS_MERGED:-}" ]]; then\n' +
@@ -143,23 +161,27 @@ function fakeGhEmpty() {
 // ---------------------------------------------------------------------------
 
 defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
-  for (const { prefix, preserve, targeted, localChild, credentialUrl } of [
+  for (const { prefix, preserve, targeted, localChild, credentialUrl, ssh } of [
     { prefix: 'agent' },
     { prefix: 'work' },
     { prefix: 'agent', targeted: true },
     { prefix: 'work', credentialUrl: true },
+    { prefix: 'agent', ssh: true },
+    { prefix: 'agent', preserve: 'rerouted SSH hostname', ssh: true },
+    { prefix: 'agent', preserve: 'SSH proxy', ssh: true },
+    { prefix: 'agent', preserve: 'custom Git SSH command', ssh: true },
     { prefix: 'agent', localChild: true },
     { prefix: 'agent', preserve: 'open dependent PR' },
     { prefix: 'agent', preserve: 'local branch' },
     { prefix: 'agent', preserve: 'different push remote' },
     { prefix: 'agent', preserve: 'ambiguous push URL' },
-    { prefix: 'agent', preserve: 'SSH push target' },
     { prefix: 'agent', preserve: 'local filesystem remote' },
+    { prefix: 'agent', preserve: 'dangling symbolic branch' },
     { prefix: 'agent', preserve: 'local ref lookup error' },
     { prefix: 'agent', preserve: 'local ref lookup warning' },
     { prefix: 'agent', preserve: 'fork PR' }
   ]) {
-    const outcome = preserve ?? (targeted ? 'look up older PR by head' : localChild ? 'ignore local descendant ref' : credentialUrl ? 'strip userinfo before querying GitHub' : 'delete remote-only ref');
+    const outcome = preserve ?? (ssh ? 'delete through standard SSH' : targeted ? 'look up older PR by head' : localChild ? 'ignore local descendant ref' : credentialUrl ? 'strip userinfo before querying GitHub' : 'delete remote-only ref');
     test(`remote merged ${prefix} branch: ${outcome}`, () => {
       const branch = `${prefix}/finished`;
       const { repoDir, originPath, branchSha } = makeRepoWithRemoteBranch('main', branch);
@@ -168,6 +190,12 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       }
       if (localChild) {
         assert.equal(runHumanCmd('git', ['branch', `${branch}/child`], repoDir).status, 0);
+      }
+      if (preserve === 'dangling symbolic branch') {
+        assert.equal(runHumanCmd('git', ['symbolic-ref', `refs/heads/${branch}`, 'refs/heads/missing'], repoDir).status, 0);
+      }
+      if (preserve === 'custom Git SSH command') {
+        assert.equal(runHumanCmd('git', ['config', 'core.sshCommand', 'false'], repoDir).status, 0);
       }
       if (preserve === 'different push remote') {
         assert.equal(
@@ -182,7 +210,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         openBranch: preserve === 'open dependent PR' ? 'feat/stacked' : '',
         openBaseBranch: preserve === 'open dependent PR' ? branch : '',
         onlyWhenTargeted: targeted,
-        expectedRepo: credentialUrl ? 'github.com/example/sample' : '',
+        expectedRepo: credentialUrl || (ssh && !preserve) ? 'github.com/example/sample' : '',
         crossRepo: preserve === 'fork PR'
       });
       const args = ['--base', 'main', '--delete-remote-branches', '--include-pr-merged'];
@@ -195,10 +223,14 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
         GUARDEX_PRUNE_NOW_EPOCH: '0'
       }, {
-        fetchUrl: credentialUrl ? 'https://example:fixture@github.com/example/sample.git' : undefined,
+        fetchUrl: ssh ? 'git@github.com:example/sample.git' :
+          credentialUrl ? 'https://example:fixture@github.com/example/sample.git' : undefined,
         pushUrl: preserve === 'different push remote' ? 'https://github.com/example/unrelated.git' :
-          preserve === 'SSH push target' ? 'git@github.com:example/sample.git' :
+          ssh ? 'ssh://git@github.com/example/sample.git' :
           preserve === 'ambiguous push URL' ? 'https://github.com/example/sample.git?target=other' : undefined,
+        sshRoute: preserve === 'rerouted SSH hostname' ? 'hostname unrelated.example' :
+          preserve === 'SSH proxy' ? 'proxycommand other-route' : '',
+        pinnedSsh: ssh && !preserve,
         localLookup,
         localPaths: preserve === 'local filesystem remote'
       });
