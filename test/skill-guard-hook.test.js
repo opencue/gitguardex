@@ -422,6 +422,51 @@ function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {
   };
 }
 
+test('Codex heavy hook rejects lookalike ancestors and limits project rules to the repo', { skip: process.platform !== 'linux' }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-policy-'));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const result = cp.spawnSync('python3', ['-c', `
+import os, pwd, runpy, sys, types
+from pathlib import Path
+from unittest.mock import patch
+guard = runpy.run_path(sys.argv[1])
+session = guard["codex_parent_session"]
+home = Path.cwd() / "home"
+native = home / ".local/bin/codex"
+with patch.object(pwd, "getpwuid", return_value=types.SimpleNamespace(pw_dir=str(home))), \\
+     patch.object(Path, "read_bytes", return_value=b"HOME=/session"), \\
+     patch.object(Path, "read_text", return_value="PPid: 42"):
+    for name in ("codex", "codex-x86_64-fake", "codex-aarch64-fake"):
+        with patch.object(Path, "resolve", side_effect=[Path.cwd() / name, native]):
+            assert session() is None, name
+    with patch.object(Path, "resolve", side_effect=[Path("/usr/bin/bash"), native]):
+        assert session() == (native, {b"HOME": b"/session"})
+    npm = home / ".nvm/versions/node/v22.22.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
+    with patch.object(Path, "resolve", return_value=npm):
+        assert session()[0] == npm
+
+repo = Path.cwd() / "repo"
+(repo / ".git").mkdir(parents=True)
+app = repo / "app"
+app.mkdir()
+allow = guard["codex_rules_allow_heavy_rewrite"]
+allow.__globals__["CODEX_SYSTEM_CONFIG"] = home / "system"
+allow.__globals__["codex_parent_session"] = lambda: (native, {})
+with patch.object(pwd, "getpwuid", return_value=types.SimpleNamespace(pw_dir=str(home))), \\
+     patch("subprocess.run", return_value=types.SimpleNamespace(stdout='{"matchedRules":[]}')) as check:
+    for directory in (Path.cwd(), repo):
+        rule = directory / ".codex/rules/default.rules"
+        rule.parent.mkdir(parents=True)
+        rule.touch()
+    assert allow("pnpm test", str(app))
+    assert check.call_args.args[0] == [native, "execpolicy", "check", "--rules", str(rule), "--", "pnpm", "test"]
+    rule.unlink()
+    assert not allow("pnpm test", str(app))
+    check.assert_called_once()
+`, hookPath], { cwd: root, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('Codex heavy hook rewrites direct foreground calls only', { skip: process.platform !== 'linux' }, (t) => {
   const bin = makeRepoOn('agent/codex/heavy-queue-fixture');
   t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
@@ -486,6 +531,9 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   });
 
   const command = 'pnpm --filter web test src/nav.test.ts';
+  const userRules = path.join(trusted, '.codex', 'rules', 'default.rules');
+  fs.mkdirSync(path.dirname(userRules), { recursive: true });
+  fs.writeFileSync(userRules, '# User rule fixture\n');
   const result = run(command);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout).hookSpecificOutput, {
@@ -521,6 +569,9 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
     assert.equal(denied.status, 2, shell);
     assert.equal(denied.stdout, '');
   }
+  fs.rmSync(userRules);
+  fs.rmSync(policyLog);
+  assert.equal(run(command).status, 2);
   const rules = path.join(codexHome, 'rules', 'default.rules');
   fs.mkdirSync(path.dirname(rules), { recursive: true });
   fs.writeFileSync(rules, '# Native rule fixture\n');
@@ -558,9 +609,6 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   assert.deepEqual(JSON.parse(nested.stdout).hookSpecificOutput.updatedInput, {
     command: `${gx} run-heavy -- ${command}`, workdir: 'app',
   });
-  fs.writeFileSync(policyStub, '#!/bin/sh\nexit 1\n');
-  assert.match(run(command).stderr, /Codex execution policy/);
-  fs.rmSync(rules);
   const protectedCommand = run(command, { workdir: protectedRepo });
   assert.equal(protectedCommand.status, 2, protectedCommand.stderr);
   assert.match(protectedCommand.stderr, /protected branch/);
@@ -575,6 +623,8 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
     assert.match(denied.stderr, /Codex execution policy/);
     fs.unlinkSync(dangling);
   }
+  fs.writeFileSync(policyStub, '#!/bin/sh\nexit 1\n');
+  assert.match(run(command).stderr, /Codex execution policy/);
 });
 
 test('skill_guard ALLOWS writing a file OUTSIDE the repo on a protected branch (memory writes)', () => {

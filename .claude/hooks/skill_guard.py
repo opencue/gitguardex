@@ -2351,6 +2351,18 @@ def queued_codex_heavy_input(tool_input: dict, command: str) -> "dict | None":
     return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- {command}"}
 
 
+def trusted_codex_executable(exe: Path) -> bool:
+    import pwd
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    if exe in (home / ".local/bin/codex", Path("/usr/local/bin/codex"), Path("/usr/bin/codex")):
+        return True
+    # The npm launcher starts the native binary inside its platform package.
+    prefix = rf"(?:/usr(?:/local)?|{re.escape(str(home))}/(?:\.local|\.nvm/versions/node/v[0-9.]+))"
+    return bool(re.fullmatch(
+        prefix + r"/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-(?:x64|arm64)"
+        r"/vendor/(?:x86_64|aarch64)-unknown-linux-musl/(?:bin|codex)/codex", str(exe)))
+
+
 def codex_parent_session() -> "tuple[Path, dict[bytes, bytes]] | None":
     # Read configuration hints from the running harness, not the hook's env.
     # Only the native ancestor may evaluate the discovered rules.
@@ -2358,13 +2370,15 @@ def codex_parent_session() -> "tuple[Path, dict[bytes, bytes]] | None":
     for _ in range(6):
         process = Path(f"/proc/{pid}")
         exe = (process / "exe").resolve(strict=True)
-        if exe.name == "codex" or exe.name.startswith(("codex-x86_64-", "codex-aarch64-")):
+        if trusted_codex_executable(exe):
             values = {}
             for entry in (process / "environ").read_bytes().split(b"\0"):
                 key, _, value = entry.partition(b"=")
                 if key in (b"CODEX_HOME", b"HOME") and value:
                     values[key] = value
             return exe, values
+        if exe not in (Path("/usr/bin/bash"), Path("/usr/bin/dash"), Path("/usr/bin/sh")):
+            return None
         parent = re.search(r"^PPid:\s+(\d+)$", (process / "status").read_text(), re.MULTILINE)
         if not parent or int(parent[1]) <= 1:
             break
@@ -2399,7 +2413,14 @@ def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
         roots = dict.fromkeys((system, user_home / ".codex", home))
         for directory in directories:
             workdir = Path(directory).resolve(strict=True)
-            roots.update(dict.fromkeys(p / ".codex" for p in (*reversed(workdir.parents), workdir)))
+            project = []
+            for parent in (workdir, *workdir.parents):
+                project.append(parent / ".codex")
+                if (parent / ".git").exists():
+                    break
+            else:
+                project = [workdir / ".codex"]
+            roots.update(dict.fromkeys(reversed(project)))
         rules = {}
         for root in roots:
             rules_dir = root / "rules"
@@ -2416,7 +2437,7 @@ def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
             entries = sorted(rules_dir.iterdir())
             rules.update(dict.fromkeys(path for path in entries if path.name.endswith(".rules")))
         if not rules:
-            return True
+            return False
         rule_args = [arg for path in rules for arg in ("--rules", str(path))]
         result = subprocess.run(
             [codex, "execpolicy", "check", *rule_args, "--", *command.split()],
