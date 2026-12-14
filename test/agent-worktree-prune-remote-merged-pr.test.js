@@ -161,11 +161,13 @@ function makeRepoWithRemoteBranch(baseBranch, extraBranch) {
 // - reports no open PRs for everything else
 function makeFakeGh({
   mergedBranch = '', mergedSha = '', openBranch = '', openBaseBranch = '', onlyWhenTargeted = false,
-  expectedRepo = '', crossRepo = false, beforeMerged = '', lateOpen = '', failedOpen = '', duringOpenRecheck = '', afterHook = false
+  expectedRepo = '', crossRepo = false, beforeMerged = '', lateOpen = '', failedOpen = '', duringOpenRecheck = '', afterHook = false,
+  upstream = ''
 } = {}) {
   const openLine = openBranch ? `echo '${[openBranch, openBaseBranch].filter(Boolean).join(' ')}'` : 'true';
   const mergedLine = mergedBranch ? `echo '${mergedBranch} ${mergedSha}'` : 'true';
   return createFakeGhScript(
+    `if [[ "$1" == api ]]; then echo '${upstream ? 'parent/sample' : 'standalone'}'; exit 0; fi\n` +
     'PREV=""\n' +
       'HAS_MERGED=""\n' +
       'HAS_OPEN=""\n' +
@@ -184,6 +186,12 @@ function makeFakeGh({
       '  if [[ "$PREV" == "--json" ]]; then JSON_FILTER="$arg"; fi\n' +
       '  PREV="$arg"\n' +
       'done\n' +
+      (upstream ? `if [[ "$REPO_FILTER" == github.com/parent/sample ]]; then
+        [[ -n "$HAS_OPEN" ]] || exit 1
+        if [[ '${upstream}' == batch && -z "$HEAD_FILTER" ]]; then echo '${mergedBranch} main'; fi
+        if [[ '${upstream}' == late && "$HEAD_FILTER" == '${mergedBranch}' && -f hook-remote ]]; then echo 42; fi
+        exit 0
+      fi\n` : '') +
       (expectedRepo ? `[[ "$REPO_FILTER" == '${expectedRepo}' ]] || exit 1\n` : '') +
       'if [[ -n "${HAS_OPEN:-}" ]]; then\n' +
       (failedOpen ? `  if [[ "$${failedOpen === 'head' ? 'HEAD_FILTER' : 'BASE_FILTER'}" == '${mergedBranch}' ]]; then exit 1; fi\n` : '') +
@@ -224,6 +232,8 @@ function fakeGhEmpty() {
 
 defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
   for (const change of [
+    'short origin', 'follow tags', 'locked ref', 'locked then moved', 'rebase-merge', 'rebase-apply',
+    'upstream batch', 'upstream late', 'fork clear',
     'none', 'stale tracking ref', 'advanced tracking ref', 'replacement origin', 'late URL rewrite',
     'configured proxy', 'custom tracking ref', 'excluded tracking ref', 'accepting pre-push', 'rejecting pre-push',
     'partial enumeration', 'advanced remote branch', 'late open PR head', 'late open PR base',
@@ -234,16 +244,34 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
     'open head in pre-push', 'open base in pre-push'
   ]) {
     test(`pinned cleanup with ${change}: only delete the verified branch and matching tracking ref`, () => {
-      const branch = ['late local branch', 'branch created by pre-push', 'branch during push'].includes(change) ? 'agent/finished'
+      const branch = ['late local branch', 'branch created by pre-push', 'branch during push', 'upstream batch', 'upstream late', 'fork clear'].includes(change) ? 'agent/finished'
         : change === 'checkout by pre-push' ? 'work/finished' : 'perf/finished';
       const { repoDir, originPath, branchSha } = makeRepoWithRemoteBranch('main', branch);
       const customTracking = change === 'custom tracking ref' || change === 'excluded tracking ref';
       const trackingRef = `refs/remotes/${customTracking ? 'custom' : 'origin'}/${branch}`;
       const replacement = `${originPath}.replacement`;
       const baseSha = runHumanCmd('git', ['rev-parse', 'main'], repoDir).stdout.trim();
-      if (change !== 'late checkout') assert.equal(runHumanCmd('git', ['branch', '-D', branch], repoDir).status, 0);
+      if (change.startsWith('rebase-')) {
+        const wt = path.join(path.dirname(repoDir), 'rebasing');
+        assert.equal(runHumanCmd('git', ['worktree', 'add', '--detach', wt, branch], repoDir).status, 0);
+        const state = path.join(runHumanCmd('git', ['rev-parse', '--absolute-git-dir'], wt).stdout.trim(), change);
+        fs.mkdirSync(state);
+        fs.writeFileSync(path.join(state, 'head-name'), `refs/heads/${branch}\n`);
+      } else if (change !== 'late checkout') assert.equal(runHumanCmd('git', ['branch', '-D', branch], repoDir).status, 0);
       assert.equal(runHumanCmd('git', ['update-ref', trackingRef, change === 'stale tracking ref' ? baseSha : branchSha], repoDir).status, 0);
       assert.equal(runHumanCmd('git', ['push', 'origin', `${branchSha}:refs/tags/${branch}`], repoDir).status, 0);
+      const lock = path.join(repoDir, '.git', trackingRef + '.lock');
+      if (change.startsWith('locked')) fs.writeFileSync(lock, '');
+      if (change === 'short origin') {
+        assert.equal(runHumanCmd('git', ['config', 'remote.origin.fetch', '+refs/heads/*:remotes/origin/*'], repoDir).status, 0);
+      }
+      if (change === 'follow tags') {
+        assert.equal(runHumanCmd('git', ['tag', '-a', 'unpublished', '-m', 'private', 'main'], repoDir).status, 0);
+        assert.equal(runHumanCmd('git', ['config', 'push.followTags', 'true'], repoDir).status, 0);
+      }
+      if (change === 'upstream late') {
+        fs.writeFileSync(path.join(repoDir, '.git/hooks/pre-push'), '#!/bin/sh\ntouch hook-remote\n', { mode: 0o755 });
+      }
 
       if (customTracking) {
         assert.equal(runHumanCmd('git', ['config', '--add', 'remote.origin.fetch', '+refs/heads/perf/*:refs/remotes/custom/perf/*'], repoDir).status, 0);
@@ -291,6 +319,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       }
       const { fakeBin } = makeFakeGh({
         mergedBranch: branch, mergedSha: branchSha, beforeMerged,
+        upstream: change.startsWith('upstream ') || change === 'fork clear' ? change.split(' ')[1] : '',
         ...(change === 'unrelated open PR' ? { openBranch: 'feature/other', openBaseBranch: 'main' } : {}),
         afterHook: change.startsWith('open '),
         lateOpen: change.startsWith('open ') ? change.split(' ')[1]
@@ -315,6 +344,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
 
       assert.equal(result.status, 0, result.stderr);
       const rejected = change.endsWith('rejecting pre-push') || change.startsWith('open ') ||
+        change.startsWith('rebase-') || change.startsWith('upstream ') ||
         ['branch during push', 'partial enumeration', 'advanced remote branch', 'late local branch', 'late checkout'].includes(change) ||
         change.startsWith('late open PR') || change.startsWith('failed ') || change.endsWith('by pre-push') || change === 'custom vcs';
       if (!rejected) assert.match(result.stdout, /Deleted remote merged-PR branch/);
@@ -330,13 +360,26 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       // redirect an ls-remote assertion to the alternate repository.
       const refs = runHumanCmd('git', [
         `--git-dir=${originPath}`, 'for-each-ref', '--format=%(objectname)%09%(refname)',
-        `refs/heads/${branch}`, `refs/tags/${branch}`
+        `refs/heads/${branch}`, `refs/tags/${branch}`, 'refs/tags/unpublished'
       ], repoDir);
       assert.equal(refs.status, 0, refs.stderr);
       assert.equal(refs.stdout.trim(), [
         ...(rejected ? [`${change === 'advanced remote branch' ? baseSha : branchSha}\trefs/heads/${branch}`] : []),
         `${branchSha}\trefs/tags/${branch}`
       ].join('\n'));
+      if (change.startsWith('locked')) {
+        assert.match(result.stderr, /locked tracking ref/);
+        fs.unlinkSync(lock);
+        if (change === 'locked then moved') {
+          assert.equal(runHumanCmd('git', ['update-ref', trackingRef, baseSha], repoDir).status, 0);
+        }
+        const retry = runWorktreePrune(args, repoDir, { GUARDEX_GH_BIN: path.join(fakeBin, 'gh'), GUARDEX_PRUNE_NOW_EPOCH: '0' });
+        assert.equal(retry.status, 0, retry.stderr);
+        if (change === 'locked then moved') {
+          assert.equal(runHumanCmd('git', ['rev-parse', trackingRef], repoDir).stdout.trim(), baseSha);
+          return;
+        }
+      }
       const tracking = runHumanCmd('git', ['rev-parse', '--verify', trackingRef], repoDir);
       // Repointing origin (including via URL rewrite) must leave its tracking
       // ref alone even though the pinned push targeted the original repository.

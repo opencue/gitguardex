@@ -2030,7 +2030,7 @@ remote_pr_repo() {
 }
 
 remote_pr_unowned() {
-  local repo_root="$1" branch="$2" tree_refs local_refs local_ref
+  local repo_root="$1" branch="$2" tree_refs local_refs local_ref common head
   # Re-read the worktree registry after the network requests since an
   # earlier snapshot cannot establish current worktree ownership.
   if ! tree_refs="$(git -C "$repo_root" worktree list --porcelain 2>/dev/null)"; then
@@ -2039,6 +2039,13 @@ remote_pr_unowned() {
   if [[ $'\n'$tree_refs$'\n' == *$'\n'"branch refs/heads/${branch}"$'\n'* ]]; then
     return 1
   fi
+  # Both rebase backends detach HEAD while retaining ownership of the branch.
+  common="$(git -C "$repo_root" rev-parse --path-format=absolute --git-common-dir)" || return 1
+  for head in "$common"/{,worktrees/*/}rebase-{merge,apply}/head-name; do
+    [[ -e "$head" ]] || continue
+    local_ref="$(< "$head")" || return 1
+    [[ "$local_ref" != "refs/heads/$branch" ]] || return 1
+  done
   # A surviving local agent branch may have been kept by an idle, lock,
   # or dirty-worktree guard. Preserve it even if the lookup itself fails.
   if [[ "$branch" == agent/* || "$branch" == work/* ]]; then
@@ -2131,11 +2138,13 @@ HOOK
     cat >> "$hook_dir/pre-push" <<'HOOK' || return 1
 repo_root="$GUARDEX_PRUNE_ROOT"
 _rmp_origin="$GUARDEX_PRUNE_ORIGIN"
+_rmp_upstreams="$GUARDEX_PRUNE_UPSTREAMS"
 remote_pr_has_no_open_pr "$GUARDEX_PRUNE_BRANCH" || exit 1
 remote_pr_unowned "$repo_root" "$GUARDEX_PRUNE_BRANCH"
 HOOK
     export GUARDEX_PRUNE_ROOT="$repo_root" GUARDEX_PRUNE_BRANCH="$_rmp_b"
     export GUARDEX_PRUNE_ORIGIN="$_rmp_origin" GH_BIN
+    export GUARDEX_PRUNE_UPSTREAMS="$_rmp_upstreams"
     chmod u+x -- "$hook_dir/pre-push" || return 1
     # chmod alone succeeds even on a noexec mount. Do not let Git silently
     # ignore this wrapper and thereby skip the original policy.
@@ -2217,6 +2226,7 @@ remote_pr_tracking_ref_unambiguous() {
 
 remote_pr_prune_tracking_refs() {
   local source="refs/heads/$1" spec from ref prefix suffix middle sha
+  local retry="${2:-}" pending
   # Match Git's usual tracking-ref cleanup, without attributing another
   # origin's tracking ref (or a custom fetch mapping) to the pinned remote.
   [[ "$(git -C "$repo_root" remote get-url --all origin 2>/dev/null)" == "$_rmp_fetch_url" &&
@@ -2237,6 +2247,7 @@ remote_pr_prune_tracking_refs() {
     from="${spec%%:*}"
     from="${from#+}"
     ref="${spec#*:}"
+    [[ "$ref" != remotes/* ]] || ref="refs/$ref"
     if [[ "$from" == *\** ]]; then
       prefix="${from%%\**}"
       suffix="${from#*\*}"
@@ -2250,6 +2261,7 @@ remote_pr_prune_tracking_refs() {
     # Custom tracking namespaces under refs/remotes are safe. Do not write
     # to local branch/tag namespaces through a fetch mapping.
     [[ "$ref" == refs/remotes/* ]] || continue
+    [[ -z "$retry" || "$ref" == "$retry" ]] || continue
     sha="${_rmp_tracking_shas[$ref]:-}"
     [[ -n "$sha" ]] || continue
     remote_pr_tracking_ref_unambiguous "$source" "$ref" || continue
@@ -2260,17 +2272,45 @@ remote_pr_prune_tracking_refs() {
     fi
     if ! git -C "$repo_root" update-ref --no-deref -d "$ref" "$sha" >/dev/null 2>&1; then
       echo "[agent-worktree-prune] Retained changed or locked tracking ref: ${ref}" >&2
+      if [[ -z "$retry" ]]; then
+        pending="$(mktemp "$repo_common_dir/gx-prune-tracking.XXXXXXXX")" &&
+          printf '%s\t%s\t%s\t%s\n' "$_rmp_origin" "$1" "$ref" "$sha" > "$pending" ||
+          echo "[agent-worktree-prune] Could not record tracking retry: $ref" >&2
+      fi
     fi
   done <<< "$_rmp_fetch_refs"
 }
 
+remote_pr_retry_tracking_refs() {
+  local pending origin branch ref sha
+  [[ "$DRY_RUN" -eq 0 ]] || return 0
+  for pending in "$repo_common_dir"/gx-prune-tracking.*; do
+    [[ -f "$pending" && ! -L "$pending" ]] || continue
+    IFS=$'\t' read -r origin branch ref sha < "$pending" || continue
+    [[ "$origin" == "$_rmp_origin" && -n "$branch" && "$ref" == refs/remotes/* &&
+       "$sha" =~ ^[0-9a-f]{40}$ && ( -z "$TARGET_BRANCH" || "$branch" == "$TARGET_BRANCH" ) ]] || continue
+    # Retry only the original mapping and value after a successful remote listing.
+    if [[ -z "${_rmp_remote_shas[$branch]:-}" && "${_rmp_tracking_shas[$ref]:-}" == "$sha" ]]; then
+      remote_pr_prune_tracking_refs "$branch" "$ref"
+      git -C "$repo_root" show-ref --verify --quiet "$ref" && continue
+    fi
+    rm -f -- "$pending" || true
+  done
+}
+
 remote_pr_has_no_open_pr() {
-  local branch="$1" filter found
+  local branch="$1" filter found upstream
   for filter in --head --base; do
     found="$(cd "$repo_root" && "$GH_BIN" pr list --repo "$_rmp_origin" --state open \
       "$filter" "$branch" --limit 1 --json number --jq '.[].number' 2>/dev/null)" || return 1
     [[ -z "$found" ]] || return 1
   done
+  while IFS= read -r upstream; do
+    [[ -n "$upstream" ]] || continue
+    found="$(cd "$repo_root" && "$GH_BIN" pr list --repo "$upstream" --state open \
+      --head "$branch" --limit 1 --json number --jq '.[].number' 2>/dev/null)" || return 1
+    [[ -z "$found" ]] || return 1
+  done <<< "$_rmp_upstreams"
 }
 
 if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
@@ -2337,9 +2377,24 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       done <<< "$_rmp_tracking_raw"
     fi
     _rmp_open_raw=""
-    if _rmp_open_raw="$(
-      cd "$repo_root" && "$GH_BIN" pr list --repo "$_rmp_origin" --state open --limit "$OPEN_PR_LOOKUP_LIMIT" \
-        --json headRefName,baseRefName --jq '.[] | "\(.headRefName) \(.baseRefName)"' 2>/dev/null
+    # Fork heads can also have open PRs against the parent or network root.
+    if _rmp_network="$("$GH_BIN" api --hostname "${_rmp_origin%%/*}" "repos/${_rmp_origin#*/}" \
+      --jq 'if .fork == false then "standalone" elif .fork and .parent.full_name and .source.full_name then [.parent.full_name,.source.full_name] | unique[] else error("unknown fork network") end' 2>/dev/null)" &&
+       _rmp_upstreams="$(
+         while IFS= read -r _rmp_name; do
+           [[ "$_rmp_name" != standalone ]] || continue
+           [[ "$_rmp_name" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || exit 1
+           echo "${_rmp_origin%%/*}/$_rmp_name"
+         done <<< "$_rmp_network"
+       )" && _rmp_open_raw="$(
+      cd "$repo_root" || exit 1
+      "$GH_BIN" pr list --repo "$_rmp_origin" --state open --limit "$OPEN_PR_LOOKUP_LIMIT" \
+        --json headRefName,baseRefName --jq '.[] | "\(.headRefName) \(.baseRefName)"' 2>/dev/null || exit 1
+      while IFS= read -r _rmp_upstream; do
+        [[ -n "$_rmp_upstream" ]] || continue
+        "$GH_BIN" pr list --repo "$_rmp_upstream" --state open --limit "$OPEN_PR_LOOKUP_LIMIT" \
+          --json headRefName --jq '.[].headRefName' 2>/dev/null || exit 1
+      done <<< "$_rmp_upstreams"
     )"; then
       _rmp_open_count=0
       if [[ -n "$_rmp_open_raw" ]]; then
@@ -2396,6 +2451,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
         _rmp_rb="${_rmp_ref#refs/heads/}"
         [[ -n "$_rmp_rb" ]] && _rmp_remote_shas["$_rmp_rb"]="$_rmp_sha"
       done <<< "$_rmp_heads"
+      remote_pr_retry_tracking_refs
     else
       echo "[agent-worktree-prune] Remote merged-PR pass: failed to enumerate branches, skipping." >&2
     fi
@@ -2463,7 +2519,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       # merge is detected and the branch is preserved rather than deleted.
       if remote_pr_git push \
           --force-with-lease="refs/heads/${_rmp_b}:${_rmp_remote_sha}" \
-          "$_rmp_remote" ":refs/heads/${_rmp_b}" >/dev/null 2>&1; then
+          "$_rmp_remote" ":refs/heads/${_rmp_b}" --no-follow-tags >/dev/null 2>&1; then
         removed_branches=$((removed_branches + 1))
         echo "[agent-worktree-prune] Deleted remote merged-PR branch: ${_rmp_b}"
         remote_pr_prune_tracking_refs "$_rmp_b"
