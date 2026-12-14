@@ -233,7 +233,7 @@ function memDoctor(args) {
     for (const { file, status, reason } of results) {
       console.log(`  ${status.padEnd(9)} ${file}${reason ? ` (${reason})` : ''}`);
     }
-    console.log('[gx] Claude Code and Codex queue supported foreground builds and tests automatically.');
+    console.log('[gx] Claude Code queues supported foreground builds and tests automatically. In Codex, use gx run-heavy -- <command>.');
     console.log('[gx] Running sessions pick this up on their next start (Codex: accept the hook once via /hooks).');
     return;
   }

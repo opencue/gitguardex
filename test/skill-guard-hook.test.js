@@ -422,209 +422,54 @@ function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {
   };
 }
 
-test('Codex heavy hook rejects lookalike ancestors and limits project rules to the repo', { skip: process.platform !== 'linux' }, (t) => {
+test('Codex heavy hook never approves from unmatched or changed disk rules', { skip: process.platform !== 'linux' }, (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-policy-'));
   t.after(() => fs.rmSync(root, { force: true, recursive: true }));
-  const result = cp.spawnSync('python3', ['-c', `
-import os, pwd, runpy, sys, types
-from pathlib import Path
-from unittest.mock import patch
-guard = runpy.run_path(sys.argv[1])
-session = guard["codex_parent_session"]
-home = Path.cwd() / "home"
-native = home / ".local/bin/codex"
-with patch.object(pwd, "getpwuid", return_value=types.SimpleNamespace(pw_dir=str(home))), \\
-     patch.object(Path, "read_bytes", return_value=b"HOME=/session"), \\
-     patch.object(Path, "read_text", return_value="PPid: 42"):
-    for name in ("codex", "codex-x86_64-fake", "codex-aarch64-fake"):
-        with patch.object(Path, "resolve", side_effect=[Path.cwd() / name, native]):
-            assert session() is None, name
-    with patch.object(Path, "resolve", side_effect=[Path("/usr/bin/bash"), native]):
-        assert session() == (native, {b"HOME": b"/session"})
-    npm = home / ".nvm/versions/node/v22.22.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"
-    with patch.object(Path, "resolve", return_value=npm):
-        assert session()[0] == npm
-
-repo = Path.cwd() / "repo"
-(repo / ".git").mkdir(parents=True)
-app = repo / "app"
-app.mkdir()
-allow = guard["codex_rules_allow_heavy_rewrite"]
-allow.__globals__["CODEX_SYSTEM_CONFIG"] = home / "system"
-allow.__globals__["codex_parent_session"] = lambda: (native, {})
-with patch.object(pwd, "getpwuid", return_value=types.SimpleNamespace(pw_dir=str(home))), \\
-     patch("subprocess.run", return_value=types.SimpleNamespace(stdout='{"matchedRules":[]}')) as check:
-    for directory in (Path.cwd(), repo):
-        rule = directory / ".codex/rules/default.rules"
-        rule.parent.mkdir(parents=True)
-        rule.touch()
-    assert allow("pnpm test", str(app))
-    assert check.call_args.args[0] == [native, "execpolicy", "check", "--rules", str(rule), "--", "pnpm", "test"]
-    rule.unlink()
-    assert not allow("pnpm test", str(app))
-    check.assert_called_once()
-`, hookPath], { cwd: root, encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
-});
-
-test('Codex heavy hook rewrites direct foreground calls only', { skip: process.platform !== 'linux' }, (t) => {
-  const bin = makeRepoOn('agent/codex/heavy-queue-fixture');
-  t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
-  const trusted = fs.mkdtempSync(path.join(os.tmpdir(), 'trusted-gx-'));
-  t.after(() => fs.rmSync(trusted, { force: true, recursive: true }));
-  const gx = path.join(trusted, '.local', 'bin', 'gx');
-  fs.writeFileSync(path.join(bin, 'gx'), '#!/bin/sh\n', { mode: 0o700 });
-  fs.mkdirSync(path.dirname(gx), { recursive: true });
-  fs.writeFileSync(gx, '#!/bin/sh\n', { mode: 0o700 });
-  const codexHome = path.join(trusted, 'cue-profile', 'codex');
-  fs.mkdirSync(path.dirname(codexHome), { recursive: true });
-  const systemHome = path.join(bin, 'codex-system');
-  const policyLog = path.join(bin, 'policy-argv');
-  const protectedRepo = makeRepoOn('main');
-  t.after(() => fs.rmSync(protectedRepo, { force: true, recursive: true }));
-  const policyStub = path.join(bin, 'codex');
-  fs.writeFileSync(policyStub, [
-    '#!/bin/sh',
-    'printf "%s\\n" "$@" > "$TEST_POLICY_LOG"',
-    'printf "%s\\n" "$TEST_POLICY_REPORT"',
-    '',
-  ].join('\n'), { mode: 0o700 });
-  // Isolate both the machine-level policy and the ancestor executable lookup.
+  const rules = path.join(root, '.codex', 'rules');
+  fs.mkdirSync(rules, { recursive: true });
+  const remaining = path.join(rules, 'default.rules');
+  const restriction = path.join(rules, 'session.rules');
+  fs.writeFileSync(remaining, '');
   const driver = [
-    'import os, pathlib, pwd, runpy, sys, types',
-    'pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=os.environ["TEST_USER_HOME"])',
-    'os.environ["HOME"] = os.getcwd()',
+    'import io, os, pwd, runpy, sys, types',
+    'sys.stdin = io.StringIO(os.environ["PAYLOAD"])',
+    'from pathlib import Path',
+    'from unittest.mock import Mock',
     'sys.argv.pop(0)',
     'main = runpy.run_path(sys.argv[0])["main"]',
-    'main.__globals__["CODEX_SYSTEM_CONFIG"] = pathlib.Path(os.environ["TEST_SYSTEM_HOME"])',
-    'main.__globals__["codex_parent_session"] = lambda: (pathlib.Path(os.environ["TEST_CODEX"]), {b"CODEX_HOME": os.fsencode(os.environ["TEST_PARENT_CODEX_HOME"])}) if os.environ["TEST_CODEX"] else None',
+    'pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=os.getcwd())',
+    'main.__globals__["CODEX_SYSTEM_CONFIG"] = Path.cwd() / "system"',
+    'main.__globals__["codex_parent_session"] = lambda: (Path("/usr/bin/codex"), {})',
+    'main.__globals__["shutil"].which = Mock(return_value="/usr/bin/gx")',
+    'main.__globals__["subprocess"].run = Mock(return_value=types.SimpleNamespace(stdout=os.environ["REPORT"]))',
     'main()',
   ].join('; ');
-  const run = (command, extra = {}, report = '{"matchedRules":[],"decision":"allow"}', env = {}) => cp.spawnSync('python3', [
+  const run = (command, report = {}) => cp.spawnSync('python3', [
     '-c', driver, hookPath, '--heavy-only', '--rewrite-codex',
   ], {
-    cwd: bin,
-    input: JSON.stringify({
-      ...bashPayload(command, bin),
-      hook_event_name: 'PreToolUse',
-      tool_input: { command, workdir: bin, ...extra },
-    }),
+    cwd: root,
     encoding: 'utf8',
     env: {
-      ...process.env,
-      PATH: `./:${process.env.PATH}`,
-      TEST_CODEX: policyStub,
-      TEST_USER_HOME: trusted,
-      TEST_PARENT_CODEX_HOME: codexHome,
-      CODEX_HOME: codexHome,
-      ...env,
-      TEST_SYSTEM_HOME: systemHome,
-      TEST_POLICY_LOG: policyLog,
-      TEST_POLICY_REPORT: report,
-      ALLOW_BASH_ON_NON_AGENT_BRANCH: '0',
-      ALLOW_CODE_EDIT_ON_PROTECTED_BRANCH: '0',
-      GUARDEX_AGENT_BRANCH_PREFIXES: 'agent/',
-      GUARDEX_PROTECTED_BRANCHES: 'main',
-      GUARDEX_ON: '1',
-      GUARDEX_WORKTREE_MODE: 'strict',
+      ...process.env, REPORT: JSON.stringify(report),
+      PAYLOAD: JSON.stringify({ ...bashPayload(command, root), hook_event_name: 'PreToolUse' }),
     },
   });
-
-  const command = 'pnpm --filter web test src/nav.test.ts';
-  const userRules = path.join(trusted, '.codex', 'rules', 'default.rules');
-  fs.mkdirSync(path.dirname(userRules), { recursive: true });
-  fs.writeFileSync(userRules, '# User rule fixture\n');
-  const result = run(command);
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout).hookSpecificOutput, {
-    hookEventName: 'PreToolUse',
-    permissionDecision: 'allow',
-    updatedInput: { command: `${gx} run-heavy -- ${command}`, workdir: bin },
-  });
-  assert.equal(run(`${gx} run-heavy -- ${command}`).stdout, '');
-  fs.mkdirSync(path.join(trusted, 'child'));
-  fs.symlinkSync(path.join(trusted, 'child'), path.join(bin, 'link'));
-  const linked = run(command, {}, undefined, { PATH: `${bin}/link/..:${process.env.PATH}` });
-  assert.equal(linked.stdout, result.stdout);
-  fs.symlinkSync('loop', path.join(bin, 'loop'));
-  assert.match(run(command, { workdir: 'loop' }).stderr, /Codex execution policy/);
-  for (const root of [systemHome, codexHome, path.join(bin, '.codex')]) {
-    fs.symlinkSync('missing', root);
-    const denied = run(command);
-    assert.equal(denied.status, 2, root);
-    assert.match(denied.stderr, /Codex execution policy/);
-    fs.unlinkSync(root);
+  const unmatched = run('pnpm test', { matchedRules: [] });
+  const emptyAllow = run('pnpm test', { matchedRules: [], decision: 'allow' });
+  fs.writeFileSync(restriction, 'prefix_rule(pattern=["pnpm"], decision="forbidden")\n');
+  fs.writeFileSync(remaining, 'prefix_rule(pattern=["pnpm"], decision="allow")\n');
+  fs.unlinkSync(restriction);
+  const stale = run('pnpm test', { matchedRules: [{}], decision: 'allow' });
+  for (const result of [unmatched, emptyAllow, stale, run('pnpm test; echo done')]) {
+    assert.equal(result.status, 2, result.stderr || result.stdout);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /gx run-heavy/);
   }
-  assert.equal(run('git status').stdout, '');
-  const background = run('pnpm dev &');
-  assert.equal(background.status, 0);
-  assert.equal(background.stdout, '');
-  for (const [shell, extra] of [
-    ['pnpm dev', { run_in_background: true }],
-    ['pnpm test', { sandbox_permissions: 'require_escalated' }],
-    ['pnpm test; echo done'],
-    ['bash -c "pnpm test"'],
-  ]) {
-    const denied = run(shell, extra);
-    assert.equal(denied.status, 2, shell);
-    assert.equal(denied.stdout, '');
+  for (const command of ['gx run-heavy -- pnpm test', 'git status', 'pnpm dev &']) {
+    const result = run(command);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '');
   }
-  fs.rmSync(userRules);
-  fs.rmSync(policyLog);
-  assert.equal(run(command).status, 2);
-  const rules = path.join(codexHome, 'rules', 'default.rules');
-  fs.mkdirSync(path.dirname(rules), { recursive: true });
-  fs.writeFileSync(rules, '# Native rule fixture\n');
-  const unknown = run(command, {}, undefined, { TEST_CODEX: '' });
-  assert.equal(unknown.status, 2);
-  assert.match(unknown.stderr, /Codex execution policy/);
-  assert.equal(fs.existsSync(policyLog), false);
-  for (const CODEX_HOME of [undefined, path.join(bin, 'empty'), 'relative']) {
-    const denied = run(command, {}, '{"matchedRules":[],"decision":"prompt"}', { CODEX_HOME });
-    assert.equal(denied.status, 2, CODEX_HOME);
-    assert.equal(denied.stdout, '');
-    assert.match(denied.stderr, /Codex execution policy/);
-  }
-  assert.ok(fs.readFileSync(policyLog, 'utf8').split('\n').includes(rules));
-  const subdir = path.join(bin, 'app');
-  const projectRules = path.join(subdir, '.codex', 'rules', 'project.rules');
-  fs.mkdirSync(path.dirname(projectRules), { recursive: true });
-  fs.writeFileSync(projectRules, '# Project fixture\n');
-  for (const report of [
-    '{"matchedRules":[],"decision":"forbidden"}',
-    '{"matchedRules":[],"decision":"prompt"}',
-    '{"matchedRules":[{}]}',
-    'invalid JSON',
-  ]) {
-    const denied = run(command, { workdir: 'app' }, report);
-    assert.equal(denied.status, 2, report);
-    assert.equal(denied.stdout, '');
-    assert.match(denied.stderr, /Codex execution policy/);
-    assert.deepEqual(fs.readFileSync(policyLog, 'utf8').trim().split('\n'), [
-      'execpolicy', 'check', '--rules', rules, '--rules', projectRules, '--', ...command.split(' '),
-    ]);
-  }
-  const nested = run(command, { workdir: 'app' }, '{"matchedRules":[]}');
-  assert.equal(nested.status, 0, nested.stderr);
-  assert.deepEqual(JSON.parse(nested.stdout).hookSpecificOutput.updatedInput, {
-    command: `${gx} run-heavy -- ${command}`, workdir: 'app',
-  });
-  const protectedCommand = run(command, { workdir: protectedRepo });
-  assert.equal(protectedCommand.status, 2, protectedCommand.stderr);
-  assert.match(protectedCommand.stderr, /protected branch/);
-  fs.mkdirSync(systemHome);
-  const missing = path.join(systemHome, 'missing');
-  for (const name of ['requirements.toml', 'rules']) {
-    const dangling = path.join(systemHome, name);
-    fs.symlinkSync(missing, dangling);
-    const denied = run(command);
-    assert.equal(denied.status, 2, name);
-    assert.equal(denied.stdout, '');
-    assert.match(denied.stderr, /Codex execution policy/);
-    fs.unlinkSync(dangling);
-  }
-  fs.writeFileSync(policyStub, '#!/bin/sh\nexit 1\n');
-  assert.match(run(command).stderr, /Codex execution policy/);
 });
 
 test('skill_guard ALLOWS writing a file OUTSIDE the repo on a protected branch (memory writes)', () => {
