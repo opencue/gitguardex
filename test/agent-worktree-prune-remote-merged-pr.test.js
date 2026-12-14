@@ -29,7 +29,7 @@ const {
 // presenting explicit GitHub transport URLs to the PR metadata lookup.
 function runWorktreePrune(args, cwd, env, {
   fetchUrl, pushUrl, localLookup, localPaths = false, sshRoute = '', pinnedSsh = false,
-  requireProxy = false, lateRewrite = '', partialEnumeration = false
+  requireProxy = false, lateRewrite = '', partialEnumeration = false, advanceRemote = ''
 } = {}) {
   const bin = path.dirname(env.GUARDEX_GH_BIN);
   const gitBin = runHumanCmd('sh', ['-c', 'command -v git'], cwd).stdout.trim();
@@ -77,6 +77,9 @@ function runWorktreePrune(args, cwd, env, {
     ...(requireProxy ? ['  [[ "$proxy" == "http://proxy.example.invalid:8080" && "$proxy_auth" == "negotiate" ]] || exit 1'] : []),
     ...(lateRewrite ? [
       `  if [[ "$3" == push ]]; then ${JSON.stringify(gitBin)} "$1" "$2" config ${JSON.stringify(`url.${lateRewrite}.insteadOf`)} ${JSON.stringify(fixtureOrigin)} || exit 1; fi`
+    ] : []),
+    ...(advanceRemote ? [
+      `  if [[ "$3" == push ]]; then ${JSON.stringify(gitBin)} --git-dir=${JSON.stringify(fixtureOrigin)} update-ref "\${6#:}" ${JSON.stringify(advanceRemote)} || exit 1; fi`
     ] : []),
     ...(partialEnumeration ? [
       `  if [[ "$3" == ls-remote ]]; then ${JSON.stringify(gitBin)} "$@"; exit 128; fi`
@@ -153,7 +156,7 @@ function makeRepoWithRemoteBranch(baseBranch, extraBranch) {
 // - reports no open PRs for everything else
 function makeFakeGh({
   mergedBranch = '', mergedSha = '', openBranch = '', openBaseBranch = '', onlyWhenTargeted = false,
-  expectedRepo = '', crossRepo = false, beforeMerged = ''
+  expectedRepo = '', crossRepo = false, beforeMerged = '', lateOpen = ''
 } = {}) {
   const openLine = openBranch ? `echo '${[openBranch, openBaseBranch].filter(Boolean).join(' ')}'` : 'true';
   const mergedLine = mergedBranch ? `echo '${mergedBranch} ${mergedSha}'` : 'true';
@@ -162,6 +165,7 @@ function makeFakeGh({
       'HAS_MERGED=""\n' +
       'HAS_OPEN=""\n' +
       'HEAD_FILTER=""\n' +
+      'BASE_FILTER=""\n' +
       'REPO_FILTER=""\n' +
       'JQ_FILTER=""\n' +
       'JSON_FILTER=""\n' +
@@ -169,6 +173,7 @@ function makeFakeGh({
       '  if [[ "$PREV" == "--state" && "$arg" == "merged" ]]; then HAS_MERGED=1; fi\n' +
       '  if [[ "$PREV" == "--state" && "$arg" == "open" ]];   then HAS_OPEN=1;   fi\n' +
       '  if [[ "$PREV" == "--head" ]]; then HEAD_FILTER="$arg"; fi\n' +
+      '  if [[ "$PREV" == "--base" ]]; then BASE_FILTER="$arg"; fi\n' +
       '  if [[ "$PREV" == "--repo" ]]; then REPO_FILTER="$arg"; fi\n' +
       '  if [[ "$PREV" == "--jq" ]]; then JQ_FILTER="$arg"; fi\n' +
       '  if [[ "$PREV" == "--json" ]]; then JSON_FILTER="$arg"; fi\n' +
@@ -176,6 +181,7 @@ function makeFakeGh({
       'done\n' +
       (expectedRepo ? `[[ "$REPO_FILTER" == '${expectedRepo}' ]] || exit 1\n` : '') +
       'if [[ -n "${HAS_OPEN:-}" ]]; then\n' +
+      (lateOpen ? `  if [[ "$${lateOpen === 'head' ? 'HEAD_FILTER' : 'BASE_FILTER'}" == '${mergedBranch}' ]]; then echo 42; exit 0; fi\n` : '') +
       (openBaseBranch
         ? `  if [[ "$JSON_FILTER" == *baseRefName* && "$JQ_FILTER" == *".baseRefName"* ]]; then ${openLine}; else echo '${openBranch}'; fi\n`
         : `  ${openLine}\n`) +
@@ -210,7 +216,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
   for (const change of [
     'none', 'stale tracking ref', 'advanced tracking ref', 'replacement origin', 'late URL rewrite',
     'configured proxy', 'custom tracking ref', 'excluded tracking ref', 'accepting pre-push', 'rejecting pre-push',
-    'partial enumeration'
+    'partial enumeration', 'advanced remote branch', 'late open PR head', 'late open PR base'
   ]) {
     test(`pinned cleanup with ${change}: only delete the verified branch and matching tracking ref`, () => {
       const branch = 'perf/finished';
@@ -252,18 +258,23 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         assert.equal(runHumanCmd('git', ['config', 'remote.origin.proxy', 'http://proxy.example.invalid:8080'], repoDir).status, 0);
         assert.equal(runHumanCmd('git', ['config', 'remote.origin.proxyAuthMethod', 'negotiate'], repoDir).status, 0);
       }
-      const { fakeBin } = makeFakeGh({ mergedBranch: branch, mergedSha: branchSha, beforeMerged });
+      const { fakeBin } = makeFakeGh({
+        mergedBranch: branch, mergedSha: branchSha, beforeMerged,
+        lateOpen: change.startsWith('late open PR') ? change.split(' ').at(-1) : ''
+      });
       const result = runWorktreePrune(['--base', 'main', '--delete-remote-branches', '--include-pr-merged'], repoDir, {
         GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
         GUARDEX_PRUNE_NOW_EPOCH: '0'
       }, {
         lateRewrite: change === 'late URL rewrite' ? replacement : '',
         requireProxy: change === 'configured proxy',
-        partialEnumeration: change === 'partial enumeration'
+        partialEnumeration: change === 'partial enumeration',
+        advanceRemote: change === 'advanced remote branch' ? baseSha : ''
       });
 
       assert.equal(result.status, 0, result.stderr);
-      const rejected = change === 'rejecting pre-push' || change === 'partial enumeration';
+      const rejected = ['rejecting pre-push', 'partial enumeration', 'advanced remote branch'].includes(change) ||
+        change.startsWith('late open PR');
       if (!rejected) assert.match(result.stdout, /Deleted remote merged-PR branch/);
       if (change.endsWith('pre-push')) {
         assert.equal(fs.readFileSync(path.join(repoDir, 'hook-remote'), 'utf8').trim(), 'origin');
@@ -277,7 +288,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       ], repoDir);
       assert.equal(refs.status, 0, refs.stderr);
       assert.equal(refs.stdout.trim(), [
-        ...(rejected ? [`${branchSha}\trefs/heads/${branch}`] : []),
+        ...(rejected ? [`${change === 'advanced remote branch' ? baseSha : branchSha}\trefs/heads/${branch}`] : []),
         `${branchSha}\trefs/tags/${branch}`
       ].join('\n'));
       const tracking = runHumanCmd('git', ['rev-parse', '--verify', trackingRef], repoDir);
@@ -290,7 +301,9 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         assert.equal(tracking.stdout.trim(), change === 'advanced tracking ref' ? baseSha : branchSha);
       }
       if (change === 'replacement origin' || change === 'late URL rewrite') {
-        const refs = runHumanCmd('git', ['ls-remote', '--heads', replacement, `refs/heads/${branch}`], repoDir);
+        const refs = runHumanCmd('git', [
+          `--git-dir=${replacement}`, 'for-each-ref', '--format=%(objectname)%09%(refname)', `refs/heads/${branch}`
+        ], repoDir);
         assert.equal(refs.status, 0, refs.stderr);
         assert.equal(refs.stdout.trim(), `${branchSha}\trefs/heads/${branch}`);
       }

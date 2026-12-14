@@ -2033,7 +2033,7 @@ remote_pr_repo() {
 # environment entries can carry HTTPS credentials without putting them in argv.
 remote_pr_git() (
   local n="${GIT_CONFIG_COUNT:-0}" remote_urls name url fetch_count=0 push_count=0
-  local setting hook hook_dir
+  local setting hook hook_dir hook_path
   [[ "$n" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 1
   # Git applies one longest-prefix URL rewrite. Private, per-run aliases
   # keep a new rewrite of the real URL from changing an in-flight operation.
@@ -2050,6 +2050,11 @@ remote_pr_git() (
       export "GIT_CONFIG_KEY_$n=remote.${_rmp_remote}.$setting" "GIT_CONFIG_VALUE_$n=${_rmp_origin_http[$setting]}"
     fi
   done
+  for url in "$_rmp_fetch_url" "$_rmp_push_url"; do
+    [[ "$url" == https://* ]] || continue
+    n=$((n + 1))
+    export "GIT_CONFIG_KEY_$n=http.${url%/}.followRedirects" "GIT_CONFIG_VALUE_$n=false"
+  done
   if [[ "$1" == push ]]; then
     hook="$(git -C "$repo_root" rev-parse --path-format=absolute --git-path hooks/pre-push 2>/dev/null)" || return 1
     if [[ -x "$hook" ]]; then
@@ -2057,6 +2062,8 @@ remote_pr_git() (
       # supplies the pinned destination and the exact push's ref list/stdin.
       hook_dir="$(mktemp -d "${TMPDIR:-/tmp}/guardex-prune-hook.XXXXXXXX")" || return 1
       trap 'rm -f -- "$hook_dir/pre-push"; rmdir -- "$hook_dir"' EXIT
+      hook_path="$(cd "$hook_dir" && pwd -P)" || return 1
+      hook_dir="$hook_path"
       cat > "$hook_dir/pre-push" <<'HOOK' || return 1
 #!/bin/sh
 [ "$#" -ne 1 ] || { [ "$1" = --guardex-exec-check ]; exit; }
@@ -2064,6 +2071,15 @@ remote_pr_git() (
 # Restore the regular hooks path for Git calls made by the original hook.
 GIT_CONFIG_COUNT=$((GIT_CONFIG_COUNT - 1))
 export GIT_CONFIG_COUNT
+if [ "${GUARDEX_ORIGIN_PINNED_SSH:-}" = 1 ]; then
+  unset GIT_SSH_COMMAND
+  if [ "${GUARDEX_ORIGIN_SSH_VARIANT+x}" ]; then
+    GIT_SSH_VARIANT=$GUARDEX_ORIGIN_SSH_VARIANT
+    export GIT_SSH_VARIANT
+  else
+    unset GIT_SSH_VARIANT
+  fi
+fi
 exec "$GUARDEX_ORIGIN_PRE_PUSH" origin "$2"
 HOOK
       chmod u+x -- "$hook_dir/pre-push" || return 1
@@ -2071,6 +2087,12 @@ HOOK
       # ignore this wrapper and thereby skip the original policy.
       "$hook_dir/pre-push" --guardex-exec-check || return 1
       export GUARDEX_ORIGIN_PRE_PUSH="$hook"
+      export GUARDEX_ORIGIN_PINNED_SSH="$_rmp_ssh"
+      if [[ ${GIT_SSH_VARIANT+x} ]]; then
+        export GUARDEX_ORIGIN_SSH_VARIANT="$GIT_SSH_VARIANT"
+      else
+        unset GUARDEX_ORIGIN_SSH_VARIANT
+      fi
       n=$((n + 1))
       export "GIT_CONFIG_KEY_$n=core.hooksPath" "GIT_CONFIG_VALUE_$n=$hook_dir"
     fi
@@ -2134,8 +2156,19 @@ remote_pr_prune_tracking_refs() {
     elif [[ "$?" -ne 1 ]]; then
       continue
     fi
-    git -C "$repo_root" update-ref --no-deref -d "$ref" "$sha" >/dev/null 2>&1 || true
+    if ! git -C "$repo_root" update-ref --no-deref -d "$ref" "$sha" >/dev/null 2>&1; then
+      echo "[agent-worktree-prune] Retained changed or locked tracking ref: ${ref}" >&2
+    fi
   done <<< "$_rmp_fetch_refs"
+}
+
+remote_pr_has_no_open_pr() {
+  local branch="$1" filter found
+  for filter in --head --base; do
+    found="$(cd "$repo_root" && "$GH_BIN" pr list --repo "$_rmp_origin" --state open \
+      "$filter" "$branch" --limit 1 --json number --jq '.[].number' 2>/dev/null)" || return 1
+    [[ -z "$found" ]] || return 1
+  done
 }
 
 if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
@@ -2155,7 +2188,18 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
     _rmp_ssh=1
   fi
   _rmp_same_origin=0
-  if _rmp_origin="$(remote_pr_repo "$_rmp_fetch_url")" &&
+  _rmp_standard_pack=1
+  # A custom remote helper command can route the validated URL to any
+  # repository on the server, so automated deletion cannot trust it.
+  for _rmp_setting in uploadpack receivepack; do
+    if _rmp_value="$(git -C "$repo_root" config --get "remote.origin.$_rmp_setting" 2>/dev/null)"; then
+      [[ "$_rmp_value" == "git-$_rmp_setting" ]] || _rmp_standard_pack=0
+    elif [[ "$?" -ne 1 ]]; then
+      _rmp_standard_pack=0
+    fi
+  done
+  if [[ "$_rmp_standard_pack" -eq 1 ]] &&
+     _rmp_origin="$(remote_pr_repo "$_rmp_fetch_url")" &&
      _rmp_push_origin="$(remote_pr_repo "$_rmp_push_url")" &&
      [[ "$_rmp_origin" == "$_rmp_push_origin" ]]; then
     _rmp_same_origin=1
@@ -2322,6 +2366,12 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       # Dry-run: report without acting.
       if [[ "$DRY_RUN" -eq 1 ]]; then
         echo "[agent-worktree-prune] [dry-run] Would delete remote merged-PR branch: ${_rmp_b}"
+        continue
+      fi
+      # Cut the gap between the batch open-PR snapshot and deletion. The
+      # lease protects branch changes; GitHub's PR state is not part of it.
+      if ! remote_pr_has_no_open_pr "$_rmp_b"; then
+        echo "[agent-worktree-prune] Preserved remote branch: open PR or PR recheck unavailable: ${_rmp_b}" >&2
         continue
       fi
       # Delete remote with force-with-lease so a concurrent push since the
