@@ -1981,20 +1981,27 @@ fi
 #   after local-only cleanup (e.g. discover mode) or a merge by another clone.
 # Merged-PR detection is opt-out (--no-include-pr-merged): without it the pass
 # has nothing to judge by, so it does not run.
-remote_pr_repo_url() {
-  local url="$1" scheme authority remainder
-  # Git may have credentials in an HTTPS URL. Never put its userinfo (or query
-  # string) in gh's process arguments. Leave SCP-style SSH and local paths alone.
-  if [[ "$url" == *://* ]]; then
-    scheme="${url%%://*}"
-    remainder="${url#*://}"
-    authority="${remainder%%/*}"
-    [[ "$remainder" == */* ]] || return 1
-    remainder="${remainder#*/}"
-    remainder="${remainder%%[?#]*}"
-    url="$scheme://${authority##*@}/$remainder"
+remote_pr_repo() {
+  local url="$1" host repo
+  local https='^https://([^/@?#[:space:]]+@)?([a-zA-Z0-9.-]+)/([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)$'
+  local ssh='^(ssh://git@([a-zA-Z0-9.-]+)/|git@([a-zA-Z0-9.-]+):)([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)$'
+  # Resolve only GitHub-shaped origins. Custom SSH users/ports, local paths
+  # and URL queries may change where Git pushes; do not normalize them away.
+  if [[ "$url" =~ $https ]]; then
+    host="${BASH_REMATCH[2]}"
+    repo="${BASH_REMATCH[3]}"
+  elif [[ "$url" =~ $ssh ]]; then
+    host="${BASH_REMATCH[2]:-${BASH_REMATCH[3]}}"
+    repo="${BASH_REMATCH[4]}"
+  else
+    return 1
   fi
-  printf '%s\n' "$url"
+  repo="${repo%.git}"
+  if [[ "${repo##*/}" == '' || "${repo##*/}" == '.' || "${repo##*/}" == '..' ]]; then
+    return 1
+  fi
+  # Do not expose HTTPS credentials to gh arguments.
+  printf '%s/%s\n' "${host,,}" "${repo,,}"
 }
 
 if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
@@ -2002,18 +2009,10 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   _rmp_origin="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
   _rmp_push_origin="$(git -C "$repo_root" remote get-url --push --all origin 2>/dev/null || true)"
   _rmp_same_origin=0
-  if [[ -n "$_rmp_origin" && -n "$_rmp_push_origin" && "$_rmp_push_origin" != *$'\n'* ]]; then
-    if _rmp_origin="$(remote_pr_repo_url "$_rmp_origin")" &&
-       _rmp_push_origin="$(remote_pr_repo_url "$_rmp_push_origin")"; then
-      if [[ "$_rmp_origin" == "$_rmp_push_origin" ]]; then
-        _rmp_same_origin=1
-      elif _rmp_fetch_repo="$(cd "$repo_root" && "$GH_BIN" repo view "$_rmp_origin" --json url --jq .url 2>/dev/null)" &&
-           _rmp_push_repo="$(cd "$repo_root" && "$GH_BIN" repo view "$_rmp_push_origin" --json url --jq .url 2>/dev/null)" &&
-           [[ -n "$_rmp_fetch_repo" && "$_rmp_fetch_repo" == "$_rmp_push_repo" ]]; then
-        # HTTPS fetch and SSH push may legitimately point to the same repository.
-        _rmp_same_origin=1
-      fi
-    fi
+  if _rmp_origin="$(remote_pr_repo "$_rmp_origin")" &&
+     _rmp_push_origin="$(remote_pr_repo "$_rmp_push_origin")" &&
+     [[ "$_rmp_origin" == "$_rmp_push_origin" ]]; then
+    _rmp_same_origin=1
   fi
   declare -A _rmp_open_pr_set=()
   if [[ "$_rmp_same_origin" -ne 1 ]]; then

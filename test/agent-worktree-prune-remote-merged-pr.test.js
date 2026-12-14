@@ -19,11 +19,31 @@ const {
   initRepo,
   seedCommit,
   runHumanCmd,
-  runWorktreePrune,
+  runWorktreePrune: runPrune,
   createFakeGhScript,
   attachOriginRemoteForBranch,
   defineSpawnSuite
 } = require('./helpers/install-test-helpers');
+
+// Exercise the real read/push against a disposable bare remote while
+// presenting explicit GitHub transport URLs to the PR metadata lookup.
+function runWorktreePrune(args, cwd, env, { fetchUrl, pushUrl, localLookup, localPaths = false } = {}) {
+  const bin = path.dirname(env.GUARDEX_GH_BIN);
+  const gitBin = runHumanCmd('sh', ['-c', 'command -v git'], cwd).stdout.trim();
+  fs.writeFileSync(path.join(bin, 'git'), [
+    '#!/usr/bin/env bash',
+    ...(!localPaths ? [
+      'if [[ "$3" == remote && "$4" == get-url ]]; then',
+      `  if [[ "$5" == --push ]]; then echo '${pushUrl ?? 'git@github.com:example/sample.git'}';`,
+      `  else echo '${fetchUrl ?? 'https://github.com/example/sample.git'}'; fi`,
+      '  exit 0',
+      'fi'
+    ] : []),
+    localLookup ?? '',
+    `exec ${JSON.stringify(gitBin)} "$@"`
+  ].join('\n'), { mode: 0o755 });
+  return runPrune(args, cwd, { ...env, PATH: `${bin}${path.delimiter}${process.env.PATH}` });
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -132,6 +152,8 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
     { prefix: 'agent', preserve: 'open dependent PR' },
     { prefix: 'agent', preserve: 'local branch' },
     { prefix: 'agent', preserve: 'different push remote' },
+    { prefix: 'agent', preserve: 'ambiguous push URL' },
+    { prefix: 'agent', preserve: 'local filesystem remote' },
     { prefix: 'agent', preserve: 'local ref lookup error' },
     { prefix: 'agent', preserve: 'local ref lookup warning' },
     { prefix: 'agent', preserve: 'fork PR' }
@@ -159,27 +181,24 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         openBranch: preserve === 'open dependent PR' ? 'feat/stacked' : '',
         openBaseBranch: preserve === 'open dependent PR' ? branch : '',
         onlyWhenTargeted: targeted,
-        expectedRepo: credentialUrl ? 'https://github.com/example/sample.git' : '',
+        expectedRepo: credentialUrl ? 'github.com/example/sample' : '',
         crossRepo: preserve === 'fork PR'
       });
       const args = ['--base', 'main', '--delete-remote-branches', '--include-pr-merged'];
       if (targeted) args.push('--branch', branch);
       if (preserve !== 'local branch' && !localChild) args.push('--delete-branches');
-      if (credentialUrl || preserve?.startsWith('local ref lookup ')) {
-        const gitBin = runHumanCmd('sh', ['-c', 'command -v git'], repoDir).stdout.trim();
-        const override = credentialUrl
-          ? 'if [[ "$3" == remote && "$4" == get-url ]]; then echo https://example:fixture@github.com/example/sample.git; exit 0; fi'
-          : `if [[ "$3" == for-each-ref && "$5" == 'refs/heads/${branch}' ]]; then ${preserve.endsWith('warning') ? 'echo "warning: ignoring broken ref" >&2; exit 0' : 'exit 128'}; fi`;
-        fs.writeFileSync(path.join(fakeBin, 'git'), [
-          '#!/usr/bin/env bash',
-          override,
-          `exec ${JSON.stringify(gitBin)} "$@"`
-        ].join('\n'), { mode: 0o755 });
-      }
+      const localLookup = preserve?.startsWith('local ref lookup ')
+        ? `if [[ "$3" == for-each-ref && "$5" == 'refs/heads/${branch}' ]]; then ${preserve.endsWith('warning') ? 'echo "warning: ignoring broken ref" >&2; exit 0' : 'exit 128'}; fi`
+        : undefined;
       const result = runWorktreePrune(args, repoDir, {
         GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
-        GUARDEX_PRUNE_NOW_EPOCH: '0',
-        PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`
+        GUARDEX_PRUNE_NOW_EPOCH: '0'
+      }, {
+        fetchUrl: credentialUrl ? 'https://example:fixture@github.com/example/sample.git' : undefined,
+        pushUrl: preserve === 'different push remote' ? 'https://github.com/example/unrelated.git' :
+          preserve === 'ambiguous push URL' ? 'https://github.com/example/sample.git?target=other' : undefined,
+        localLookup,
+        localPaths: preserve === 'local filesystem remote'
       });
 
       assert.equal(result.status, 0, result.stderr);
