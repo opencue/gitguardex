@@ -184,6 +184,9 @@ function makeFakeGh({
       (failedOpen ? `  if [[ "$${failedOpen === 'head' ? 'HEAD_FILTER' : 'BASE_FILTER'}" == '${mergedBranch}' ]]; then exit 1; fi\n` : '') +
       (duringOpenRecheck ? `  if [[ "$BASE_FILTER" == '${mergedBranch}' ]]; then ${duringOpenRecheck}; fi\n` : '') +
       (lateOpen ? `  if [[ "$${lateOpen === 'head' ? 'HEAD_FILTER' : 'BASE_FILTER'}" == '${mergedBranch}' ]]; then echo 42; exit 0; fi\n` : '') +
+      `  [[ -z "$HEAD_FILTER" || "$HEAD_FILTER" == '${openBranch}' ]] || exit 0\n` +
+      `  [[ -z "$BASE_FILTER" || "$BASE_FILTER" == '${openBaseBranch}' ]] || exit 0\n` +
+      (openBranch ? '  if [[ "$JSON_FILTER" == number ]]; then echo 42; exit 0; fi\n' : '') +
       (openBaseBranch
         ? `  if [[ "$JSON_FILTER" == *baseRefName* && "$JQ_FILTER" == *".baseRefName"* ]]; then ${openLine}; else echo '${openBranch}'; fi\n`
         : `  ${openLine}\n`) +
@@ -220,10 +223,12 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
     'configured proxy', 'custom tracking ref', 'excluded tracking ref', 'accepting pre-push', 'rejecting pre-push',
     'partial enumeration', 'advanced remote branch', 'late open PR head', 'late open PR base',
     'late local branch', 'late checkout', 'late open PR dry run', 'failed head lookup', 'failed base lookup',
-    'shared tracking ref', 'default pack commands'
+    'shared tracking ref', 'removed shared mapping', 'default pack commands', 'custom vcs',
+    'unrelated open PR', 'branch created by pre-push', 'checkout by pre-push'
   ]) {
     test(`pinned cleanup with ${change}: only delete the verified branch and matching tracking ref`, () => {
-      const branch = change === 'late local branch' ? 'agent/finished' : 'perf/finished';
+      const branch = ['late local branch', 'branch created by pre-push'].includes(change) ? 'agent/finished'
+        : change === 'checkout by pre-push' ? 'work/finished' : 'perf/finished';
       const { repoDir, originPath, branchSha } = makeRepoWithRemoteBranch('main', branch);
       const customTracking = change === 'custom tracking ref' || change === 'excluded tracking ref';
       const trackingRef = `refs/remotes/${customTracking ? 'custom' : 'origin'}/${branch}`;
@@ -239,7 +244,10 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
           assert.equal(runHumanCmd('git', ['config', '--add', 'remote.origin.fetch', '^refs/heads/perf/*'], repoDir).status, 0);
         }
       }
-      if (change === 'shared tracking ref') {
+      if (change === 'custom vcs') {
+        assert.equal(runHumanCmd('git', ['config', 'remote.origin.vcs', 'custom'], repoDir).status, 0);
+      }
+      if (change === 'shared tracking ref' || change === 'removed shared mapping') {
         assert.equal(runHumanCmd('git', ['config', 'remote.other.fetch', '+refs/heads/*:refs/remotes/origin/*'], repoDir).status, 0);
       }
       if (change === 'default pack commands') {
@@ -255,12 +263,16 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
           '[ "$(git config --get core.hooksPath)" = "./local-hooks" ] || exit 1',
           'printf "%s\\n" "$1" > hook-remote',
           'cat > hook-refs',
+          ...(change === 'branch created by pre-push' ? [`git branch '${branch}' '${branchSha}' || exit 1`] : []),
+          ...(change === 'checkout by pre-push' ? [`git checkout -b '${branch}' '${branchSha}' || exit 1`] : []),
           change === 'rejecting pre-push' ? '[ "$1" != origin ]' : '[ "$1" = origin ]'
         ].join('\n'), { mode: 0o755 });
       }
 
       let beforeMerged = '';
-      if (change === 'advanced tracking ref') {
+      if (change === 'removed shared mapping') {
+        beforeMerged = 'git config --unset remote.other.fetch || exit 1';
+      } else if (change === 'advanced tracking ref') {
         beforeMerged = `git update-ref "${trackingRef}" "${baseSha}" || exit 1`;
       } else if (change === 'replacement origin' || change === 'late URL rewrite') {
         assert.equal(runHumanCmd('git', ['clone', '--bare', originPath, replacement], repoDir).status, 0);
@@ -271,6 +283,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       }
       const { fakeBin } = makeFakeGh({
         mergedBranch: branch, mergedSha: branchSha, beforeMerged,
+        ...(change === 'unrelated open PR' ? { openBranch: 'feature/other', openBaseBranch: 'main' } : {}),
         lateOpen: change === 'late open PR head' ? 'head' : change.startsWith('late open PR') ? 'base' : '',
         failedOpen: change.startsWith('failed ') ? change.split(' ')[1] : '',
         duringOpenRecheck: change === 'late local branch' ? `git branch '${branch}' '${branchSha}' || exit 1`
@@ -290,12 +303,15 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
 
       assert.equal(result.status, 0, result.stderr);
       const rejected = ['rejecting pre-push', 'partial enumeration', 'advanced remote branch', 'late local branch', 'late checkout'].includes(change) ||
-        change.startsWith('late open PR') || change.startsWith('failed ');
+        change.startsWith('late open PR') || change.startsWith('failed ') || change.endsWith('by pre-push') || change === 'custom vcs';
       if (!rejected) assert.match(result.stdout, /Deleted remote merged-PR branch/);
       if (change.endsWith('dry run')) assert.doesNotMatch(result.stdout, /Would delete remote merged-PR branch/);
       if (change.endsWith('pre-push')) {
         assert.equal(fs.readFileSync(path.join(repoDir, 'hook-remote'), 'utf8').trim(), 'origin');
-        assert.match(fs.readFileSync(path.join(repoDir, 'hook-refs'), 'utf8'), /refs\/heads\/perf\/finished/);
+        assert.ok(fs.readFileSync(path.join(repoDir, 'hook-refs'), 'utf8').includes(`refs/heads/${branch}`));
+        if (change.endsWith('by pre-push')) {
+          assert.equal(runHumanCmd('git', ['rev-parse', `refs/heads/${branch}`], repoDir).stdout.trim(), branchSha);
+        }
       }
       // Inspect the bare repository directly: the late rewrite would also
       // redirect an ls-remote assertion to the alternate repository.
@@ -311,7 +327,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       const tracking = runHumanCmd('git', ['rev-parse', '--verify', trackingRef], repoDir);
       // Repointing origin (including via URL rewrite) must leave its tracking
       // ref alone even though the pinned push targeted the original repository.
-      if (!rejected && !['advanced tracking ref', 'replacement origin', 'late URL rewrite', 'excluded tracking ref', 'shared tracking ref'].includes(change)) {
+      if (!rejected && !['advanced tracking ref', 'replacement origin', 'late URL rewrite', 'excluded tracking ref', 'shared tracking ref', 'removed shared mapping'].includes(change)) {
         assert.notEqual(tracking.status, 0);
       } else {
         assert.equal(tracking.status, 0, tracking.stderr);

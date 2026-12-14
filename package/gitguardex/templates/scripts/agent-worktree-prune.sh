@@ -2029,6 +2029,41 @@ remote_pr_repo() {
   printf '%s/%s\n' "${host,,}" "${repo,,}"
 }
 
+remote_pr_unowned() {
+  local repo_root="$1" branch="$2" tree_refs local_refs local_ref
+  # Re-read the worktree registry after the network requests since an
+  # earlier snapshot cannot establish current worktree ownership.
+  if ! tree_refs="$(git -C "$repo_root" worktree list --porcelain 2>/dev/null)"; then
+    return 1
+  fi
+  if [[ $'\n'$tree_refs$'\n' == *$'\n'"branch refs/heads/${branch}"$'\n'* ]]; then
+    return 1
+  fi
+  # A surviving local agent branch may have been kept by an idle, lock,
+  # or dirty-worktree guard. Preserve it even if the lookup itself fails.
+  if [[ "$branch" == agent/* || "$branch" == work/* ]]; then
+    # for-each-ref can silently omit a dangling symbolic branch ref.
+    if git -C "$repo_root" symbolic-ref --quiet --no-recurse "refs/heads/${branch}" >/dev/null 2>&1; then
+      return 1
+    elif [[ "$?" -ne 1 ]]; then
+      return 1
+    fi
+    if ! local_refs="$(git -C "$repo_root" for-each-ref --format='%(refname)' "refs/heads/${branch}" 2>&1)"; then
+      return 1
+    fi
+    # Git may report a broken ref on stderr and still return success.
+    # A diagnostic is not evidence that the branch has no local copy.
+    while IFS= read -r local_ref; do
+      case "$local_ref" in
+        "refs/heads/${branch}") return 1 ;;
+        ""|"refs/heads/${branch}/"*) ;;
+        *) return 1 ;;
+      esac
+    done <<< "$local_refs"
+  fi
+  return 0
+}
+
 # Use the URLs already checked, not the mutable origin alias. Git config
 # environment entries can carry HTTPS credentials without putting them in argv.
 remote_pr_git() (
@@ -2065,7 +2100,7 @@ remote_pr_git() (
       hook_path="$(cd "$hook_dir" && pwd -P)" || return 1
       hook_dir="$hook_path"
       cat > "$hook_dir/pre-push" <<'HOOK' || return 1
-#!/bin/sh
+#!/usr/bin/env bash
 [ "$#" -ne 1 ] || { [ "$1" = --guardex-exec-check ]; exit; }
 # Restore the original Git configuration for the hook and its child commands.
 if [ "${GUARDEX_ORIGIN_CONFIG_COUNT+x}" ]; then
@@ -2083,8 +2118,12 @@ if [ "${GUARDEX_ORIGIN_PINNED_SSH:-}" = 1 ]; then
     unset GIT_SSH_VARIANT
   fi
 fi
-exec "$GUARDEX_ORIGIN_PRE_PUSH" origin "$2"
+"$GUARDEX_ORIGIN_PRE_PUSH" origin "$2" || exit $?
 HOOK
+      # The hook may have created or checked out the branch during push.
+      declare -f remote_pr_unowned >> "$hook_dir/pre-push" || return 1
+      echo 'remote_pr_unowned "$GUARDEX_PRUNE_ROOT" "$GUARDEX_PRUNE_BRANCH"' >> "$hook_dir/pre-push" || return 1
+      export GUARDEX_PRUNE_ROOT="$repo_root" GUARDEX_PRUNE_BRANCH="$_rmp_b"
       chmod u+x -- "$hook_dir/pre-push" || return 1
       # chmod alone succeeds even on a noexec mount. Do not let Git silently
       # ignore this wrapper and thereby skip the original policy.
@@ -2125,6 +2164,7 @@ HOOK
 remote_pr_tracking_ref_unambiguous() {
   local source="$1" ref="$2" spec from dest prefix suffix middle all_fetch key
   all_fetch="$(git -C "$repo_root" config --get-regexp '^remote\..*\.fetch$' 2>/dev/null)" || return 1
+  [[ "$all_fetch" == "$_rmp_all_fetch" ]] || return 1
   # A separate remote may populate the same tracking namespace. Don't
   # delete a ref if any non-origin mapping could have written it.
   while IFS=' ' read -r key spec; do
@@ -2234,7 +2274,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   _rmp_standard_pack=1
   # A custom remote helper command can route the validated URL to any
   # repository on the server, so automated deletion cannot trust it.
-  for _rmp_setting in uploadpack receivepack; do
+  for _rmp_setting in uploadpack receivepack vcs; do
     if _rmp_value="$(git -C "$repo_root" config --get "remote.origin.$_rmp_setting" 2>/dev/null)"; then
       case "$_rmp_setting:$_rmp_value" in
         uploadpack:git-upload-pack|receivepack:git-receive-pack) ;;
@@ -2268,7 +2308,8 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
     # Snapshot ordinary tracking refs before the network queries. Use these
     # exact old values as CAS guards; they may predate the final remote tip.
     _rmp_fetch_refs="$(git -C "$repo_root" config --get-all remote.origin.fetch 2>/dev/null || true)"
-    if _rmp_tracking_raw="$(git -C "$repo_root" for-each-ref \
+    if _rmp_all_fetch="$(git -C "$repo_root" config --get-regexp '^remote\..*\.fetch$' 2>/dev/null)" &&
+       _rmp_tracking_raw="$(git -C "$repo_root" for-each-ref \
       --format='%(objectname) %(refname) %(symref)' refs/remotes 2>/dev/null)"; then
       while IFS=' ' read -r _rmp_sha _rmp_tracking_ref _rmp_symref; do
         if [[ "$_rmp_sha" =~ ^[0-9a-f]{40}$ && "$_rmp_tracking_ref" == refs/remotes/* && -z "$_rmp_symref" ]]; then
@@ -2388,36 +2429,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
         echo "[agent-worktree-prune] Preserved remote branch: open PR or PR recheck unavailable: ${_rmp_b}" >&2
         continue
       fi
-      # Re-read the worktree registry after the network requests since an
-      # earlier snapshot cannot establish current worktree ownership.
-      if ! _rmp_tree_refs="$(git -C "$repo_root" worktree list --porcelain 2>/dev/null)"; then
-        continue
-      fi
-      if [[ $'\n'$_rmp_tree_refs$'\n' == *$'\n'"branch refs/heads/${_rmp_b}"$'\n'* ]]; then
-        continue
-      fi
-      # A surviving local agent branch may have been kept by an idle, lock,
-      # or dirty-worktree guard. Preserve it even if the lookup itself fails.
-      if [[ "$_rmp_b" == agent/* || "$_rmp_b" == work/* ]]; then
-        # for-each-ref can silently omit a dangling symbolic branch ref.
-        if git -C "$repo_root" symbolic-ref --quiet --no-recurse "refs/heads/${_rmp_b}" >/dev/null 2>&1; then
-          continue
-        elif [[ "$?" -ne 1 ]]; then
-          continue
-        fi
-        if ! _rmp_local_refs="$(git -C "$repo_root" for-each-ref --format='%(refname)' "refs/heads/${_rmp_b}" 2>&1)"; then
-          continue
-        fi
-        # Git may report a broken ref on stderr and still return success.
-        # A diagnostic is not evidence that the branch has no local copy.
-        while IFS= read -r _rmp_local_ref; do
-          case "$_rmp_local_ref" in
-            "refs/heads/${_rmp_b}") continue 2 ;;
-            ""|"refs/heads/${_rmp_b}/"*) ;;
-            *) continue 2 ;;
-          esac
-        done <<< "$_rmp_local_refs"
-      fi
+      remote_pr_unowned "$repo_root" "$_rmp_b" || continue
       # Respect --max-branches.
       if ! reserve_branch_slot "$_rmp_b"; then
         echo "[agent-worktree-prune] Skipping branch limit: ${_rmp_b}"
