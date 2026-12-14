@@ -2334,7 +2334,8 @@ def main() -> None:
     session_id = input_data.get("session_id", "unknown")
     tool_input = input_data.get("tool_input", {})
     heavy_rewrite = sys.argv[1:] == ["--heavy-only", "--rewrite"]
-    heavy_only = heavy_rewrite or sys.argv[1:] == ["--heavy-only"]
+    codex_heavy_rewrite = sys.argv[1:] == ["--heavy-only", "--rewrite-codex"]
+    heavy_only = heavy_rewrite or codex_heavy_rewrite or sys.argv[1:] == ["--heavy-only"]
     shell_command = extract_shell_command(tool_input)
     if (sys.platform.startswith("linux") and (heavy_only or os.environ.get("GUARDEX_HEAVY_REQUIRE_SCOPE") == "1")
             and input_data.get("tool_name") in {"Bash", "exec_command", "shell_command", "local_shell", "shell", "Shell"}
@@ -2343,6 +2344,8 @@ def main() -> None:
         if queued is not None and input_data.get("tool_name") == "Bash":
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": queued}}))
             sys.exit(0)
+        # Codex checks rewritten argv. Rules on disk cannot prove the running
+        # session allows the original command, so require explicit queueing.
         print("[gx] Run this build, test, or dev server with gx run-heavy -- <command>.", file=sys.stderr)
         sys.exit(2)
     if heavy_only:

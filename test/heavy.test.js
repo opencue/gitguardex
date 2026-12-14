@@ -499,7 +499,9 @@ test('install-hooks registers the heavy guard in every Claude and Codex config o
       ],
     },
   });
-  write(codex, { hooks: {} });
+  write(codex, { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [
+    { type: 'command', command: '/usr/bin/python3 /old/skill_guard.py --heavy-only' },
+  ] }] } });
   mkdirSync(path.dirname(broken), { recursive: true });
   writeFileSync(broken, '{not json');
   const source = path.join(home, 'skill_guard.py');
@@ -523,7 +525,7 @@ test('install-hooks registers the heavy guard in every Claude and Codex config o
     assert.match(guards(file)[0].command, /--heavy-only --rewrite$/);
   }
   assert.equal(read(legacy).hooks.PreToolUse.length, 1);
-  assert.match(guards(codex)[0].command, /--heavy-only$/);
+  assert.match(guards(codex)[0].command, /--heavy-only --rewrite-codex$/);
 
   const second = installHeavyHooks({ home, env: {}, source });
   assert.ok(second.results.filter(({ file }) => file !== broken).every(({ status }) => status === 'unchanged'));
