@@ -2107,7 +2107,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       # or dirty-worktree guard. Preserve it even if the lookup itself fails.
       if [[ "$_rmp_b" == agent/* || "$_rmp_b" == work/* ]]; then
         if ! _rmp_local_refs="$(git -C "$repo_root" for-each-ref --format='%(refname)' "refs/heads/${_rmp_b}")" ||
-           [[ -n "$_rmp_local_refs" ]]; then
+           [[ $'\n'$_rmp_local_refs$'\n' == *$'\n'"refs/heads/${_rmp_b}"$'\n'* ]]; then
           continue
         fi
       fi

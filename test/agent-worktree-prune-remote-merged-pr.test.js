@@ -116,19 +116,24 @@ function fakeGhEmpty() {
 // ---------------------------------------------------------------------------
 
 defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
-  for (const { prefix, preserve, targeted } of [
+  for (const { prefix, preserve, targeted, localChild } of [
     { prefix: 'agent' },
     { prefix: 'work' },
     { prefix: 'agent', targeted: true },
+    { prefix: 'agent', localChild: true },
     { prefix: 'agent', preserve: 'open dependent PR' },
     { prefix: 'agent', preserve: 'local branch' },
-    { prefix: 'agent', preserve: 'different push remote' }
+    { prefix: 'agent', preserve: 'different push remote' },
+    { prefix: 'agent', preserve: 'local ref lookup error' }
   ]) {
-    test(`remote merged ${prefix} branch: ${preserve ?? (targeted ? 'look up older PR by head' : 'delete remote-only ref')}`, () => {
+    test(`remote merged ${prefix} branch: ${preserve ?? (targeted ? 'look up older PR by head' : localChild ? 'ignore local descendant ref' : 'delete remote-only ref')}`, () => {
       const branch = `${prefix}/finished`;
       const { repoDir, originPath, branchSha } = makeRepoWithRemoteBranch('main', branch);
       if (preserve !== 'local branch') {
         assert.equal(runHumanCmd('git', ['branch', '-D', branch], repoDir).status, 0);
+      }
+      if (localChild) {
+        assert.equal(runHumanCmd('git', ['branch', `${branch}/child`], repoDir).status, 0);
       }
       if (preserve === 'different push remote') {
         assert.equal(
@@ -146,10 +151,19 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       });
       const args = ['--base', 'main', '--delete-remote-branches', '--include-pr-merged'];
       if (targeted) args.push('--branch', branch);
-      if (preserve !== 'local branch') args.push('--delete-branches');
+      if (preserve !== 'local branch' && !localChild) args.push('--delete-branches');
+      if (preserve === 'local ref lookup error') {
+        const gitBin = runHumanCmd('sh', ['-c', 'command -v git'], repoDir).stdout.trim();
+        fs.writeFileSync(path.join(fakeBin, 'git'), [
+          '#!/usr/bin/env bash',
+          `if [[ "$3" == for-each-ref && "$5" == 'refs/heads/${branch}' ]]; then exit 128; fi`,
+          `exec ${JSON.stringify(gitBin)} "$@"`
+        ].join('\n'), { mode: 0o755 });
+      }
       const result = runWorktreePrune(args, repoDir, {
         GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
-        GUARDEX_PRUNE_NOW_EPOCH: '0'
+        GUARDEX_PRUNE_NOW_EPOCH: '0',
+        PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`
       });
 
       assert.equal(result.status, 0, result.stderr);
