@@ -2067,10 +2067,13 @@ remote_pr_git() (
       cat > "$hook_dir/pre-push" <<'HOOK' || return 1
 #!/bin/sh
 [ "$#" -ne 1 ] || { [ "$1" = --guardex-exec-check ]; exit; }
-# The wrapper's hooksPath override is the last command-scope config entry.
-# Restore the regular hooks path for Git calls made by the original hook.
-GIT_CONFIG_COUNT=$((GIT_CONFIG_COUNT - 1))
-export GIT_CONFIG_COUNT
+# Restore the original Git configuration for the hook and its child commands.
+if [ "${GUARDEX_ORIGIN_CONFIG_COUNT+x}" ]; then
+  GIT_CONFIG_COUNT=$GUARDEX_ORIGIN_CONFIG_COUNT
+  export GIT_CONFIG_COUNT
+else
+  unset GIT_CONFIG_COUNT
+fi
 if [ "${GUARDEX_ORIGIN_PINNED_SSH:-}" = 1 ]; then
   unset GIT_SSH_COMMAND
   if [ "${GUARDEX_ORIGIN_SSH_VARIANT+x}" ]; then
@@ -2088,6 +2091,11 @@ HOOK
       "$hook_dir/pre-push" --guardex-exec-check || return 1
       export GUARDEX_ORIGIN_PRE_PUSH="$hook"
       export GUARDEX_ORIGIN_PINNED_SSH="$_rmp_ssh"
+      if [[ ${GIT_CONFIG_COUNT+x} ]]; then
+        export GUARDEX_ORIGIN_CONFIG_COUNT="$GIT_CONFIG_COUNT"
+      else
+        unset GUARDEX_ORIGIN_CONFIG_COUNT
+      fi
       if [[ ${GIT_SSH_VARIANT+x} ]]; then
         export GUARDEX_ORIGIN_SSH_VARIANT="$GIT_SSH_VARIANT"
       else
@@ -2113,6 +2121,28 @@ HOOK
   [[ "$fetch_count" -eq 1 && "$push_count" -eq 1 ]] || return 1
   "${_rmp_git[@]}" "$@"
 )
+
+remote_pr_tracking_ref_unambiguous() {
+  local source="$1" ref="$2" spec from dest prefix suffix middle
+  while IFS= read -r spec; do
+    [[ "$spec" != ^* && "$spec" == *:* ]] || continue
+    from="${spec%%:*}"
+    from="${from#+}"
+    dest="${spec#*:}"
+    if [[ "$dest" == *\** ]]; then
+      prefix="${dest%%\**}"
+      suffix="${dest#*\*}"
+      [[ "$ref" == "$prefix"*"$suffix" && "$from" == *\** ]] || continue
+      middle="${ref#"$prefix"}"
+      middle="${middle%"$suffix"}"
+      from="${from%%\**}$middle${from#*\*}"
+    else
+      [[ "$ref" == "$dest" ]] || continue
+    fi
+    [[ "$from" == "$source" ]] || return 1
+  done <<< "$_rmp_fetch_refs"
+  return 0
+}
 
 remote_pr_prune_tracking_refs() {
   local source="refs/heads/$1" spec from ref prefix suffix middle sha
@@ -2151,6 +2181,7 @@ remote_pr_prune_tracking_refs() {
     [[ "$ref" == refs/remotes/* ]] || continue
     sha="${_rmp_tracking_shas[$ref]:-}"
     [[ -n "$sha" ]] || continue
+    remote_pr_tracking_ref_unambiguous "$source" "$ref" || continue
     if git -C "$repo_root" symbolic-ref --quiet --no-recurse "$ref" >/dev/null 2>&1; then
       continue
     elif [[ "$?" -ne 1 ]]; then
@@ -2336,6 +2367,20 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
         # Remote sha advanced past the merged PR head → preserve.
         continue
       fi
+      # Cut the gap between the batch open-PR snapshot and deletion. The
+      # lease protects branch changes; GitHub's PR state is not part of it.
+      if ! remote_pr_has_no_open_pr "$_rmp_b"; then
+        echo "[agent-worktree-prune] Preserved remote branch: open PR or PR recheck unavailable: ${_rmp_b}" >&2
+        continue
+      fi
+      # Re-read the worktree registry after the network requests since an
+      # earlier snapshot cannot establish current worktree ownership.
+      if ! _rmp_tree_refs="$(git -C "$repo_root" worktree list --porcelain 2>/dev/null)"; then
+        continue
+      fi
+      if grep -Fqx -- "branch refs/heads/${_rmp_b}" <<< "$_rmp_tree_refs"; then
+        continue
+      fi
       # A surviving local agent branch may have been kept by an idle, lock,
       # or dirty-worktree guard. Preserve it even if the lookup itself fails.
       if [[ "$_rmp_b" == agent/* || "$_rmp_b" == work/* ]]; then
@@ -2366,12 +2411,6 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       # Dry-run: report without acting.
       if [[ "$DRY_RUN" -eq 1 ]]; then
         echo "[agent-worktree-prune] [dry-run] Would delete remote merged-PR branch: ${_rmp_b}"
-        continue
-      fi
-      # Cut the gap between the batch open-PR snapshot and deletion. The
-      # lease protects branch changes; GitHub's PR state is not part of it.
-      if ! remote_pr_has_no_open_pr "$_rmp_b"; then
-        echo "[agent-worktree-prune] Preserved remote branch: open PR or PR recheck unavailable: ${_rmp_b}" >&2
         continue
       fi
       # Delete remote with force-with-lease so a concurrent push since the

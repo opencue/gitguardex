@@ -156,7 +156,7 @@ function makeRepoWithRemoteBranch(baseBranch, extraBranch) {
 // - reports no open PRs for everything else
 function makeFakeGh({
   mergedBranch = '', mergedSha = '', openBranch = '', openBaseBranch = '', onlyWhenTargeted = false,
-  expectedRepo = '', crossRepo = false, beforeMerged = '', lateOpen = ''
+  expectedRepo = '', crossRepo = false, beforeMerged = '', lateOpen = '', duringOpenRecheck = ''
 } = {}) {
   const openLine = openBranch ? `echo '${[openBranch, openBaseBranch].filter(Boolean).join(' ')}'` : 'true';
   const mergedLine = mergedBranch ? `echo '${mergedBranch} ${mergedSha}'` : 'true';
@@ -181,6 +181,7 @@ function makeFakeGh({
       'done\n' +
       (expectedRepo ? `[[ "$REPO_FILTER" == '${expectedRepo}' ]] || exit 1\n` : '') +
       'if [[ -n "${HAS_OPEN:-}" ]]; then\n' +
+      (duringOpenRecheck ? `  if [[ "$BASE_FILTER" == '${mergedBranch}' ]]; then ${duringOpenRecheck}; fi\n` : '') +
       (lateOpen ? `  if [[ "$${lateOpen === 'head' ? 'HEAD_FILTER' : 'BASE_FILTER'}" == '${mergedBranch}' ]]; then echo 42; exit 0; fi\n` : '') +
       (openBaseBranch
         ? `  if [[ "$JSON_FILTER" == *baseRefName* && "$JQ_FILTER" == *".baseRefName"* ]]; then ${openLine}; else echo '${openBranch}'; fi\n`
@@ -216,10 +217,11 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
   for (const change of [
     'none', 'stale tracking ref', 'advanced tracking ref', 'replacement origin', 'late URL rewrite',
     'configured proxy', 'custom tracking ref', 'excluded tracking ref', 'accepting pre-push', 'rejecting pre-push',
-    'partial enumeration', 'advanced remote branch', 'late open PR head', 'late open PR base'
+    'partial enumeration', 'advanced remote branch', 'late open PR head', 'late open PR base',
+    'late local branch', 'late open PR dry run'
   ]) {
     test(`pinned cleanup with ${change}: only delete the verified branch and matching tracking ref`, () => {
-      const branch = 'perf/finished';
+      const branch = change === 'late local branch' ? 'agent/finished' : 'perf/finished';
       const { repoDir, originPath, branchSha } = makeRepoWithRemoteBranch('main', branch);
       const customTracking = change === 'custom tracking ref' || change === 'excluded tracking ref';
       const trackingRef = `refs/remotes/${customTracking ? 'custom' : 'origin'}/${branch}`;
@@ -260,9 +262,12 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       }
       const { fakeBin } = makeFakeGh({
         mergedBranch: branch, mergedSha: branchSha, beforeMerged,
-        lateOpen: change.startsWith('late open PR') ? change.split(' ').at(-1) : ''
+        lateOpen: change === 'late open PR head' ? 'head' : change.startsWith('late open PR') ? 'base' : '',
+        duringOpenRecheck: change === 'late local branch' ? `git branch '${branch}' '${branchSha}' || exit 1` : ''
       });
-      const result = runWorktreePrune(['--base', 'main', '--delete-remote-branches', '--include-pr-merged'], repoDir, {
+      const args = ['--base', 'main', '--delete-remote-branches', '--include-pr-merged'];
+      if (change.endsWith('dry run')) args.push('--dry-run');
+      const result = runWorktreePrune(args, repoDir, {
         GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
         GUARDEX_PRUNE_NOW_EPOCH: '0'
       }, {
@@ -273,9 +278,10 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       });
 
       assert.equal(result.status, 0, result.stderr);
-      const rejected = ['rejecting pre-push', 'partial enumeration', 'advanced remote branch'].includes(change) ||
+      const rejected = ['rejecting pre-push', 'partial enumeration', 'advanced remote branch', 'late local branch'].includes(change) ||
         change.startsWith('late open PR');
       if (!rejected) assert.match(result.stdout, /Deleted remote merged-PR branch/);
+      if (change.endsWith('dry run')) assert.doesNotMatch(result.stdout, /Would delete remote merged-PR branch/);
       if (change.endsWith('pre-push')) {
         assert.equal(fs.readFileSync(path.join(repoDir, 'hook-remote'), 'utf8').trim(), 'origin');
         assert.match(fs.readFileSync(path.join(repoDir, 'hook-refs'), 'utf8'), /refs\/heads\/perf\/finished/);
