@@ -100,7 +100,7 @@ function installHeavyHooks({ home = homedir(), env = process.env, source } = {})
   const base = `${JSON.stringify(python)} ${JSON.stringify(hook)} --heavy-only`;
   const results = [];
   const files = agentConfigFiles(home, env);
-  for (const [kind, command] of [['claude', `${base} --rewrite`], ['codex', base]]) {
+  for (const [kind, command] of [['claude', `${base} --rewrite`], ['codex', `${base} --rewrite-codex`]]) {
     for (const file of files[kind]) {
       if (!fs.existsSync(file)) continue;
       try {

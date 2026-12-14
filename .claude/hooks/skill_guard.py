@@ -2322,6 +2322,65 @@ def queued_heavy_tool_input(tool_input: dict, shell_command: str) -> "dict | Non
     return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- bash -c {shlex.quote(shell_command)}"}
 
 
+def queued_codex_heavy_input(tool_input: dict, command: str) -> "dict | None":
+    # Prefix a single literal invocation only. A compound or background shell
+    # could change semantics or start a process outside the queue.
+    if (tool_input.get("command") != command or tool_input.get("run_in_background")
+            or tool_input.get("sandbox_permissions") == "require_escalated"
+            or not re.fullmatch(r"[a-zA-Z0-9_./:@=+, -]+", command)):
+        return None
+    executables = HEAVY_JS_TOOLS | {"node", "npm", "npx", "pnpm", "yarn", "bun", "bunx", "vite", "next", "astro"}
+    if command.split()[0] not in executables:
+        return None
+    gx = shutil.which("gx")
+    if not gx:
+        return None
+    return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- {command}"}
+
+
+def codex_rules_allow_heavy_rewrite(command: str, cwd: str) -> bool:
+    # Codex evaluates exec-policy against the rewritten argv. Also check the
+    # original argv so prefixing gx cannot hide a local forbidden/prompt rule.
+    if not cwd or not Path(cwd).is_absolute():
+        return False
+    try:
+        workdir = Path(cwd).resolve()
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        roots = [Path("/etc/codex"), home, *(p / ".codex" for p in (workdir, *workdir.parents))]
+        rules = dict.fromkeys(path for root in roots for path in sorted((root / "rules").glob("*.rules")))
+        if not rules:
+            return True
+        # Use the running Codex binary when possible; a PATH entry may be a
+        # profile launcher that would reload or rewrite config inside the hook.
+        codex = None
+        pid = os.getppid()
+        for _ in range(6):
+            try:
+                exe = Path(f"/proc/{pid}/exe").resolve(strict=True)
+                if exe.name == "codex" or exe.name.startswith(("codex-x86_64-", "codex-aarch64-")):
+                    codex = str(exe)
+                    break
+                status = Path(f"/proc/{pid}/status").read_text()
+                parent = re.search(r"^PPid:\s+(\d+)$", status, re.MULTILINE)
+                if not parent or int(parent[1]) <= 1:
+                    break
+                pid = int(parent[1])
+            except OSError:
+                break
+        codex = codex or shutil.which("codex")
+        if not codex:
+            return False
+        rule_args = [arg for path in rules for arg in ("--rules", str(path))]
+        result = subprocess.run(
+            [codex, "execpolicy", "check", *rule_args, "--", *command.split()],
+            capture_output=True, text=True, timeout=2, check=True,
+        )
+        report = json.loads(result.stdout)
+        return isinstance(report, dict) and isinstance(report.get("matchedRules"), list) and report.get("decision") in (None, "allow")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def main() -> None:
     if len(sys.argv) == 6 and sys.argv[1] == "--adaptive-command-lock":
         run_with_adaptive_command_lock(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
@@ -2334,7 +2393,8 @@ def main() -> None:
     session_id = input_data.get("session_id", "unknown")
     tool_input = input_data.get("tool_input", {})
     heavy_rewrite = sys.argv[1:] == ["--heavy-only", "--rewrite"]
-    heavy_only = heavy_rewrite or sys.argv[1:] == ["--heavy-only"]
+    codex_heavy_rewrite = sys.argv[1:] == ["--heavy-only", "--rewrite-codex"]
+    heavy_only = heavy_rewrite or codex_heavy_rewrite or sys.argv[1:] == ["--heavy-only"]
     shell_command = extract_shell_command(tool_input)
     if (sys.platform.startswith("linux") and (heavy_only or os.environ.get("GUARDEX_HEAVY_REQUIRE_SCOPE") == "1")
             and input_data.get("tool_name") in {"Bash", "exec_command", "shell_command", "local_shell", "shell", "Shell"}
@@ -2343,6 +2403,20 @@ def main() -> None:
         if queued is not None and input_data.get("tool_name") == "Bash":
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": queued}}))
             sys.exit(0)
+        if codex_heavy_rewrite and input_data.get("hook_event_name") == "PreToolUse" and input_data.get("tool_name") == "Bash":
+            queued = queued_codex_heavy_input(tool_input, shell_command)
+            cwd = input_data.get("cwd", "")
+            if queued is not None and codex_rules_allow_heavy_rewrite(shell_command, cwd):
+                repo_root = resolve_repo_root("", cwd)
+                if guardex_repo_is_enabled(repo_root):
+                    error = ensure_non_agent_shell_command_allowed(repo_root, shell_command, session_id, cwd)
+                    if error:
+                        print(error, file=sys.stderr)
+                        sys.exit(2)
+                print(json.dumps({"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": queued,
+                }}))
+                sys.exit(0)
         print("[gx] Run this build, test, or dev server with gx run-heavy -- <command>.", file=sys.stderr)
         sys.exit(2)
     if heavy_only:

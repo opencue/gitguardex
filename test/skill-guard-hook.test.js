@@ -422,6 +422,70 @@ function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {
   };
 }
 
+test('Codex heavy hook rewrites direct foreground calls only', { skip: process.platform !== 'linux' }, (t) => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-guard-codex-gx-'));
+  t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
+  const gx = path.join(bin, 'gx');
+  fs.writeFileSync(gx, '#!/bin/sh\n', { mode: 0o700 });
+  const codexHome = path.join(bin, 'codex-home');
+  const policyLog = path.join(bin, 'policy-argv');
+  fs.writeFileSync(path.join(bin, 'codex'), [
+    '#!/bin/sh',
+    'printf "%s\\n" "$@" > "$TEST_POLICY_LOG"',
+    'printf \'{"matchedRules":[],"decision":"%s"}\\n\' "$TEST_POLICY_DECISION"',
+    '',
+  ].join('\n'), { mode: 0o700 });
+  const run = (command, extra = {}, policyDecision = 'allow') => cp.spawnSync('python3', [hookPath, '--heavy-only', '--rewrite-codex'], {
+    input: JSON.stringify({
+      ...bashPayload(command, repoRoot),
+      hook_event_name: 'PreToolUse',
+      tool_input: { command, workdir: repoRoot, ...extra },
+    }),
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      CODEX_HOME: codexHome,
+      TEST_POLICY_LOG: policyLog,
+      TEST_POLICY_DECISION: policyDecision,
+    },
+  });
+
+  const command = 'pnpm --filter web test src/nav.test.ts';
+  const result = run(command);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout).hookSpecificOutput, {
+    hookEventName: 'PreToolUse',
+    permissionDecision: 'allow',
+    updatedInput: { command: `${gx} run-heavy -- ${command}`, workdir: repoRoot },
+  });
+  assert.equal(run(`${gx} run-heavy -- ${command}`).stdout, '');
+  assert.equal(run('git status').stdout, '');
+  for (const [shell, extra] of [
+    ['pnpm dev &'],
+    ['pnpm dev', { run_in_background: true }],
+    ['pnpm test', { sandbox_permissions: 'require_escalated' }],
+    ['pnpm test; echo done'],
+    ['bash -c "pnpm test"'],
+  ]) {
+    const denied = run(shell, extra);
+    assert.equal(denied.status, 2, shell);
+    assert.equal(denied.stdout, '');
+  }
+  const rules = path.join(codexHome, 'rules', 'default.rules');
+  fs.mkdirSync(path.dirname(rules), { recursive: true });
+  fs.writeFileSync(rules, '# Native rule fixture\n');
+  for (const decision of ['forbidden', 'prompt']) {
+    const denied = run(command, {}, decision);
+    assert.equal(denied.status, 2, decision);
+    assert.equal(denied.stdout, '');
+    assert.deepEqual(fs.readFileSync(policyLog, 'utf8').trim().split('\n'), [
+      'execpolicy', 'check', '--rules', rules, '--', ...command.split(' '),
+    ]);
+  }
+  assert.equal(run(command).status, 0);
+});
+
 test('skill_guard ALLOWS writing a file OUTSIDE the repo on a protected branch (memory writes)', () => {
   const dir = makeRepoOn('main');
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-guard-outside-'));

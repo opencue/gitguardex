@@ -74,8 +74,10 @@ For local Codex and Claude Code, run `gx mem-doctor --install-hooks` from a
 gitguardex checkout. It registers a shell `PreToolUse` hook in `~/.claude`,
 `~/.codex`, `$CLAUDE_CONFIG_DIR`, and every cue profile runtime. In Claude Code
 the hook (`skill_guard.py --heavy-only --rewrite`) rewrites a direct build or
-test into `gx run-heavy -- bash -c '<command>'`; in Codex, and for background
-shells, it rejects the command and asks for `gx run-heavy -- <command>`. Re-run
+test into `gx run-heavy -- bash -c '<command>'`. In Codex, supported direct
+foreground calls are prefixed with `gx run-heavy --` without changing the
+working directory. Background, compound, and unsupported calls still require
+an explicit `gx run-heavy -- <command>`. Re-run
 it after a profile is added. It is not a general shell parser or a security
 boundary. Existing jobs are not retroactively contained.
 
