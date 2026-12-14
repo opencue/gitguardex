@@ -72,16 +72,20 @@ function makeRepoWithRemoteBranch(baseBranch, extraBranch) {
 // - reports `mergedBranch` as MERGED with sha `mergedSha` in merged list
 // - reports `openBranch` (optional) as open in open list
 // - reports no open PRs for everything else
-function makeFakeGh({ mergedBranch = '', mergedSha = '', openBranch = '', openBaseBranch = '' } = {}) {
-  const openLine = openBranch ? `echo '${openBranch} ${openBaseBranch}'` : 'true';
+function makeFakeGh({
+  mergedBranch = '', mergedSha = '', openBranch = '', openBaseBranch = '', onlyWhenTargeted = false
+} = {}) {
+  const openLine = openBranch ? `echo '${[openBranch, openBaseBranch].filter(Boolean).join(' ')}'` : 'true';
   const mergedLine = mergedBranch ? `echo '${mergedBranch} ${mergedSha}'` : 'true';
   return createFakeGhScript(
     'PREV=""\n' +
       'HAS_MERGED=""\n' +
       'HAS_OPEN=""\n' +
+      'HEAD_FILTER=""\n' +
       'for arg; do\n' +
       '  if [[ "$PREV" == "--state" && "$arg" == "merged" ]]; then HAS_MERGED=1; fi\n' +
       '  if [[ "$PREV" == "--state" && "$arg" == "open" ]];   then HAS_OPEN=1;   fi\n' +
+      '  if [[ "$PREV" == "--head" ]]; then HEAD_FILTER="$arg"; fi\n' +
       '  PREV="$arg"\n' +
       'done\n' +
       'if [[ -n "${HAS_OPEN:-}" ]]; then\n' +
@@ -89,6 +93,7 @@ function makeFakeGh({ mergedBranch = '', mergedSha = '', openBranch = '', openBa
       '  exit 0\n' +
       'fi\n' +
       'if [[ -n "${HAS_MERGED:-}" ]]; then\n' +
+      (onlyWhenTargeted ? `  [[ "$HEAD_FILTER" == '${mergedBranch}' ]] || exit 0\n` : '') +
       `  ${mergedLine}\n` +
       '  exit 0\n' +
       'fi\n' +
@@ -111,27 +116,47 @@ function fakeGhEmpty() {
 // ---------------------------------------------------------------------------
 
 defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
-  for (const [prefix, dependentPR] of [['agent', false], ['work', false], ['agent', true]]) {
-    test(`reconciles a remote-only ${prefix} branch (open dependent PR: ${dependentPR})`, () => {
+  for (const { prefix, preserve, targeted } of [
+    { prefix: 'agent' },
+    { prefix: 'work' },
+    { prefix: 'agent', targeted: true },
+    { prefix: 'agent', preserve: 'open dependent PR' },
+    { prefix: 'agent', preserve: 'local branch' },
+    { prefix: 'agent', preserve: 'different push remote' }
+  ]) {
+    test(`remote merged ${prefix} branch: ${preserve ?? (targeted ? 'look up older PR by head' : 'delete remote-only ref')}`, () => {
       const branch = `${prefix}/finished`;
-      const { repoDir, branchSha } = makeRepoWithRemoteBranch('main', branch);
-      assert.equal(runHumanCmd('git', ['branch', '-D', branch], repoDir).status, 0);
+      const { repoDir, originPath, branchSha } = makeRepoWithRemoteBranch('main', branch);
+      if (preserve !== 'local branch') {
+        assert.equal(runHumanCmd('git', ['branch', '-D', branch], repoDir).status, 0);
+      }
+      if (preserve === 'different push remote') {
+        assert.equal(
+          runHumanCmd('git', ['remote', 'set-url', '--push', 'origin', `${originPath}.other`], repoDir).status,
+          0
+        );
+      }
 
       const { fakeBin } = makeFakeGh({
         mergedBranch: branch,
         mergedSha: branchSha,
-        openBranch: dependentPR ? 'feat/stacked' : '',
-        openBaseBranch: dependentPR ? branch : ''
+        openBranch: preserve === 'open dependent PR' ? 'feat/stacked' : '',
+        openBaseBranch: preserve === 'open dependent PR' ? branch : '',
+        onlyWhenTargeted: targeted
       });
-      const result = runWorktreePrune(['--base', 'main', '--delete-branches', '--delete-remote-branches', '--include-pr-merged'], repoDir, {
+      const args = ['--base', 'main', '--delete-remote-branches', '--include-pr-merged'];
+      if (targeted) args.push('--branch', branch);
+      if (preserve !== 'local branch') args.push('--delete-branches');
+      const result = runWorktreePrune(args, repoDir, {
         GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
         GUARDEX_PRUNE_NOW_EPOCH: '0'
       });
 
       assert.equal(result.status, 0, result.stderr);
+      if (preserve === 'different push remote') assert.match(result.stderr, /fetch and push targets do not match/);
       const remote = runHumanCmd('git', ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], repoDir);
       assert.equal(remote.status, 0, remote.stderr);
-      assert.equal(remote.stdout.trim(), dependentPR ? `${branchSha}\trefs/heads/${branch}` : '');
+      assert.equal(remote.stdout.trim(), preserve ? `${branchSha}\trefs/heads/${branch}` : '');
     });
   }
 

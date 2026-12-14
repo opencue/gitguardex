@@ -1985,8 +1985,19 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   _rmp_pass_ok=0
   _rmp_origin="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
   _rmp_push_origin="$(git -C "$repo_root" remote get-url --push --all origin 2>/dev/null || true)"
+  _rmp_same_origin=0
+  if [[ -n "$_rmp_origin" && -n "$_rmp_push_origin" && "$_rmp_push_origin" != *$'\n'* ]]; then
+    if [[ "$_rmp_origin" == "$_rmp_push_origin" ]]; then
+      _rmp_same_origin=1
+    elif _rmp_fetch_repo="$(cd "$repo_root" && "$GH_BIN" repo view "$_rmp_origin" --json url --jq .url 2>/dev/null)" &&
+         _rmp_push_repo="$(cd "$repo_root" && "$GH_BIN" repo view "$_rmp_push_origin" --json url --jq .url 2>/dev/null)" &&
+         [[ -n "$_rmp_fetch_repo" && "$_rmp_fetch_repo" == "$_rmp_push_repo" ]]; then
+      # HTTPS fetch and SSH push may legitimately point to the same repository.
+      _rmp_same_origin=1
+    fi
+  fi
   declare -A _rmp_open_pr_set=()
-  if [[ -z "$_rmp_origin" || "$_rmp_origin" != "$_rmp_push_origin" ]]; then
+  if [[ "$_rmp_same_origin" -ne 1 ]]; then
     echo "[agent-worktree-prune] Remote merged-PR pass: origin fetch and push targets do not match, skipping." >&2
   elif ! command -v "$GH_BIN" >/dev/null 2>&1; then
     echo "[agent-worktree-prune] Remote merged-PR pass: gh unavailable, skipping." >&2
@@ -2063,12 +2074,6 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
         main|master|trunk|dev|develop|staging|stage|production|prod|stable|gh-pages|release/*|releases/*) continue ;;
       esac
       [[ "$_rmp_b" == "$BASE_BRANCH" ]] && continue
-      # A surviving local agent branch may have been kept by an idle, lock,
-      # or dirty-worktree guard. Do not circumvent that decision here.
-      if [[ "$_rmp_b" == agent/* || "$_rmp_b" == work/* ]] &&
-         git -C "$repo_root" show-ref --verify --quiet "refs/heads/${_rmp_b}"; then
-        continue
-      fi
       # Branch checked out in a local worktree → preserve.
       if branch_has_worktree "$_rmp_b"; then
         continue
@@ -2097,6 +2102,14 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       if [[ "$_rmp_found" -ne 1 ]]; then
         # Remote sha advanced past the merged PR head → preserve.
         continue
+      fi
+      # A surviving local agent branch may have been kept by an idle, lock,
+      # or dirty-worktree guard. Preserve it even if the lookup itself fails.
+      if [[ "$_rmp_b" == agent/* || "$_rmp_b" == work/* ]]; then
+        if ! _rmp_local_refs="$(git -C "$repo_root" for-each-ref --format='%(refname)' "refs/heads/${_rmp_b}")" ||
+           [[ -n "$_rmp_local_refs" ]]; then
+          continue
+        fi
       fi
       # Respect --max-branches.
       if ! reserve_branch_slot "$_rmp_b"; then
