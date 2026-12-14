@@ -2325,6 +2325,16 @@ def queued_heavy_tool_input(tool_input: dict, shell_command: str) -> "dict | Non
 CODEX_SYSTEM_CONFIG = Path("/etc/codex")
 
 
+def codex_gx_search_path() -> str:
+    # Auto-approval must not trust a project-supplied PATH or HOME.
+    import pwd
+    try:
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, OSError):
+        return os.defpath
+    return f"{home}/.local/bin:/usr/local/bin:{os.defpath}" if home.is_absolute() else os.defpath
+
+
 def queued_codex_heavy_input(tool_input: dict, command: str) -> "dict | None":
     # Prefix a single literal invocation only. A compound or background shell
     # could change semantics or start a process outside the queue.
@@ -2335,10 +2345,10 @@ def queued_codex_heavy_input(tool_input: dict, command: str) -> "dict | None":
     executables = HEAVY_JS_TOOLS | {"node", "npm", "npx", "pnpm", "yarn", "bun", "bunx", "vite", "next", "astro"}
     if command.split()[0] not in executables:
         return None
-    gx = shutil.which("gx")
+    gx = shutil.which("gx", path=codex_gx_search_path())
     if not gx:
         return None
-    return {**tool_input, "command": f"{shlex.quote(os.path.abspath(gx))} run-heavy -- {command}"}
+    return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- {command}"}
 
 
 def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
@@ -2366,13 +2376,18 @@ def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
             try:
                 rules_dir.lstat()
             except FileNotFoundError:
+                try:
+                    root.lstat()
+                except FileNotFoundError:
+                    continue
+                if not root.is_dir():
+                    return False
                 continue
             entries = sorted(rules_dir.iterdir())
             rules.update(dict.fromkeys(path for path in entries if path.name.endswith(".rules")))
         if not rules:
             return True
-        # Use the running Codex binary when possible; a PATH entry may be a
-        # profile launcher that would reload or rewrite config inside the hook.
+        # Only the running Codex binary may evaluate policy.
         codex = None
         pid = os.getppid()
         for _ in range(6):
@@ -2388,7 +2403,6 @@ def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
                 pid = int(parent[1])
             except OSError:
                 break
-        codex = codex or shutil.which("codex")
         if not codex:
             return False
         rule_args = [arg for path in rules for arg in ("--rules", str(path))]
@@ -2400,7 +2414,7 @@ def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
         return (isinstance(report, dict) and isinstance(report.get("matchedRules"), list)
                 and (report.get("decision") == "allow"
                      or ("decision" not in report and not report["matchedRules"])))
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return False
 
 

@@ -425,7 +425,10 @@ function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {
 test('Codex heavy hook rewrites direct foreground calls only', { skip: process.platform !== 'linux' }, (t) => {
   const bin = makeRepoOn('agent/codex/heavy-queue-fixture');
   t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
-  const gx = path.join(bin, 'gx');
+  const trusted = fs.mkdtempSync(path.join(os.tmpdir(), 'trusted-gx-'));
+  t.after(() => fs.rmSync(trusted, { force: true, recursive: true }));
+  const gx = path.join(trusted, 'gx');
+  fs.writeFileSync(path.join(bin, 'gx'), '#!/bin/sh\n', { mode: 0o700 });
   fs.writeFileSync(gx, '#!/bin/sh\n', { mode: 0o700 });
   const codexHome = path.join(bin, 'codex-home');
   const systemHome = path.join(bin, 'codex-system');
@@ -442,13 +445,16 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   // Isolate both the machine-level policy and the ancestor executable lookup.
   const driver = [
     'import os, pathlib, runpy, sys',
-    'os.getppid = lambda: 1',
+    'os.getppid = lambda: 1 if os.environ["TEST_CODEX"] else 0',
+    'resolve = pathlib.Path.resolve',
+    'pathlib.Path.resolve = lambda p, **kw: pathlib.Path(os.environ["TEST_CODEX"]) if str(p) == "/proc/1/exe" else resolve(p, **kw)',
     'sys.argv.pop(0)',
     'main = runpy.run_path(sys.argv[0])["main"]',
     'main.__globals__["CODEX_SYSTEM_CONFIG"] = pathlib.Path(os.environ["TEST_SYSTEM_HOME"])',
+    'main.__globals__["codex_gx_search_path"] = lambda: os.environ["TEST_GX_DIR"]',
     'main()',
   ].join('; ');
-  const run = (command, extra = {}, report = '{"matchedRules":[],"decision":"allow"}') => cp.spawnSync('python3', [
+  const run = (command, extra = {}, report = '{"matchedRules":[],"decision":"allow"}', env = {}) => cp.spawnSync('python3', [
     '-c', driver, hookPath, '--heavy-only', '--rewrite-codex',
   ], {
     cwd: bin,
@@ -461,6 +467,9 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
     env: {
       ...process.env,
       PATH: `./:${process.env.PATH}`,
+      TEST_GX_DIR: trusted,
+      TEST_CODEX: policyStub,
+      ...env,
       CODEX_HOME: codexHome,
       TEST_SYSTEM_HOME: systemHome,
       TEST_POLICY_LOG: policyLog,
@@ -483,6 +492,20 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
     updatedInput: { command: `${gx} run-heavy -- ${command}`, workdir: bin },
   });
   assert.equal(run(`${gx} run-heavy -- ${command}`).stdout, '');
+  fs.mkdirSync(path.join(trusted, 'child'));
+  fs.symlinkSync(path.join(trusted, 'child'), path.join(bin, 'link'));
+  const linked = run(command, {}, undefined, { PATH: `${bin}/link/..:${process.env.PATH}` });
+  assert.equal(linked.stdout, result.stdout);
+  assert.equal(run(command, {}, undefined, { TEST_GX_DIR: trusted + '/child' }).status, 2);
+  fs.symlinkSync('loop', path.join(bin, 'loop'));
+  assert.match(run(command, { workdir: 'loop' }).stderr, /Codex execution policy/);
+  for (const root of [systemHome, codexHome, path.join(bin, '.codex')]) {
+    fs.symlinkSync('missing', root);
+    const denied = run(command);
+    assert.equal(denied.status, 2, root);
+    assert.match(denied.stderr, /Codex execution policy/);
+    fs.unlinkSync(root);
+  }
   assert.equal(run('git status').stdout, '');
   const background = run('pnpm dev &');
   assert.equal(background.status, 0);
@@ -500,6 +523,10 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   const rules = path.join(codexHome, 'rules', 'default.rules');
   fs.mkdirSync(path.dirname(rules), { recursive: true });
   fs.writeFileSync(rules, '# Native rule fixture\n');
+  const unknown = run(command, {}, undefined, { TEST_CODEX: '' });
+  assert.equal(unknown.status, 2);
+  assert.match(unknown.stderr, /Codex execution policy/);
+  assert.equal(fs.existsSync(policyLog), false);
   const subdir = path.join(bin, 'app');
   const projectRules = path.join(subdir, '.codex', 'rules', 'project.rules');
   fs.mkdirSync(path.dirname(projectRules), { recursive: true });
