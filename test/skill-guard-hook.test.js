@@ -430,7 +430,7 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   const gx = path.join(trusted, 'gx');
   fs.writeFileSync(path.join(bin, 'gx'), '#!/bin/sh\n', { mode: 0o700 });
   fs.writeFileSync(gx, '#!/bin/sh\n', { mode: 0o700 });
-  const codexHome = path.join(bin, 'codex-home');
+  const codexHome = path.join(trusted, '.codex');
   const systemHome = path.join(bin, 'codex-system');
   const policyLog = path.join(bin, 'policy-argv');
   const protectedRepo = makeRepoOn('main');
@@ -444,7 +444,9 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   ].join('\n'), { mode: 0o700 });
   // Isolate both the machine-level policy and the ancestor executable lookup.
   const driver = [
-    'import os, pathlib, runpy, sys',
+    'import os, pathlib, pwd, runpy, sys, types',
+    'pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=os.environ["TEST_USER_HOME"])',
+    'os.environ["HOME"] = os.getcwd()',
     'os.getppid = lambda: 1 if os.environ["TEST_CODEX"] else 0',
     'resolve = pathlib.Path.resolve',
     'pathlib.Path.resolve = lambda p, **kw: pathlib.Path(os.environ["TEST_CODEX"]) if str(p) == "/proc/1/exe" else resolve(p, **kw)',
@@ -469,8 +471,9 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
       PATH: `./:${process.env.PATH}`,
       TEST_GX_DIR: trusted,
       TEST_CODEX: policyStub,
-      ...env,
+      TEST_USER_HOME: trusted,
       CODEX_HOME: codexHome,
+      ...env,
       TEST_SYSTEM_HOME: systemHome,
       TEST_POLICY_LOG: policyLog,
       TEST_POLICY_REPORT: report,
@@ -527,6 +530,13 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   assert.equal(unknown.status, 2);
   assert.match(unknown.stderr, /Codex execution policy/);
   assert.equal(fs.existsSync(policyLog), false);
+  for (const CODEX_HOME of [undefined, path.join(bin, 'empty'), 'relative']) {
+    const denied = run(command, {}, '{"matchedRules":[],"decision":"prompt"}', { CODEX_HOME });
+    assert.equal(denied.status, 2, CODEX_HOME);
+    assert.equal(denied.stdout, '');
+    assert.match(denied.stderr, /Codex execution policy/);
+  }
+  assert.ok(fs.readFileSync(policyLog, 'utf8').split('\n').includes(rules));
   const subdir = path.join(bin, 'app');
   const projectRules = path.join(subdir, '.codex', 'rules', 'project.rules');
   fs.mkdirSync(path.dirname(projectRules), { recursive: true });

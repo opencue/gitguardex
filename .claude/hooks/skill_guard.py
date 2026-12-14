@@ -2365,7 +2365,11 @@ def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
             except FileNotFoundError:
                 continue
             return False
-        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        # Project environment overrides cannot establish the session's policy root.
+        import pwd
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".codex"
+        if not home.is_absolute() or Path(os.environ.get("CODEX_HOME") or home) != home:
+            return False
         roots = dict.fromkeys((system, home))
         for directory in directories:
             workdir = Path(directory).resolve(strict=True)
@@ -2414,7 +2418,7 @@ def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
         return (isinstance(report, dict) and isinstance(report.get("matchedRules"), list)
                 and (report.get("decision") == "allow"
                      or ("decision" not in report and not report["matchedRules"])))
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return False
 
 
