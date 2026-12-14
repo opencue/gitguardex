@@ -156,7 +156,7 @@ function makeRepoWithRemoteBranch(baseBranch, extraBranch) {
 // - reports no open PRs for everything else
 function makeFakeGh({
   mergedBranch = '', mergedSha = '', openBranch = '', openBaseBranch = '', onlyWhenTargeted = false,
-  expectedRepo = '', crossRepo = false, beforeMerged = '', lateOpen = '', duringOpenRecheck = ''
+  expectedRepo = '', crossRepo = false, beforeMerged = '', lateOpen = '', failedOpen = '', duringOpenRecheck = ''
 } = {}) {
   const openLine = openBranch ? `echo '${[openBranch, openBaseBranch].filter(Boolean).join(' ')}'` : 'true';
   const mergedLine = mergedBranch ? `echo '${mergedBranch} ${mergedSha}'` : 'true';
@@ -181,6 +181,7 @@ function makeFakeGh({
       'done\n' +
       (expectedRepo ? `[[ "$REPO_FILTER" == '${expectedRepo}' ]] || exit 1\n` : '') +
       'if [[ -n "${HAS_OPEN:-}" ]]; then\n' +
+      (failedOpen ? `  if [[ "$${failedOpen === 'head' ? 'HEAD_FILTER' : 'BASE_FILTER'}" == '${mergedBranch}' ]]; then exit 1; fi\n` : '') +
       (duringOpenRecheck ? `  if [[ "$BASE_FILTER" == '${mergedBranch}' ]]; then ${duringOpenRecheck}; fi\n` : '') +
       (lateOpen ? `  if [[ "$${lateOpen === 'head' ? 'HEAD_FILTER' : 'BASE_FILTER'}" == '${mergedBranch}' ]]; then echo 42; exit 0; fi\n` : '') +
       (openBaseBranch
@@ -218,7 +219,8 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
     'none', 'stale tracking ref', 'advanced tracking ref', 'replacement origin', 'late URL rewrite',
     'configured proxy', 'custom tracking ref', 'excluded tracking ref', 'accepting pre-push', 'rejecting pre-push',
     'partial enumeration', 'advanced remote branch', 'late open PR head', 'late open PR base',
-    'late local branch', 'late open PR dry run'
+    'late local branch', 'late checkout', 'late open PR dry run', 'failed head lookup', 'failed base lookup',
+    'shared tracking ref', 'default pack commands'
   ]) {
     test(`pinned cleanup with ${change}: only delete the verified branch and matching tracking ref`, () => {
       const branch = change === 'late local branch' ? 'agent/finished' : 'perf/finished';
@@ -227,7 +229,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       const trackingRef = `refs/remotes/${customTracking ? 'custom' : 'origin'}/${branch}`;
       const replacement = `${originPath}.replacement`;
       const baseSha = runHumanCmd('git', ['rev-parse', 'main'], repoDir).stdout.trim();
-      assert.equal(runHumanCmd('git', ['branch', '-D', branch], repoDir).status, 0);
+      if (change !== 'late checkout') assert.equal(runHumanCmd('git', ['branch', '-D', branch], repoDir).status, 0);
       assert.equal(runHumanCmd('git', ['update-ref', trackingRef, change === 'stale tracking ref' ? baseSha : branchSha], repoDir).status, 0);
       assert.equal(runHumanCmd('git', ['push', 'origin', `${branchSha}:refs/tags/${branch}`], repoDir).status, 0);
 
@@ -236,6 +238,13 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         if (change === 'excluded tracking ref') {
           assert.equal(runHumanCmd('git', ['config', '--add', 'remote.origin.fetch', '^refs/heads/perf/*'], repoDir).status, 0);
         }
+      }
+      if (change === 'shared tracking ref') {
+        assert.equal(runHumanCmd('git', ['config', 'remote.other.fetch', '+refs/heads/*:refs/remotes/origin/*'], repoDir).status, 0);
+      }
+      if (change === 'default pack commands') {
+        assert.equal(runHumanCmd('git', ['config', 'remote.origin.uploadpack', 'git-upload-pack'], repoDir).status, 0);
+        assert.equal(runHumanCmd('git', ['config', 'remote.origin.receivepack', 'git-receive-pack'], repoDir).status, 0);
       }
       if (change.endsWith('pre-push')) {
         const hooks = path.join(repoDir, 'local-hooks');
@@ -263,7 +272,9 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       const { fakeBin } = makeFakeGh({
         mergedBranch: branch, mergedSha: branchSha, beforeMerged,
         lateOpen: change === 'late open PR head' ? 'head' : change.startsWith('late open PR') ? 'base' : '',
-        duringOpenRecheck: change === 'late local branch' ? `git branch '${branch}' '${branchSha}' || exit 1` : ''
+        failedOpen: change.startsWith('failed ') ? change.split(' ')[1] : '',
+        duringOpenRecheck: change === 'late local branch' ? `git branch '${branch}' '${branchSha}' || exit 1`
+          : change === 'late checkout' ? `git checkout '${branch}' || exit 1` : ''
       });
       const args = ['--base', 'main', '--delete-remote-branches', '--include-pr-merged'];
       if (change.endsWith('dry run')) args.push('--dry-run');
@@ -278,8 +289,8 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       });
 
       assert.equal(result.status, 0, result.stderr);
-      const rejected = ['rejecting pre-push', 'partial enumeration', 'advanced remote branch', 'late local branch'].includes(change) ||
-        change.startsWith('late open PR');
+      const rejected = ['rejecting pre-push', 'partial enumeration', 'advanced remote branch', 'late local branch', 'late checkout'].includes(change) ||
+        change.startsWith('late open PR') || change.startsWith('failed ');
       if (!rejected) assert.match(result.stdout, /Deleted remote merged-PR branch/);
       if (change.endsWith('dry run')) assert.doesNotMatch(result.stdout, /Would delete remote merged-PR branch/);
       if (change.endsWith('pre-push')) {
@@ -300,7 +311,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       const tracking = runHumanCmd('git', ['rev-parse', '--verify', trackingRef], repoDir);
       // Repointing origin (including via URL rewrite) must leave its tracking
       // ref alone even though the pinned push targeted the original repository.
-      if (!rejected && !['advanced tracking ref', 'replacement origin', 'late URL rewrite', 'excluded tracking ref'].includes(change)) {
+      if (!rejected && !['advanced tracking ref', 'replacement origin', 'late URL rewrite', 'excluded tracking ref', 'shared tracking ref'].includes(change)) {
         assert.notEqual(tracking.status, 0);
       } else {
         assert.equal(tracking.status, 0, tracking.stderr);

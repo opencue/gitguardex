@@ -2123,7 +2123,19 @@ HOOK
 )
 
 remote_pr_tracking_ref_unambiguous() {
-  local source="$1" ref="$2" spec from dest prefix suffix middle
+  local source="$1" ref="$2" spec from dest prefix suffix middle all_fetch key
+  all_fetch="$(git -C "$repo_root" config --get-regexp '^remote\..*\.fetch$' 2>/dev/null)" || return 1
+  # A separate remote may populate the same tracking namespace. Don't
+  # delete a ref if any non-origin mapping could have written it.
+  while IFS=' ' read -r key spec; do
+    [[ "$key" != remote.origin.fetch && "$spec" != ^* && "$spec" == *:* ]] || continue
+    dest="${spec#*:}"
+    if [[ "$dest" == *\** ]]; then
+      [[ "$ref" != "${dest%%\**}"*"${dest#*\*}" ]] || return 1
+    else
+      [[ "$ref" != "$dest" ]] || return 1
+    fi
+  done <<< "$all_fetch"
   while IFS= read -r spec; do
     [[ "$spec" != ^* && "$spec" == *:* ]] || continue
     from="${spec%%:*}"
@@ -2224,7 +2236,10 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   # repository on the server, so automated deletion cannot trust it.
   for _rmp_setting in uploadpack receivepack; do
     if _rmp_value="$(git -C "$repo_root" config --get "remote.origin.$_rmp_setting" 2>/dev/null)"; then
-      [[ "$_rmp_value" == "git-$_rmp_setting" ]] || _rmp_standard_pack=0
+      case "$_rmp_setting:$_rmp_value" in
+        uploadpack:git-upload-pack|receivepack:git-receive-pack) ;;
+        *) _rmp_standard_pack=0 ;;
+      esac
     elif [[ "$?" -ne 1 ]]; then
       _rmp_standard_pack=0
     fi
@@ -2378,7 +2393,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       if ! _rmp_tree_refs="$(git -C "$repo_root" worktree list --porcelain 2>/dev/null)"; then
         continue
       fi
-      if grep -Fqx -- "branch refs/heads/${_rmp_b}" <<< "$_rmp_tree_refs"; then
+      if [[ $'\n'$_rmp_tree_refs$'\n' == *$'\n'"branch refs/heads/${_rmp_b}"$'\n'* ]]; then
         continue
       fi
       # A surviving local agent branch may have been kept by an idle, lock,
