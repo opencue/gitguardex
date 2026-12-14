@@ -2338,16 +2338,32 @@ def queued_codex_heavy_input(tool_input: dict, command: str) -> "dict | None":
     return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- {command}"}
 
 
-def codex_rules_allow_heavy_rewrite(command: str, cwd: str) -> bool:
+def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
     # Codex evaluates exec-policy against the rewritten argv. Also check the
     # original argv so prefixing gx cannot hide a local forbidden/prompt rule.
-    if not cwd or not Path(cwd).is_absolute():
+    if not all(directory and Path(directory).is_absolute() for directory in directories):
         return False
     try:
-        workdir = Path(cwd).resolve()
+        system = Path("/etc/codex")
+        # A managed overlay is not evaluated by the standalone rules checker.
+        for config in ("requirements.toml", "managed_config.toml"):
+            try:
+                (system / config).stat()
+            except FileNotFoundError:
+                continue
+            return False
         home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-        roots = [Path("/etc/codex"), home, *(p / ".codex" for p in (workdir, *workdir.parents))]
-        rules = dict.fromkeys(path for root in roots for path in sorted((root / "rules").glob("*.rules")))
+        roots = dict.fromkeys((system, home))
+        for directory in directories:
+            workdir = Path(directory).resolve(strict=True)
+            roots.update(dict.fromkeys(p / ".codex" for p in (*reversed(workdir.parents), workdir)))
+        rules = {}
+        for root in roots:
+            try:
+                entries = sorted((root / "rules").iterdir())
+            except FileNotFoundError:
+                continue
+            rules.update(dict.fromkeys(path for path in entries if path.name.endswith(".rules")))
         if not rules:
             return True
         # Use the running Codex binary when possible; a PATH entry may be a
@@ -2376,7 +2392,9 @@ def codex_rules_allow_heavy_rewrite(command: str, cwd: str) -> bool:
             capture_output=True, text=True, timeout=2, check=True,
         )
         report = json.loads(result.stdout)
-        return isinstance(report, dict) and isinstance(report.get("matchedRules"), list) and report.get("decision") in (None, "allow")
+        return (isinstance(report, dict) and isinstance(report.get("matchedRules"), list)
+                and (report.get("decision") == "allow"
+                     or ("decision" not in report and not report["matchedRules"])))
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
@@ -2406,10 +2424,17 @@ def main() -> None:
         if codex_heavy_rewrite and input_data.get("hook_event_name") == "PreToolUse" and input_data.get("tool_name") == "Bash":
             queued = queued_codex_heavy_input(tool_input, shell_command)
             cwd = input_data.get("cwd", "")
-            if queued is not None and codex_rules_allow_heavy_rewrite(shell_command, cwd):
-                repo_root = resolve_repo_root("", cwd)
-                if guardex_repo_is_enabled(repo_root):
-                    error = ensure_non_agent_shell_command_allowed(repo_root, shell_command, session_id, cwd)
+            workdir = tool_input.get("workdir") or cwd
+            if cwd and workdir and not Path(workdir).is_absolute():
+                workdir = str(Path(cwd) / workdir)
+            if queued is not None:
+                if not codex_rules_allow_heavy_rewrite(shell_command, cwd, workdir):
+                    print("[gx] Not auto-queued: Codex execution policy disallows or could not verify the original command.", file=sys.stderr)
+                    sys.exit(2)
+                repo_root = resolve_repo_root("", workdir)
+                if ((repo_root / ".git").exists() and Path(workdir).resolve().is_relative_to(repo_root)
+                        and guardex_repo_is_enabled(repo_root)):
+                    error = ensure_non_agent_shell_command_allowed(repo_root, shell_command, session_id, workdir)
                     if error:
                         print(error, file=sys.stderr)
                         sys.exit(2)

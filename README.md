@@ -76,8 +76,10 @@ gitguardex checkout. It registers a shell `PreToolUse` hook in `~/.claude`,
 the hook (`skill_guard.py --heavy-only --rewrite`) rewrites a direct build or
 test into `gx run-heavy -- bash -c '<command>'`. In Codex, supported direct
 foreground calls are prefixed with `gx run-heavy --` without changing the
-working directory. Background, compound, and unsupported calls still require
-an explicit `gx run-heavy -- <command>`. Re-run
+working directory. Background calls keep their existing handling; unsupported
+foreground calls still require explicit queueing. The hook does not rewrite
+when local Codex execution rules forbid or require approval for the original
+command, or when it cannot check those rules. Re-run
 it after a profile is added. It is not a general shell parser or a security
 boundary. Existing jobs are not retroactively contained.
 

@@ -423,23 +423,30 @@ function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {
 }
 
 test('Codex heavy hook rewrites direct foreground calls only', { skip: process.platform !== 'linux' }, (t) => {
-  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-guard-codex-gx-'));
+  const bin = makeRepoOn('agent/codex/heavy-queue-fixture');
   t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
   const gx = path.join(bin, 'gx');
   fs.writeFileSync(gx, '#!/bin/sh\n', { mode: 0o700 });
   const codexHome = path.join(bin, 'codex-home');
   const policyLog = path.join(bin, 'policy-argv');
-  fs.writeFileSync(path.join(bin, 'codex'), [
+  const protectedRepo = makeRepoOn('main');
+  t.after(() => fs.rmSync(protectedRepo, { force: true, recursive: true }));
+  const policyStub = path.join(bin, 'codex');
+  fs.writeFileSync(policyStub, [
     '#!/bin/sh',
     'printf "%s\\n" "$@" > "$TEST_POLICY_LOG"',
-    'printf \'{"matchedRules":[],"decision":"%s"}\\n\' "$TEST_POLICY_DECISION"',
+    'printf "%s\\n" "$TEST_POLICY_REPORT"',
     '',
   ].join('\n'), { mode: 0o700 });
-  const run = (command, extra = {}, policyDecision = 'allow') => cp.spawnSync('python3', [hookPath, '--heavy-only', '--rewrite-codex'], {
+  // Force the CLI lookup to use the fixture even when the suite runs under Codex.
+  const driver = 'import os, runpy, sys; os.getppid = lambda: 1; sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name="__main__")';
+  const run = (command, extra = {}, report = '{"matchedRules":[],"decision":"allow"}') => cp.spawnSync('python3', [
+    '-c', driver, hookPath, '--heavy-only', '--rewrite-codex',
+  ], {
     input: JSON.stringify({
-      ...bashPayload(command, repoRoot),
+      ...bashPayload(command, bin),
       hook_event_name: 'PreToolUse',
-      tool_input: { command, workdir: repoRoot, ...extra },
+      tool_input: { command, workdir: bin, ...extra },
     }),
     encoding: 'utf8',
     env: {
@@ -447,7 +454,13 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
       PATH: `${bin}:${process.env.PATH}`,
       CODEX_HOME: codexHome,
       TEST_POLICY_LOG: policyLog,
-      TEST_POLICY_DECISION: policyDecision,
+      TEST_POLICY_REPORT: report,
+      ALLOW_BASH_ON_NON_AGENT_BRANCH: '0',
+      ALLOW_CODE_EDIT_ON_PROTECTED_BRANCH: '0',
+      GUARDEX_AGENT_BRANCH_PREFIXES: 'agent/',
+      GUARDEX_PROTECTED_BRANCHES: 'main',
+      GUARDEX_ON: '1',
+      GUARDEX_WORKTREE_MODE: 'strict',
     },
   });
 
@@ -457,12 +470,14 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   assert.deepEqual(JSON.parse(result.stdout).hookSpecificOutput, {
     hookEventName: 'PreToolUse',
     permissionDecision: 'allow',
-    updatedInput: { command: `${gx} run-heavy -- ${command}`, workdir: repoRoot },
+    updatedInput: { command: `${gx} run-heavy -- ${command}`, workdir: bin },
   });
   assert.equal(run(`${gx} run-heavy -- ${command}`).stdout, '');
   assert.equal(run('git status').stdout, '');
+  const background = run('pnpm dev &');
+  assert.equal(background.status, 0);
+  assert.equal(background.stdout, '');
   for (const [shell, extra] of [
-    ['pnpm dev &'],
     ['pnpm dev', { run_in_background: true }],
     ['pnpm test', { sandbox_permissions: 'require_escalated' }],
     ['pnpm test; echo done'],
@@ -475,15 +490,31 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   const rules = path.join(codexHome, 'rules', 'default.rules');
   fs.mkdirSync(path.dirname(rules), { recursive: true });
   fs.writeFileSync(rules, '# Native rule fixture\n');
-  for (const decision of ['forbidden', 'prompt']) {
-    const denied = run(command, {}, decision);
-    assert.equal(denied.status, 2, decision);
+  const subdir = path.join(bin, 'app');
+  const projectRules = path.join(subdir, '.codex', 'rules', 'project.rules');
+  fs.mkdirSync(path.dirname(projectRules), { recursive: true });
+  fs.writeFileSync(projectRules, '# Project fixture\n');
+  for (const report of [
+    '{"matchedRules":[],"decision":"forbidden"}',
+    '{"matchedRules":[],"decision":"prompt"}',
+    '{"matchedRules":[{}]}',
+    'invalid JSON',
+  ]) {
+    const denied = run(command, { workdir: 'app' }, report);
+    assert.equal(denied.status, 2, report);
     assert.equal(denied.stdout, '');
+    assert.match(denied.stderr, /Codex execution policy/);
     assert.deepEqual(fs.readFileSync(policyLog, 'utf8').trim().split('\n'), [
-      'execpolicy', 'check', '--rules', rules, '--', ...command.split(' '),
+      'execpolicy', 'check', '--rules', rules, '--rules', projectRules, '--', ...command.split(' '),
     ]);
   }
-  assert.equal(run(command).status, 0);
+  assert.equal(run(command, { workdir: 'app' }, '{"matchedRules":[]}').status, 0);
+  fs.writeFileSync(policyStub, '#!/bin/sh\nexit 1\n');
+  assert.match(run(command).stderr, /Codex execution policy/);
+  fs.rmSync(rules);
+  const protectedCommand = run(command, { workdir: protectedRepo });
+  assert.equal(protectedCommand.status, 2, protectedCommand.stderr);
+  assert.match(protectedCommand.stderr, /protected branch/);
 });
 
 test('skill_guard ALLOWS writing a file OUTSIDE the repo on a protected branch (memory writes)', () => {
