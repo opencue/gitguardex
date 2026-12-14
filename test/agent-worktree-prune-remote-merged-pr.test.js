@@ -34,7 +34,7 @@ function runWorktreePrune(args, cwd, env, { fetchUrl, pushUrl, localLookup, loca
     '#!/usr/bin/env bash',
     ...(!localPaths ? [
       'if [[ "$3" == remote && "$4" == get-url ]]; then',
-      `  if [[ "$5" == --push ]]; then echo '${pushUrl ?? 'git@github.com:example/sample.git'}';`,
+      `  if [[ "$5" == --push ]]; then echo '${pushUrl ?? 'https://github.com/example/sample.git/'}';`,
       `  else echo '${fetchUrl ?? 'https://github.com/example/sample.git'}'; fi`,
       '  exit 0',
       'fi'
@@ -153,6 +153,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
     { prefix: 'agent', preserve: 'local branch' },
     { prefix: 'agent', preserve: 'different push remote' },
     { prefix: 'agent', preserve: 'ambiguous push URL' },
+    { prefix: 'agent', preserve: 'SSH push target' },
     { prefix: 'agent', preserve: 'local filesystem remote' },
     { prefix: 'agent', preserve: 'local ref lookup error' },
     { prefix: 'agent', preserve: 'local ref lookup warning' },
@@ -196,6 +197,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
       }, {
         fetchUrl: credentialUrl ? 'https://example:fixture@github.com/example/sample.git' : undefined,
         pushUrl: preserve === 'different push remote' ? 'https://github.com/example/unrelated.git' :
+          preserve === 'SSH push target' ? 'git@github.com:example/sample.git' :
           preserve === 'ambiguous push URL' ? 'https://github.com/example/sample.git?target=other' : undefined,
         localLookup,
         localPaths: preserve === 'local filesystem remote'

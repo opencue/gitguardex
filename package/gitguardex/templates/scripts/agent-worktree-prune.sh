@@ -1983,16 +1983,12 @@ fi
 # has nothing to judge by, so it does not run.
 remote_pr_repo() {
   local url="$1" host repo
-  local https='^https://([^/@?#[:space:]]+@)?([a-zA-Z0-9.-]+)/([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)$'
-  local ssh='^(ssh://git@([a-zA-Z0-9.-]+)/|git@([a-zA-Z0-9.-]+):)([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)$'
-  # Resolve only GitHub-shaped origins. Custom SSH users/ports, local paths
-  # and URL queries may change where Git pushes; do not normalize them away.
+  local https='^https://([^/@?#[:space:]]+@)?([a-zA-Z0-9.-]+)/([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)/?$'
+  # Resolve only HTTPS GitHub-shaped origins. SSH aliases, local paths and
+  # query parameters can change the destination, so fail closed on them.
   if [[ "$url" =~ $https ]]; then
     host="${BASH_REMATCH[2]}"
     repo="${BASH_REMATCH[3]}"
-  elif [[ "$url" =~ $ssh ]]; then
-    host="${BASH_REMATCH[2]:-${BASH_REMATCH[3]}}"
-    repo="${BASH_REMATCH[4]}"
   else
     return 1
   fi
