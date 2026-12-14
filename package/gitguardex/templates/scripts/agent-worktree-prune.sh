@@ -1981,19 +1981,38 @@ fi
 #   after local-only cleanup (e.g. discover mode) or a merge by another clone.
 # Merged-PR detection is opt-out (--no-include-pr-merged): without it the pass
 # has nothing to judge by, so it does not run.
+remote_pr_repo_url() {
+  local url="$1" scheme authority remainder
+  # Git may have credentials in an HTTPS URL. Never put its userinfo (or query
+  # string) in gh's process arguments. Leave SCP-style SSH and local paths alone.
+  if [[ "$url" == *://* ]]; then
+    scheme="${url%%://*}"
+    remainder="${url#*://}"
+    authority="${remainder%%/*}"
+    [[ "$remainder" == */* ]] || return 1
+    remainder="${remainder#*/}"
+    remainder="${remainder%%[?#]*}"
+    url="$scheme://${authority##*@}/$remainder"
+  fi
+  printf '%s\n' "$url"
+}
+
 if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   _rmp_pass_ok=0
   _rmp_origin="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
   _rmp_push_origin="$(git -C "$repo_root" remote get-url --push --all origin 2>/dev/null || true)"
   _rmp_same_origin=0
   if [[ -n "$_rmp_origin" && -n "$_rmp_push_origin" && "$_rmp_push_origin" != *$'\n'* ]]; then
-    if [[ "$_rmp_origin" == "$_rmp_push_origin" ]]; then
-      _rmp_same_origin=1
-    elif _rmp_fetch_repo="$(cd "$repo_root" && "$GH_BIN" repo view "$_rmp_origin" --json url --jq .url 2>/dev/null)" &&
-         _rmp_push_repo="$(cd "$repo_root" && "$GH_BIN" repo view "$_rmp_push_origin" --json url --jq .url 2>/dev/null)" &&
-         [[ -n "$_rmp_fetch_repo" && "$_rmp_fetch_repo" == "$_rmp_push_repo" ]]; then
-      # HTTPS fetch and SSH push may legitimately point to the same repository.
-      _rmp_same_origin=1
+    if _rmp_origin="$(remote_pr_repo_url "$_rmp_origin")" &&
+       _rmp_push_origin="$(remote_pr_repo_url "$_rmp_push_origin")"; then
+      if [[ "$_rmp_origin" == "$_rmp_push_origin" ]]; then
+        _rmp_same_origin=1
+      elif _rmp_fetch_repo="$(cd "$repo_root" && "$GH_BIN" repo view "$_rmp_origin" --json url --jq .url 2>/dev/null)" &&
+           _rmp_push_repo="$(cd "$repo_root" && "$GH_BIN" repo view "$_rmp_push_origin" --json url --jq .url 2>/dev/null)" &&
+           [[ -n "$_rmp_fetch_repo" && "$_rmp_fetch_repo" == "$_rmp_push_repo" ]]; then
+        # HTTPS fetch and SSH push may legitimately point to the same repository.
+        _rmp_same_origin=1
+      fi
     fi
   fi
   declare -A _rmp_open_pr_set=()
@@ -2106,10 +2125,18 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       # A surviving local agent branch may have been kept by an idle, lock,
       # or dirty-worktree guard. Preserve it even if the lookup itself fails.
       if [[ "$_rmp_b" == agent/* || "$_rmp_b" == work/* ]]; then
-        if ! _rmp_local_refs="$(git -C "$repo_root" for-each-ref --format='%(refname)' "refs/heads/${_rmp_b}")" ||
-           [[ $'\n'$_rmp_local_refs$'\n' == *$'\n'"refs/heads/${_rmp_b}"$'\n'* ]]; then
+        if ! _rmp_local_refs="$(git -C "$repo_root" for-each-ref --format='%(refname)' "refs/heads/${_rmp_b}" 2>&1)"; then
           continue
         fi
+        # Git may report a broken ref on stderr and still return success.
+        # A diagnostic is not evidence that the branch has no local copy.
+        while IFS= read -r _rmp_local_ref; do
+          case "$_rmp_local_ref" in
+            "refs/heads/${_rmp_b}") continue 2 ;;
+            ""|"refs/heads/${_rmp_b}/"*) ;;
+            *) continue 2 ;;
+          esac
+        done <<< "$_rmp_local_refs"
       fi
       # Respect --max-branches.
       if ! reserve_branch_slot "$_rmp_b"; then

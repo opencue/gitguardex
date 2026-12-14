@@ -73,7 +73,8 @@ function makeRepoWithRemoteBranch(baseBranch, extraBranch) {
 // - reports `openBranch` (optional) as open in open list
 // - reports no open PRs for everything else
 function makeFakeGh({
-  mergedBranch = '', mergedSha = '', openBranch = '', openBaseBranch = '', onlyWhenTargeted = false
+  mergedBranch = '', mergedSha = '', openBranch = '', openBaseBranch = '', onlyWhenTargeted = false,
+  expectedRepo = '', crossRepo = false
 } = {}) {
   const openLine = openBranch ? `echo '${[openBranch, openBaseBranch].filter(Boolean).join(' ')}'` : 'true';
   const mergedLine = mergedBranch ? `echo '${mergedBranch} ${mergedSha}'` : 'true';
@@ -82,18 +83,24 @@ function makeFakeGh({
       'HAS_MERGED=""\n' +
       'HAS_OPEN=""\n' +
       'HEAD_FILTER=""\n' +
+      'REPO_FILTER=""\n' +
+      'JQ_FILTER=""\n' +
       'for arg; do\n' +
       '  if [[ "$PREV" == "--state" && "$arg" == "merged" ]]; then HAS_MERGED=1; fi\n' +
       '  if [[ "$PREV" == "--state" && "$arg" == "open" ]];   then HAS_OPEN=1;   fi\n' +
       '  if [[ "$PREV" == "--head" ]]; then HEAD_FILTER="$arg"; fi\n' +
+      '  if [[ "$PREV" == "--repo" ]]; then REPO_FILTER="$arg"; fi\n' +
+      '  if [[ "$PREV" == "--jq" ]]; then JQ_FILTER="$arg"; fi\n' +
       '  PREV="$arg"\n' +
       'done\n' +
+      (expectedRepo ? `[[ "$REPO_FILTER" == '${expectedRepo}' ]] || exit 1\n` : '') +
       'if [[ -n "${HAS_OPEN:-}" ]]; then\n' +
       `  ${openLine}\n` +
       '  exit 0\n' +
       'fi\n' +
       'if [[ -n "${HAS_MERGED:-}" ]]; then\n' +
       (onlyWhenTargeted ? `  [[ "$HEAD_FILTER" == '${mergedBranch}' ]] || exit 0\n` : '') +
+      (crossRepo ? '  [[ "$JQ_FILTER" == *"select(.isCrossRepository == false)"* ]] && exit 0\n' : '') +
       `  ${mergedLine}\n` +
       '  exit 0\n' +
       'fi\n' +
@@ -116,17 +123,21 @@ function fakeGhEmpty() {
 // ---------------------------------------------------------------------------
 
 defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
-  for (const { prefix, preserve, targeted, localChild } of [
+  for (const { prefix, preserve, targeted, localChild, credentialUrl } of [
     { prefix: 'agent' },
     { prefix: 'work' },
     { prefix: 'agent', targeted: true },
+    { prefix: 'work', credentialUrl: true },
     { prefix: 'agent', localChild: true },
     { prefix: 'agent', preserve: 'open dependent PR' },
     { prefix: 'agent', preserve: 'local branch' },
     { prefix: 'agent', preserve: 'different push remote' },
-    { prefix: 'agent', preserve: 'local ref lookup error' }
+    { prefix: 'agent', preserve: 'local ref lookup error' },
+    { prefix: 'agent', preserve: 'local ref lookup warning' },
+    { prefix: 'agent', preserve: 'fork PR' }
   ]) {
-    test(`remote merged ${prefix} branch: ${preserve ?? (targeted ? 'look up older PR by head' : localChild ? 'ignore local descendant ref' : 'delete remote-only ref')}`, () => {
+    const outcome = preserve ?? (targeted ? 'look up older PR by head' : localChild ? 'ignore local descendant ref' : credentialUrl ? 'strip userinfo before querying GitHub' : 'delete remote-only ref');
+    test(`remote merged ${prefix} branch: ${outcome}`, () => {
       const branch = `${prefix}/finished`;
       const { repoDir, originPath, branchSha } = makeRepoWithRemoteBranch('main', branch);
       if (preserve !== 'local branch') {
@@ -147,16 +158,21 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         mergedSha: branchSha,
         openBranch: preserve === 'open dependent PR' ? 'feat/stacked' : '',
         openBaseBranch: preserve === 'open dependent PR' ? branch : '',
-        onlyWhenTargeted: targeted
+        onlyWhenTargeted: targeted,
+        expectedRepo: credentialUrl ? 'https://github.com/example/sample.git' : '',
+        crossRepo: preserve === 'fork PR'
       });
       const args = ['--base', 'main', '--delete-remote-branches', '--include-pr-merged'];
       if (targeted) args.push('--branch', branch);
       if (preserve !== 'local branch' && !localChild) args.push('--delete-branches');
-      if (preserve === 'local ref lookup error') {
+      if (credentialUrl || preserve?.startsWith('local ref lookup ')) {
         const gitBin = runHumanCmd('sh', ['-c', 'command -v git'], repoDir).stdout.trim();
+        const override = credentialUrl
+          ? 'if [[ "$3" == remote && "$4" == get-url ]]; then echo https://example:fixture@github.com/example/sample.git; exit 0; fi'
+          : `if [[ "$3" == for-each-ref && "$5" == 'refs/heads/${branch}' ]]; then ${preserve.endsWith('warning') ? 'echo "warning: ignoring broken ref" >&2; exit 0' : 'exit 128'}; fi`;
         fs.writeFileSync(path.join(fakeBin, 'git'), [
           '#!/usr/bin/env bash',
-          `if [[ "$3" == for-each-ref && "$5" == 'refs/heads/${branch}' ]]; then exit 128; fi`,
+          override,
           `exec ${JSON.stringify(gitBin)} "$@"`
         ].join('\n'), { mode: 0o755 });
       }
