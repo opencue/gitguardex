@@ -72,8 +72,8 @@ function makeRepoWithRemoteBranch(baseBranch, extraBranch) {
 // - reports `mergedBranch` as MERGED with sha `mergedSha` in merged list
 // - reports `openBranch` (optional) as open in open list
 // - reports no open PRs for everything else
-function makeFakeGh({ mergedBranch = '', mergedSha = '', openBranch = '' } = {}) {
-  const openLine = openBranch ? `echo '${openBranch}'` : 'true';
+function makeFakeGh({ mergedBranch = '', mergedSha = '', openBranch = '', openBaseBranch = '' } = {}) {
+  const openLine = openBranch ? `echo '${openBranch} ${openBaseBranch}'` : 'true';
   const mergedLine = mergedBranch ? `echo '${mergedBranch} ${mergedSha}'` : 'true';
   return createFakeGhScript(
     'PREV=""\n' +
@@ -110,7 +110,31 @@ function fakeGhEmpty() {
 // Tests
 // ---------------------------------------------------------------------------
 
-defineSpawnSuite('agent-worktree-prune — remote merged-PR pass (non-agent branches)', () => {
+defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
+  for (const [prefix, dependentPR] of [['agent', false], ['work', false], ['agent', true]]) {
+    test(`reconciles a remote-only ${prefix} branch (open dependent PR: ${dependentPR})`, () => {
+      const branch = `${prefix}/finished`;
+      const { repoDir, branchSha } = makeRepoWithRemoteBranch('main', branch);
+      assert.equal(runHumanCmd('git', ['branch', '-D', branch], repoDir).status, 0);
+
+      const { fakeBin } = makeFakeGh({
+        mergedBranch: branch,
+        mergedSha: branchSha,
+        openBranch: dependentPR ? 'feat/stacked' : '',
+        openBaseBranch: dependentPR ? branch : ''
+      });
+      const result = runWorktreePrune(['--base', 'main', '--delete-branches', '--delete-remote-branches', '--include-pr-merged'], repoDir, {
+        GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+        GUARDEX_PRUNE_NOW_EPOCH: '0'
+      });
+
+      assert.equal(result.status, 0, result.stderr);
+      const remote = runHumanCmd('git', ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], repoDir);
+      assert.equal(remote.status, 0, remote.stderr);
+      assert.equal(remote.stdout.trim(), dependentPR ? `${branchSha}\trefs/heads/${branch}` : '');
+    });
+  }
+
   // -------------------------------------------------------------------------
   // (a) Merged non-agent branch on origin with matching sha → deleted
   // -------------------------------------------------------------------------
