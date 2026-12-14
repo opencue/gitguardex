@@ -2351,6 +2351,27 @@ def queued_codex_heavy_input(tool_input: dict, command: str) -> "dict | None":
     return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- {command}"}
 
 
+def codex_parent_session() -> "tuple[Path, dict[bytes, bytes]] | None":
+    # Read configuration hints from the running harness, not the hook's env.
+    # Only the native ancestor may evaluate the discovered rules.
+    pid = os.getppid()
+    for _ in range(6):
+        process = Path(f"/proc/{pid}")
+        exe = (process / "exe").resolve(strict=True)
+        if exe.name == "codex" or exe.name.startswith(("codex-x86_64-", "codex-aarch64-")):
+            values = {}
+            for entry in (process / "environ").read_bytes().split(b"\0"):
+                key, _, value = entry.partition(b"=")
+                if key in (b"CODEX_HOME", b"HOME") and value:
+                    values[key] = value
+            return exe, values
+        parent = re.search(r"^PPid:\s+(\d+)$", (process / "status").read_text(), re.MULTILINE)
+        if not parent or int(parent[1]) <= 1:
+            break
+        pid = int(parent[1])
+    return None
+
+
 def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
     # Codex evaluates exec-policy against the rewritten argv. Also check the
     # original argv so prefixing gx cannot hide a local forbidden/prompt rule.
@@ -2365,12 +2386,17 @@ def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
             except FileNotFoundError:
                 continue
             return False
-        # Project environment overrides cannot establish the session's policy root.
         import pwd
-        home = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".codex"
-        if not home.is_absolute() or Path(os.environ.get("CODEX_HOME") or home) != home:
+        user_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        session = codex_parent_session()
+        if not user_home.is_absolute() or session is None:
             return False
-        roots = dict.fromkeys((system, home))
+        codex, environment = session
+        session_home = Path(os.fsdecode(environment[b"HOME"])) if b"HOME" in environment else user_home
+        home = Path(os.fsdecode(environment[b"CODEX_HOME"])) if b"CODEX_HOME" in environment else session_home / ".codex"
+        if not home.is_absolute():
+            return False
+        roots = dict.fromkeys((system, user_home / ".codex", home))
         for directory in directories:
             workdir = Path(directory).resolve(strict=True)
             roots.update(dict.fromkeys(p / ".codex" for p in (*reversed(workdir.parents), workdir)))
@@ -2391,24 +2417,6 @@ def codex_rules_allow_heavy_rewrite(command: str, *directories: str) -> bool:
             rules.update(dict.fromkeys(path for path in entries if path.name.endswith(".rules")))
         if not rules:
             return True
-        # Only the running Codex binary may evaluate policy.
-        codex = None
-        pid = os.getppid()
-        for _ in range(6):
-            try:
-                exe = Path(f"/proc/{pid}/exe").resolve(strict=True)
-                if exe.name == "codex" or exe.name.startswith(("codex-x86_64-", "codex-aarch64-")):
-                    codex = str(exe)
-                    break
-                status = Path(f"/proc/{pid}/status").read_text()
-                parent = re.search(r"^PPid:\s+(\d+)$", status, re.MULTILINE)
-                if not parent or int(parent[1]) <= 1:
-                    break
-                pid = int(parent[1])
-            except OSError:
-                break
-        if not codex:
-            return False
         rule_args = [arg for path in rules for arg in ("--rules", str(path))]
         result = subprocess.run(
             [codex, "execpolicy", "check", *rule_args, "--", *command.split()],

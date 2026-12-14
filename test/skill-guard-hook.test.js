@@ -427,10 +427,12 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   t.after(() => fs.rmSync(bin, { force: true, recursive: true }));
   const trusted = fs.mkdtempSync(path.join(os.tmpdir(), 'trusted-gx-'));
   t.after(() => fs.rmSync(trusted, { force: true, recursive: true }));
-  const gx = path.join(trusted, 'gx');
+  const gx = path.join(trusted, '.local', 'bin', 'gx');
   fs.writeFileSync(path.join(bin, 'gx'), '#!/bin/sh\n', { mode: 0o700 });
+  fs.mkdirSync(path.dirname(gx), { recursive: true });
   fs.writeFileSync(gx, '#!/bin/sh\n', { mode: 0o700 });
-  const codexHome = path.join(trusted, '.codex');
+  const codexHome = path.join(trusted, 'cue-profile', 'codex');
+  fs.mkdirSync(path.dirname(codexHome), { recursive: true });
   const systemHome = path.join(bin, 'codex-system');
   const policyLog = path.join(bin, 'policy-argv');
   const protectedRepo = makeRepoOn('main');
@@ -447,13 +449,10 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
     'import os, pathlib, pwd, runpy, sys, types',
     'pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=os.environ["TEST_USER_HOME"])',
     'os.environ["HOME"] = os.getcwd()',
-    'os.getppid = lambda: 1 if os.environ["TEST_CODEX"] else 0',
-    'resolve = pathlib.Path.resolve',
-    'pathlib.Path.resolve = lambda p, **kw: pathlib.Path(os.environ["TEST_CODEX"]) if str(p) == "/proc/1/exe" else resolve(p, **kw)',
     'sys.argv.pop(0)',
     'main = runpy.run_path(sys.argv[0])["main"]',
     'main.__globals__["CODEX_SYSTEM_CONFIG"] = pathlib.Path(os.environ["TEST_SYSTEM_HOME"])',
-    'main.__globals__["codex_gx_search_path"] = lambda: os.environ["TEST_GX_DIR"]',
+    'main.__globals__["codex_parent_session"] = lambda: (pathlib.Path(os.environ["TEST_CODEX"]), {b"CODEX_HOME": os.fsencode(os.environ["TEST_PARENT_CODEX_HOME"])}) if os.environ["TEST_CODEX"] else None',
     'main()',
   ].join('; ');
   const run = (command, extra = {}, report = '{"matchedRules":[],"decision":"allow"}', env = {}) => cp.spawnSync('python3', [
@@ -469,9 +468,9 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
     env: {
       ...process.env,
       PATH: `./:${process.env.PATH}`,
-      TEST_GX_DIR: trusted,
       TEST_CODEX: policyStub,
       TEST_USER_HOME: trusted,
+      TEST_PARENT_CODEX_HOME: codexHome,
       CODEX_HOME: codexHome,
       ...env,
       TEST_SYSTEM_HOME: systemHome,
@@ -499,7 +498,6 @@ test('Codex heavy hook rewrites direct foreground calls only', { skip: process.p
   fs.symlinkSync(path.join(trusted, 'child'), path.join(bin, 'link'));
   const linked = run(command, {}, undefined, { PATH: `${bin}/link/..:${process.env.PATH}` });
   assert.equal(linked.stdout, result.stdout);
-  assert.equal(run(command, {}, undefined, { TEST_GX_DIR: trusted + '/child' }).status, 2);
   fs.symlinkSync('loop', path.join(bin, 'loop'));
   assert.match(run(command, { workdir: 'loop' }).stderr, /Codex execution policy/);
   for (const root of [systemHome, codexHome, path.join(bin, '.codex')]) {
