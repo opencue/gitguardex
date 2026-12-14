@@ -2057,8 +2057,19 @@ remote_pr_git() (
       # supplies the pinned destination and the exact push's ref list/stdin.
       hook_dir="$(mktemp -d "${TMPDIR:-/tmp}/guardex-prune-hook.XXXXXXXX")" || return 1
       trap 'rm -f -- "$hook_dir/pre-push"; rmdir -- "$hook_dir"' EXIT
-      printf '%s\n' '#!/bin/sh' 'exec "$GUARDEX_ORIGIN_PRE_PUSH" origin "$2"' > "$hook_dir/pre-push" || return 1
+      cat > "$hook_dir/pre-push" <<'HOOK' || return 1
+#!/bin/sh
+[ "$#" -ne 1 ] || { [ "$1" = --guardex-exec-check ]; exit; }
+# The wrapper's hooksPath override is the last command-scope config entry.
+# Restore the regular hooks path for Git calls made by the original hook.
+GIT_CONFIG_COUNT=$((GIT_CONFIG_COUNT - 1))
+export GIT_CONFIG_COUNT
+exec "$GUARDEX_ORIGIN_PRE_PUSH" origin "$2"
+HOOK
       chmod u+x -- "$hook_dir/pre-push" || return 1
+      # chmod alone succeeds even on a noexec mount. Do not let Git silently
+      # ignore this wrapper and thereby skip the original policy.
+      "$hook_dir/pre-push" --guardex-exec-check || return 1
       export GUARDEX_ORIGIN_PRE_PUSH="$hook"
       n=$((n + 1))
       export "GIT_CONFIG_KEY_$n=core.hooksPath" "GIT_CONFIG_VALUE_$n=$hook_dir"
@@ -2229,10 +2240,15 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
 
     # Batch fetch: current remote branch SHAs from one ls-remote call.
     declare -A _rmp_remote_shas=()
-    while IFS=$'\t' read -r _rmp_sha _rmp_ref; do
-      _rmp_rb="${_rmp_ref#refs/heads/}"
-      [[ -n "$_rmp_rb" && -n "$_rmp_sha" ]] && _rmp_remote_shas["$_rmp_rb"]="$_rmp_sha"
-    done < <(remote_pr_git ls-remote --heads "$_rmp_remote" 2>/dev/null || true)
+    if _rmp_heads="$(remote_pr_git ls-remote --heads "$_rmp_remote" 2>/dev/null)"; then
+      while IFS=$'\t' read -r _rmp_sha _rmp_ref; do
+        [[ "$_rmp_ref" == refs/heads/* && "$_rmp_sha" =~ ^[0-9a-f]{40}$ ]] || continue
+        _rmp_rb="${_rmp_ref#refs/heads/}"
+        [[ -n "$_rmp_rb" ]] && _rmp_remote_shas["$_rmp_rb"]="$_rmp_sha"
+      done <<< "$_rmp_heads"
+    else
+      echo "[agent-worktree-prune] Remote merged-PR pass: failed to enumerate branches, skipping." >&2
+    fi
 
     # Process each remote branch.
     for _rmp_b in "${!_rmp_remote_shas[@]}"; do

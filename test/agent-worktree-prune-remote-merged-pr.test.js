@@ -29,7 +29,7 @@ const {
 // presenting explicit GitHub transport URLs to the PR metadata lookup.
 function runWorktreePrune(args, cwd, env, {
   fetchUrl, pushUrl, localLookup, localPaths = false, sshRoute = '', pinnedSsh = false,
-  requireProxy = false, lateRewrite = ''
+  requireProxy = false, lateRewrite = '', partialEnumeration = false
 } = {}) {
   const bin = path.dirname(env.GUARDEX_GH_BIN);
   const gitBin = runHumanCmd('sh', ['-c', 'command -v git'], cwd).stdout.trim();
@@ -57,6 +57,7 @@ function runWorktreePrune(args, cwd, env, {
     '  [[ "$6" == :refs/heads/* && "$4" == "--force-with-lease=${6#:}:"* ]] || exit 1',
     'fi',
     'if [[ ( "$3" == push || "$3" == ls-remote ) && "$5" == guardex-prune-* ]]; then',
+    ...(pinnedSsh ? [`  exec ${JSON.stringify(gitBin)} "$@"`] : []),
     '  rewrites=0',
     '  proxy=',
     '  proxy_auth=',
@@ -77,15 +78,28 @@ function runWorktreePrune(args, cwd, env, {
     ...(lateRewrite ? [
       `  if [[ "$3" == push ]]; then ${JSON.stringify(gitBin)} "$1" "$2" config ${JSON.stringify(`url.${lateRewrite}.insteadOf`)} ${JSON.stringify(fixtureOrigin)} || exit 1; fi`
     ] : []),
+    ...(partialEnumeration ? [
+      `  if [[ "$3" == ls-remote ]]; then ${JSON.stringify(gitBin)} "$@"; exit 128; fi`
+    ] : []),
     'fi',
     localLookup ?? '',
     `exec ${JSON.stringify(gitBin)} "$@"`
   ].join('\n'), { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'ssh'), [
     '#!/usr/bin/env bash',
-    '[[ "$*" == "-G -l git -- github.com" ]] || exit 1',
-    "printf '%s\n' 'user git' 'hostname github.com' 'port 22' 'canonicalizehostname false'",
-    sshRoute ? `printf '%s\n' '${sshRoute}'` : ''
+    'if [[ "$*" == "-G -l git -- github.com" ]]; then',
+    "  printf '%s\n' 'user git' 'hostname github.com' 'port 22' 'canonicalizehostname false'",
+    sshRoute ? `  printf '%s\n' '${sshRoute}'` : '',
+    '  exit 0',
+    'fi',
+    ...(!pinnedSsh ? [] : [
+      '[[ "$*" == *"HostName=github.com"* && "$*" == *"StrictHostKeyChecking=yes"* ]] || exit 1',
+      'case "${@: -1}" in',
+      `  "git-upload-pack 'example/sample.git'"|"git-upload-pack '/example/sample.git'") exec ${JSON.stringify(gitBin)} upload-pack ${JSON.stringify(fixtureOrigin)} ;;`,
+      `  "git-receive-pack '/example/sample.git'") exec ${JSON.stringify(gitBin)} receive-pack ${JSON.stringify(fixtureOrigin)} ;;`,
+      'esac'
+    ]),
+    'exit 1'
   ].join('\n'), { mode: 0o755 });
   return runPrune(args, cwd, { ...env, PATH: `${bin}${path.delimiter}${process.env.PATH}` });
 }
@@ -195,7 +209,8 @@ function fakeGhEmpty() {
 defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
   for (const change of [
     'none', 'stale tracking ref', 'advanced tracking ref', 'replacement origin', 'late URL rewrite',
-    'configured proxy', 'custom tracking ref', 'excluded tracking ref', 'accepting pre-push', 'rejecting pre-push'
+    'configured proxy', 'custom tracking ref', 'excluded tracking ref', 'accepting pre-push', 'rejecting pre-push',
+    'partial enumeration'
   ]) {
     test(`pinned cleanup with ${change}: only delete the verified branch and matching tracking ref`, () => {
       const branch = 'perf/finished';
@@ -220,6 +235,7 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         assert.equal(runHumanCmd('git', ['config', 'core.hooksPath', './local-hooks'], repoDir).status, 0);
         fs.writeFileSync(path.join(hooks, 'pre-push'), [
           '#!/bin/sh',
+          '[ "$(git config --get core.hooksPath)" = "./local-hooks" ] || exit 1',
           'printf "%s\\n" "$1" > hook-remote',
           'cat > hook-refs',
           change === 'rejecting pre-push' ? '[ "$1" != origin ]' : '[ "$1" = origin ]'
@@ -242,11 +258,12 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         GUARDEX_PRUNE_NOW_EPOCH: '0'
       }, {
         lateRewrite: change === 'late URL rewrite' ? replacement : '',
-        requireProxy: change === 'configured proxy'
+        requireProxy: change === 'configured proxy',
+        partialEnumeration: change === 'partial enumeration'
       });
 
       assert.equal(result.status, 0, result.stderr);
-      const rejected = change === 'rejecting pre-push';
+      const rejected = change === 'rejecting pre-push' || change === 'partial enumeration';
       if (!rejected) assert.match(result.stdout, /Deleted remote merged-PR branch/);
       if (change.endsWith('pre-push')) {
         assert.equal(fs.readFileSync(path.join(repoDir, 'hook-remote'), 'utf8').trim(), 'origin');
@@ -264,7 +281,9 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         `${branchSha}\trefs/tags/${branch}`
       ].join('\n'));
       const tracking = runHumanCmd('git', ['rev-parse', '--verify', trackingRef], repoDir);
-      if (!rejected && !['advanced tracking ref', 'replacement origin', 'excluded tracking ref'].includes(change)) {
+      // Repointing origin (including via URL rewrite) must leave its tracking
+      // ref alone even though the pinned push targeted the original repository.
+      if (!rejected && !['advanced tracking ref', 'replacement origin', 'late URL rewrite', 'excluded tracking ref'].includes(change)) {
         assert.notEqual(tracking.status, 0);
       } else {
         assert.equal(tracking.status, 0, tracking.stderr);
