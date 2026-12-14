@@ -1810,7 +1810,7 @@ process_entry() {
         removed_branches=$((removed_branches + 1))
         echo "[agent-worktree-prune] Deleted ${deleted_label} branch: ${branch}"
         if [[ -n "$remote_delete_head" ]]; then
-          if run_cmd git -C "$repo_root" push --force-with-lease="refs/heads/${branch}:${remote_delete_head}" origin --delete "$branch" >/dev/null 2>&1; then
+          if run_cmd git -C "$repo_root" push --force-with-lease="refs/heads/${branch}:${remote_delete_head}" origin ":refs/heads/${branch}" >/dev/null 2>&1; then
             echo "[agent-worktree-prune] Deleted ${deleted_label} remote branch: ${branch}"
           else
             echo "[agent-worktree-prune] Preserved advanced remote branch: ${branch}" >&2
@@ -1947,7 +1947,7 @@ if [[ "$DELETE_BRANCHES" -eq 1 ]]; then
         removed_branches=$((removed_branches + 1))
         echo "[agent-worktree-prune] Deleted stale ${deleted_label} branch: ${branch}"
         if [[ -n "$remote_delete_head" ]]; then
-          if run_cmd git -C "$repo_root" push --force-with-lease="refs/heads/${branch}:${remote_delete_head}" origin --delete "$branch" >/dev/null 2>&1; then
+          if run_cmd git -C "$repo_root" push --force-with-lease="refs/heads/${branch}:${remote_delete_head}" origin ":refs/heads/${branch}" >/dev/null 2>&1; then
             echo "[agent-worktree-prune] Deleted stale ${deleted_label} remote branch: ${branch}"
           else
             echo "[agent-worktree-prune] Preserved advanced remote branch: ${branch}" >&2
@@ -2008,14 +2008,14 @@ remote_pr_direct_ssh() {
 
 remote_pr_repo() {
   local url="$1" host repo
-  local https='^https://([^/@?#[:space:]]+@)?([a-zA-Z0-9.-]+)/([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)/?$'
-  local ssh='^(ssh://git@([a-zA-Z0-9.-]+)/|git@([a-zA-Z0-9.-]+):)([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)/?$'
+  local https='^https://([^/@?#[:space:]]+@)?([a-zA-Z0-9.-]+)(:443)?/([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)/?$'
+  local ssh='^(ssh://git@([a-zA-Z0-9.-]+)(:22)?/|git@([a-zA-Z0-9.-]+):)([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)/?$'
   if [[ "$url" =~ $https ]]; then
     host="${BASH_REMATCH[2]}"
-    repo="${BASH_REMATCH[3]}"
-  elif [[ "$url" =~ $ssh ]]; then
-    host="${BASH_REMATCH[2]:-${BASH_REMATCH[3]}}"
     repo="${BASH_REMATCH[4]}"
+  elif [[ "$url" =~ $ssh ]]; then
+    host="${BASH_REMATCH[2]:-${BASH_REMATCH[4]}}"
+    repo="${BASH_REMATCH[5]}"
     # A GitHub-shaped SSH URL is not sufficient: OpenSSH can route it elsewhere.
     remote_pr_direct_ssh "$host" || return 1
   else
@@ -2029,18 +2029,36 @@ remote_pr_repo() {
   printf '%s/%s\n' "${host,,}" "${repo,,}"
 }
 
+# Use the URLs already checked, not the mutable origin alias. Git config
+# environment entries can carry HTTPS credentials without putting them in argv.
+remote_pr_git() (
+  local n="${GIT_CONFIG_COUNT:-0}" fetch push
+  [[ "$n" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 1
+  export "GIT_CONFIG_KEY_$n=remote.${_rmp_remote}.url" "GIT_CONFIG_VALUE_$n=$_rmp_fetch_url"
+  n=$((n + 1))
+  export "GIT_CONFIG_KEY_$n=remote.${_rmp_remote}.pushurl" "GIT_CONFIG_VALUE_$n=$_rmp_push_url"
+  export GIT_CONFIG_COUNT=$((n + 1))
+  # Git can apply URL rewrite rules to the pinned URLs as well. If a
+  # second rewrite or a multiple-URL config changes the destination, stop.
+  fetch="$(git -C "$repo_root" remote get-url --all "$_rmp_remote" 2>/dev/null)" || return 1
+  push="$(git -C "$repo_root" remote get-url --push --all "$_rmp_remote" 2>/dev/null)" || return 1
+  [[ "$fetch" == "$_rmp_fetch_url" && "$push" == "$_rmp_push_url" ]] || return 1
+  "${_rmp_git[@]}" "$@"
+)
+
 if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   _rmp_pass_ok=0
-  _rmp_origin="$(git -C "$repo_root" remote get-url origin 2>/dev/null || true)"
-  _rmp_push_origin="$(git -C "$repo_root" remote get-url --push --all origin 2>/dev/null || true)"
+  _rmp_fetch_url="$(git -C "$repo_root" remote get-url --all origin 2>/dev/null || true)"
+  _rmp_push_url="$(git -C "$repo_root" remote get-url --push --all origin 2>/dev/null || true)"
+  _rmp_remote="guardex-prune-${BASHPID}-${RANDOM}"
   _rmp_git=(git -C "$repo_root")
   _rmp_ssh=0
-  if [[ "$_rmp_origin" != https://* || "$_rmp_push_origin" != https://* ]]; then
+  if [[ "$_rmp_fetch_url" != https://* || "$_rmp_push_url" != https://* ]]; then
     _rmp_ssh=1
   fi
   _rmp_same_origin=0
-  if _rmp_origin="$(remote_pr_repo "$_rmp_origin")" &&
-     _rmp_push_origin="$(remote_pr_repo "$_rmp_push_origin")" &&
+  if _rmp_origin="$(remote_pr_repo "$_rmp_fetch_url")" &&
+     _rmp_push_origin="$(remote_pr_repo "$_rmp_push_url")" &&
      [[ "$_rmp_origin" == "$_rmp_push_origin" ]]; then
     _rmp_same_origin=1
     if [[ "$_rmp_ssh" -eq 1 ]]; then
@@ -2115,7 +2133,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
     while IFS=$'\t' read -r _rmp_sha _rmp_ref; do
       _rmp_rb="${_rmp_ref#refs/heads/}"
       [[ -n "$_rmp_rb" && -n "$_rmp_sha" ]] && _rmp_remote_shas["$_rmp_rb"]="$_rmp_sha"
-    done < <("${_rmp_git[@]}" ls-remote --heads origin 2>/dev/null || true)
+    done < <(remote_pr_git ls-remote --heads "$_rmp_remote" 2>/dev/null || true)
 
     # Process each remote branch.
     for _rmp_b in "${!_rmp_remote_shas[@]}"; do
@@ -2193,9 +2211,9 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       fi
       # Delete remote with force-with-lease so a concurrent push since the
       # merge is detected and the branch is preserved rather than deleted.
-      if "${_rmp_git[@]}" push \
+      if remote_pr_git push \
           --force-with-lease="refs/heads/${_rmp_b}:${_rmp_remote_sha}" \
-          origin --delete "$_rmp_b" >/dev/null 2>&1; then
+          "$_rmp_remote" ":refs/heads/${_rmp_b}" >/dev/null 2>&1; then
         removed_branches=$((removed_branches + 1))
         echo "[agent-worktree-prune] Deleted remote merged-PR branch: ${_rmp_b}"
         # Also prune the local counterpart when it exists and has no worktree.
