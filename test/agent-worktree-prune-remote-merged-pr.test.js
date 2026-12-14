@@ -252,7 +252,12 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         assert.equal(fs.readFileSync(path.join(repoDir, 'hook-remote'), 'utf8').trim(), 'origin');
         assert.match(fs.readFileSync(path.join(repoDir, 'hook-refs'), 'utf8'), /refs\/heads\/perf\/finished/);
       }
-      const refs = runHumanCmd('git', ['ls-remote', originPath, `refs/heads/${branch}`, `refs/tags/${branch}`], repoDir);
+      // Inspect the bare repository directly: the late rewrite would also
+      // redirect an ls-remote assertion to the alternate repository.
+      const refs = runHumanCmd('git', [
+        `--git-dir=${originPath}`, 'for-each-ref', '--format=%(objectname)%09%(refname)',
+        `refs/heads/${branch}`, `refs/tags/${branch}`
+      ], repoDir);
       assert.equal(refs.status, 0, refs.stderr);
       assert.equal(refs.stdout.trim(), [
         ...(rejected ? [`${branchSha}\trefs/heads/${branch}`] : []),
