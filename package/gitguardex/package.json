@@ -59,7 +59,7 @@
   },
   "dependencies": {
     "jsonc-parser": "3.3.1",
-    "semver": "7.7.4"
+    "semver": "7.8.6"
   },
   "scripts": {
     "prepublishOnly": "node scripts/prepublish-bump-version.js",
