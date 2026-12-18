@@ -232,7 +232,7 @@ function fakeGhEmpty() {
 
 defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
   for (const change of [
-    'short origin', 'follow tags', 'locked ref', 'locked then moved', 'rebase-merge', 'rebase-apply',
+    'short origin', 'follow tags', 'locked ref', 'locked then moved', 'rebase-merge', 'rebase-apply', 'bisect',
     'upstream batch', 'upstream late', 'fork clear',
     'none', 'stale tracking ref', 'advanced tracking ref', 'replacement origin', 'late URL rewrite',
     'configured proxy', 'custom tracking ref', 'excluded tracking ref', 'accepting pre-push', 'rejecting pre-push',
@@ -257,6 +257,11 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
         const state = path.join(runHumanCmd('git', ['rev-parse', '--absolute-git-dir'], wt).stdout.trim(), change);
         fs.mkdirSync(state);
         fs.writeFileSync(path.join(state, 'head-name'), `refs/heads/${branch}\n`);
+      } else if (change === 'bisect') {
+        const wt = path.join(path.dirname(repoDir), 'bisecting');
+        assert.equal(runHumanCmd('git', ['worktree', 'add', '--detach', wt, branch], repoDir).status, 0);
+        const gitDir = runHumanCmd('git', ['rev-parse', '--absolute-git-dir'], wt).stdout.trim();
+        fs.writeFileSync(path.join(gitDir, 'BISECT_START'), `${branch}\n`);
       } else if (change !== 'late checkout') assert.equal(runHumanCmd('git', ['branch', '-D', branch], repoDir).status, 0);
       assert.equal(runHumanCmd('git', ['update-ref', trackingRef, change === 'stale tracking ref' ? baseSha : branchSha], repoDir).status, 0);
       assert.equal(runHumanCmd('git', ['push', 'origin', `${branchSha}:refs/tags/${branch}`], repoDir).status, 0);
@@ -344,10 +349,11 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
 
       assert.equal(result.status, 0, result.stderr);
       const rejected = change.endsWith('rejecting pre-push') || change.startsWith('open ') ||
-        change.startsWith('rebase-') || change.startsWith('upstream ') ||
+        change.startsWith('rebase-') || change === 'bisect' || change.startsWith('upstream ') || change === 'fork clear' ||
         ['branch during push', 'partial enumeration', 'advanced remote branch', 'late local branch', 'late checkout'].includes(change) ||
         change.startsWith('late open PR') || change.startsWith('failed ') || change.endsWith('by pre-push') || change === 'custom vcs';
       if (!rejected) assert.match(result.stdout, /Deleted remote merged-PR branch/);
+      if (change === 'fork clear') assert.match(result.stderr, /fork network, open PRs in other forks cannot be ruled out/);
       if (change.endsWith('dry run')) assert.doesNotMatch(result.stdout, /Would delete remote merged-PR branch/);
       if (change.endsWith('pre-push')) {
         assert.equal(fs.readFileSync(path.join(repoDir, 'hook-remote'), 'utf8').trim(), 'origin');

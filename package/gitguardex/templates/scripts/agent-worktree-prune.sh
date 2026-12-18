@@ -2046,6 +2046,12 @@ remote_pr_unowned() {
     local_ref="$(< "$head")" || return 1
     [[ "$local_ref" != "refs/heads/$branch" ]] || return 1
   done
+  # git bisect also detaches HEAD; BISECT_START names the branch it returns to.
+  for head in "$common"/{,worktrees/*/}BISECT_START; do
+    [[ -e "$head" ]] || continue
+    local_ref="$(< "$head")" || return 1
+    [[ "$local_ref" != "$branch" && "$local_ref" != "refs/heads/$branch" ]] || return 1
+  done
   # A surviving local agent branch may have been kept by an idle, lock,
   # or dirty-worktree guard. Preserve it even if the lookup itself fails.
   if [[ "$branch" == agent/* || "$branch" == work/* ]]; then
@@ -2359,6 +2365,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   fi
   declare -A _rmp_open_pr_set=()
   declare -A _rmp_tracking_shas=()
+  _rmp_fork_network=0
   if [[ "$_rmp_same_origin" -ne 1 ]]; then
     echo "[agent-worktree-prune] Remote merged-PR pass: origin fetch and push targets do not match, skipping." >&2
   elif ! command -v "$GH_BIN" >/dev/null 2>&1; then
@@ -2379,10 +2386,10 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
     _rmp_open_raw=""
     # Fork heads can also have open PRs against the parent or network root.
     if _rmp_network="$("$GH_BIN" api --hostname "${_rmp_origin%%/*}" "repos/${_rmp_origin#*/}" \
-      --jq 'if .fork == false then "standalone" elif .fork and .parent.full_name and .source.full_name then [.parent.full_name,.source.full_name] | unique[] else error("unknown fork network") end' 2>/dev/null)" &&
+      --jq 'if .fork == false then (if (.forks_count // 0) > 0 then "has-forks" else "standalone" end) elif .fork and .parent.full_name and .source.full_name then [.parent.full_name,.source.full_name] | unique[] else error("unknown fork network") end' 2>/dev/null)" &&
        _rmp_upstreams="$(
          while IFS= read -r _rmp_name; do
-           [[ "$_rmp_name" != standalone ]] || continue
+           [[ "$_rmp_name" != standalone && "$_rmp_name" != has-forks ]] || continue
            [[ "$_rmp_name" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || exit 1
            echo "${_rmp_origin%%/*}/$_rmp_name"
          done <<< "$_rmp_network"
@@ -2396,6 +2403,9 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
           --json headRefName --jq '.[].headRefName' 2>/dev/null || exit 1
       done <<< "$_rmp_upstreams"
     )"; then
+      # Sibling forks can hold open PRs from these heads that no listed
+      # repository shows, so remote-only agent/work refs stay in fork networks.
+      [[ "$_rmp_network" == standalone ]] || _rmp_fork_network=1
       _rmp_open_count=0
       if [[ -n "$_rmp_open_raw" ]]; then
         while IFS=' ' read -r _rmp_ob _rmp_open_base; do
@@ -2469,6 +2479,10 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
         main|master|trunk|dev|develop|staging|stage|production|prod|stable|gh-pages|release/*|releases/*) continue ;;
       esac
       [[ "$_rmp_b" == "$BASE_BRANCH" ]] && continue
+      if [[ "$_rmp_fork_network" -eq 1 && ( "$_rmp_b" == agent/* || "$_rmp_b" == work/* ) ]]; then
+        echo "[agent-worktree-prune] Preserved remote branch: fork network, open PRs in other forks cannot be ruled out: ${_rmp_b}" >&2
+        continue
+      fi
       # Branch checked out in a local worktree → preserve.
       if branch_has_worktree "$_rmp_b"; then
         continue
