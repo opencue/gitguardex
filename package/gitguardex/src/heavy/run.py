@@ -316,8 +316,12 @@ def record_peak(directory, signature, peak):
             del table[next(iter(table))]
         temporary = directory / f"{PEAKS_FILE}.{os.getpid()}.tmp"
         try:
-            temporary.write_text(json.dumps(table))
-            os.chmod(temporary, 0o600)
+            # O_EXCL | O_NOFOLLOW: never write through a planted symlink or a stale file.
+            with contextlib.suppress(FileNotFoundError):
+                temporary.unlink()
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(json.dumps(table))
             os.replace(temporary, directory / PEAKS_FILE)
         finally:
             with contextlib.suppress(OSError):

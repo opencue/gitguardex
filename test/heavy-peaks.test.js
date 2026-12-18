@@ -314,3 +314,16 @@ code2 = m.execute(['python3', str(pathlib.Path(d) / 'quick.py')], None, measure=
 print(json.dumps({'codes': [code, code2], 'peaks': m.load_peaks(d)}))`);
   assert.deepEqual(out, { codes: [0, 0], peaks: {} });
 });
+
+test('record_peak never writes through a planted symlink', (t) => {
+  const dir = tmpDir(t);
+  const victim = path.join(dir, 'victim.txt');
+  fs.writeFileSync(victim, 'keep');
+  const out = py(`
+import os, pathlib
+d = pathlib.Path(${JSON.stringify(dir)})
+os.symlink(${JSON.stringify(victim)}, d / f'peaks.json.{os.getpid()}.tmp')
+print(json.dumps(m.record_peak(d, 'tsc', 5)))`);
+  assert.equal(out, true);
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'keep');
+});
