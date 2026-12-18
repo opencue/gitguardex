@@ -1,0 +1,57 @@
+# Protect a shared Linux workstation
+
+Run foreground builds, tests, typechecks, and dev servers with `gx run-heavy -- <command>`.
+The shared queue keeps RAM in reserve; `gx mem-doctor` shows admission and scope status.
+Where available, a systemd user scope limits the whole job tree, not just the parent
+Node heap: up to 4 GiB `MemoryHigh`, 6 GiB `MemoryMax`, and 1 GiB swap per job.
+Set `GUARDEX_HEAVY_MEMORY_MAX_BYTES` and `GUARDEX_HEAVY_SWAP_MAX_BYTES` for jobs
+that need different caps, for example
+`GUARDEX_HEAVY_MEMORY_MAX_BYTES=8589934592 gx run-heavy -- pnpm build`.
+Use a positive RAM cap and a nonnegative swap cap, both in bytes.
+Set `NODE_OPTIONS=--max-old-space-size=<MiB>` if a Node process also needs a larger heap.
+
+On a shared workstation, set `GUARDEX_HEAVY_MAX_JOBS=2` and
+`GUARDEX_HEAVY_REQUIRE_SCOPE=1` in the environment used to launch GitGuardex.
+Strict mode refuses to launch if it cannot establish a hard-limited scope
+(for example, in a sandbox without access to the systemd user manager).
+In optional mode, GitGuardex retries rejected hard limits with `MemoryHigh` alone
+and can run through the queue without a scope if setup still fails.
+
+The queue admits one job per 4 CPU cores (and per 8 GiB RAM), and each scope
+gets an equal share of the CPU (`CPUQuota`), because test runners such as
+`node --test`, Jest, and Vitest start a worker per core. Override the share with
+`GUARDEX_HEAVY_CPU_PERCENT` (100 = one core).
+
+For local Codex and Claude Code, run `gx mem-doctor --install-hooks` from a
+gitguardex checkout. It registers a shell `PreToolUse` hook in `~/.claude`,
+`~/.codex`, `$CLAUDE_CONFIG_DIR`, and every cue profile runtime. In Claude Code
+the hook (`skill_guard.py --heavy-only --rewrite`) rewrites a direct build or
+test into `gx run-heavy -- bash -c '<command>'`. In Codex, use
+`gx run-heavy -- <command>` explicitly for foreground work. The hook cannot
+verify the running session's policy for the original command from rules on disk.
+Background calls keep their existing handling. Re-run the installer after
+adding a profile. The hook is not a general shell parser or a security
+boundary. Existing jobs are not retroactively contained.
+
+Hooks only queue the commands they see. As a host-level backstop, run
+`gx mem-doctor --install-guard` once: it installs the `gx-build-memory-guard`
+systemd user timer, which checks RAM every 5 seconds. Near the reserve it stops
+the largest `gx run-heavy` scope. Below 3.5 GiB free RAM
+(`GX_GUARD_CRITICAL_MIB`), or under sustained memory stalls, it stops one
+process tree per tick that runs outside the queue: builds and tests first, then
+headless Codex (`codex exec`), then interactive Codex; Codex servers such as
+`codex app-server` are never selected. It never selects agent CLIs such as
+Claude Code, the desktop, shells, or databases. Shells a job started itself
+(`sh -c` from npm scripts or make) are part of its tree and stop with it. Each stop raises a desktop
+notification (`notify-send`), and a warning appears below 5 GiB
+(`GX_GUARD_NOTIFY_MIB`). A single build, test or Codex process larger than a quarter of RAM
+(`GX_GUARD_RUNAWAY_MIB`) that grew by 200 MiB or more since the last tick is
+stopped once free RAM is below the reserve. The guard only signals your own
+processes, skips jobs queued by `gx run-heavy` in that stage, never signals
+protected processes (agent CLIs, desktop, browsers, editors, databases, Codex
+servers) inside a stopped tree, and checks each process's start time
+before escalating to SIGKILL. On hosts under 32 GiB the default thresholds shrink with RAM.
+Under pressure the guard logs the three largest processes by name and script
+only, never their arguments. Stops and snapshots go to the journal and to
+`~/.local/state/gitguardex/memory-guard.log` (`GX_GUARD_LOG`; rotated at 5 MiB).
+`gx mem-doctor` reports whether the timer is active and prints the latest entries.
