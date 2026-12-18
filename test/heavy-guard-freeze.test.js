@@ -154,7 +154,9 @@ test('freezes a queued gx scope with systemctl freeze', { skip: !linux }, (t) =>
   // A frozen scope is not killed above critical, and is thawed once RAM recovers.
   assert.doesNotMatch(h.guard([], FREEZE_ZONE).stdout, /froze|stopping|accepted/);
   assert.ok(!h.calls().some((c) => /SIGTERM/.test(c)), h.calls().join('\n'));
-  const thawed = h.guard([], HEALTHY);
+  // A queued scope also waits for the stage-1 reserve, or stage 1 would stop it on the next tick.
+  assert.doesNotMatch(h.guard([], HEALTHY).stdout, /thawed|stopping/);
+  const thawed = h.guard([], 9000);
   assert.match(thawed.stdout, /thawed scope run-a\.scope/);
   assert.equal(h.calls().at(-1), '--user thaw run-a.scope');
   assert.deepEqual(h.entries(), []);
@@ -462,4 +464,27 @@ test('a scope resumed after its freeze timed out is not stopped by stage 1 above
   // Below critical it may still be stopped.
   const critical = h.guard([], CRITICAL);
   assert.ok(h.calls().some((c) => /SIGTERM/.test(c)), `${critical.stdout}\n${h.calls().join('\n')}`);
+});
+
+test('stage 1 freezes a queued scope above critical instead of stopping it', { skip: !linux }, (t) => {
+  const h = harness(t);
+  const cgroup = path.join(h.dir, 'cg/app.slice/app-gxheavy.slice/run-c.scope');
+  mkdirSync(cgroup, { recursive: true });
+  writeFileSync(path.join(cgroup, 'memory.current'), `${3000 * 1024 * 1024}\n`);
+  writeFileSync(path.join(cgroup, 'memory.max'), `${6 * 1024 ** 3}\n`);
+  writeFileSync(path.join(h.dir, 'run-c.scope.desc'), 'GitGuardex heavy job\n');
+  // Below the stage-1 reserve but above the freeze band: paused, not killed.
+  const result = h.guard([], HEALTHY);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /froze run-c\.scope/);
+  assert.deepEqual(h.calls(), ['--user freeze run-c.scope']);
+  assert.match(h.entries()[0], /^scope run-c\.scope - \d+$/);
+});
+
+test('tty_foreground is false for a job without a controlling terminal', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const job = h.job();
+  // Fake /proc stat is not possible here; instead check the helper against our own process group.
+  const result = spawnSync('bash', ['-c', `source <(sed -n '/^tty_foreground()/,/^}/p' ${JSON.stringify(path.join(root, 'package/gitguardex/src/heavy/memory-guard.sh'))}); tty_foreground ${job.pid}; echo $?`], { encoding: 'utf8' });
+  assert.equal(result.stdout.trim(), '1'); // a detached test child has no controlling tty
 });

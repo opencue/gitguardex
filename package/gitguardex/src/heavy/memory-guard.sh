@@ -437,7 +437,9 @@ if (( ! dry_run )) && [[ -n "$frozen_file" ]]; then
     while read -r kind target start at; do
       [[ -n "$kind" ]] || continue
       # RAM back: resume, even past the time limit (suspend/resume or a paused timer).
-      if (( host >= thaw_above )); then
+      # A queued scope also needs the stage-1 reserve back, or stage 1 would stop it next tick.
+      need="$thaw_above"; [[ "$kind" != scope ]] || (( need >= threshold )) || need="$threshold"
+      if (( host >= need )); then
         if thaw_entry "$kind" "$target" "$start"; then
           drop_entry "$kind" "$target"
           say 'Memory guard: thawed %s %s (%s MiB free, thaw level %s MiB).' "$kind" "$target" "$host" "$thaw_above"
@@ -528,6 +530,13 @@ freeze_scope() { # freeze_scope <cgroup> <bytes>
   # Unrecorded = never thawed: undo the freeze instead of stranding the job.
   add_entry scope "$unit" - || { systemctl --user thaw "$unit" 2>/dev/null || true; say 'Memory guard: could not record frozen %s; thawed it again.' "$unit"; return 1; }
 }
+# A terminal's foreground job (its process group owns the tty) must not be SIGSTOPped: the shell
+# would take the terminal back and, after SIGCONT, the job would be stranded in the background.
+tty_foreground() { # tty_foreground <pid>
+  local fields
+  fields="$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null)" || return 1
+  awk '{exit !($6 > 0 && $6 == $3)}' <<< "$fields" # after "comm) ": $3 pgrp, $6 tpgid
+}
 freeze_tree() { # freeze_tree <root-pid> <MiB> <label>
   local members start
   say 'Memory guard: froze build/test tree pid %s (%s MiB, %s MiB free): %s' "$1" "$2" "$host" "$3"
@@ -549,7 +558,12 @@ if (( freeze_on && levels_ok && host < freeze_below && host >= critical )) && [[
     if [[ "$kind" == scope ]]; then exempt_scopes+="$target "
     elif [[ "$(start_time "$target")" == "$start" ]]; then skip_roots+="$target "; fi
   done < <(exempt_entries)
-  read -r tpid ttier tmib targs < <(pick_job "$skip_roots$(frozen_entries | awk '$1 == "tree" {printf "%s ", $2}')") || true
+  skip_roots+="$(frozen_entries | awk '$1 == "tree" {printf "%s ", $2}')"
+  for _ in 1 2 3; do # skip terminal foreground jobs (see tty_foreground)
+    tpid=''; read -r tpid ttier tmib targs < <(pick_job "$skip_roots") || true
+    [[ -n "$tpid" ]] && tty_foreground "$tpid" || break
+    skip_roots+="$tpid "
+  done
   [[ "${ttier:-}" == 1 ]] || tpid=''
   while read -r fz sbytes_c _ cg; do
     [[ -n "$cg" && "$exempt_scopes" != *" ${cg##*/} "* && "$fz" == 0 ]] || continue
@@ -586,6 +600,14 @@ while read -r was_frozen bytes target_available target_cgroup; do
   if (( freeze_on && target_available >= critical )) &&
     exempt_entries | awk -v u="${target_cgroup##*/}" '$1 == "scope" && $2 == u {f = 1} END {exit !f}'; then
     continue
+  fi
+  # Above critical a queued scope is paused, not stopped (one per tick), when it can be recorded.
+  if (( ! was_frozen && freeze_on && levels_ok && target_available >= critical )) && [[ -n "$frozen_file" ]]; then
+    (( ! dry_run )) || { say 'Memory guard: would freeze %s (%s MiB effective headroom).' "$target" "$target_available"; exit 0; }
+    if freeze_scope "$target_cgroup" "$bytes"; then
+      alarm normal 60 "Low RAM: ${target_available} MiB free" "Froze GitGuardex heavy job ${target}; it resumes when memory recovers."
+      exit 0
+    fi
   fi
   reason="below ${threshold} MiB RAM reserve"
   title="Low RAM: ${target_available} MiB free"
