@@ -40,10 +40,13 @@ cases = [
   ['tsc', '--noEmit'], ['/usr/bin/vitest', 'run'], ['pnpm', 'typecheck'],
   ['pnpm', '--filter', 'web', 'build'], ['npm', 'test'], ['npm', 'run', 'lint'],
   ['pnpm', 'exec', 'tsc'], ['pnpm', './secret/path'], ['yarn'], ['node', 'a.js'],
+  ['pnpm', '-w', 'build'], ['node', '--test'], ['node', '-e', 'x'], ['python3', '-m', 'pytest'],
+  ['python3', '/srv/tools/gen.py'], ['node'],
 ]
 print(json.dumps([m.command_signature(c) for c in cases]))`);
   assert.deepEqual(out, ['tsc', 'vitest', 'pnpm typecheck', 'pnpm build', 'npm test',
-    'npm lint', 'pnpm tsc', 'pnpm', 'yarn', 'node']);
+    'npm lint', 'pnpm tsc', 'pnpm', 'yarn', 'node a.js',
+    'pnpm build', 'node --test', null, 'python3 -m pytest', 'python3 gen.py', null]);
 });
 
 test('recording keeps the last 8 peaks and caps the table', { skip: !linux }, (t) => {
@@ -168,13 +171,14 @@ m.in_heavy_scope = lambda: True
 m.read_scope_peak = lambda: 999999999  # page cache included: must not be recorded
 m.read_scope_working = lambda: 123456789
 m.queue_dir = lambda: pathlib.Path(d)
+(pathlib.Path(d) / 'job.py').write_text('import os, signal, sys\\nif sys.argv[1] == \\'kill\\': os.kill(os.getpid(), signal.SIGKILL)\\nraise SystemExit(3)\\n')
 codes = [
-  m.execute(['python3', '-c', 'raise SystemExit(3)'], None, measure=True),
-  m.execute(['python3', '-c', 'import os, signal; os.kill(os.getpid(), signal.SIGKILL)'], None, measure=True),
+  m.execute(['python3', str(pathlib.Path(d) / 'job.py'), 'exit'], None, measure=True),
+  m.execute(['python3', str(pathlib.Path(d) / 'job.py'), 'kill'], None, measure=True),
 ]
 print(json.dumps({'codes': codes, 'peaks': m.load_peaks(d)}))`);
   assert.deepEqual(out.codes, [3, 137]);
-  assert.deepEqual(out.peaks.python3, [123456789, 123456789]);
+  assert.deepEqual(out.peaks['python3 job.py'], [123456789, 123456789]);
 });
 
 test('read_scope_working counts anon + kernel, never page cache', { skip: !linux }, (t) => {

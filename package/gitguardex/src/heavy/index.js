@@ -200,7 +200,10 @@ const unitWord = (value) => JSON.stringify(value).replace(/%/g, '%%').replace(/\
 const HOOK_ENV = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'XDG_CONFIG_HOME'];
 
 function hooksUnits(bin = gxBin, env = {}) {
-  const environment = HOOK_ENV.filter((name) => env[name]).map((name) => `Environment=${unitWord(`${name}=${env[name]}`)}`);
+  // Environment= expands specifiers (%) but not $: escape only %.
+  const environment = HOOK_ENV.filter((name) => env[name]).map(
+    (name) => `Environment=${JSON.stringify(`${name}=${env[name]}`).replace(/%/g, '%%')}`
+  );
   return {
     service: [
       '[Unit]',

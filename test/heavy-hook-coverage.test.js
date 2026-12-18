@@ -169,7 +169,8 @@ test('mem-doctor --install-hooks --quiet prints nothing when unchanged', (t) => 
   write(claudeFile, { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: hookCmd }] }] } });
 
   // First install
-  const first = run(['mem-doctor', '--install-hooks'], { ...process.env, HOME: home });
+  // --quiet: never reach the real user manager (the interactive form installs the hooks timer).
+  const first = run(['mem-doctor', '--install-hooks', '--quiet'], { ...process.env, HOME: home });
   assert.equal(first.status, 0, first.stderr);
 
   // Second install with --quiet should print nothing (unchanged)

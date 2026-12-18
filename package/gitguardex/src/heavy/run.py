@@ -131,6 +131,11 @@ RUNNER_WORDS = {"run", "run-script", "exec", "dlx", "x"}
 # Options of package managers that consume the next argument as their value.
 VALUE_OPTIONS = {"--filter", "-F", "--prefix", "-C", "--dir", "--cwd", "--workspace", "-w",
                  "--registry", "--config", "--cache", "-p", "--package"}
+# pnpm's -w (--workspace-root) and --workspace are flags, not value options.
+PNPM_FLAGS = {"-w", "--workspace", "--workspace-root"}
+# Interpreters: the script (or `-m module`, `--test`) names the job; inline code (-c/-e) has no stable name.
+INTERPRETERS = {"node", "python", "python3", "deno", "ruby", "perl"}
+INLINE_CODE = {"-c", "-e", "--eval", "-p", "--print"}
 
 
 def learning_enabled():
@@ -149,6 +154,24 @@ WRAPPERS = {"bash", "sh", "dash", "zsh", "fish", "env", "timeout", "nice", "ioni
             "nohup", "time", "stdbuf", "setsid", "sudo", "exec"}
 
 
+def interpreter_signature(program, args):
+    """`node build.js` -> 'node build.js', `python3 -m pytest` -> 'python3 -m pytest',
+    `node --test` -> 'node --test'; inline code or an unreadable script name -> None."""
+    for index, arg in enumerate(args):
+        if arg in INLINE_CODE:
+            return None
+        if arg == "-m":
+            module = clean_word(args[index + 1]) if index + 1 < len(args) else None
+            return f"{program} -m {module}" if module else None
+        if arg == "--test":
+            return f"{program} --test"
+        if arg.startswith("-"):
+            continue
+        script = clean_word(os.path.basename(arg))
+        return f"{program} {script}" if script else None
+    return None
+
+
 def command_signature(command):
     """Coarse, deterministic job label: program, plus the script for package managers."""
     if not command:
@@ -158,6 +181,8 @@ def command_signature(command):
         return None
     if program in WRAPPERS:
         return None  # a wrapper says nothing about the job it runs: never learn under its name
+    if program in INTERPRETERS:
+        return interpreter_signature(program, [str(arg) for arg in command[1:]])
     if program not in PACKAGE_MANAGERS:
         return program
     args = [str(arg) for arg in command[1:]]
@@ -167,7 +192,8 @@ def command_signature(command):
         if skip:
             skip = False
         elif arg.startswith("-"):
-            skip = "=" not in arg and arg in VALUE_OPTIONS
+            skip = ("=" not in arg and arg in VALUE_OPTIONS
+                    and not (program in ("pnpm", "pnpx") and arg in PNPM_FLAGS))
         else:
             word = clean_word(arg)
             if word is None:

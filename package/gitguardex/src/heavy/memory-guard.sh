@@ -446,7 +446,9 @@ if (( ! dry_run )) && [[ -n "$frozen_file" ]]; then
       [[ -n "$kind" ]] || continue
       # RAM back: resume, even past the time limit (suspend/resume or a paused timer).
       # A queued scope also needs the stage-1 reserve back, or stage 1 would stop it next tick.
-      need="$thaw_above"; [[ "$kind" != scope ]] || (( need >= threshold )) || need="$threshold"
+      # 512 MiB of hysteresis above the reserve: freezing frees nothing, so thawing right at the
+      # reserve would let stage 1 refreeze it next tick (and reset its frozen-at time) forever.
+      need="$thaw_above"; [[ "$kind" != scope ]] || (( need >= threshold + 512 )) || need=$(( threshold + 512 ))
       if (( host >= need )); then
         if thaw_entry "$kind" "$target" "$start"; then
           drop_entry "$kind" "$target"

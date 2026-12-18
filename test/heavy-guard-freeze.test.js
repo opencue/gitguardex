@@ -535,3 +535,21 @@ test('--thaw keeps a scope listed when it still exists but would not thaw', { sk
   h.guard([], HEALTHY, {}, ['--thaw']);
   assert.deepEqual(h.entries(), []);
 });
+
+test('a frozen scope at critical is thawed, dropped from the list, then stopped', { skip: !linux }, (t) => {
+  const h = harness(t);
+  const cgroup = path.join(h.dir, 'cg/app.slice/app-gxheavy.slice/run-x.scope');
+  mkdirSync(cgroup, { recursive: true });
+  writeFileSync(path.join(cgroup, 'memory.current'), `${3000 * 1024 * 1024}\n`);
+  writeFileSync(path.join(cgroup, 'memory.max'), `${6 * 1024 ** 3}\n`);
+  writeFileSync(path.join(cgroup, 'cgroup.freeze'), '1\n');
+  writeFileSync(path.join(h.dir, 'run-x.scope.desc'), 'GitGuardex heavy job\n');
+  h.writeEntries([`scope run-x.scope - ${Math.floor(Date.now() / 1000)}`]);
+  const result = h.guard([], CRITICAL);
+  assert.equal(result.status, 0, result.stderr);
+  const calls = h.calls();
+  const thaw = calls.indexOf('--user thaw run-x.scope');
+  const kill = calls.findIndex((c) => /kill .*SIGTERM.*run-x\.scope/.test(c));
+  assert.ok(thaw >= 0 && kill > thaw, `${result.stdout}\n${calls.join('\n')}`);
+  assert.deepEqual(h.entries(), []);
+});
