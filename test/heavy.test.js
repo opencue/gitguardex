@@ -90,6 +90,12 @@ if sys.argv[3] == "policy":
     (root / "limited" / "memory.max").write_text(str(8*gib))
     (root / "limited" / "memory.current").write_text(str(6*gib))
     assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, 2*gib)
+    # Page cache and reclaimable slab are available, as in the host's MemAvailable.
+    (root / "limited" / "memory.stat").write_text(
+        f"anon {4*gib}\\ninactive_file {gib}\\nactive_file {gib // 2}\\nslab_reclaimable {gib // 2}\\nslab_unreclaimable {gib}\\n")
+    assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, 7*gib // 2)
+    # The host's MemAvailable still caps it.
+    assert ns["cgroup_headroom"](32*gib, 3*gib) == (8*gib, 3*gib)
 elif sys.argv[3] == "cgroup-v1":
     mount = root / "memory controller"
     (mount / "project" / "child").mkdir(parents=True)
@@ -105,6 +111,12 @@ elif sys.argv[3] == "cgroup-v1":
     assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, gib)
     (mount / "project" / "memory.use_hierarchy").write_text("0")
     assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, 4*gib)
+    (mount / "project" / "child" / "memory.stat").write_text(f"total_inactive_file {gib}\\ntotal_active_file {gib}\\n")
+    assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, 11*gib // 2)
+    # With use_hierarchy the parent's own reclaimable cache counts at its level, too.
+    (mount / "project" / "memory.use_hierarchy").write_text("1")
+    (mount / "project" / "memory.stat").write_text(f"total_inactive_file {2*gib}\\n")
+    assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, 3*gib)
 elif sys.argv[3] == "queue-path":
     impl["check_directory"] = lambda path: False
     login_home = root / "login-home"

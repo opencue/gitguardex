@@ -71,6 +71,24 @@ def v1_memory_group():
     return None
 
 
+def reclaimable(group, v1):
+    """Cgroup memory the kernel can drop on demand: page cache and reclaimable slab.
+
+    memory.current / memory.usage_in_bytes count it as used, while the host's
+    MemAvailable counts it as available. Without this, a busy desktop slice with
+    a few GiB of cache looks full and no heavy job is admitted.
+    """
+    stats = {}
+    for line in read(group / "memory.stat").splitlines():
+        name, _, value = line.partition(" ")
+        if value.strip().isdecimal():
+            stats[name.removeprefix("total_") if v1 else name] = int(value)
+    # Like MemAvailable, stay conservative: cold cache counts in full, while hot
+    # cache and slab are only partly reclaimable under sudden pressure.
+    return (stats.get("inactive_file", 0) + stats.get("active_file", 0) // 2
+            + (0 if v1 else stats.get("slab_reclaimable", 0) // 2))
+
+
 def cgroup_headroom(total, available):
     v1 = v1_memory_group()
     root, group = v1 or (CGROUP, current_group())
@@ -83,7 +101,8 @@ def cgroup_headroom(total, available):
             used = number(parent / usage_file)
             if limit is not None:
                 total = min(total, limit)
-                available = min(available, max(0, limit - (used or 0)))
+                used = max(0, (used or 0) - reclaimable(parent, v1))
+                available = min(available, max(0, limit - used))
         if parent == root:
             break
     return total, available
