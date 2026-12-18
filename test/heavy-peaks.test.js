@@ -21,7 +21,7 @@ ${body}
 `;
   const result = spawnSync('python3', ['-c', code, runner], {
     encoding: 'utf8',
-    env: { ...process.env, GUARDEX_HEAVY_MAX_JOBS: '4', ...env },
+    env: { ...process.env, GUARDEX_HEAVY_MAX_JOBS: '4', ...env }
   });
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout);
@@ -46,10 +46,33 @@ cases = [
   ['make', '-C', 'web', 'build'], ['make', '-j', '4', 'test'], ['make', '-j4', 'lint'], ['mvn', '-pl', 'mod', 'install'],
 ]
 print(json.dumps([m.command_signature(c) for c in cases]))`);
-  assert.deepEqual(out, ['tsc', 'vitest', 'pnpm typecheck', 'pnpm build', 'npm test',
-    'npm lint', 'pnpm tsc', 'pnpm', 'yarn', 'node a.js',
-    'pnpm build', 'node --test', null, 'python3 -m pytest', 'python3 gen.py', null, 'node build.js', 'python3 gen.py',
-    'cargo build', 'cargo fmt', 'go', 'make build', 'make test', 'make lint', 'mvn install']);
+  assert.deepEqual(out, [
+    'tsc',
+    'vitest',
+    'pnpm typecheck',
+    'pnpm build',
+    'npm test',
+    'npm lint',
+    'pnpm tsc',
+    'pnpm',
+    'yarn',
+    'node a.js',
+    'pnpm build',
+    'node --test',
+    null,
+    'python3 -m pytest',
+    'python3 gen.py',
+    null,
+    'node build.js',
+    'python3 gen.py',
+    'cargo build',
+    'cargo fmt',
+    'go',
+    'make build',
+    'make test',
+    'make lint',
+    'mvn install'
+  ]);
 });
 
 test('recording keeps the last 8 peaks and caps the table', { skip: !linux }, (t) => {
@@ -74,12 +97,18 @@ print(json.dumps({'size': len(table), 'vitest': 'vitest' in table,
   assert.equal(out.job4, false);
   assert.equal(out.job5, true);
   assert.equal(out.job204, true);
-  assert.equal(fs.readdirSync(dir).some((f) => f.endsWith('.tmp')), false);
+  assert.equal(
+    fs.readdirSync(dir).some((f) => f.endsWith('.tmp')),
+    false
+  );
 });
 
-test('a job whose learned peak does not fit is not admitted, a small one is', { skip: !linux }, (t) => {
-  const dir = tmpDir(t);
-  const out = py(`
+test(
+  'a job whose learned peak does not fit is not admitted, a small one is',
+  { skip: !linux },
+  (t) => {
+    const dir = tmpDir(t);
+    const out = py(`
 d = ${JSON.stringify(dir)}
 m.record_peak(d, 'tsc', 4 * ${GIB})
 m.record_peak(d, 'echo', 600 * 1024 * 1024)
@@ -89,12 +118,13 @@ total = 64 * ${GIB}
 avail = 8 * ${GIB} + 3 * ${GIB}
 res = {s: m.policy(total, avail, 0, s, d) for s in ('tsc', 'echo', 'other')}
 print(json.dumps({s: [p['estimatedJobBytes'], p['admissibleJobs']] for s, p in res.items()}))`);
-  // reserve = total/8 = 8 GiB, so 3 GiB is spare.
-  assert.deepEqual(out.tsc, [4 * GIB, 0]);
-  assert.equal(out.echo[0], 600 * 1024 * 1024);
-  assert.ok(out.echo[1] >= 1);
-  assert.deepEqual(out.other, [2 * GIB, 1]);
-});
+    // reserve = total/8 = 8 GiB, so 3 GiB is spare.
+    assert.deepEqual(out.tsc, [4 * GIB, 0]);
+    assert.equal(out.echo[0], 600 * 1024 * 1024);
+    assert.ok(out.echo[1] >= 1);
+    assert.deepEqual(out.other, [2 * GIB, 1]);
+  }
+);
 
 test('corrupt peaks file falls back to defaults', { skip: !linux }, (t) => {
   const dir = tmpDir(t);
@@ -113,14 +143,18 @@ print(json.dumps({'est': p['estimatedJobBytes'], 'n': len(m.load_peaks(d))}))`);
 test('GUARDEX_HEAVY_LEARN=0 disables recording and use', { skip: !linux }, (t) => {
   const dir = tmpDir(t);
   py(`m.record_peak(${JSON.stringify(dir)}, 'tsc', 4 * ${GIB}); print('null')`);
-  const off = py(`
+  const off = py(
+    `
 d = ${JSON.stringify(dir)}
 print(json.dumps({'rec': m.record_peak(d, 'x', 5),
                   'est': m.policy(64 * ${GIB}, 60 * ${GIB}, 0, 'tsc', d)['estimatedJobBytes']}))`,
-  { GUARDEX_HEAVY_LEARN: '0' });
+    { GUARDEX_HEAVY_LEARN: '0' }
+  );
   assert.equal(off.rec, false);
   assert.equal(off.est, 2 * GIB);
-  const on = py(`print(json.dumps(m.policy(64 * ${GIB}, 60 * ${GIB}, 0, 'tsc', ${JSON.stringify(dir)})['estimatedJobBytes']))`);
+  const on = py(
+    `print(json.dumps(m.policy(64 * ${GIB}, 60 * ${GIB}, 0, 'tsc', ${JSON.stringify(dir)})['estimatedJobBytes']))`
+  );
   assert.equal(on, 4 * GIB);
 });
 
@@ -134,9 +168,12 @@ print(json.dumps(m.snapshot(0)['learnedSignatures']))`);
   assert.equal(out, 2);
 });
 
-test('wait-timeout message counts active jobs at the default estimate, only the new job at the learned one', { skip: !linux }, (t) => {
-  const dir = tmpDir(t);
-  const code = `
+test(
+  'wait-timeout message counts active jobs at the default estimate, only the new job at the learned one',
+  { skip: !linux },
+  (t) => {
+    const dir = tmpDir(t);
+    const code = `
 import importlib.util, sys, contextlib, pathlib
 spec = importlib.util.spec_from_file_location('heavy_run', sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
@@ -157,18 +194,28 @@ total, avail = 64 * ${GIB}, 12 * ${GIB}
 m.snapshot = lambda active: {**m.policy(total, avail, 2), 'availableBytes': avail}
 sys.exit(m.run(['tsc']))
 `;
-  const result = spawnSync('python3', ['-c', code, runner], {
-    encoding: 'utf8',
-    env: { ...process.env, GUARDEX_HEAVY_MAX_JOBS: '4', GUARDEX_HEAVY_ACTIVE: '0', GUARDEX_HEAVY_QUEUE: '1', GUARDEX_HEAVY_WAIT_SECONDS: '0' },
-  });
-  assert.equal(result.status, 75, result.stderr);
-  // reserve 8 GiB + 2 active x 2 GiB default + 4 GiB learned - 12 GiB available = 4 GiB (not 8).
-  assert.match(result.stderr, /2\/4 slots occupied; needs 4\.0 GiB more available RAM/);
-});
+    const result = spawnSync('python3', ['-c', code, runner], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GUARDEX_HEAVY_MAX_JOBS: '4',
+        GUARDEX_HEAVY_ACTIVE: '0',
+        GUARDEX_HEAVY_QUEUE: '1',
+        GUARDEX_HEAVY_WAIT_SECONDS: '0'
+      }
+    });
+    assert.equal(result.status, 75, result.stderr);
+    // reserve 8 GiB + 2 active x 2 GiB default + 4 GiB learned - 12 GiB available = 4 GiB (not 8).
+    assert.match(result.stderr, /2\/4 slots occupied; needs 4\.0 GiB more available RAM/);
+  }
+);
 
-test('measure path propagates the exit code, maps signals to 128+n and records the working-set peak, not memory.peak', { skip: !linux }, (t) => {
-  const dir = tmpDir(t);
-  const out = py(`
+test(
+  'measure path propagates the exit code, maps signals to 128+n and records the working-set peak, not memory.peak',
+  { skip: !linux },
+  (t) => {
+    const dir = tmpDir(t);
+    const out = py(`
 import pathlib
 d = ${JSON.stringify(dir)}
 m.in_heavy_scope = lambda: True
@@ -184,10 +231,11 @@ codes = [
   m.execute(['python3', str(pathlib.Path(d) / 'job.py'), 'ok'], None, measure=True),
 ]
 print(json.dumps({'codes': codes, 'peaks': m.load_peaks(d)}))`);
-  assert.deepEqual(out.codes, [3, 137, 0]);
-  // Failed and killed runs teach nothing; only the complete run is recorded.
-  assert.deepEqual(out.peaks['python3 job.py'], [123456789]);
-});
+    assert.deepEqual(out.codes, [3, 137, 0]);
+    // Failed and killed runs teach nothing; only the complete run is recorded.
+    assert.deepEqual(out.peaks['python3 job.py'], [123456789]);
+  }
+);
 
 test('read_scope_working counts anon + kernel, never page cache', { skip: !linux }, (t) => {
   const dir = tmpDir(t);

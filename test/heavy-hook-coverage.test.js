@@ -1,6 +1,13 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
@@ -11,8 +18,14 @@ const heavy = require('../package/gitguardex/src/heavy');
 
 function run(args, env = process.env) {
   // Never let a test reach the real agent configs through inherited config dirs.
-  const { CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, ...safe } = env;
-  return spawnSync(process.execPath, [cli, ...args], { cwd: root, encoding: 'utf8', env: safe, timeout: 10000 });
+  const { CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, ...safe } =
+    env;
+  return spawnSync(process.execPath, [cli, ...args], {
+    cwd: root,
+    encoding: 'utf8',
+    env: safe,
+    timeout: 10000
+  });
 }
 
 test('heavyHookCoverage counts covered and missing configs', (t) => {
@@ -53,7 +66,11 @@ test('heavyHookCoverage counts covered and missing configs', (t) => {
       PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: hookCmdCodex }] }]
     }
   });
-  write(codexMissing, { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'other-hook' }] }] } });
+  write(codexMissing, {
+    hooks: {
+      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'other-hook' }] }]
+    }
+  });
 
   const coverage = heavy.heavyHookCoverage({ home, env: {} });
 
@@ -108,8 +125,12 @@ test('mem-doctor --json includes heavyHookCoverage', (t) => {
   const home = mkdtempSync(path.join(tmpdir(), 'gx-cov-json-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   // Some python3 shims resolve through $HOME: put the real interpreter's directory first.
-  const python = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).stdout.trim();
-  const PATH = python ? `${path.dirname(python)}${path.delimiter}${process.env.PATH}` : process.env.PATH;
+  const python = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], {
+    encoding: 'utf8'
+  }).stdout.trim();
+  const PATH = python
+    ? `${path.dirname(python)}${path.delimiter}${process.env.PATH}`
+    : process.env.PATH;
   const result = run(['mem-doctor', '--json'], { ...process.env, HOME: home, PATH });
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stdout);
@@ -136,17 +157,39 @@ test('mem-doctor text output includes heavy-job hook coverage', (t) => {
   const claudeFile = path.join(home, '.claude/settings.json');
   const codexFile = path.join(home, '.codex/hooks.json');
 
-  write(claudeFile, { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'python3 /hook/skill_guard.py --heavy-only --rewrite' }] }] } });
-  write(codexFile, { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'other-hook' }] }] } });
+  write(claudeFile, {
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: 'Bash',
+          hooks: [
+            { type: 'command', command: 'python3 /hook/skill_guard.py --heavy-only --rewrite' }
+          ]
+        }
+      ]
+    }
+  });
+  write(codexFile, {
+    hooks: {
+      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'other-hook' }] }]
+    }
+  });
 
   // The python3 shim on this machine depends on the real HOME, so stub the diagnostics.
   const bin = path.join(home, 'stub-bin');
   mkdirSync(bin);
   const stub = path.join(bin, 'python3');
-  writeFileSync(stub, `#!/bin/sh\necho '{"supported":false,"hostTotalBytes":1073741824,"availableBytes":1073741824,"reason":"stub"}'\n`);
+  writeFileSync(
+    stub,
+    `#!/bin/sh\necho '{"supported":false,"hostTotalBytes":1073741824,"availableBytes":1073741824,"reason":"stub"}'\n`
+  );
   chmodSync(stub, 0o755);
 
-  const result = run(['mem-doctor'], { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` });
+  const result = run(['mem-doctor'], {
+    ...process.env,
+    HOME: home,
+    PATH: `${bin}:${process.env.PATH}`
+  });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Heavy-job hook: 1\/2 agent configs/);
   assert.match(result.stdout, /run gx mem-doctor --install-hooks/);
@@ -166,7 +209,9 @@ test('mem-doctor --install-hooks --quiet prints nothing when unchanged', (t) => 
 
   const claudeFile = path.join(home, '.claude/settings.json');
   const hookCmd = 'python3 /hook/skill_guard.py --heavy-only --rewrite';
-  write(claudeFile, { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: hookCmd }] }] } });
+  write(claudeFile, {
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: hookCmd }] }] }
+  });
 
   // First install
   // --quiet: never reach the real user manager (the interactive form installs the hooks timer).
@@ -255,7 +300,11 @@ test('installMemoryGuard leaves the heavy-hooks timer off unless asked', (t) => 
 });
 
 test('gx-heavy-hooks service carries the shell config dirs into the user manager', () => {
-  const { service } = heavy.hooksUnits('/opt/gx.js', { CLAUDE_CONFIG_DIR: '/cfg/claude', CODEX_HOME: '/cfg/codex', HOME: '/h' });
+  const { service } = heavy.hooksUnits('/opt/gx.js', {
+    CLAUDE_CONFIG_DIR: '/cfg/claude',
+    CODEX_HOME: '/cfg/codex',
+    HOME: '/h'
+  });
   assert.match(service, /^Environment="CLAUDE_CONFIG_DIR=\/cfg\/claude"$/m);
   assert.match(service, /^Environment="CODEX_HOME=\/cfg\/codex"$/m);
   assert.doesNotMatch(service, /XDG_CONFIG_HOME|HOME=\/h/);
@@ -266,17 +315,31 @@ test('installHooksTimer writes and enables the hooks units; --install-guard alon
   const home = mkdtempSync(path.join(tmpdir(), 'gx-hooks-timer-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const calls = [];
-  const systemctl = (...args) => { calls.push(args.join(' ')); return { status: 0 }; };
+  const systemctl = (...args) => {
+    calls.push(args.join(' '));
+    return { status: 0 };
+  };
   const result = heavy.installHooksTimer({ home, env: {}, systemctl });
   assert.equal(result.error, undefined);
   assert.equal(result.results.length, 2);
   assert.deepEqual(calls, ['daemon-reload', 'enable --now gx-heavy-hooks.timer']);
-  const failing = heavy.installHooksTimer({ home, env: {}, systemctl: () => ({ status: 1, stderr: 'no bus' }) });
+  const failing = heavy.installHooksTimer({
+    home,
+    env: {},
+    systemctl: () => ({ status: 1, stderr: 'no bus' })
+  });
   assert.match(failing.error, /daemon-reload failed: no bus/);
 
   const guardHome = mkdtempSync(path.join(tmpdir(), 'gx-guard-only-'));
   t.after(() => rmSync(guardHome, { recursive: true, force: true }));
   const guardCalls = [];
-  heavy.installMemoryGuard({ home: guardHome, env: {}, systemctl: (...args) => { guardCalls.push(args.join(' ')); return { status: 0 }; } });
+  heavy.installMemoryGuard({
+    home: guardHome,
+    env: {},
+    systemctl: (...args) => {
+      guardCalls.push(args.join(' '));
+      return { status: 0 };
+    }
+  });
   assert.ok(!guardCalls.some((c) => /gx-heavy-hooks/.test(c)), guardCalls.join('\n'));
 });
