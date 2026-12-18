@@ -174,6 +174,7 @@ m.in_heavy_scope = lambda: True
 m.read_scope_peak = lambda: 999999999  # page cache included: must not be recorded
 m.read_scope_working = lambda: 123456789
 m.repo_key = lambda start=None: None
+m.LEARN_MIN_SAMPLES = 0  # the stub jobs finish at once
 m.queue_dir = lambda: pathlib.Path(d)
 (pathlib.Path(d) / 'job.py').write_text('import os, signal, sys\\nif sys.argv[1] == \\'kill\\': os.kill(os.getpid(), signal.SIGKILL)\\nraise SystemExit(0 if sys.argv[1] == \\'ok\\' else 3)\\n')
 codes = [
@@ -192,12 +193,12 @@ test('read_scope_working counts anon + kernel, never page cache', { skip: !linux
   const out = py(`
 import pathlib
 g = pathlib.Path(${JSON.stringify(dir)})
-(g / 'memory.stat').write_text('anon 1000\\nfile 900000\\nkernel 24\\nactive_file 5\\n')
+(g / 'memory.stat').write_text('anon 1000\\nfile 900000\\nkernel 24\\nshmem 100\\nactive_file 5\\n')
 m.current_group = lambda: g
 first = m.read_scope_working()
 (g / 'memory.stat').write_text('file 900000\\n')
 print(json.dumps({'first': first, 'noanon': m.read_scope_working()}))`);
-  assert.deepEqual(out, { first: 1024, noanon: null });
+  assert.deepEqual(out, { first: 1124, noanon: null });
 });
 
 test('wrappers (bash -c, env, timeout, …) never get a learned signature', () => {
@@ -247,4 +248,20 @@ idle = m.refine(plan, d, 'big')
 busy = m.refine({**plan, 'availableBytes': 13 * ${GIB}, 'activeJobs': 1}, d, 'big')
 print(json.dumps([idle['admissibleJobs'], idle['estimatedJobBytes'], busy['admissibleJobs']]))`);
   assert.deepEqual(out, [1, 4 * 1024 ** 3, 0]);
+});
+
+test('a run too short to sample is not learned', (t) => {
+  const dir = tmpDir(t);
+  const out = py(`
+import pathlib
+d = ${JSON.stringify(dir)}
+m.in_heavy_scope = lambda: True
+m.read_scope_working = lambda: 123456789
+m.repo_key = lambda start=None: None
+m.queue_dir = lambda: pathlib.Path(d)
+code = m.execute(['python3', '-c', 'pass'], None, measure=True)
+(pathlib.Path(d) / 'quick.py').write_text('pass\\n')
+code2 = m.execute(['python3', str(pathlib.Path(d) / 'quick.py')], None, measure=True)
+print(json.dumps({'codes': [code, code2], 'peaks': m.load_peaks(d)}))`);
+  assert.deepEqual(out, { codes: [0, 0], peaks: {} });
 });

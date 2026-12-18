@@ -124,6 +124,7 @@ def host_mem_total():
 
 PEAKS_FILE = "peaks.json"
 PEAKS_KEEP = 8
+LEARN_MIN_SAMPLES = 10  # ~5 s of runtime at the 0.5 s sampling interval
 PEAKS_MAX_SIGNATURES = 200
 MIN_JOB_BYTES = 512 * MIB
 PACKAGE_MANAGERS = {"pnpm", "npm", "yarn", "bun", "npx", "pnpx"}
@@ -665,15 +666,17 @@ def read_scope_working():
         return None
     if "anon" not in stats:
         return None
-    return stats["anon"] + stats.get("kernel", 0)
+    # shmem (tmpfs, /dev/shm) cannot be reclaimed without swap: it counts like anon.
+    return stats["anon"] + stats.get("shmem", 0) + stats.get("kernel", 0)
 
 
 class WorkingSetSampler:
     """Keeps the largest working-set sample of the current scope while a job runs."""
 
-    def __init__(self, interval=1.0):
+    def __init__(self, interval=0.5):
         import threading
         self.peak = 0
+        self.samples = 0  # periodic samples taken while the job ran
         self.interval = interval
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -686,6 +689,7 @@ class WorkingSetSampler:
 
     def _run(self):
         while not self._stop.wait(self.interval):
+            self.samples += 1
             self.sample()
 
     def __enter__(self):
@@ -718,7 +722,9 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
             # Working set, not memory.peak: page cache is reclaimable and must not block admission.
             # Only complete runs: a failed, interrupted or guard-killed run stops early and
             # would teach an estimate far below the job's real working set.
-            if sampler.peak and status == 0:
+            # Short runs are sampled too sparsely to trust (a spike between samples would teach
+            # an estimate below the default); they gain nothing from learning anyway.
+            if sampler.peak and status == 0 and sampler.samples >= LEARN_MIN_SAMPLES:
                 record_peak(queue_dir(), job_key(command), sampler.peak)
         return exit_status(status)
     if seconds is not None:
