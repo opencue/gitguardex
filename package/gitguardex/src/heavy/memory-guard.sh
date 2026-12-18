@@ -74,8 +74,11 @@ host_available_mib() { # fails on a missing or malformed reading: no reading, no
   awk '/^MemAvailable:/ && $2 ~ /^[0-9]+$/ {print int($2/1024); found=1; exit} END {exit !found}' "$meminfo" 2>/dev/null
 }
 reclaimable_bytes() { # like MemAvailable: cold cache in full, hot cache and reclaimable slab half
-  awk '$1 == "inactive_file" {i = $2} $1 == "active_file" {a = $2} $1 == "slab_reclaimable" {s = $2}
-    END {printf "%d\n", i + int(a / 2) + int(s / 2)}' "$1/memory.stat" 2>/dev/null || echo 0
+  local out=''
+  # No readable memory.stat: nothing counts as reclaimable (the old, conservative headroom).
+  [[ -r "$1/memory.stat" ]] && out="$(awk '$1 == "inactive_file" {i = $2} $1 == "active_file" {a = $2}
+    $1 == "slab_reclaimable" {s = $2} END {printf "%d\n", i + int(a / 2) + int(s / 2)}' "$1/memory.stat" 2>/dev/null)"
+  if [[ "$out" =~ ^[0-9]+$ ]]; then echo "$out"; else echo 0; fi
 }
 available_mib() {
   # A separate app.slice limit can get much closer to OOM than MemAvailable
