@@ -331,6 +331,15 @@ function memDoctor(args) {
     console.log(`[gx] and raises a desktop alarm. Tune with GX_GUARD_CRITICAL_MIB / GX_GUARD_NOTIFY_MIB (systemctl --user edit ${GUARD_UNIT}.service, Environment=).`);
     return;
   }
+  if (args[0] === '--remove-hooks-timer' && args.length === 1) {
+    // Opt-out: stop re-adding the hook (e.g. after removing it from a config on purpose).
+    for (const cmd of [['disable', '--now', `${HOOKS_UNIT}.timer`]]) systemctlUser(...cmd);
+    const unitDir = path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'systemd', 'user');
+    for (const kind of ['service', 'timer']) fs.rmSync(path.join(unitDir, `${HOOKS_UNIT}.${kind}`), { force: true });
+    systemctlUser('daemon-reload');
+    console.log(`[gx] ${HOOKS_UNIT}.timer removed; configs keep the hook until you edit them.`);
+    return;
+  }
   const quiet = args.length === 2 && args.includes('--quiet');
   if (args[0] === '--install-hooks' && (args.length === 1 || (quiet && args[1] === '--quiet'))) {
     const { hook, results } = installHeavyHooks();
@@ -345,11 +354,11 @@ function memDoctor(args) {
     console.log('[gx] Claude Code queues supported foreground builds and tests automatically. In Codex, use gx run-heavy -- <command>.');
     console.log('[gx] Running sessions pick this up on their next start (Codex: accept the hook once via /hooks).');
     if (timer?.error) console.log(`[gx] ${HOOKS_UNIT}.timer not installed: ${timer.error}`);
-    else if (timer) console.log(`[gx] ${HOOKS_UNIT}.timer re-runs 'gx mem-doctor --install-hooks --quiet' 2 min after boot and every 15 min, so new agent configs get the hook too.`);
+    else if (timer) console.log(`[gx] ${HOOKS_UNIT}.timer re-runs 'gx mem-doctor --install-hooks --quiet' 2 min after boot and every 15 min, so new agent configs get the hook too (opt out: gx mem-doctor --remove-hooks-timer).`);
     return;
   }
   if (args.length && (args.length !== 1 || args[0] !== '--json')) {
-    throw new Error('Usage: gx mem-doctor [--json | --install-hooks [--quiet] | --install-guard]');
+    throw new Error('Usage: gx mem-doctor [--json | --install-hooks [--quiet] | --install-guard | --remove-hooks-timer]');
   }
   const report = { ...inspect(), memoryGuard: memoryGuardStatus(), heavyHookCoverage: heavyHookCoverage() };
   if (args[0] === '--json') {

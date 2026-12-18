@@ -570,3 +570,22 @@ test('a scope past the time limit with RAM back above the reserve (below the tha
   assert.ok(!h.calls().some((c) => /SIGTERM/.test(c)), h.calls().join('\n'));
   assert.deepEqual(h.entries(), []);
 });
+
+test('members of a frozen tree are resumed even when the root died meanwhile', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const root = h.job();
+  const child = h.job();
+  // child is a member of root's tree in the ps snapshot.
+  const rows = [[9000100, 1, 900, 'claude', 'claude'], [root.pid, 1, 2000, 'node', 'node --test'], [child.pid, root.pid, 500, 'node', 'node worker']];
+  const frozen = h.guard(rows, FREEZE_ZONE);
+  assert.match(frozen.stdout, new RegExp(`froze build/test tree pid ${root.pid} `));
+  assert.equal(await h.waitState(child.pid, 'T'), 'T');
+  // The root is killed while frozen; the snapshot no longer has it.
+  process.kill(root.pid, 'SIGKILL');
+  await root.exited;
+  const thawed = h.guard([[9000100, 1, 900, 'claude', 'claude'], [child.pid, 1, 500, 'node', 'node worker']], HEALTHY);
+  assert.equal(thawed.status, 0, thawed.stderr);
+  assert.notEqual(await h.waitState(child.pid, 'S'), 'T');
+  assert.deepEqual(h.entries(), []);
+  assert.ok(!existsSync(path.join(h.dir, `gx-memory-guard/tree-${root.pid}.members`)));
+});

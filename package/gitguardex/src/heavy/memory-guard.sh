@@ -305,7 +305,9 @@ add_entry() { # add_entry <kind> <target> <start>: fails when the entry could no
   [[ -n "$frozen_file" ]] || return 1
   { printf '%s %s %s %s\n' "$1" "$2" "$3" "$(date +%s)" >> "$frozen_file"; } 2>/dev/null
 }
+members_file() { [[ -n "$state_dir" ]] && echo "$state_dir/tree-$1.members"; } # pid start, one per line
 drop_entry() { # drop_entry <kind> <target>
+  [[ "$1" != tree ]] || { local mf; mf="$(members_file "$2")" && rm -f -- "$mf" 2>/dev/null; }
   [[ -n "$frozen_file" && -e "$frozen_file" ]] || return 0
   { awk -v k="$1" -v t="$2" '!($1 == k && $2 == t)' "$frozen_file" > "$frozen_file.tmp" && mv -f "$frozen_file.tmp" "$frozen_file"; } 2>/dev/null || true
 }
@@ -353,8 +355,16 @@ thaw_entry() {
   case "$1" in
     scope) systemctl --user thaw "$2" 2>/dev/null ;;
     tree)
-      [[ "$(start_time "$2")" == "$3" ]] || return 1
+      local saved='' mf
+      # Members recorded at freeze time: they are resumed even when the root died meanwhile
+      # (SIGKILL/OOM reach a stopped process), or they would stay stopped holding RAM.
+      mf="$(members_file "$2")" && [[ -r "$mf" && ! -L "$mf" ]] && saved="$(cat -- "$mf" 2>/dev/null)"
+      if [[ "$(start_time "$2")" != "$3" ]]; then
+        [[ -z "$saved" ]] || signal_members CONT "$saved" >/dev/null
+        return 1
+      fi
       members="$(tree_members "$2")"
+      [[ -z "$saved" ]] || signal_members CONT "$saved" >/dev/null
       (( $(signal_members CONT "$members") > 0 )) ;;
     *) return 1 ;;
   esac
@@ -567,6 +577,7 @@ freeze_tree() { # freeze_tree <root-pid> <MiB> <label>
     signal_members CONT "$members" >/dev/null
     say 'Memory guard: could not record frozen tree pid %s; resumed it.' "$1"; return 1
   fi
+  local mf; mf="$(members_file "$1")" && { printf '%s\n' "$members" > "$mf"; } 2>/dev/null || true
 }
 # No usable state file = no way to thaw later: skip the freeze stage entirely.
 if (( freeze_on && levels_ok && host < freeze_below && host >= critical )) && [[ -n "$frozen_file" ]]; then

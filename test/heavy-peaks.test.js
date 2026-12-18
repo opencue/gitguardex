@@ -42,11 +42,13 @@ cases = [
   ['pnpm', 'exec', 'tsc'], ['pnpm', './secret/path'], ['yarn'], ['node', 'a.js'],
   ['pnpm', '-w', 'build'], ['node', '--test'], ['node', '-e', 'x'], ['python3', '-m', 'pytest'],
   ['python3', '/srv/tools/gen.py'], ['node'], ['node', '-r', 'dotenv/config', 'build.js'], ['python3', '-W', 'error', 'gen.py'],
+  ['cargo', 'build', '--release'], ['cargo', '--locked', 'fmt'], ['go'],
 ]
 print(json.dumps([m.command_signature(c) for c in cases]))`);
   assert.deepEqual(out, ['tsc', 'vitest', 'pnpm typecheck', 'pnpm build', 'npm test',
     'npm lint', 'pnpm tsc', 'pnpm', 'yarn', 'node a.js',
-    'pnpm build', 'node --test', null, 'python3 -m pytest', 'python3 gen.py', null, 'node build.js', 'python3 gen.py']);
+    'pnpm build', 'node --test', null, 'python3 -m pytest', 'python3 gen.py', null, 'node build.js', 'python3 gen.py',
+    'cargo build', 'cargo fmt', 'go']);
 });
 
 test('recording keeps the last 8 peaks and caps the table', { skip: !linux }, (t) => {

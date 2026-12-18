@@ -136,6 +136,7 @@ PNPM_FLAGS = {"-w", "--workspace", "--workspace-root"}
 # Interpreters: the script (or `-m module`, `--test`) names the job; inline code (-c/-e) has no stable name.
 INTERPRETERS = {"node", "python", "python3", "deno", "ruby", "perl"}
 INLINE_CODE = {"-c", "-e", "--eval", "-p", "--print"}
+SUBCOMMAND_TOOLS = {"cargo", "go", "gradle", "gradlew", "mvn", "dotnet", "bazel", "mix", "make", "turbo", "nx"}
 INTERPRETER_VALUE_OPTIONS = {"-r", "--require", "--import", "--loader", "--experimental-loader",
                              "--env-file", "--conditions", "-C", "-W", "-X", "-I"}
 
@@ -219,6 +220,11 @@ def command_signature(command):
         return None  # a wrapper says nothing about the job it runs: never learn under its name
     if program in INTERPRETERS:
         return interpreter_signature(program, [str(arg) for arg in command[1:]])
+    if program in SUBCOMMAND_TOOLS:
+        # `cargo build` and `cargo fmt` differ by gigabytes: key on the first subcommand.
+        sub = next((str(a) for a in command[1:] if not str(a).startswith("-")), None)
+        sub = clean_word(sub) if sub else None
+        return f"{program} {sub}" if sub else program
     if program not in PACKAGE_MANAGERS:
         return program
     args = [str(arg) for arg in command[1:]]
