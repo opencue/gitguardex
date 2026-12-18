@@ -141,9 +141,208 @@ def host_mem_total():
     return 0
 
 
-def policy(total, available, active):
-    # ponytail: one conservative estimate per job; add job-specific weights only
-    # if measured workloads consistently need different admission thresholds.
+PEAKS_FILE = "peaks.json"
+PEAKS_KEEP = 8
+LEARN_MIN_SAMPLES = 10  # ~5 s of runtime at the 0.5 s sampling interval
+PEAKS_MAX_SIGNATURES = 200
+MIN_JOB_BYTES = 512 * MIB
+PACKAGE_MANAGERS = {"pnpm", "npm", "yarn", "bun", "npx", "pnpx"}
+RUNNER_WORDS = {"run", "run-script", "exec", "dlx", "x"}
+# Options of package managers that consume the next argument as their value.
+VALUE_OPTIONS = {"--filter", "-F", "--prefix", "-C", "--dir", "--cwd", "--workspace", "-w",
+                 "--registry", "--config", "--cache", "-p", "--package"}
+# pnpm's -w (--workspace-root) and --workspace are flags, not value options.
+PNPM_FLAGS = {"-w", "--workspace", "--workspace-root"}
+# Interpreters: the script (or `-m module`, `--test`) names the job; inline code (-c/-e) has no stable name.
+INTERPRETERS = {"node", "python", "python3", "deno", "ruby", "perl"}
+INLINE_CODE = {"-c", "-e", "--eval", "-p", "--print"}
+SUBCOMMAND_VALUE_OPTIONS = {"-C", "-f", "-j", "-l", "-p", "-pl", "--file", "--directory", "--jobs",
+                            "--manifest-path", "--project-dir", "--settings-file", "-o", "--output"}
+SUBCOMMAND_TOOLS = {"cargo", "go", "gradle", "gradlew", "mvn", "dotnet", "bazel", "mix", "make", "turbo", "nx"}
+INTERPRETER_VALUE_OPTIONS = {"-r", "--require", "--import", "--loader", "--experimental-loader",
+                             "--env-file", "--conditions", "-C", "-W", "-X", "-I"}
+
+
+def learning_enabled():
+    return os.environ.get("GUARDEX_HEAVY_LEARN") != "0"
+
+
+def clean_word(word):
+    # Never let paths or secret-looking values into a signature.
+    word = word.strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,39}", word):
+        return None
+    return word
+
+
+WRAPPERS = {"bash", "sh", "dash", "zsh", "fish", "env", "timeout", "nice", "ionice", "xargs",
+            "nohup", "time", "stdbuf", "setsid", "sudo", "exec"}
+
+
+def interpreter_signature(program, args):
+    """`node build.js` -> 'node build.js', `python3 -m pytest` -> 'python3 -m pytest',
+    `node --test` -> 'node --test'; inline code or an unreadable script name -> None."""
+    skip = False
+    for index, arg in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if arg in INLINE_CODE:
+            return None
+        if arg == "-m":
+            module = clean_word(args[index + 1]) if index + 1 < len(args) else None
+            return f"{program} -m {module}" if module else None
+        if arg == "--test":
+            return f"{program} --test"
+        if arg.startswith("-"):
+            skip = "=" not in arg and arg in INTERPRETER_VALUE_OPTIONS  # e.g. node -r dotenv/config
+            continue
+        script = clean_word(os.path.basename(arg))
+        return f"{program} {script}" if script else None
+    return None
+
+
+def repo_key(start=None):
+    """Short, path-free key of the enclosing repository (nearest .git upwards), or None."""
+    import hashlib
+    with contextlib.suppress(OSError):
+        here = Path(start or os.getcwd()).resolve()
+        for folder in (here, *here.parents):
+            marker = folder / ".git"
+            if marker.is_file():
+                # Linked worktree (agents run in many): key on the shared git dir so they share peaks.
+                text = marker.read_text(errors="replace").strip()
+                if text.startswith("gitdir:"):
+                    gitdir = (folder / text[7:].strip()).resolve()
+                    common = gitdir / "commondir"
+                    marker = (gitdir / common.read_text().strip()).resolve() if common.exists() else gitdir
+            if marker.exists():
+                return hashlib.sha256(str(marker.resolve()).encode()).hexdigest()[:8]
+    return None
+
+
+def job_key(command):
+    """Learned-peak key: the signature, scoped to the repository, so a small `pnpm test` in one
+    repo never lowers the estimate for a monorepo's `pnpm test`."""
+    signature = command_signature(command)
+    if signature is None:
+        return None
+    repo = repo_key()
+    return f"{repo}:{signature}" if repo else signature
+
+
+def command_signature(command):
+    """Coarse, deterministic job label: program, plus the script for package managers."""
+    if not command:
+        return None
+    program = clean_word(os.path.basename(str(command[0])))
+    if program is None:
+        return None
+    if program in WRAPPERS:
+        return None  # a wrapper says nothing about the job it runs: never learn under its name
+    if program in INTERPRETERS:
+        return interpreter_signature(program, [str(arg) for arg in command[1:]])
+    if program in SUBCOMMAND_TOOLS:
+        # `cargo build` and `cargo fmt` differ by gigabytes: key on the first subcommand.
+        sub, skip = None, False
+        for word in map(str, command[1:]):
+            if skip:
+                skip = False
+            elif word.startswith("-"):
+                # make -C dir, make -j 4, gradle -p sub, mvn -pl mod: the value is not the subcommand.
+                skip = "=" not in word and word in SUBCOMMAND_VALUE_OPTIONS
+            elif not word.isdigit():
+                sub = word
+                break
+        sub = clean_word(sub) if sub else None
+        return f"{program} {sub}" if sub else program
+    if program not in PACKAGE_MANAGERS:
+        return program
+    args = [str(arg) for arg in command[1:]]
+    words = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg.startswith("-"):
+            skip = ("=" not in arg and arg in VALUE_OPTIONS
+                    and not (program in ("pnpm", "pnpx") and arg in PNPM_FLAGS))
+        else:
+            word = clean_word(arg)
+            if word is None:
+                break
+            if not words and word in RUNNER_WORDS:
+                words.append(None)
+                continue
+            words.append(word)
+            break
+    words = [word for word in words if word]
+    return f"{program} {words[0]}" if words else program
+
+
+def load_peaks(directory):
+    try:
+        data = json.loads(read(Path(directory) / PEAKS_FILE))
+        if not isinstance(data, dict):
+            return {}
+        table = {}
+        for key, values in data.items():
+            if (isinstance(key, str) and isinstance(values, list) and values
+                    and all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in values)):
+                table[key] = values[-PEAKS_KEEP:]
+        return table
+    except (ValueError, TypeError, RecursionError):
+        return {}
+
+
+def record_peak(directory, signature, peak):
+    """Append a measured peak for a signature. Failures are silent: learning is optional."""
+    if not signature or not isinstance(peak, int) or peak <= 0 or not learning_enabled():
+        return False
+    directory = Path(directory)
+    try:
+        lock = os.open(directory / "peaks.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(lock)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return False
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        table = load_peaks(directory)
+        values = table.pop(signature, [])
+        table[signature] = (values + [peak])[-PEAKS_KEEP:]
+        while len(table) > PEAKS_MAX_SIGNATURES:
+            del table[next(iter(table))]
+        temporary = directory / f"{PEAKS_FILE}.{os.getpid()}.tmp"
+        try:
+            # O_EXCL | O_NOFOLLOW: never write through a planted symlink or a stale file.
+            with contextlib.suppress(FileNotFoundError):
+                temporary.unlink()
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(json.dumps(table))
+            os.replace(temporary, directory / PEAKS_FILE)
+        finally:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(lock)
+
+
+def learned_job_bytes(directory, signature, high):
+    if not signature or not learning_enabled():
+        return None
+    values = load_peaks(directory).get(signature)
+    if not values:
+        return None
+    return min(high, max(MIN_JOB_BYTES, max(values)))
+
+
+def policy(total, available, active, signature=None, directory=None):
     configured_slots = int(os.environ.get("GUARDEX_HEAVY_MAX_JOBS", str(MAX_SLOTS)))
     if not 1 <= configured_slots <= MAX_SLOTS:
         raise ValueError(f"GUARDEX_HEAVY_MAX_JOBS must be between 1 and {MAX_SLOTS}")
@@ -152,9 +351,16 @@ def policy(total, available, active):
     cpus = cpu_count()
     max_jobs = min(configured_slots, max(1, total // (8 * GIB)), max(1, cpus // 4)) if total else 0
     reserve = max(total // 8, min(512 * MIB, total // 4), guard_reserve(total))
-    job = min(2 * GIB, total // 4)
-    additional = min(max_jobs - active, (available - reserve) // max(1, job) - active)
+    default_job = min(2 * GIB, total // 4)
     high = min(4 * GIB, total // 2)
+    job = default_job
+    if directory is not None:
+        learned = learned_job_bytes(directory, signature, high)
+        if learned is not None:
+            job = learned
+    # Active jobs are unknown here, so they count at the default estimate.
+    free = available - reserve - active * default_job
+    additional = min(max_jobs - active, free // max(1, job))
     maximum, swap = memory_limits(high)
     return {
         "maxJobs": max_jobs,
@@ -162,6 +368,8 @@ def policy(total, available, active):
         "admissibleJobs": max(0, additional),
         "reserveBytes": reserve,
         "estimatedJobBytes": job,
+        "defaultJobBytes": default_job,
+        "learning": learning_enabled(),
         "memoryHighBytes": high,
         "memoryMaxBytes": maximum,
         "memorySwapMaxBytes": swap,
@@ -222,6 +430,10 @@ def snapshot(active):
     host_total = mem.get("MemTotal", 0) * 1024
     host_available = mem.get("MemAvailable", 0) * 1024
     total, available = cgroup_headroom(host_total, host_available)
+    try:
+        directory = queue_dir()
+    except OSError:
+        directory = None
     return {
         "supported": True,
         "enabled": os.environ.get("GUARDEX_HEAVY_QUEUE") != "0",
@@ -233,6 +445,7 @@ def snapshot(active):
         "swapTotalBytes": mem.get("SwapTotal", 0) * 1024,
         "swapFreeBytes": mem.get("SwapFree", 0) * 1024,
         **policy(total, available, active),
+        "learnedSignatures": len(load_peaks(directory)) if directory and learning_enabled() else 0,
     }
 
 
@@ -304,13 +517,28 @@ def inspect_slots(directory, create=False):
         yield slots
 
 
-def admit(directory):
+def refine(plan, directory, signature):
+    """Re-estimate admission for one job from its learned peak; unchanged if unknown."""
+    learned = learned_job_bytes(directory, signature, plan["memoryHighBytes"])
+    if learned is None:
+        return plan
+    default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
+    active = plan["activeJobs"]
+    free = plan["availableBytes"] - plan["reserveBytes"] - active * default_job
+    # With nothing queued, a big learned peak must not block the job where the default would
+    # have let it in: no running job can finish to free memory, so it would only time out.
+    need = learned if active else min(learned, default_job)
+    return {**plan, "estimatedJobBytes": learned,
+            "admissibleJobs": max(0, min(plan["maxJobs"] - active, free // max(1, need)))}
+
+
+def admit(directory, signature=None):
     guard, _ = try_lock(directory / "admission", create=True)
     if guard is None:
         return None
     try:
         with inspect_slots(directory, create=True) as slots:
-            plan = snapshot(sum(busy for _, busy in slots))
+            plan = refine(snapshot(sum(busy for _, busy in slots)), directory, signature)
             if plan["admissibleJobs"]:
                 # dup keeps the same kernel lock after the probe releases its fd.
                 fd = next(fd for fd, _ in slots if fd is not None)
@@ -454,13 +682,85 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict):
                 os.environ["NODE_OPTIONS"] = previous_node_options
 
 
-def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False):
+def read_scope_peak():
+    group = current_group()
+    return number(group / "memory.peak") if group else None
+
+
+def read_scope_working():
+    """Memory the job itself needs: anon + kernel from memory.stat. memory.peak also counts
+    reclaimable page cache, which tsc/vitest/bundlers fill up to memory.high, so it would
+    overstate every IO-heavy job and starve admission."""
+    group = current_group()
+    if group is None:
+        return None
+    try:
+        stats = counters(group / "memory.stat")
+    except (OSError, ValueError):
+        return None
+    if "anon" not in stats:
+        return None
+    # shmem (tmpfs, /dev/shm) cannot be reclaimed without swap: it counts like anon.
+    return stats["anon"] + stats.get("shmem", 0) + stats.get("kernel", 0)
+
+
+class WorkingSetSampler:
+    """Keeps the largest working-set sample of the current scope while a job runs."""
+
+    def __init__(self, interval=0.5):
+        import threading
+        self.peak = 0
+        self.samples = 0  # periodic samples taken while the job ran
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def sample(self):
+        with contextlib.suppress(Exception):
+            value = read_scope_working()
+            if value and value > self.peak:
+                self.peak = value
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            self.samples += 1
+            self.sample()
+
+    def __enter__(self):
+        self.sample()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self._stop.set()
+        self._thread.join(timeout=2)
+        self.sample()
+        return False
+
+
+def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False, measure=False):
     if scope:
         status = run_scope(command, seconds, scope, high, slot_fd, strict=strict)
         if status is not None:
             return status
     if strict:
         return scope_unavailable()
+    # Only our own gxheavy scope: a shared session cgroup's peak would poison the table.
+    # memory.stat (sampled below) exists on every cgroup-v2 kernel; memory.peak needs 5.19+.
+    if measure and learning_enabled() and in_heavy_scope() and read_scope_working() is not None:
+        # Inside our own scope: supervise instead of exec so the peak can be read at exit.
+        pass_fds = () if slot_fd is None else (slot_fd,)
+        with WorkingSetSampler() as sampler:
+            status, _ = supervise(command, seconds, pass_fds, new_session=seconds is not None)
+        with contextlib.suppress(Exception):
+            # Working set, not memory.peak: page cache is reclaimable and must not block admission.
+            # Only complete runs: a failed, interrupted or guard-killed run stops early and
+            # would teach an estimate far below the job's real working set.
+            # Short runs are sampled too sparsely to trust (a spike between samples would teach
+            # an estimate below the default); they gain nothing from learning anyway.
+            if sampler.peak and status == 0 and sampler.samples >= LEARN_MIN_SAMPLES:
+                record_peak(queue_dir(), job_key(command), sampler.peak)
+        return exit_status(status)
     if seconds is not None:
         # Keep the slot locked if the supervisor dies while the child is running.
         pass_fds = () if slot_fd is None else (slot_fd,)
@@ -488,8 +788,9 @@ def run(command, seconds=None):
         raise ValueError("GUARDEX_HEAVY_WAIT_SECONDS must be a non-negative integer")
     deadline = time.monotonic() + timeout
     warned = False
+    signature = job_key(command)
     while True:
-        admission = admit(directory)
+        admission = admit(directory, signature)
         if admission is not None:
             fd, high = admission
             os.set_inheritable(fd, True)
@@ -498,9 +799,11 @@ def run(command, seconds=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             with inspect_slots(directory) as slots:
-                plan = snapshot(sum(busy for _, busy in slots))
+                plan = refine(snapshot(sum(busy for _, busy in slots)), directory, signature)
             active = plan["activeJobs"]
-            needed = max(0, plan["reserveBytes"] + plan["estimatedJobBytes"] * (active + 1)
+            # Same rule as refine()/policy(): active jobs at the default estimate, only this one learned.
+            default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
+            needed = max(0, plan["reserveBytes"] + default_job * active + plan["estimatedJobBytes"]
                          - plan["availableBytes"])
             detail = f"{active}/{plan['maxJobs']} slots occupied"
             if needed:
@@ -544,7 +847,7 @@ def main(args):
         os.close(int(ready))
         if require_scope() and not in_heavy_scope():
             return scope_unavailable()
-        return execute(args[4:], int(seconds) if seconds else None, slot_fd=int(slot_fd))
+        return execute(args[4:], int(seconds) if seconds else None, slot_fd=int(slot_fd), measure=True)
     elif len(args) >= 2 and args[0] == "--":
         return run(args[1:])
     else:
