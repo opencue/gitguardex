@@ -407,10 +407,14 @@ test('heavy-only --rewrite queues Claude Bash work instead of rejecting it', { s
   assert.equal(hook(bashPayload('git status', repoRoot)).stdout, '');
   const background = hook({ ...bashPayload('pnpm test', repoRoot), tool_input: { command: 'pnpm test', run_in_background: true } });
   assert.equal(background.status, 2);
+  assert.match(background.stderr, /background commands are not queued automatically/);
+  assert.ok(background.stderr.includes(`Run: ${path.join(bin, 'gx')} run-heavy -- bash -c 'pnpm test'`), background.stderr);
   const codex = hook({ ...bashPayload('pnpm test', repoRoot), tool_name: 'exec_command', tool_input: { cmd: 'pnpm test' } });
   assert.equal(codex.status, 2);
   const noGx = hook(bashPayload('pnpm test', repoRoot), { PATH: '/nonexistent' });
   assert.equal(noGx.status, 2);
+  assert.match(noGx.stderr, /gx is not on PATH/);
+  assert.ok(noGx.stderr.includes("Run: gx run-heavy -- bash -c 'pnpm test'"), noGx.stderr);
 });
 
 function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {

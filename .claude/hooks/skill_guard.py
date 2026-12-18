@@ -2322,6 +2322,23 @@ def queued_heavy_tool_input(tool_input: dict, shell_command: str) -> "dict | Non
     return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- bash -c {shlex.quote(shell_command)}"}
 
 
+def heavy_block_message(tool_input: dict, shell_command: str, rewrite: bool) -> str:
+    """Why a heavy command was not queued automatically, with the exact command to run instead."""
+    gx = shutil.which("gx")
+    wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- bash -c {shlex.quote(shell_command)}"
+    if len(wrapped) > 600:
+        wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- <command>"
+    if not gx:
+        reason = "gx is not on PATH, so it could not be queued automatically. Install gitguardex or add it to PATH"
+    elif rewrite and tool_input.get("run_in_background"):
+        reason = ("background commands are not queued automatically: a background job would hold its heavy slot for its "
+                  "whole lifetime. Prefix it yourself (a test or build is fine; a dev server would block the queue), "
+                  "or run it in the foreground and it is queued for you")
+    else:
+        reason = "this build, test, or dev server must run in the heavy queue"
+    return f"[gx] {reason}.\n[gx] Run: {wrapped}"
+
+
 def main() -> None:
     if len(sys.argv) == 6 and sys.argv[1] == "--adaptive-command-lock":
         run_with_adaptive_command_lock(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
@@ -2346,7 +2363,8 @@ def main() -> None:
             sys.exit(0)
         # Codex checks rewritten argv. Rules on disk cannot prove the running
         # session allows the original command, so require explicit queueing.
-        print("[gx] Run this build, test, or dev server with gx run-heavy -- <command>.", file=sys.stderr)
+        print(heavy_block_message(tool_input, shell_command, heavy_rewrite and input_data.get("tool_name") == "Bash"),
+              file=sys.stderr)
         sys.exit(2)
     if heavy_only:
         sys.exit(0)
