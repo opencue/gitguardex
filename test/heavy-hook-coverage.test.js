@@ -11,7 +11,7 @@ const heavy = require('../package/gitguardex/src/heavy');
 
 function run(args, env = process.env) {
   // Never let a test reach the real agent configs through inherited config dirs.
-  const { CLAUDE_CONFIG_DIR, CODEX_HOME, ...safe } = env;
+  const { CLAUDE_CONFIG_DIR, CODEX_HOME, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, ...safe } = env;
   return spawnSync(process.execPath, [cli, ...args], { cwd: root, encoding: 'utf8', env: safe, timeout: 10000 });
 }
 

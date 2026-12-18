@@ -296,8 +296,9 @@ frozen_entries() { # oldest-frozen first; malformed lines are ignored
 is_frozen() { # is_frozen <kind> <target>
   [[ -n "$frozen_file" && -r "$frozen_file" ]] && awk -v k="$1" -v t="$2" '$1 == k && $2 == t {f = 1} END {exit !f}' "$frozen_file" 2>/dev/null
 }
-add_entry() { # add_entry <kind> <target> <start>
-  [[ -z "$frozen_file" ]] || { printf '%s %s %s %s\n' "$1" "$2" "$3" "$(date +%s)" >> "$frozen_file"; } 2>/dev/null || true
+add_entry() { # add_entry <kind> <target> <start>: fails when the entry could not be recorded
+  [[ -n "$frozen_file" ]] || return 1
+  { printf '%s %s %s %s\n' "$1" "$2" "$3" "$(date +%s)" >> "$frozen_file"; } 2>/dev/null
 }
 drop_entry() { # drop_entry <kind> <target>
   [[ -n "$frozen_file" && -e "$frozen_file" ]] || return 0
@@ -337,7 +338,8 @@ thaw_stopped_jobs() {
   while read -r pid start; do
     [[ -n "$pid" && "$(start_time "$pid")" == "$start" ]] || continue
     state="$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -c1 || true)"
-    [[ "$state" != T ]] || kill -CONT "$pid" 2>/dev/null || true
+    # freeze_tree stopped every member, helpers included: resume the whole tree.
+    [[ "$state" != T ]] || signal_members CONT "$(tree_members "$pid")" >/dev/null || true
   done < <(classified | awk '$4 >= 1 && !$5 {print $1, $6}')
   for cgroup in "$manager"/{app,session}.slice/{app,session}-gxheavy.slice/run-*.scope; do
     unit="${cgroup##*/}"
@@ -388,7 +390,15 @@ if (( ! dry_run )) && [[ -n "$frozen_file" ]]; then
     now_epoch="$(date +%s)"
     while read -r kind target start at; do
       [[ -n "$kind" ]] || continue
-      if (( now_epoch - at > freeze_max )); then
+      # RAM back: resume, even past the time limit (suspend/resume or a paused timer).
+      if (( host >= thaw_above )); then
+        if thaw_entry "$kind" "$target" "$start"; then
+          drop_entry "$kind" "$target"
+          say 'Memory guard: thawed %s %s (%s MiB free, thaw level %s MiB).' "$kind" "$target" "$host" "$thaw_above"
+          exit 0
+        fi
+        drop_entry "$kind" "$target"
+      elif (( now_epoch - at > freeze_max )); then
         if thaw_entry "$kind" "$target" "$start"; then
           say 'Memory guard: %s %s frozen for %s s (limit %s s); thawed, now stopping it.' "$kind" "$target" "$(( now_epoch - at ))" "$freeze_max"
           drop_entry "$kind" "$target"
@@ -398,13 +408,6 @@ if (( ! dry_run )) && [[ -n "$frozen_file" ]]; then
           exit 0
         fi
         drop_entry "$kind" "$target" # gone, or the PID was reused
-      elif (( host >= thaw_above )); then
-        if thaw_entry "$kind" "$target" "$start"; then
-          drop_entry "$kind" "$target"
-          say 'Memory guard: thawed %s %s (%s MiB free, thaw level %s MiB).' "$kind" "$target" "$host" "$thaw_above"
-          exit 0
-        fi
-        drop_entry "$kind" "$target"
       fi
     done < <(frozen_entries)
   fi
@@ -469,7 +472,8 @@ freeze_scope() { # freeze_scope <cgroup> <bytes>
   say 'Memory guard: froze %s (%s MiB, %s MiB free).' "$unit" "$(( $2 / 1048576 ))" "$host"
   (( ! dry_run )) || exit 0
   systemctl --user freeze "$unit" 2>/dev/null || { say 'Memory guard: freeze failed for %s.' "$unit"; return 1; }
-  add_entry scope "$unit" -
+  # Unrecorded = never thawed: undo the freeze instead of stranding the job.
+  add_entry scope "$unit" - || { systemctl --user thaw "$unit" 2>/dev/null || true; say 'Memory guard: could not record frozen %s; thawed it again.' "$unit"; return 1; }
 }
 freeze_tree() { # freeze_tree <root-pid> <MiB> <label>
   local members start
@@ -480,9 +484,13 @@ freeze_tree() { # freeze_tree <root-pid> <MiB> <label>
   if [[ -z "${start:-}" ]] || (( $(signal_members STOP "$members") == 0 )); then
     say 'Memory guard: could not freeze tree pid %s (it exited or was replaced).' "$1"; return 1
   fi
-  add_entry tree "$1" "$start"
+  if ! add_entry tree "$1" "$start"; then
+    signal_members CONT "$members" >/dev/null
+    say 'Memory guard: could not record frozen tree pid %s; resumed it.' "$1"; return 1
+  fi
 }
-if (( freeze_on && host < freeze_below && host >= critical )); then
+# No usable state file = no way to thaw later: skip the freeze stage entirely.
+if (( freeze_on && host < freeze_below && host >= critical )) && [[ -n "$frozen_file" ]]; then
   tpid=''; tmib=0; spick=''; sbytes=0
   read -r tpid ttier tmib targs < <(pick_job "$(frozen_entries | awk '$1 == "tree" {printf "%s ", $2}')") || true
   [[ "${ttier:-}" == 1 ]] || tpid=''

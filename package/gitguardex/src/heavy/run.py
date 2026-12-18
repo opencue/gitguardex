@@ -130,7 +130,7 @@ PACKAGE_MANAGERS = {"pnpm", "npm", "yarn", "bun", "npx", "pnpx"}
 RUNNER_WORDS = {"run", "run-script", "exec", "dlx", "x"}
 # Options of package managers that consume the next argument as their value.
 VALUE_OPTIONS = {"--filter", "-F", "--prefix", "-C", "--dir", "--cwd", "--workspace", "-w",
-                 "--workspaces", "--registry", "--config", "--cache", "-p", "--package"}
+                 "--registry", "--config", "--cache", "-p", "--package"}
 
 
 def learning_enabled():
@@ -581,7 +581,8 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
             return status
     if strict:
         return scope_unavailable()
-    if measure and learning_enabled() and read_scope_peak() is not None:
+    # Only our own gxheavy scope: a shared session cgroup's peak would poison the table.
+    if measure and learning_enabled() and in_heavy_scope() and read_scope_peak() is not None:
         # Inside our own scope: supervise instead of exec so the peak can be read at exit.
         pass_fds = () if slot_fd is None else (slot_fd,)
         status, _ = supervise(command, seconds, pass_fds, new_session=seconds is not None)

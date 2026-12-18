@@ -7,7 +7,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
-const { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 
@@ -315,4 +315,32 @@ test('--thaw resumes everything listed, even when the state file is damaged', { 
     assert.match(swept.stdout, /freeze state unreadable/);
     assert.notEqual(await h.waitState(job.pid, 'S'), 'T');
   }
+});
+
+test('without a usable state directory nothing is frozen (it could never be thawed)', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const job = h.job();
+  rmSync(path.join(h.dir, 'gx-memory-guard'), { recursive: true, force: true });
+  const elsewhere = mkdtempSync(path.join(tmpdir(), 'gx-elsewhere-'));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  symlinkSync(elsewhere, path.join(h.dir, 'gx-memory-guard'));
+  const result = h.guard(rowsFor({ pid: job.pid, mib: 2000 }), FREEZE_ZONE);
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, /froze/);
+  assert.notEqual(h.state(job.pid), 'T');
+});
+
+test('a job past the time limit is resumed, not stopped, once RAM is back', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const old = h.job();
+  process.kill(old.pid, 'SIGSTOP');
+  const now = Math.floor(Date.now() / 1000);
+  h.writeEntries([`tree ${old.pid} ${START} ${now - 7000}`]);
+  assert.equal(await h.waitState(old.pid, 'T'), 'T');
+  const result = h.guard(rowsFor({ pid: old.pid, mib: 2000 }), HEALTHY);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`thawed tree ${old.pid} `));
+  assert.doesNotMatch(result.stdout, /stopping/);
+  assert.notEqual(await h.waitState(old.pid, 'S'), 'T');
+  assert.deepEqual(h.entries(), []);
 });
