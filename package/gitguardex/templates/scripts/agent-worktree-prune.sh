@@ -1960,7 +1960,7 @@ if [[ "$DELETE_BRANCHES" -eq 1 ]]; then
   done < <(git -C "$repo_root" for-each-ref --format='%(refname:short)' refs/heads)
 fi
 
-# ── Remote merged-PR branch cleanup (all non-agent branch names) ─────────────
+# ── Remote merged-PR branch cleanup ──────────────────────────────────────────
 # Deletes remote branches whose merged-PR headRefOid exactly matches the
 # current remote sha — for ANY branch name, not just agent/* or work/*.
 # Examples that were previously missed: perf/*, feat/*, fix/*, chore/*.
@@ -1973,29 +1973,447 @@ fi
 # - Protected names are never deleted: main, master, trunk, dev, develop,
 #   staging, stage, production, prod, stable, gh-pages, release(s)/*, and the
 #   current base branch.
-# - A branch checked out in any local worktree is never deleted.
-# - Only delete when headRefOid from gh exactly equals the current remote sha;
+# - A branch checked out in any local worktree or used by an open PR is kept.
+# - Only delete when a same-repo merged PR's head matches the current remote sha;
 #   if origin advanced after the merge the branch is preserved.
 # - Respects --dry-run, --max-branches, and --branch.
-# - agent/* and work/* are already handled by the DELETE_BRANCHES loop above.
+# - Local agent/* and work/* are handled above. A remote-only lane can remain
+#   after local-only cleanup (e.g. discover mode) or a merge by another clone.
 # Merged-PR detection is opt-out (--no-include-pr-merged): without it the pass
 # has nothing to judge by, so it does not run.
+remote_pr_direct_ssh() {
+  local host="$1" config status key value actual_host='' actual_user='' actual_port=''
+  [[ ! ${GIT_SSH+x} && ! ${GIT_SSH_COMMAND+x} && ${GIT_SSH_VARIANT:-ssh} == ssh ]] || return 1
+  # Git cannot be allowed to use a different SSH program than the one we inspect.
+  git -C "$repo_root" config --get core.sshCommand >/dev/null 2>&1 && return 1
+  status=$?
+  [[ "$status" -eq 1 ]] || return 1
+  if config="$(git -C "$repo_root" config --get ssh.variant 2>/dev/null)"; then
+    [[ "$config" == ssh ]] || return 1
+  else
+    [[ "$?" -eq 1 ]] || return 1
+  fi
+  config="$(cd "$repo_root" && ssh -G -l git -- "$host" 2>/dev/null)" || return 1
+  while IFS=' ' read -r key value; do
+    case "$key" in
+      hostname) actual_host="$value" ;;
+      user) actual_user="$value" ;;
+      port) actual_port="$value" ;;
+      canonicalizehostname) [[ "$value" == false || "$value" == no ]] || return 1 ;;
+      proxycommand|proxyjump|controlpath|hostkeyalias) [[ "$value" == none ]] || return 1 ;;
+    esac
+  done <<< "$config"
+  [[ "${actual_host,,}" == "${host,,}" && "$actual_user" == git && "$actual_port" == 22 ]]
+}
+
+remote_pr_repo() {
+  local url="$1" host repo
+  local https='^https://([^/@?#[:space:]]+@)?([a-zA-Z0-9.-]+)(:443)?/([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)/?$'
+  local ssh='^(ssh://git@([a-zA-Z0-9.-]+)(:22)?/|git@([a-zA-Z0-9.-]+):)([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+)/?$'
+  if [[ "$url" =~ $https ]]; then
+    host="${BASH_REMATCH[2]}"
+    repo="${BASH_REMATCH[4]}"
+  elif [[ "$url" =~ $ssh ]]; then
+    host="${BASH_REMATCH[2]:-${BASH_REMATCH[4]}}"
+    repo="${BASH_REMATCH[5]}"
+    # A GitHub-shaped SSH URL is not sufficient: OpenSSH can route it elsewhere.
+    remote_pr_direct_ssh "$host" || return 1
+  else
+    return 1
+  fi
+  repo="${repo%.git}"
+  if [[ "${repo##*/}" == '' || "${repo##*/}" == '.' || "${repo##*/}" == '..' ]]; then
+    return 1
+  fi
+  # Do not expose HTTPS credentials to gh arguments.
+  printf '%s/%s\n' "${host,,}" "${repo,,}"
+}
+
+remote_pr_unowned() {
+  local repo_root="$1" branch="$2" tree_refs local_refs local_ref common head
+  # Re-read the worktree registry after the network requests since an
+  # earlier snapshot cannot establish current worktree ownership.
+  if ! tree_refs="$(git -C "$repo_root" worktree list --porcelain 2>/dev/null)"; then
+    return 1
+  fi
+  if [[ $'\n'$tree_refs$'\n' == *$'\n'"branch refs/heads/${branch}"$'\n'* ]]; then
+    return 1
+  fi
+  # Both rebase backends detach HEAD while retaining ownership of the branch.
+  common="$(git -C "$repo_root" rev-parse --path-format=absolute --git-common-dir)" || return 1
+  for head in "$common"/{,worktrees/*/}rebase-{merge,apply}/head-name; do
+    [[ -e "$head" ]] || continue
+    local_ref="$(< "$head")" || return 1
+    [[ "$local_ref" != "refs/heads/$branch" ]] || return 1
+  done
+  # git bisect also detaches HEAD; BISECT_START names the branch it returns to.
+  for head in "$common"/{,worktrees/*/}BISECT_START; do
+    [[ -e "$head" ]] || continue
+    local_ref="$(< "$head")" || return 1
+    [[ "$local_ref" != "$branch" && "$local_ref" != "refs/heads/$branch" ]] || return 1
+  done
+  # A surviving local agent branch may have been kept by an idle, lock,
+  # or dirty-worktree guard. Preserve it even if the lookup itself fails.
+  if [[ "$branch" == agent/* || "$branch" == work/* ]]; then
+    # for-each-ref can silently omit a dangling symbolic branch ref.
+    if git -C "$repo_root" symbolic-ref --quiet --no-recurse "refs/heads/${branch}" >/dev/null 2>&1; then
+      return 1
+    elif [[ "$?" -ne 1 ]]; then
+      return 1
+    fi
+    if ! local_refs="$(git -C "$repo_root" for-each-ref --format='%(refname)' "refs/heads/${branch}" 2>&1)"; then
+      return 1
+    fi
+    # Git may report a broken ref on stderr and still return success.
+    # A diagnostic is not evidence that the branch has no local copy.
+    while IFS= read -r local_ref; do
+      case "$local_ref" in
+        "refs/heads/${branch}") return 1 ;;
+        ""|"refs/heads/${branch}/"*) ;;
+        *) return 1 ;;
+      esac
+    done <<< "$local_refs"
+  fi
+  return 0
+}
+
+# Use the URLs already checked, not the mutable origin alias. Git config
+# environment entries can carry HTTPS credentials without putting them in argv.
+remote_pr_git() (
+  local n="${GIT_CONFIG_COUNT:-0}" remote_urls name url fetch_count=0 push_count=0
+  local setting hook hook_dir hook_path
+  [[ "$n" =~ ^(0|[1-9][0-9]{0,5})$ ]] || return 1
+  # Git applies one longest-prefix URL rewrite. Private, per-run aliases
+  # keep a new rewrite of the real URL from changing an in-flight operation.
+  export "GIT_CONFIG_KEY_$n=remote.${_rmp_remote}.url" "GIT_CONFIG_VALUE_$n=${_rmp_remote}-fetch"
+  n=$((n + 1))
+  export "GIT_CONFIG_KEY_$n=remote.${_rmp_remote}.pushurl" "GIT_CONFIG_VALUE_$n=${_rmp_remote}-push"
+  n=$((n + 1))
+  export "GIT_CONFIG_KEY_$n=url.${_rmp_fetch_url}.insteadOf" "GIT_CONFIG_VALUE_$n=${_rmp_remote}-fetch"
+  n=$((n + 1))
+  export "GIT_CONFIG_KEY_$n=url.${_rmp_push_url}.insteadOf" "GIT_CONFIG_VALUE_$n=${_rmp_remote}-push"
+  for setting in proxy proxyAuthMethod; do
+    if [[ "${_rmp_origin_http[$setting]+x}" ]]; then
+      n=$((n + 1))
+      export "GIT_CONFIG_KEY_$n=remote.${_rmp_remote}.$setting" "GIT_CONFIG_VALUE_$n=${_rmp_origin_http[$setting]}"
+    fi
+  done
+  for url in "$_rmp_fetch_url" "$_rmp_push_url"; do
+    [[ "$url" == https://* ]] || continue
+    n=$((n + 1))
+    export "GIT_CONFIG_KEY_$n=http.${url%/}.followRedirects" "GIT_CONFIG_VALUE_$n=false"
+  done
+  if [[ "$1" == push ]]; then
+    hook="$(git -C "$repo_root" rev-parse --path-format=absolute --git-path hooks/pre-push 2>/dev/null)" || return 1
+    # Retain policies that key off the configured remote name. Git still
+    # supplies the pinned destination and the exact push's ref list/stdin.
+    hook_dir="$(mktemp -d "${TMPDIR:-/tmp}/guardex-prune-hook.XXXXXXXX")" || return 1
+    trap 'rm -f -- "$hook_dir/pre-push"; rmdir -- "$hook_dir"' EXIT
+    hook_path="$(cd "$hook_dir" && pwd -P)" || return 1
+    hook_dir="$hook_path"
+    cat > "$hook_dir/pre-push" <<'HOOK' || return 1
+#!/usr/bin/env bash
+[ "$#" -ne 1 ] || { [ "$1" = --guardex-exec-check ]; exit; }
+# Restore the original Git configuration for the hook and its child commands.
+if [[ ${GUARDEX_ORIGIN_CONFIG_PARAMETERS+x} ]]; then
+  export GIT_CONFIG_PARAMETERS="$GUARDEX_ORIGIN_CONFIG_PARAMETERS"
+else
+  unset GIT_CONFIG_PARAMETERS
+fi
+if [ "${GUARDEX_ORIGIN_CONFIG_COUNT+x}" ]; then
+  GIT_CONFIG_COUNT=$GUARDEX_ORIGIN_CONFIG_COUNT
+  export GIT_CONFIG_COUNT
+else
+  unset GIT_CONFIG_COUNT
+fi
+if [ "${GUARDEX_ORIGIN_PINNED_SSH:-}" = 1 ]; then
+  unset GIT_SSH_COMMAND
+  if [ "${GUARDEX_ORIGIN_SSH_VARIANT+x}" ]; then
+    GIT_SSH_VARIANT=$GUARDEX_ORIGIN_SSH_VARIANT
+    export GIT_SSH_VARIANT
+  else
+    unset GIT_SSH_VARIANT
+  fi
+fi
+if [[ -n "$GUARDEX_ORIGIN_PRE_PUSH" ]]; then
+  "$GUARDEX_ORIGIN_PRE_PUSH" origin "$2" || exit $?
+fi
+HOOK
+    # Recheck after negotiation and any original hook, with ownership last.
+    declare -f remote_pr_has_no_open_pr remote_pr_unowned >> "$hook_dir/pre-push" || return 1
+    cat >> "$hook_dir/pre-push" <<'HOOK' || return 1
+repo_root="$GUARDEX_PRUNE_ROOT"
+_rmp_origin="$GUARDEX_PRUNE_ORIGIN"
+_rmp_upstreams="$GUARDEX_PRUNE_UPSTREAMS"
+remote_pr_has_no_open_pr "$GUARDEX_PRUNE_BRANCH" || exit 1
+remote_pr_unowned "$repo_root" "$GUARDEX_PRUNE_BRANCH"
+HOOK
+    export GUARDEX_PRUNE_ROOT="$repo_root" GUARDEX_PRUNE_BRANCH="$_rmp_b"
+    export GUARDEX_PRUNE_ORIGIN="$_rmp_origin" GH_BIN
+    export GUARDEX_PRUNE_UPSTREAMS="$_rmp_upstreams"
+    chmod u+x -- "$hook_dir/pre-push" || return 1
+    # chmod alone succeeds even on a noexec mount. Do not let Git silently
+    # ignore this wrapper and thereby skip the original policy.
+    "$hook_dir/pre-push" --guardex-exec-check || return 1
+    [[ -x "$hook" ]] || hook=''
+    export GUARDEX_ORIGIN_PRE_PUSH="$hook"
+    export GUARDEX_ORIGIN_PINNED_SSH="$_rmp_ssh"
+    if [[ ${GIT_CONFIG_COUNT+x} ]]; then
+      export GUARDEX_ORIGIN_CONFIG_COUNT="$GIT_CONFIG_COUNT"
+    else
+      unset GUARDEX_ORIGIN_CONFIG_COUNT
+    fi
+    if [[ ${GIT_SSH_VARIANT+x} ]]; then
+      export GUARDEX_ORIGIN_SSH_VARIANT="$GIT_SSH_VARIANT"
+    else
+      unset GUARDEX_ORIGIN_SSH_VARIANT
+    fi
+    if [[ ${GIT_CONFIG_PARAMETERS+x} ]]; then
+      export GUARDEX_ORIGIN_CONFIG_PARAMETERS="$GIT_CONFIG_PARAMETERS"
+    else
+      unset GUARDEX_ORIGIN_CONFIG_PARAMETERS
+    fi
+    # A final -c takes precedence over inherited command-line settings.
+    _rmp_git+=(-c "core.hooksPath=$hook_dir")
+  fi
+  export GIT_CONFIG_COUNT=$((n + 1))
+  # If conflicting config changes the alias expansion, stop.
+  # remote -v includes command-scoped remotes; remote get-url requires a
+  # persistently configured remote.
+  remote_urls="$(git -C "$repo_root" remote -v 2>/dev/null)" || return 1
+  while IFS=$'\t' read -r name url; do
+    [[ "$name" == "$_rmp_remote" ]] || continue
+    case "$url" in
+      "$_rmp_fetch_url (fetch)") fetch_count=$((fetch_count + 1)) ;;
+      "$_rmp_push_url (push)")   push_count=$((push_count + 1)) ;;
+      *) return 1 ;;
+    esac
+  done <<< "$remote_urls"
+  [[ "$fetch_count" -eq 1 && "$push_count" -eq 1 ]] || return 1
+  "${_rmp_git[@]}" "$@"
+)
+
+remote_pr_tracking_ref_unambiguous() {
+  local source="$1" ref="$2" spec from dest prefix suffix middle all_fetch key
+  all_fetch="$(git -C "$repo_root" config --get-regexp '^remote\..*\.fetch$' 2>/dev/null)" || return 1
+  [[ "$all_fetch" == "$_rmp_all_fetch" ]] || return 1
+  # A separate remote may populate the same tracking namespace. Don't
+  # delete a ref if any non-origin mapping could have written it.
+  while IFS=' ' read -r key spec; do
+    [[ "$key" != remote.origin.fetch && "$spec" != ^* && "$spec" == *:* ]] || continue
+    dest="${spec#*:}"
+    [[ "$dest" != remotes/* ]] || dest="refs/$dest"
+    if [[ "$dest" == *\** ]]; then
+      [[ "$ref" != "${dest%%\**}"*"${dest#*\*}" ]] || return 1
+    else
+      [[ "$ref" != "$dest" ]] || return 1
+    fi
+  done <<< "$all_fetch"
+  while IFS= read -r spec; do
+    [[ "$spec" != ^* && "$spec" == *:* ]] || continue
+    from="${spec%%:*}"
+    from="${from#+}"
+    dest="${spec#*:}"
+    [[ "$dest" != remotes/* ]] || dest="refs/$dest"
+    if [[ "$dest" == *\** ]]; then
+      prefix="${dest%%\**}"
+      suffix="${dest#*\*}"
+      [[ "$ref" == "$prefix"*"$suffix" && "$from" == *\** ]] || continue
+      middle="${ref#"$prefix"}"
+      middle="${middle%"$suffix"}"
+      from="${from%%\**}$middle${from#*\*}"
+    else
+      [[ "$ref" == "$dest" ]] || continue
+    fi
+    [[ "$from" == "$source" ]] || return 1
+  done <<< "$_rmp_fetch_refs"
+  return 0
+}
+
+remote_pr_prune_tracking_refs() {
+  local source="refs/heads/$1" spec from ref prefix suffix middle sha
+  local retry="${2:-}" pending
+  # Match Git's usual tracking-ref cleanup, without attributing another
+  # origin's tracking ref (or a custom fetch mapping) to the pinned remote.
+  [[ "$(git -C "$repo_root" remote get-url --all origin 2>/dev/null)" == "$_rmp_fetch_url" &&
+     "$(git -C "$repo_root" remote get-url --push --all origin 2>/dev/null)" == "$_rmp_push_url" &&
+     "$(git -C "$repo_root" config --get-all remote.origin.fetch 2>/dev/null)" == "$_rmp_fetch_refs" ]] || return 0
+  # Never alter a destination for an excluded source.
+  while IFS= read -r spec; do
+    [[ "$spec" == ^* ]] || continue
+    from="${spec#^}"
+    if [[ "$from" == *\** ]]; then
+      [[ "$source" == "${from%%\**}"*"${from#*\*}" ]] && return 0
+    else
+      [[ "$source" == "$from" ]] && return 0
+    fi
+  done <<< "$_rmp_fetch_refs"
+  while IFS= read -r spec; do
+    [[ "$spec" != ^* && "$spec" == *:* ]] || continue
+    from="${spec%%:*}"
+    from="${from#+}"
+    ref="${spec#*:}"
+    [[ "$ref" != remotes/* ]] || ref="refs/$ref"
+    if [[ "$from" == *\** ]]; then
+      prefix="${from%%\**}"
+      suffix="${from#*\*}"
+      [[ "$source" == "$prefix"*"$suffix" && "$ref" == *\** ]] || continue
+      middle="${source#"$prefix"}"
+      middle="${middle%"$suffix"}"
+      ref="${ref%%\**}$middle${ref#*\*}"
+    else
+      [[ "$from" == "$source" ]] || continue
+    fi
+    # Custom tracking namespaces under refs/remotes are safe. Do not write
+    # to local branch/tag namespaces through a fetch mapping.
+    [[ "$ref" == refs/remotes/* ]] || continue
+    [[ -z "$retry" || "$ref" == "$retry" ]] || continue
+    sha="${_rmp_tracking_shas[$ref]:-}"
+    [[ -n "$sha" ]] || continue
+    remote_pr_tracking_ref_unambiguous "$source" "$ref" || continue
+    if git -C "$repo_root" symbolic-ref --quiet --no-recurse "$ref" >/dev/null 2>&1; then
+      continue
+    elif [[ "$?" -ne 1 ]]; then
+      continue
+    fi
+    if ! git -C "$repo_root" update-ref --no-deref -d "$ref" "$sha" >/dev/null 2>&1; then
+      echo "[agent-worktree-prune] Retained changed or locked tracking ref: ${ref}" >&2
+      if [[ -z "$retry" ]]; then
+        pending="$(mktemp "$repo_common_dir/gx-prune-tracking.XXXXXXXX")" &&
+          printf '%s\t%s\t%s\t%s\n' "$_rmp_origin" "$1" "$ref" "$sha" > "$pending" ||
+          echo "[agent-worktree-prune] Could not record tracking retry: $ref" >&2
+      fi
+    fi
+  done <<< "$_rmp_fetch_refs"
+}
+
+remote_pr_retry_tracking_refs() {
+  local pending origin branch ref sha
+  [[ "$DRY_RUN" -eq 0 ]] || return 0
+  for pending in "$repo_common_dir"/gx-prune-tracking.*; do
+    [[ -f "$pending" && ! -L "$pending" ]] || continue
+    IFS=$'\t' read -r origin branch ref sha < "$pending" || continue
+    [[ "$origin" == "$_rmp_origin" && -n "$branch" && "$ref" == refs/remotes/* &&
+       "$sha" =~ ^[0-9a-f]{40}$ && ( -z "$TARGET_BRANCH" || "$branch" == "$TARGET_BRANCH" ) ]] || continue
+    # Retry only the original mapping and value after a successful remote listing.
+    if [[ -z "${_rmp_remote_shas[$branch]:-}" && "${_rmp_tracking_shas[$ref]:-}" == "$sha" ]]; then
+      remote_pr_prune_tracking_refs "$branch" "$ref"
+      git -C "$repo_root" show-ref --verify --quiet "$ref" && continue
+    fi
+    rm -f -- "$pending" || true
+  done
+}
+
+remote_pr_has_no_open_pr() {
+  local branch="$1" filter found upstream
+  for filter in --head --base; do
+    found="$(cd "$repo_root" && "$GH_BIN" pr list --repo "$_rmp_origin" --state open \
+      "$filter" "$branch" --limit 1 --json number --jq '.[].number' 2>/dev/null)" || return 1
+    [[ -z "$found" ]] || return 1
+  done
+  while IFS= read -r upstream; do
+    [[ -n "$upstream" ]] || continue
+    found="$(cd "$repo_root" && "$GH_BIN" pr list --repo "$upstream" --state open \
+      --head "$branch" --limit 1 --json number --jq '.[].number' 2>/dev/null)" || return 1
+    [[ -z "$found" ]] || return 1
+  done <<< "$_rmp_upstreams"
+}
+
 if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   _rmp_pass_ok=0
+  _rmp_fetch_url="$(git -C "$repo_root" remote get-url --all origin 2>/dev/null || true)"
+  _rmp_push_url="$(git -C "$repo_root" remote get-url --push --all origin 2>/dev/null || true)"
+  _rmp_remote="guardex-prune-${BASHPID}-${RANDOM}"
+  declare -A _rmp_origin_http=()
+  for _rmp_setting in proxy proxyAuthMethod; do
+    if _rmp_value="$(git -C "$repo_root" config --get "remote.origin.$_rmp_setting" 2>/dev/null)"; then
+      _rmp_origin_http["$_rmp_setting"]="$_rmp_value"
+    fi
+  done
+  _rmp_git=(git -C "$repo_root")
+  _rmp_ssh=0
+  if [[ "$_rmp_fetch_url" != https://* || "$_rmp_push_url" != https://* ]]; then
+    _rmp_ssh=1
+  fi
+  _rmp_same_origin=0
+  _rmp_standard_pack=1
+  # A custom remote helper command can route the validated URL to any
+  # repository on the server, so automated deletion cannot trust it.
+  for _rmp_setting in uploadpack receivepack vcs; do
+    if _rmp_value="$(git -C "$repo_root" config --get "remote.origin.$_rmp_setting" 2>/dev/null)"; then
+      case "$_rmp_setting:$_rmp_value" in
+        uploadpack:git-upload-pack|receivepack:git-receive-pack) ;;
+        *) _rmp_standard_pack=0 ;;
+      esac
+    elif [[ "$?" -ne 1 ]]; then
+      _rmp_standard_pack=0
+    fi
+  done
+  if [[ "$_rmp_standard_pack" -eq 1 ]] &&
+     _rmp_origin="$(remote_pr_repo "$_rmp_fetch_url")" &&
+     _rmp_push_origin="$(remote_pr_repo "$_rmp_push_url")" &&
+     [[ "$_rmp_origin" == "$_rmp_push_origin" ]]; then
+    _rmp_same_origin=1
+    if [[ "$_rmp_ssh" -eq 1 ]]; then
+      # Use the verified destination for both Git commands even if an SSH
+      # Match block changes settings for the upload/receive-pack commands.
+      _rmp_host="${_rmp_origin%%/*}"
+      _rmp_git=(env GIT_SSH_VARIANT=ssh
+        "GIT_SSH_COMMAND=ssh -o HostName=$_rmp_host -o User=git -o Port=22 -o CanonicalizeHostname=no -o ProxyCommand=none -o ProxyJump=none -o ControlPath=none -o HostKeyAlias=$_rmp_host -o StrictHostKeyChecking=yes"
+        git -C "$repo_root")
+    fi
+  fi
   declare -A _rmp_open_pr_set=()
-  if ! command -v "$GH_BIN" >/dev/null 2>&1; then
+  declare -A _rmp_tracking_shas=()
+  _rmp_fork_network=0
+  if [[ "$_rmp_same_origin" -ne 1 ]]; then
+    echo "[agent-worktree-prune] Remote merged-PR pass: origin fetch and push targets do not match, skipping." >&2
+  elif ! command -v "$GH_BIN" >/dev/null 2>&1; then
     echo "[agent-worktree-prune] Remote merged-PR pass: gh unavailable, skipping." >&2
   else
+    # Snapshot ordinary tracking refs before the network queries. Use these
+    # exact old values as CAS guards; they may predate the final remote tip.
+    _rmp_fetch_refs="$(git -C "$repo_root" config --get-all remote.origin.fetch 2>/dev/null || true)"
+    if _rmp_all_fetch="$(git -C "$repo_root" config --get-regexp '^remote\..*\.fetch$' 2>/dev/null)" &&
+       _rmp_tracking_raw="$(git -C "$repo_root" for-each-ref \
+      --format='%(objectname) %(refname) %(symref)' refs/remotes 2>/dev/null)"; then
+      while IFS=' ' read -r _rmp_sha _rmp_tracking_ref _rmp_symref; do
+        if [[ "$_rmp_sha" =~ ^[0-9a-f]{40}$ && "$_rmp_tracking_ref" == refs/remotes/* && -z "$_rmp_symref" ]]; then
+          _rmp_tracking_shas["$_rmp_tracking_ref"]="$_rmp_sha"
+        fi
+      done <<< "$_rmp_tracking_raw"
+    fi
     _rmp_open_raw=""
-    if _rmp_open_raw="$(
-      cd "$repo_root" && "$GH_BIN" pr list --state open --limit "$OPEN_PR_LOOKUP_LIMIT" \
-        --json headRefName --jq '.[].headRefName' 2>/dev/null
+    # Fork heads can also have open PRs against the parent or network root.
+    if _rmp_network="$("$GH_BIN" api --hostname "${_rmp_origin%%/*}" "repos/${_rmp_origin#*/}" \
+      --jq 'if .fork == false then (if (.forks_count // 0) > 0 then "has-forks" else "standalone" end) elif .fork and .parent.full_name and .source.full_name then [.parent.full_name,.source.full_name] | unique[] else error("unknown fork network") end' 2>/dev/null)" &&
+       _rmp_upstreams="$(
+         while IFS= read -r _rmp_name; do
+           [[ "$_rmp_name" != standalone && "$_rmp_name" != has-forks ]] || continue
+           [[ "$_rmp_name" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || exit 1
+           echo "${_rmp_origin%%/*}/$_rmp_name"
+         done <<< "$_rmp_network"
+       )" && _rmp_open_raw="$(
+      cd "$repo_root" || exit 1
+      "$GH_BIN" pr list --repo "$_rmp_origin" --state open --limit "$OPEN_PR_LOOKUP_LIMIT" \
+        --json headRefName,baseRefName --jq '.[] | "\(.headRefName) \(.baseRefName)"' 2>/dev/null || exit 1
+      while IFS= read -r _rmp_upstream; do
+        [[ -n "$_rmp_upstream" ]] || continue
+        "$GH_BIN" pr list --repo "$_rmp_upstream" --state open --limit "$OPEN_PR_LOOKUP_LIMIT" \
+          --json headRefName --jq '.[].headRefName' 2>/dev/null || exit 1
+      done <<< "$_rmp_upstreams"
     )"; then
+      # Sibling forks can hold open PRs from these heads that no listed
+      # repository shows, so remote-only agent/work refs stay in fork networks.
+      [[ "$_rmp_network" == standalone ]] || _rmp_fork_network=1
       _rmp_open_count=0
       if [[ -n "$_rmp_open_raw" ]]; then
-        while IFS= read -r _rmp_ob; do
+        while IFS=' ' read -r _rmp_ob _rmp_open_base; do
           [[ -z "$_rmp_ob" ]] && continue
           _rmp_open_pr_set["$_rmp_ob"]=1
+          if [[ -n "$_rmp_open_base" ]]; then
+            _rmp_open_pr_set["$_rmp_open_base"]=1
+          fi
           _rmp_open_count=$((_rmp_open_count + 1))
         done <<< "$_rmp_open_raw"
       fi
@@ -2010,15 +2428,20 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   fi
 
   if [[ "$_rmp_pass_ok" -eq 1 ]]; then
-    # Batch fetch: all merged PRs (no --base filter — catches merges to any
-    # target branch).  One gh call for the entire run.
+    # One merged-PR query. With --branch, look up even older merges directly
+    # instead of searching only the most recent batch.
     declare -A _rmp_merged_shas=()
+    _rmp_head_args=()
+    if [[ -n "$TARGET_BRANCH" ]]; then
+      _rmp_head_args=(--head "$TARGET_BRANCH")
+    fi
     _rmp_merged_raw=""
     if _rmp_merged_raw="$(
-      cd "$repo_root" && "$GH_BIN" pr list --state merged \
+      cd "$repo_root" && "$GH_BIN" pr list --repo "$_rmp_origin" --state merged \
+        "${_rmp_head_args[@]}" \
         --limit "$MERGED_PR_LOOKUP_LIMIT" \
-        --json headRefName,headRefOid \
-        --jq '.[] | "\(.headRefName) \(.headRefOid)"' 2>/dev/null
+        --json headRefName,headRefOid,isCrossRepository \
+        --jq '.[] | select(.isCrossRepository == false) | "\(.headRefName) \(.headRefOid)"' 2>/dev/null
     )"; then
       if [[ -n "$_rmp_merged_raw" ]]; then
         while IFS=' ' read -r _rmp_mb _rmp_moid; do
@@ -2032,10 +2455,18 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
 
     # Batch fetch: current remote branch SHAs from one ls-remote call.
     declare -A _rmp_remote_shas=()
-    while IFS=$'\t' read -r _rmp_sha _rmp_ref; do
-      _rmp_rb="${_rmp_ref#refs/heads/}"
-      [[ -n "$_rmp_rb" && -n "$_rmp_sha" ]] && _rmp_remote_shas["$_rmp_rb"]="$_rmp_sha"
-    done < <(git -C "$repo_root" ls-remote --heads origin 2>/dev/null || true)
+    if _rmp_heads="$(remote_pr_git ls-remote --heads "$_rmp_remote" 2>/dev/null)"; then
+      while IFS=$'\t' read -r _rmp_sha _rmp_ref; do
+        [[ "$_rmp_ref" == refs/heads/* && "$_rmp_sha" =~ ^[0-9a-f]{40}$ ]] || continue
+        _rmp_rb="${_rmp_ref#refs/heads/}"
+        [[ -n "$_rmp_rb" ]] && _rmp_remote_shas["$_rmp_rb"]="$_rmp_sha"
+      done <<< "$_rmp_heads"
+      remote_pr_retry_tracking_refs
+    else
+      echo "[agent-worktree-prune] Remote merged-PR pass: failed to enumerate branches, skipping." >&2
+    fi
+
+    _rmp_protected_raw="${GUARDEX_PROTECTED_BRANCHES:-$(git -C "$repo_root" config --get multiagent.protectedBranches 2>/dev/null || true)}"
 
     # Process each remote branch.
     for _rmp_b in "${!_rmp_remote_shas[@]}"; do
@@ -2050,9 +2481,16 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
         main|master|trunk|dev|develop|staging|stage|production|prod|stable|gh-pages|release/*|releases/*) continue ;;
       esac
       [[ "$_rmp_b" == "$BASE_BRANCH" ]] && continue
-      # agent/* and work/* are handled by the DELETE_BRANCHES loop above;
-      # don't double-process them here.
-      [[ "$_rmp_b" == agent/* || "$_rmp_b" == work/* ]] && continue
+      # Repo-configured protected branches (what `gx protect add` writes).
+      _rmp_is_prot=0
+      for _rmp_prot in ${_rmp_protected_raw//,/ }; do
+        [[ "$_rmp_b" == "$_rmp_prot" ]] && { _rmp_is_prot=1; break; }
+      done
+      [[ "$_rmp_is_prot" -eq 1 ]] && continue
+      if [[ "$_rmp_fork_network" -eq 1 && ( "$_rmp_b" == agent/* || "$_rmp_b" == work/* ) ]]; then
+        echo "[agent-worktree-prune] Preserved remote branch: fork network, open PRs in other forks cannot be ruled out: ${_rmp_b}" >&2
+        continue
+      fi
       # Branch checked out in a local worktree → preserve.
       if branch_has_worktree "$_rmp_b"; then
         continue
@@ -2082,6 +2520,19 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
         # Remote sha advanced past the merged PR head → preserve.
         continue
       fi
+      # Out of capacity: skip before the per-branch API rechecks.
+      if [[ "$MAX_BRANCHES" -gt 0 && "$processed_branches" -ge "$MAX_BRANCHES" ]]; then
+        skipped_limited=$((skipped_limited + 1))
+        echo "[agent-worktree-prune] Skipping branch limit: ${_rmp_b}"
+        continue
+      fi
+      # Cut the gap between the batch open-PR snapshot and deletion. The
+      # lease protects branch changes; GitHub's PR state is not part of it.
+      if ! remote_pr_has_no_open_pr "$_rmp_b"; then
+        echo "[agent-worktree-prune] Preserved remote branch: open PR or PR recheck unavailable: ${_rmp_b}" >&2
+        continue
+      fi
+      remote_pr_unowned "$repo_root" "$_rmp_b" || continue
       # Respect --max-branches.
       if ! reserve_branch_slot "$_rmp_b"; then
         echo "[agent-worktree-prune] Skipping branch limit: ${_rmp_b}"
@@ -2094,22 +2545,13 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       fi
       # Delete remote with force-with-lease so a concurrent push since the
       # merge is detected and the branch is preserved rather than deleted.
-      if git -C "$repo_root" push \
+      if remote_pr_git push \
           --force-with-lease="refs/heads/${_rmp_b}:${_rmp_remote_sha}" \
-          origin --delete "$_rmp_b" >/dev/null 2>&1; then
+          "$_rmp_remote" ":refs/heads/${_rmp_b}" --no-follow-tags --recurse-submodules=no >/dev/null 2>&1; then
         removed_branches=$((removed_branches + 1))
         echo "[agent-worktree-prune] Deleted remote merged-PR branch: ${_rmp_b}"
-        # Also prune the local counterpart when it exists and has no worktree.
-        # Safe-delete first. Force-delete only when the local tip IS the merged
-        # PR head (squash merge): a local branch with unpushed commits is kept.
-        _rmp_local_tip="$(branch_tip "$_rmp_b")"
-        if [[ -n "$_rmp_local_tip" ]] && ! branch_has_worktree "$_rmp_b"; then
-          if git -C "$repo_root" branch -d "$_rmp_b" >/dev/null 2>&1 || \
-             { [[ "$_rmp_local_tip" == "$_rmp_remote_sha" ]] && \
-               git -C "$repo_root" update-ref -d "refs/heads/${_rmp_b}" "$_rmp_local_tip" >/dev/null 2>&1; }; then
-            echo "[agent-worktree-prune] Deleted local merged-PR branch: ${_rmp_b}"
-          fi
-        fi
+        remote_pr_prune_tracking_refs "$_rmp_b"
+        # Local branches are left to the ownership-aware local pass.
       else
         echo "[agent-worktree-prune] Preserved advanced remote branch: ${_rmp_b}" >&2
       fi
