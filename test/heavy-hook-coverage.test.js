@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { chmodSync, mkdirSync,mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
@@ -82,6 +82,27 @@ test('heavyHookCoverage handles missing files gracefully', (t) => {
   assert.deepEqual(coverage.codex.missing, []);
 });
 
+test('~/.claude-accounts/*/settings.json are covered and get the hook installed', (t) => {
+  const home = mkdtempSync(path.join(tmpdir(), 'gx-hook-cov-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const account = path.join(home, '.claude-accounts', 'a1', 'settings.json');
+  mkdirSync(path.dirname(account), { recursive: true });
+  writeFileSync(account, `${JSON.stringify({ model: 'opus' }, null, 2)}\n`);
+  const source = path.join(home, 'skill_guard.py');
+  writeFileSync(source, '# guard\n');
+
+  const before = heavy.heavyHookCoverage({ home, env: {} });
+  assert.equal(before.claude.total, 1);
+  assert.deepEqual(before.claude.missing, [path.resolve(account)]);
+
+  heavy.installHeavyHooks({ home, env: {}, source });
+
+  const after = heavy.heavyHookCoverage({ home, env: {} });
+  assert.equal(after.claude.covered, 1);
+  assert.deepEqual(after.claude.missing, []);
+  assert.match(readFileSync(account, 'utf8'), /skill_guard\.py\\"? --heavy-only --rewrite/);
+});
+
 test('mem-doctor --json includes heavyHookCoverage', () => {
   const result = run(['mem-doctor', '--json']);
   assert.equal(result.status, 0, result.stderr);
@@ -112,7 +133,14 @@ test('mem-doctor text output includes heavy-job hook coverage', (t) => {
   write(claudeFile, { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'python3 /hook/skill_guard.py --heavy-only --rewrite' }] }] } });
   write(codexFile, { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'other-hook' }] }] } });
 
-  const result = run(['mem-doctor'], { ...process.env, HOME: home });
+  // The python3 shim on this machine depends on the real HOME, so stub the diagnostics.
+  const bin = path.join(home, 'stub-bin');
+  mkdirSync(bin);
+  const stub = path.join(bin, 'python3');
+  writeFileSync(stub, `#!/bin/sh\necho '{"supported":false,"hostTotalBytes":1073741824,"availableBytes":1073741824,"reason":"stub"}'\n`);
+  chmodSync(stub, 0o755);
+
+  const result = run(['mem-doctor'], { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Heavy-job hook: 1\/2 agent configs/);
   assert.match(result.stdout, /run gx mem-doctor --install-hooks/);

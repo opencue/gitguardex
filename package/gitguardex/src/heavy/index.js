@@ -57,6 +57,13 @@ function agentConfigFiles(home, env) {
     claude.push(path.join(runtime, profile, 'claude', 'settings.json'));
     codex.push(path.join(runtime, profile, 'codex', 'hooks.json'));
   }
+  // cue rebuilds runtime settings from these account files, so they need the hook too.
+  try {
+    const accounts = path.join(home, '.claude-accounts');
+    for (const account of fs.readdirSync(accounts)) claude.push(path.join(accounts, account, 'settings.json'));
+  } catch (_error) {
+    // No cue accounts on this machine.
+  }
   const unique = (files) => [...new Set(files.map((file) => path.resolve(file)))];
   return { claude: unique(claude), codex: unique(codex) };
 }
@@ -321,6 +328,12 @@ function memDoctor(args) {
   console.log(
     `RAM: ${gib(report.availableBytes)} ${report.supported ? 'available' : 'free'} / ${gib(report.totalBytes ?? report.hostTotalBytes)} total`
   );
+  const { claude, codex } = report.heavyHookCoverage;
+  const hooked = claude.covered + codex.covered;
+  const configs = claude.total + codex.total;
+  console.log(
+    `Heavy-job hook: ${hooked}/${configs} agent configs${hooked < configs ? ' (run gx mem-doctor --install-hooks)' : ''}`
+  );
   if (!report.supported) {
     console.log(report.reason);
     return;
@@ -336,12 +349,6 @@ function memDoctor(args) {
   );
   console.log(
     `Host memory guard: ${report.memoryGuard}${['active', 'unsupported'].includes(report.memoryGuard) ? '' : ' (run gx mem-doctor --install-guard)'}`
-  );
-  const { claude, codex } = report.heavyHookCoverage;
-  const hooked = claude.covered + codex.covered;
-  const configs = claude.total + codex.total;
-  console.log(
-    `Heavy-job hook: ${hooked}/${configs} agent configs${hooked < configs ? ' (run gx mem-doctor --install-hooks)' : ''}`
   );
   const recent = guardLogTail();
   if (recent.lines.length) {
