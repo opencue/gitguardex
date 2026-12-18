@@ -31,7 +31,8 @@ claims its files, and ships a PR. None of them touches `main`.
 **By hand:**
 
 ```sh
-gx branch start "Add checkout validation" "me"   # branch + worktree
+gx branch start "Add checkout validation" "me"   # branch + worktree; cd into the printed path
+gx locks claim --branch "$(git branch --show-current)" src/checkout.ts   # claim the files you will edit
 gx ship                                          # commit, PR, AI review, merge, clean up
 ```
 
@@ -45,7 +46,7 @@ gx ship                                          # commit, PR, AI review, merge,
 | --- | --- |
 | `gx status` | Who owns which lane and file |
 | `gx pr-review --pr 123 --post` | AI review of a PR (Codex, falls back to Claude) |
-| `gx cleanup --dry-run` | Preview removing merged, idle worktrees |
+| `gx cleanup --dry-run` | Preview cleanup candidates. A real `gx cleanup` can also delete eligible merged local **and remote** branches (`--keep-remote` keeps remote ones) |
 | `gx run-heavy -- <cmd>` | Queue builds/tests so the machine doesn't run out of RAM |
 | `gx usage` | Local agent token usage (via [ccusage](https://github.com/ccusage/ccusage)) |
 | `gx doctor` | Check the repo setup |
