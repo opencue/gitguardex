@@ -54,7 +54,8 @@ function harness(t) {
   const log = path.join(dir, 'state/guard.log');
   // A live job: returns { pid, exited } where exited resolves to the terminating signal.
   const job = () => {
-    const child = spawn('sleep', ['300'], { stdio: 'ignore' });
+    // Own session: never a terminal's foreground job, even when the tests run in a tty.
+    const child = spawn('sleep', ['300'], { stdio: 'ignore', detached: true });
     children.push(child);
     const exited = new Promise((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
     return { pid: child.pid, exited };

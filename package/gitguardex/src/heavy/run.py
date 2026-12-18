@@ -136,6 +136,8 @@ PNPM_FLAGS = {"-w", "--workspace", "--workspace-root"}
 # Interpreters: the script (or `-m module`, `--test`) names the job; inline code (-c/-e) has no stable name.
 INTERPRETERS = {"node", "python", "python3", "deno", "ruby", "perl"}
 INLINE_CODE = {"-c", "-e", "--eval", "-p", "--print"}
+INTERPRETER_VALUE_OPTIONS = {"-r", "--require", "--import", "--loader", "--experimental-loader",
+                             "--env-file", "--conditions", "-C", "-W", "-X", "-I"}
 
 
 def learning_enabled():
@@ -157,7 +159,11 @@ WRAPPERS = {"bash", "sh", "dash", "zsh", "fish", "env", "timeout", "nice", "ioni
 def interpreter_signature(program, args):
     """`node build.js` -> 'node build.js', `python3 -m pytest` -> 'python3 -m pytest',
     `node --test` -> 'node --test'; inline code or an unreadable script name -> None."""
+    skip = False
     for index, arg in enumerate(args):
+        if skip:
+            skip = False
+            continue
         if arg in INLINE_CODE:
             return None
         if arg == "-m":
@@ -166,6 +172,7 @@ def interpreter_signature(program, args):
         if arg == "--test":
             return f"{program} --test"
         if arg.startswith("-"):
+            skip = "=" not in arg and arg in INTERPRETER_VALUE_OPTIONS  # e.g. node -r dotenv/config
             continue
         script = clean_word(os.path.basename(arg))
         return f"{program} {script}" if script else None
@@ -178,8 +185,16 @@ def repo_key(start=None):
     with contextlib.suppress(OSError):
         here = Path(start or os.getcwd()).resolve()
         for folder in (here, *here.parents):
-            if (folder / ".git").exists():
-                return hashlib.sha256(str(folder).encode()).hexdigest()[:8]
+            marker = folder / ".git"
+            if marker.is_file():
+                # Linked worktree (agents run in many): key on the shared git dir so they share peaks.
+                text = marker.read_text(errors="replace").strip()
+                if text.startswith("gitdir:"):
+                    gitdir = (folder / text[7:].strip()).resolve()
+                    common = gitdir / "commondir"
+                    marker = (gitdir / common.read_text().strip()).resolve() if common.exists() else gitdir
+            if marker.exists():
+                return hashlib.sha256(str(marker.resolve()).encode()).hexdigest()[:8]
     return None
 
 
@@ -469,8 +484,11 @@ def refine(plan, directory, signature):
     default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
     active = plan["activeJobs"]
     free = plan["availableBytes"] - plan["reserveBytes"] - active * default_job
+    # With nothing queued, a big learned peak must not block the job where the default would
+    # have let it in: no running job can finish to free memory, so it would only time out.
+    need = learned if active else min(learned, default_job)
     return {**plan, "estimatedJobBytes": learned,
-            "admissibleJobs": max(0, min(plan["maxJobs"] - active, free // max(1, learned)))}
+            "admissibleJobs": max(0, min(plan["maxJobs"] - active, free // max(1, need)))}
 
 
 def admit(directory, signature=None):
@@ -692,7 +710,9 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
             status, _ = supervise(command, seconds, pass_fds, new_session=seconds is not None)
         with contextlib.suppress(Exception):
             # Working set, not memory.peak: page cache is reclaimable and must not block admission.
-            if sampler.peak:
+            # Only complete runs: a failed, interrupted or guard-killed run stops early and
+            # would teach an estimate far below the job's real working set.
+            if sampler.peak and status == 0:
                 record_peak(queue_dir(), job_key(command), sampler.peak)
         return exit_status(status)
     if seconds is not None:

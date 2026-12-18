@@ -41,12 +41,12 @@ cases = [
   ['pnpm', '--filter', 'web', 'build'], ['npm', 'test'], ['npm', 'run', 'lint'],
   ['pnpm', 'exec', 'tsc'], ['pnpm', './secret/path'], ['yarn'], ['node', 'a.js'],
   ['pnpm', '-w', 'build'], ['node', '--test'], ['node', '-e', 'x'], ['python3', '-m', 'pytest'],
-  ['python3', '/srv/tools/gen.py'], ['node'],
+  ['python3', '/srv/tools/gen.py'], ['node'], ['node', '-r', 'dotenv/config', 'build.js'], ['python3', '-W', 'error', 'gen.py'],
 ]
 print(json.dumps([m.command_signature(c) for c in cases]))`);
   assert.deepEqual(out, ['tsc', 'vitest', 'pnpm typecheck', 'pnpm build', 'npm test',
     'npm lint', 'pnpm tsc', 'pnpm', 'yarn', 'node a.js',
-    'pnpm build', 'node --test', null, 'python3 -m pytest', 'python3 gen.py', null]);
+    'pnpm build', 'node --test', null, 'python3 -m pytest', 'python3 gen.py', null, 'node build.js', 'python3 gen.py']);
 });
 
 test('recording keeps the last 8 peaks and caps the table', { skip: !linux }, (t) => {
@@ -173,14 +173,16 @@ m.read_scope_peak = lambda: 999999999  # page cache included: must not be record
 m.read_scope_working = lambda: 123456789
 m.repo_key = lambda start=None: None
 m.queue_dir = lambda: pathlib.Path(d)
-(pathlib.Path(d) / 'job.py').write_text('import os, signal, sys\\nif sys.argv[1] == \\'kill\\': os.kill(os.getpid(), signal.SIGKILL)\\nraise SystemExit(3)\\n')
+(pathlib.Path(d) / 'job.py').write_text('import os, signal, sys\\nif sys.argv[1] == \\'kill\\': os.kill(os.getpid(), signal.SIGKILL)\\nraise SystemExit(0 if sys.argv[1] == \\'ok\\' else 3)\\n')
 codes = [
   m.execute(['python3', str(pathlib.Path(d) / 'job.py'), 'exit'], None, measure=True),
   m.execute(['python3', str(pathlib.Path(d) / 'job.py'), 'kill'], None, measure=True),
+  m.execute(['python3', str(pathlib.Path(d) / 'job.py'), 'ok'], None, measure=True),
 ]
 print(json.dumps({'codes': codes, 'peaks': m.load_peaks(d)}))`);
-  assert.deepEqual(out.codes, [3, 137]);
-  assert.deepEqual(out.peaks['python3 job.py'], [123456789, 123456789]);
+  assert.deepEqual(out.codes, [3, 137, 0]);
+  // Failed and killed runs teach nothing; only the complete run is recorded.
+  assert.deepEqual(out.peaks['python3 job.py'], [123456789]);
 });
 
 test('read_scope_working counts anon + kernel, never page cache', { skip: !linux }, (t) => {
@@ -217,4 +219,30 @@ print(json.dumps({'same': ka == kpkg, 'differ': ka != kb, 'len': len(ka), 'nopat
   const key = py(`m.repo_key = lambda start=None: 'abcd1234'
 print(json.dumps([m.job_key(['pnpm', 'test']), m.job_key(['bash', '-c', 'x'])]))`);
   assert.deepEqual(key, ['abcd1234:pnpm test', null]);
+});
+
+test('linked worktrees of one repository share a learned-peak key', (t) => {
+  const dir = tmpDir(t);
+  const out = py(`
+import pathlib
+root = pathlib.Path(${JSON.stringify(dir)})
+main = root / 'main'; (main / '.git' / 'worktrees' / 'w1').mkdir(parents=True)
+(main / '.git' / 'worktrees' / 'w1' / 'commondir').write_text('../..\\n')
+wt = root / 'w1'; wt.mkdir()
+(wt / '.git').write_text('gitdir: ' + str(main / '.git' / 'worktrees' / 'w1') + '\\n')
+print(json.dumps(m.repo_key(main) == m.repo_key(wt)))`);
+  assert.equal(out, true);
+});
+
+test('with nothing queued a big learned peak does not block a job the default would admit', (t) => {
+  const dir = tmpDir(t);
+  const out = py(`
+d = ${JSON.stringify(dir)}
+m.record_peak(d, 'big', 4 * ${GIB})
+plan = {'availableBytes': 11 * ${GIB}, 'reserveBytes': 8 * ${GIB}, 'activeJobs': 0, 'maxJobs': 4,
+        'memoryHighBytes': 4 * ${GIB}, 'estimatedJobBytes': 2 * ${GIB}, 'defaultJobBytes': 2 * ${GIB}}
+idle = m.refine(plan, d, 'big')
+busy = m.refine({**plan, 'availableBytes': 13 * ${GIB}, 'activeJobs': 1}, d, 'big')
+print(json.dumps([idle['admissibleJobs'], idle['estimatedJobBytes'], busy['admissibleJobs']]))`);
+  assert.deepEqual(out, [1, 4 * 1024 ** 3, 0]);
 });
