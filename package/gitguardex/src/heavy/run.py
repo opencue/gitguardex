@@ -122,9 +122,118 @@ def host_mem_total():
     return 0
 
 
-def policy(total, available, active):
-    # ponytail: one conservative estimate per job; add job-specific weights only
-    # if measured workloads consistently need different admission thresholds.
+PEAKS_FILE = "peaks.json"
+PEAKS_KEEP = 8
+PEAKS_MAX_SIGNATURES = 200
+MIN_JOB_BYTES = 512 * MIB
+PACKAGE_MANAGERS = {"pnpm", "npm", "yarn", "bun", "npx", "pnpx"}
+RUNNER_WORDS = {"run", "run-script", "exec", "dlx", "x"}
+# Options of package managers that consume the next argument as their value.
+VALUE_OPTIONS = {"--filter", "-F", "--prefix", "-C", "--dir", "--cwd", "--workspace", "-w",
+                 "--workspaces", "--registry", "--config", "--cache", "-p", "--package"}
+
+
+def learning_enabled():
+    return os.environ.get("GUARDEX_HEAVY_LEARN") != "0"
+
+
+def clean_word(word):
+    # Never let paths or secret-looking values into a signature.
+    word = word.strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,39}", word):
+        return None
+    return word
+
+
+def command_signature(command):
+    """Coarse, deterministic job label: program, plus the script for package managers."""
+    if not command:
+        return None
+    program = clean_word(os.path.basename(str(command[0])))
+    if program is None:
+        return None
+    if program not in PACKAGE_MANAGERS:
+        return program
+    args = [str(arg) for arg in command[1:]]
+    words = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg.startswith("-"):
+            skip = "=" not in arg and arg in VALUE_OPTIONS
+        else:
+            word = clean_word(arg)
+            if word is None:
+                break
+            if not words and word in RUNNER_WORDS:
+                words.append(None)
+                continue
+            words.append(word)
+            break
+    words = [word for word in words if word]
+    return f"{program} {words[0]}" if words else program
+
+
+def load_peaks(directory):
+    try:
+        data = json.loads(read(Path(directory) / PEAKS_FILE))
+        if not isinstance(data, dict):
+            return {}
+        table = {}
+        for key, values in data.items():
+            if (isinstance(key, str) and isinstance(values, list) and values
+                    and all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in values)):
+                table[key] = values[-PEAKS_KEEP:]
+        return table
+    except (ValueError, TypeError, RecursionError):
+        return {}
+
+
+def record_peak(directory, signature, peak):
+    """Append a measured peak for a signature. Failures are silent: learning is optional."""
+    if not signature or not isinstance(peak, int) or peak <= 0 or not learning_enabled():
+        return False
+    directory = Path(directory)
+    try:
+        lock = os.open(directory / "peaks.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(lock)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return False
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        table = load_peaks(directory)
+        values = table.pop(signature, [])
+        table[signature] = (values + [peak])[-PEAKS_KEEP:]
+        while len(table) > PEAKS_MAX_SIGNATURES:
+            del table[next(iter(table))]
+        temporary = directory / f"{PEAKS_FILE}.{os.getpid()}.tmp"
+        try:
+            temporary.write_text(json.dumps(table))
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, directory / PEAKS_FILE)
+        finally:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(lock)
+
+
+def learned_job_bytes(directory, signature, high):
+    if not signature or not learning_enabled():
+        return None
+    values = load_peaks(directory).get(signature)
+    if not values:
+        return None
+    return min(high, max(MIN_JOB_BYTES, max(values)))
+
+
+def policy(total, available, active, signature=None, directory=None):
     configured_slots = int(os.environ.get("GUARDEX_HEAVY_MAX_JOBS", str(MAX_SLOTS)))
     if not 1 <= configured_slots <= MAX_SLOTS:
         raise ValueError(f"GUARDEX_HEAVY_MAX_JOBS must be between 1 and {MAX_SLOTS}")
@@ -133,9 +242,16 @@ def policy(total, available, active):
     cpus = cpu_count()
     max_jobs = min(configured_slots, max(1, total // (8 * GIB)), max(1, cpus // 4)) if total else 0
     reserve = max(total // 8, min(512 * MIB, total // 4), guard_reserve(total))
-    job = min(2 * GIB, total // 4)
-    additional = min(max_jobs - active, (available - reserve) // max(1, job) - active)
+    default_job = min(2 * GIB, total // 4)
     high = min(4 * GIB, total // 2)
+    job = default_job
+    if directory is not None:
+        learned = learned_job_bytes(directory, signature, high)
+        if learned is not None:
+            job = learned
+    # Active jobs are unknown here, so they count at the default estimate.
+    free = available - reserve - active * default_job
+    additional = min(max_jobs - active, free // max(1, job))
     maximum, swap = memory_limits(high)
     return {
         "maxJobs": max_jobs,
@@ -143,6 +259,7 @@ def policy(total, available, active):
         "admissibleJobs": max(0, additional),
         "reserveBytes": reserve,
         "estimatedJobBytes": job,
+        "learning": learning_enabled(),
         "memoryHighBytes": high,
         "memoryMaxBytes": maximum,
         "memorySwapMaxBytes": swap,
@@ -203,6 +320,10 @@ def snapshot(active):
     host_total = mem.get("MemTotal", 0) * 1024
     host_available = mem.get("MemAvailable", 0) * 1024
     total, available = cgroup_headroom(host_total, host_available)
+    try:
+        directory = queue_dir()
+    except OSError:
+        directory = None
     return {
         "supported": True,
         "enabled": os.environ.get("GUARDEX_HEAVY_QUEUE") != "0",
@@ -214,6 +335,7 @@ def snapshot(active):
         "swapTotalBytes": mem.get("SwapTotal", 0) * 1024,
         "swapFreeBytes": mem.get("SwapFree", 0) * 1024,
         **policy(total, available, active),
+        "learnedSignatures": len(load_peaks(directory)) if directory and learning_enabled() else 0,
     }
 
 
@@ -285,13 +407,25 @@ def inspect_slots(directory, create=False):
         yield slots
 
 
-def admit(directory):
+def refine(plan, directory, signature):
+    """Re-estimate admission for one job from its learned peak; unchanged if unknown."""
+    learned = learned_job_bytes(directory, signature, plan["memoryHighBytes"])
+    if learned is None:
+        return plan
+    default_job = plan["estimatedJobBytes"]
+    active = plan["activeJobs"]
+    free = plan["availableBytes"] - plan["reserveBytes"] - active * default_job
+    return {**plan, "estimatedJobBytes": learned,
+            "admissibleJobs": max(0, min(plan["maxJobs"] - active, free // max(1, learned)))}
+
+
+def admit(directory, signature=None):
     guard, _ = try_lock(directory / "admission", create=True)
     if guard is None:
         return None
     try:
         with inspect_slots(directory, create=True) as slots:
-            plan = snapshot(sum(busy for _, busy in slots))
+            plan = refine(snapshot(sum(busy for _, busy in slots)), directory, signature)
             if plan["admissibleJobs"]:
                 # dup keeps the same kernel lock after the probe releases its fd.
                 fd = next(fd for fd, _ in slots if fd is not None)
@@ -435,13 +569,27 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict):
                 os.environ["NODE_OPTIONS"] = previous_node_options
 
 
-def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False):
+def read_scope_peak():
+    group = current_group()
+    return number(group / "memory.peak") if group else None
+
+
+def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False, measure=False):
     if scope:
         status = run_scope(command, seconds, scope, high, slot_fd, strict=strict)
         if status is not None:
             return status
     if strict:
         return scope_unavailable()
+    if measure and learning_enabled() and read_scope_peak() is not None:
+        # Inside our own scope: supervise instead of exec so the peak can be read at exit.
+        pass_fds = () if slot_fd is None else (slot_fd,)
+        status, _ = supervise(command, seconds, pass_fds, new_session=seconds is not None)
+        with contextlib.suppress(Exception):
+            peak = read_scope_peak()
+            if peak:
+                record_peak(queue_dir(), command_signature(command), peak)
+        return exit_status(status)
     if seconds is not None:
         # Keep the slot locked if the supervisor dies while the child is running.
         pass_fds = () if slot_fd is None else (slot_fd,)
@@ -469,8 +617,9 @@ def run(command, seconds=None):
         raise ValueError("GUARDEX_HEAVY_WAIT_SECONDS must be a non-negative integer")
     deadline = time.monotonic() + timeout
     warned = False
+    signature = command_signature(command)
     while True:
-        admission = admit(directory)
+        admission = admit(directory, signature)
         if admission is not None:
             fd, high = admission
             os.set_inheritable(fd, True)
@@ -479,7 +628,7 @@ def run(command, seconds=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             with inspect_slots(directory) as slots:
-                plan = snapshot(sum(busy for _, busy in slots))
+                plan = refine(snapshot(sum(busy for _, busy in slots)), directory, signature)
             active = plan["activeJobs"]
             needed = max(0, plan["reserveBytes"] + plan["estimatedJobBytes"] * (active + 1)
                          - plan["availableBytes"])
@@ -525,7 +674,7 @@ def main(args):
         os.close(int(ready))
         if require_scope() and not in_heavy_scope():
             return scope_unavailable()
-        return execute(args[4:], int(seconds) if seconds else None, slot_fd=int(slot_fd))
+        return execute(args[4:], int(seconds) if seconds else None, slot_fd=int(slot_fd), measure=True)
     elif len(args) >= 2 and args[0] == "--":
         return run(args[1:])
     else:

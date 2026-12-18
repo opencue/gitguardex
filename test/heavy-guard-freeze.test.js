@@ -1,0 +1,318 @@
+'use strict';
+
+// Memory guard freeze/thaw: pause the largest build/test job before killing it.
+// Real `sleep` processes stand in for jobs (the stubbed ps names them), so the
+// tests can read the kernel's process state; systemctl and ps are stubs.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+const { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
+
+const root = path.resolve(__dirname, '..');
+const linux = process.platform === 'linux';
+const START = 'Sat_Dec_5_11:05:55_2026'; // what the ps stub reports as lstart for every process
+// Defaults with a 0 MiB total: critical 3584, freeze 4352, notify 5120.
+const FREEZE_ZONE = 4000;
+const HEALTHY = 6000;
+const CRITICAL = 1000;
+
+function harness(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'gx-freeze-'));
+  const children = [];
+  t.after(() => {
+    for (const child of children) child.kill('SIGKILL');
+    rmSync(dir, { recursive: true, force: true });
+  });
+  mkdirSync(path.join(dir, 'bin'));
+  for (const [tool, body] of [
+    [
+      'ps',
+      `case "$*" in *lstart=\\ -p*|*"-p "*) for p; do :; done; awk -v p="$p" '$1 == p {print $5, $6, $7, $8, $9}' ${JSON.stringify(path.join(dir, 'ps.txt'))};; *comm=*) cat ${JSON.stringify(path.join(dir, 'names.txt'))};; *) cat ${JSON.stringify(path.join(dir, 'ps.txt'))};; esac`,
+    ],
+    ['sleep', 'exit 0'],
+    ['notify-send', 'exit 0'],
+    ['canberra-gtk-play', 'exit 0'],
+    [
+      'systemctl',
+      [
+        `d=${JSON.stringify(dir)}; echo "$*" >> "$d/systemctl.log"; for u; do :; done`,
+        'case "$*" in',
+        '  *show*) cat "$d/$u.desc" 2>/dev/null || exit 1;;',
+        '  *is-active*) grep -qx "$u" "$d/active" 2>/dev/null;;',
+        'esac',
+      ].join('\n'),
+    ],
+  ]) {
+    writeFileSync(path.join(dir, 'bin', tool), `#!/bin/sh\n${body}\n`);
+    chmodSync(path.join(dir, 'bin', tool), 0o755);
+  }
+  const stateFile = path.join(dir, 'gx-memory-guard/frozen');
+  const log = path.join(dir, 'state/guard.log');
+  // A live job: returns { pid, exited } where exited resolves to the terminating signal.
+  const job = () => {
+    const child = spawn('sleep', ['300'], { stdio: 'ignore' });
+    children.push(child);
+    const exited = new Promise((resolve) => child.once('exit', (_code, signal) => resolve(signal)));
+    return { pid: child.pid, exited };
+  };
+  // rows: [pid, ppid, rssMiB, comm, args, cgroup?]
+  const guard = (rows, availableMiB, env = {}, args = []) => {
+    const line = ([pid, ppid, rssMiB, , cmd, cgroup = '0::/user.slice/app.slice/tmux.scope']) =>
+      `${pid} ${ppid} ${rssMiB * 1024} ${cgroup} Sat Dec 5 11:05:55 2026 ${cmd}`;
+    writeFileSync(path.join(dir, 'ps.txt'), `${rows.map(line).join('\n')}\n`);
+    writeFileSync(path.join(dir, 'names.txt'), `${rows.map(([pid, , , comm]) => `${pid} ${comm}`).join('\n')}\n`);
+    writeFileSync(path.join(dir, 'meminfo'), `MemTotal: 0 kB\nMemAvailable: ${availableMiB * 1024} kB\n`);
+    return spawnSync('bash', [path.join(root, 'package/gitguardex/src/heavy/memory-guard.sh'), ...args], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
+        XDG_RUNTIME_DIR: dir,
+        GX_GUARD_LOG: log,
+        GX_GUARD_MEMINFO: path.join(dir, 'meminfo'),
+        GX_GUARD_PRESSURE: path.join(dir, 'pressure'),
+        GX_GUARD_CGROUP_MANAGER: path.join(dir, 'cg'),
+        ...env,
+      },
+    });
+  };
+  const state = (pid) => {
+    try {
+      return readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /, '')[0];
+    } catch {
+      return 'gone';
+    }
+  };
+  const waitState = async (pid, want) => {
+    for (let i = 0; i < 100 && state(pid) !== want; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+    return state(pid);
+  };
+  const entries = () => (existsSync(stateFile) ? readFileSync(stateFile, 'utf8').trim().split('\n').filter(Boolean) : []);
+  const writeEntries = (lines) => {
+    mkdirSync(path.dirname(stateFile), { recursive: true });
+    writeFileSync(stateFile, `${lines.join('\n')}\n`);
+  };
+  const calls = () => (existsSync(path.join(dir, 'systemctl.log')) ? readFileSync(path.join(dir, 'systemctl.log'), 'utf8').trim().split('\n').filter((l) => !/ show /.test(l)) : []);
+  return { dir, guard, job, state, waitState, entries, writeEntries, calls };
+}
+
+const rowsFor = (...jobs) => [
+  [9000100, 1, 900, 'claude', 'claude'],
+  ...jobs.map(({ pid, mib }) => [pid, 1, mib, 'node', 'node --test']),
+];
+
+test('freezes the largest build/test tree between the freeze and critical levels, kills nothing', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const small = h.job();
+  const big = h.job();
+  const rows = rowsFor({ pid: small.pid, mib: 500 }, { pid: big.pid, mib: 2000 });
+  const result = h.guard(rows, FREEZE_ZONE);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`^Memory guard: froze build/test tree pid ${big.pid} \\(2000 MiB, ${FREEZE_ZONE} MiB free\\): node --test$`, 'm'));
+  assert.doesNotMatch(result.stdout, /stopping|CRITICAL/);
+  assert.equal(await h.waitState(big.pid, 'T'), 'T');
+  assert.notEqual(h.state(small.pid), 'T'); // one freeze per tick
+  assert.notEqual(h.state(small.pid), 'gone');
+  assert.match(h.entries()[0], new RegExp(`^tree ${big.pid} ${START} \\d+$`));
+
+  // Next tick freezes the next job, never the one already frozen.
+  const second = h.guard(rows, FREEZE_ZONE);
+  assert.match(second.stdout, new RegExp(`froze build/test tree pid ${small.pid} `));
+  assert.equal(await h.waitState(small.pid, 'T'), 'T');
+  assert.equal(h.entries().length, 2);
+
+  // Everything frozen already and RAM still above critical: nothing is killed.
+  const third = h.guard(rows, FREEZE_ZONE);
+  assert.equal(third.stdout, '');
+  assert.equal(h.state(big.pid), 'T');
+  assert.equal(h.state(small.pid), 'T');
+
+  // Above the freeze level (still below notify) nothing is frozen at all.
+  const idle = harness(t);
+  const spare = idle.job();
+  assert.doesNotMatch(idle.guard(rowsFor({ pid: spare.pid, mib: 2000 }), 4800).stdout, /froze/);
+  assert.notEqual(idle.state(spare.pid), 'T');
+});
+
+test('freezes a queued gx scope with systemctl freeze', { skip: !linux }, (t) => {
+  const h = harness(t);
+  const cgroup = path.join(h.dir, 'cg/app.slice/app-gxheavy.slice/run-a.scope');
+  mkdirSync(cgroup, { recursive: true });
+  writeFileSync(path.join(cgroup, 'memory.current'), `${3000 * 1024 * 1024}\n`);
+  writeFileSync(path.join(cgroup, 'memory.max'), `${6 * 1024 ** 3}\n`);
+  writeFileSync(path.join(h.dir, 'run-a.scope.desc'), 'GitGuardex heavy job\n');
+  const result = h.guard([], FREEZE_ZONE);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^Memory guard: froze run-a\.scope \(3000 MiB, 4000 MiB free\)\.$/m);
+  assert.deepEqual(h.calls(), ['--user freeze run-a.scope']);
+  assert.match(h.entries()[0], /^scope run-a\.scope - \d+$/);
+
+  // A frozen scope is not killed above critical, and is thawed once RAM recovers.
+  assert.deepEqual(h.guard([], FREEZE_ZONE).stdout, '');
+  assert.ok(!h.calls().some((c) => /SIGTERM/.test(c)), h.calls().join('\n'));
+  const thawed = h.guard([], HEALTHY);
+  assert.match(thawed.stdout, /thawed scope run-a\.scope/);
+  assert.equal(h.calls().at(-1), '--user thaw run-a.scope');
+  assert.deepEqual(h.entries(), []);
+});
+
+test('thaws one frozen tree per tick, oldest first, above the notify level', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const a = h.job();
+  const b = h.job();
+  process.kill(a.pid, 'SIGSTOP');
+  process.kill(b.pid, 'SIGSTOP');
+  const now = Math.floor(Date.now() / 1000);
+  h.writeEntries([`tree ${b.pid} ${START} ${now - 20}`, `tree ${a.pid} ${START} ${now - 50}`]);
+  const rows = rowsFor({ pid: a.pid, mib: 800 }, { pid: b.pid, mib: 900 });
+  assert.equal(await h.waitState(a.pid, 'T'), 'T');
+  assert.equal(await h.waitState(b.pid, 'T'), 'T');
+
+  // Still below the notify level: stays frozen.
+  assert.doesNotMatch(h.guard(rows, 4800).stdout, /thawed/);
+  assert.equal(h.state(a.pid), 'T');
+
+  const first = h.guard(rows, HEALTHY);
+  assert.match(first.stdout, new RegExp(`^Memory guard: thawed tree ${a.pid} \\(6000 MiB free, thaw level 5120 MiB\\)\\.$`, 'm'));
+  assert.notEqual(await h.waitState(a.pid, 'S'), 'T');
+  assert.equal(h.state(b.pid), 'T');
+  assert.equal(h.entries().length, 1);
+
+  const second = h.guard(rows, HEALTHY);
+  assert.match(second.stdout, new RegExp(`thawed tree ${b.pid} `));
+  assert.notEqual(await h.waitState(b.pid, 'S'), 'T');
+  assert.deepEqual(h.entries(), []);
+  assert.notEqual(h.state(a.pid), 'gone');
+  assert.notEqual(h.state(b.pid), 'gone');
+
+  // GX_GUARD_THAW_MIB moves the thaw level.
+  process.kill(a.pid, 'SIGSTOP');
+  h.writeEntries([`tree ${a.pid} ${START} ${now}`]);
+  assert.doesNotMatch(h.guard(rows, HEALTHY, { GX_GUARD_THAW_MIB: '7000' }).stdout, /thawed/);
+  assert.match(h.guard(rows, 7500, { GX_GUARD_THAW_MIB: '7000' }).stdout, /thawed tree/);
+});
+
+test('a job frozen past GX_GUARD_FREEZE_MAX_S is resumed, then stopped with SIGTERM', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const old = h.job();
+  process.kill(old.pid, 'SIGSTOP');
+  const now = Math.floor(Date.now() / 1000);
+  h.writeEntries([`tree ${old.pid} ${START} ${now - 700}`]);
+  assert.equal(await h.waitState(old.pid, 'T'), 'T');
+  const result = h.guard(rowsFor({ pid: old.pid, mib: 2000 }), FREEZE_ZONE);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`tree ${old.pid} frozen for 7\\d\\d s \\(limit 600 s\\); thawed, now stopping it`));
+  // A stopped process cannot die of SIGTERM until it gets SIGCONT: dying by SIGTERM proves both.
+  assert.equal(await old.exited, 'SIGTERM');
+  assert.deepEqual(h.entries(), []);
+
+  // Within the limit the job is left frozen; a tighter limit applies.
+  const young = h.job();
+  process.kill(young.pid, 'SIGSTOP');
+  h.writeEntries([`tree ${young.pid} ${START} ${now - 30}`]);
+  assert.equal(await h.waitState(young.pid, 'T'), 'T');
+  assert.equal(h.guard(rowsFor({ pid: young.pid, mib: 2000 }), FREEZE_ZONE).stdout, '');
+  assert.equal(h.state(young.pid), 'T');
+  h.guard(rowsFor({ pid: young.pid, mib: 2000 }), FREEZE_ZONE, { GX_GUARD_FREEZE_MAX_S: '10' });
+  assert.equal(await young.exited, 'SIGTERM');
+});
+
+test('a reused pid (different start time) is never signalled', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const stranger = h.job();
+  process.kill(stranger.pid, 'SIGSTOP');
+  assert.equal(await h.waitState(stranger.pid, 'T'), 'T');
+  const rows = rowsFor({ pid: stranger.pid, mib: 2000 });
+  const now = Math.floor(Date.now() / 1000);
+  const reused = `tree ${stranger.pid} Mon_Jan_1_00:00:00_1999`;
+
+  // Thaw path: no SIGCONT; the stale entry is dropped.
+  h.writeEntries([`${reused} ${now - 5}`]);
+  assert.doesNotMatch(h.guard(rows, HEALTHY).stdout, /thawed/);
+  assert.equal(h.state(stranger.pid), 'T');
+  assert.deepEqual(h.entries(), []);
+
+  // Timeout path: no SIGCONT and no SIGTERM either.
+  h.writeEntries([`${reused} ${now - 5000}`]);
+  assert.doesNotMatch(h.guard(rows, HEALTHY).stdout, /stopping/);
+  assert.equal(h.state(stranger.pid), 'T');
+  assert.deepEqual(h.entries(), []);
+
+  // Critical path: a stale entry does not make the pid preferred or signalled as frozen.
+  h.writeEntries([`${reused} ${now - 5}`]);
+  const other = h.job();
+  const critical = h.guard(rowsFor({ pid: stranger.pid, mib: 100 }, { pid: other.pid, mib: 3000 }), CRITICAL);
+  assert.match(critical.stdout, new RegExp(`stopping build/test tree pid ${other.pid} `));
+  assert.equal(await other.exited, 'SIGTERM');
+  assert.equal(h.state(stranger.pid), 'T');
+});
+
+test('below critical, frozen trees are stopped first and resumed so they can exit', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const frozen = h.job();
+  const running = h.job();
+  process.kill(frozen.pid, 'SIGSTOP');
+  assert.equal(await h.waitState(frozen.pid, 'T'), 'T');
+  h.writeEntries([`tree ${frozen.pid} ${START} ${Math.floor(Date.now() / 1000) - 5}`]);
+  // The running job is bigger, but the frozen one holds RAM without progress.
+  const result = h.guard(rowsFor({ pid: frozen.pid, mib: 300 }, { pid: running.pid, mib: 3000 }), CRITICAL);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`stopping build/test tree pid ${frozen.pid} \\(300 MiB\\)`));
+  assert.equal(await frozen.exited, 'SIGTERM');
+  assert.notEqual(h.state(running.pid), 'gone');
+  assert.deepEqual(h.entries(), []);
+});
+
+test('GX_GUARD_FREEZE=0 restores kill-only behaviour and resumes anything frozen', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const job = h.job();
+  const rows = rowsFor({ pid: job.pid, mib: 2000 });
+  const off = { GX_GUARD_FREEZE: '0' };
+
+  const zone = h.guard(rows, FREEZE_ZONE, off);
+  assert.equal(zone.status, 0, zone.stderr);
+  assert.equal(zone.stdout, '');
+  assert.notEqual(h.state(job.pid), 'T');
+  assert.deepEqual(h.entries(), []);
+
+  // Anything frozen earlier is resumed rather than left stopped.
+  process.kill(job.pid, 'SIGSTOP');
+  h.writeEntries([`tree ${job.pid} ${START} ${Math.floor(Date.now() / 1000)}`]);
+  assert.equal(await h.waitState(job.pid, 'T'), 'T');
+  const resumed = h.guard(rows, FREEZE_ZONE, off);
+  assert.match(resumed.stdout, /freezing is off/);
+  assert.notEqual(await h.waitState(job.pid, 'S'), 'T');
+  assert.equal(existsSync(path.join(h.dir, 'gx-memory-guard/frozen')), false);
+
+  // Below critical the old SIGTERM path runs.
+  const critical = h.guard(rows, CRITICAL, off);
+  assert.match(critical.stdout, new RegExp(`^CRITICAL: 1000 MiB host headroom; stopping build/test tree pid ${job.pid} \\(2000 MiB\\)`, 'm'));
+  assert.equal(await job.exited, 'SIGTERM');
+});
+
+test('--thaw resumes everything listed, even when the state file is damaged', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const job = h.job();
+  process.kill(job.pid, 'SIGSTOP');
+  assert.equal(await h.waitState(job.pid, 'T'), 'T');
+  h.writeEntries([`tree ${job.pid} ${START} ${Math.floor(Date.now() / 1000)}`, 'garbage line']);
+  const result = h.guard(rowsFor({ pid: job.pid, mib: 2000 }), HEALTHY, {}, ['--thaw']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /thawed every frozen job/);
+  assert.notEqual(await h.waitState(job.pid, 'S'), 'T');
+  assert.deepEqual(h.entries(), []);
+
+  // An unreadable state file: the guard sweeps for stopped jobs instead of trusting it.
+  if (process.getuid && process.getuid() !== 0) {
+    process.kill(job.pid, 'SIGSTOP');
+    assert.equal(await h.waitState(job.pid, 'T'), 'T');
+    h.writeEntries(['tree 1 x 1']);
+    chmodSync(path.join(h.dir, 'gx-memory-guard/frozen'), 0o000);
+    const swept = h.guard(rowsFor({ pid: job.pid, mib: 2000 }), HEALTHY);
+    assert.match(swept.stdout, /freeze state unreadable/);
+    assert.notEqual(await h.waitState(job.pid, 'S'), 'T');
+  }
+});

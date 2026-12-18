@@ -5,6 +5,12 @@
 #   2. otherwise, below GX_GUARD_CRITICAL_MIB, the largest build/test process
 #      tree started outside the queue, then headless Codex, then interactive
 #      Codex. Desktop, agent CLIs (claude), shells, databases are never chosen.
+# Before killing, it PAUSES: between GX_GUARD_FREEZE_MIB and the critical level
+# it freezes the largest build/test job (systemctl freeze for queued scopes,
+# SIGSTOP for an unqueued tree) so the work survives; it thaws one job per tick
+# once RAM is back above the notify level (GX_GUARD_THAW_MIB), and stops a job
+# frozen longer than GX_GUARD_FREEZE_MAX_S. GX_GUARD_FREEZE=0 restores kill-only;
+# `memory-guard.sh --thaw` thaws everything it froze.
 # It also raises a desktop alarm, so the user sees why work stopped.
 set -euo pipefail
 umask 077 # the log and state files name processes; keep them private
@@ -23,6 +29,10 @@ mib() { # mib <override> <default>: a whole-MiB override, else the default
 threshold="$(mib "${GX_BUILD_GUARD_AVAILABLE_MIB:-}" "$(scaled 7168 22)")"
 critical="$(mib "${GX_GUARD_CRITICAL_MIB:-}" "$(scaled 3584 11)")"
 notify_below="$(mib "${GX_GUARD_NOTIFY_MIB:-}" "$(scaled 5120 16)")"
+freeze_on=1; [[ "${GX_GUARD_FREEZE:-1}" != 0 ]] || freeze_on=0
+freeze_below="$(mib "${GX_GUARD_FREEZE_MIB:-}" "$(( (critical + notify_below) / 2 ))")" # freeze between this and critical
+thaw_above="$(mib "${GX_GUARD_THAW_MIB:-}" "$notify_below")"
+freeze_max="$(mib "${GX_GUARD_FREEZE_MAX_S:-}" 600)" # a job frozen longer than this is stopped
 runaway_mib="$(mib "${GX_GUARD_RUNAWAY_MIB:-}" "$(( total_mib / 4 ))")"
 growth_mib="$(mib "${GX_GUARD_RUNAWAY_GROWTH_MIB:-}" 200)" # per tick, to count as growing
 psi="${GX_GUARD_PRESSURE:-/proc/pressure/memory}"
@@ -34,6 +44,9 @@ mkdir -p "$state_dir" 2>/dev/null || true
 if [[ -L "$state_dir" || ! -d "$state_dir" || ! -O "$state_dir" ]]; then state_dir=''; fi
 dry_run=0
 [[ "${1:-}" != --dry-run ]] || dry_run=1
+frozen_file=''
+[[ -z "$state_dir" ]] || frozen_file="$state_dir/frozen" # "kind target start frozen-at-epoch"
+shopt -s nullglob
 
 # Never stopped, and never signalled as part of another job's tree.
 protected='^(claude|gnome-.*|gdm.*|Xwayland|Xorg|systemd.*|\(sd-pam\)|dbus.*|pipewire.*|wireplumber|plasmashell|kwin.*|postgres|mysqld|redis-server|containerd.*|dockerd|docker-proxy|tmux.*|screen|bash|sh|dash|fish|zsh|sudo|ps|awk|sleep|earlyoom|kitty|ghostty|alacritty|wezterm.*|chrome|chromium|firefox.*|code|nvim|vim|emacs)$'
@@ -203,8 +216,10 @@ classified() {
 
 # Print "<root-pid> <tier> <tree-MiB> <label>" for the unqueued job tree to stop:
 # lowest tier first (build/test, then headless Codex, then interactive Codex), then largest.
+# pick_job [skip-roots] [prefer-roots]: skipped roots (already frozen) are never
+# chosen; preferred roots (frozen trees that still hold RAM) beat everything.
 pick_job() {
-  classified | awk '
+  classified | awk -v skip="${1:-}" -v prefer="${2:-}" '
   { pid=$1; pp[pid]=$2; rss[pid]=$3; t[pid]=$4; q[pid]=$5; c[pid]=$7; kids[$2]=kids[$2] " " pid
     a=$0; for (j=1;j<=7;j++) sub(/^ *[^ ]+ +/, "", a); label[pid]=a }
   # A tree ends at protected processes and queued scopes: they are other workloads.
@@ -212,11 +227,15 @@ pick_job() {
   function inside(x) { return !q[x] && (t[x] >= 0 || c[x] ~ /^(bash|sh|dash|zsh|fish)$/) }
   function treerss(p,   n, i, s, k) { s=rss[p]; n=split(kids[p], k, " "); for (i=1;i<=n;i++) if (inside(k[i])) s+=treerss(k[i]); return s }
   END {
+    n=split(skip, sa, " "); for (i=1;i<=n;i++) skipset[sa[i]]=1
+    n=split(prefer, pa, " "); for (i=1;i<=n;i++) preferset[pa[i]]=1
     for (p in t) {
       if (t[p] < 1 || q[p]) continue
       r=p; while ((pp[r] in t) && t[pp[r]]==t[p] && !q[pp[r]]) r=pp[r]  # job root: climb within one tier
       if (r in seen) continue; seen[r]=1
+      if (r in skipset) continue
       s=treerss(r); score=t[p]*1e12 - s
+      if (r in preferset) score -= 1e15
       if (best=="" || score<bestscore) { best=r; bestscore=score; bt=t[p]; bs=s }
     }
     if (best!="") printf "%s %d %d %s\n", best, bt, bs/1024, label[best]
@@ -248,6 +267,98 @@ signal_members() {
   echo "$sent"
 }
 
+# heavy_scopes <all|short>: print "<frozen 0|1> <bytes> <available-MiB> <cgroup>"
+# for labelled GitGuardex heavy scopes; "short" keeps only those short of RAM.
+heavy_scopes() {
+  local cgroup bytes limit available unit description frozen
+  for cgroup in "$manager"/{app,session}.slice/{app,session}-gxheavy.slice/run-*.scope; do
+    IFS= read -r bytes < "$cgroup/memory.current" || continue
+    IFS= read -r limit < "$cgroup/memory.max" || continue
+    [[ "$bytes" =~ ^[0-9]+$ && "$limit" =~ ^[0-9]+$ ]] || continue
+    available="$(available_mib "$host" "$cgroup")"
+    if [[ "$1" == short ]]; then
+      (( available < threshold || (pressure && bytes >= 512*1024*1024) )) || continue
+    fi
+    unit="${cgroup##*/}"
+    description="$(systemctl --user show --property=Description --value "$unit" 2>/dev/null)" || continue
+    [[ "$description" == 'GitGuardex heavy job' ]] || continue
+    frozen=0; is_frozen scope "$unit" && frozen=1
+    printf '%s %s %s %s\n' "$frozen" "$bytes" "$available" "$cgroup"
+  done
+}
+
+# Frozen-job state: one "kind target start frozen-at-epoch" line per job, kind
+# "tree" (target = root pid, start = its lstart) or "scope" (target = unit, start "-").
+frozen_entries() { # oldest-frozen first; malformed lines are ignored
+  [[ -n "$frozen_file" && -r "$frozen_file" ]] || return 0
+  awk 'NF == 4 && ($1 == "tree" || $1 == "scope") && $4 ~ /^[0-9]+$/' "$frozen_file" 2>/dev/null | sort -k4,4n || true
+}
+is_frozen() { # is_frozen <kind> <target>
+  [[ -n "$frozen_file" && -r "$frozen_file" ]] && awk -v k="$1" -v t="$2" '$1 == k && $2 == t {f = 1} END {exit !f}' "$frozen_file" 2>/dev/null
+}
+add_entry() { # add_entry <kind> <target> <start>
+  [[ -z "$frozen_file" ]] || { printf '%s %s %s %s\n' "$1" "$2" "$3" "$(date +%s)" >> "$frozen_file"; } 2>/dev/null || true
+}
+drop_entry() { # drop_entry <kind> <target>
+  [[ -n "$frozen_file" && -e "$frozen_file" ]] || return 0
+  { awk -v k="$1" -v t="$2" '!($1 == k && $2 == t)' "$frozen_file" > "$frozen_file.tmp" && mv -f "$frozen_file.tmp" "$frozen_file"; } 2>/dev/null || true
+}
+# thaw_entry <kind> <target> <start>: true when something was resumed. A tree is
+# resumed only while its root still has the recorded start time (PIDs get reused).
+thaw_entry() {
+  local members
+  case "$1" in
+    scope) systemctl --user thaw "$2" 2>/dev/null ;;
+    tree)
+      [[ "$(start_time "$2")" == "$3" ]] || return 1
+      members="$(tree_members "$2")"
+      (( $(signal_members CONT "$members") > 0 )) ;;
+    *) return 1 ;;
+  esac
+}
+# stop_entry <kind> <target>: SIGTERM a job that was just thawed.
+stop_entry() {
+  local members
+  if [[ "$1" == scope ]]; then
+    systemctl --user kill --kill-whom=all --signal=SIGTERM "$2" 2>/dev/null || true
+    sleep 2
+    if short_of_ram "$critical"; then systemctl --user kill --kill-whom=all --signal=SIGKILL "$2" 2>/dev/null || true; fi
+  else
+    members="$(tree_members "$2")"
+    signal_members TERM "$members" >/dev/null
+    sleep 3
+    if short_of_ram "$critical"; then signal_members KILL "$members" >/dev/null; fi
+  fi
+}
+# Last resort when the state file is lost: resume every stopped job tree of
+# this user and thaw every labelled heavy scope. Harmless when nothing is stopped.
+thaw_stopped_jobs() {
+  local pid start state cgroup unit
+  while read -r pid start; do
+    [[ -n "$pid" && "$(start_time "$pid")" == "$start" ]] || continue
+    state="$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -c1 || true)"
+    [[ "$state" != T ]] || kill -CONT "$pid" 2>/dev/null || true
+  done < <(classified | awk '$4 >= 1 && !$5 {print $1, $6}')
+  for cgroup in "$manager"/{app,session}.slice/{app,session}-gxheavy.slice/run-*.scope; do
+    unit="${cgroup##*/}"
+    systemctl --user thaw "$unit" 2>/dev/null || true
+  done
+}
+thaw_everything() { # resume everything the state file lists, then sweep for strays
+  local kind target start at
+  while read -r kind target start at; do
+    [[ -z "$kind" ]] || thaw_entry "$kind" "$target" "$start" || true
+  done < <(frozen_entries)
+  thaw_stopped_jobs
+  [[ -z "$frozen_file" ]] || rm -f -- "$frozen_file" "$frozen_file.tmp" 2>/dev/null || true
+}
+
+if [[ "${1:-}" == --thaw ]]; then
+  thaw_everything
+  say 'Memory guard: thawed every frozen job.'
+  exit 0
+fi
+
 if ! host="$(host_available_mib)"; then
   echo 'Memory guard: no valid MemAvailable reading; no action this tick.'
   exit 0
@@ -259,6 +370,44 @@ stalled && pressure=1
 if (( pressure )) && [[ -n "$state_dir" ]] && read -r last_stop 2>/dev/null < "$state_dir/last-stop" &&
   [[ "$last_stop" =~ ^[0-9]+$ ]] && (( $(date +%s) - last_stop < 60 )); then
   pressure=0
+fi
+
+# Frozen jobs: never leave work stopped. Freezing off or an unreadable state file
+# resumes everything; otherwise stop what outstayed GX_GUARD_FREEZE_MAX_S, and
+# once RAM is back above the thaw level resume the oldest frozen job (one per tick).
+if (( ! dry_run )) && [[ -n "$frozen_file" ]]; then
+  if [[ -e "$frozen_file" && ! -r "$frozen_file" ]]; then
+    say 'Memory guard: freeze state unreadable; thawing every stopped job.'
+    thaw_everything
+  elif (( ! freeze_on )); then
+    if [[ -s "$frozen_file" ]]; then
+      say 'Memory guard: freezing is off (GX_GUARD_FREEZE=0); thawing every frozen job.'
+      thaw_everything
+    fi
+  else
+    now_epoch="$(date +%s)"
+    while read -r kind target start at; do
+      [[ -n "$kind" ]] || continue
+      if (( now_epoch - at > freeze_max )); then
+        if thaw_entry "$kind" "$target" "$start"; then
+          say 'Memory guard: %s %s frozen for %s s (limit %s s); thawed, now stopping it.' "$kind" "$target" "$(( now_epoch - at ))" "$freeze_max"
+          drop_entry "$kind" "$target"
+          mark_stop
+          stop_entry "$kind" "$target"
+          alarm critical 0 'Frozen job timed out' "Stopped frozen ${kind} ${target} after ${freeze_max} s."
+          exit 0
+        fi
+        drop_entry "$kind" "$target" # gone, or the PID was reused
+      elif (( host >= thaw_above )); then
+        if thaw_entry "$kind" "$target" "$start"; then
+          drop_entry "$kind" "$target"
+          say 'Memory guard: thawed %s %s (%s MiB free, thaw level %s MiB).' "$kind" "$target" "$host" "$thaw_above"
+          exit 0
+        fi
+        drop_entry "$kind" "$target"
+      fi
+    done < <(frozen_entries)
+  fi
 fi
 
 # Leave evidence: under pressure, name the largest processes (name and script only).
@@ -313,25 +462,58 @@ if (( runaway_mib > 0 )); then
   fi
 fi
 
-# Stage 1: transient, memory-limited GitGuardex workers only. Try eligible
-# scopes from the largest down; the first that accepts SIGTERM ends the tick.
-shopt -s nullglob
-candidates=''
-for cgroup in "$manager"/{app,session}.slice/{app,session}-gxheavy.slice/run-*.scope; do
-  IFS= read -r bytes < "$cgroup/memory.current" || continue
-  IFS= read -r limit < "$cgroup/memory.max" || continue
-  [[ "$bytes" =~ ^[0-9]+$ && "$limit" =~ ^[0-9]+$ ]] || continue
-  available="$(available_mib "$host" "$cgroup")"
-  (( available < threshold || (pressure && bytes >= 512*1024*1024) )) || continue
-  unit="${cgroup##*/}"
-  description="$(systemctl --user show --property=Description --value "$unit" 2>/dev/null)" || continue
-  [[ "$description" == 'GitGuardex heavy job' ]] || continue
-  candidates+="$bytes $available $cgroup"$'\n'
-done
+# Freeze stage: between the freeze and critical levels, pause the largest
+# build/test job (queued scope or unqueued tree) instead of killing anything.
+freeze_scope() { # freeze_scope <cgroup> <bytes>
+  local unit="${1##*/}"
+  say 'Memory guard: froze %s (%s MiB, %s MiB free).' "$unit" "$(( $2 / 1048576 ))" "$host"
+  (( ! dry_run )) || exit 0
+  systemctl --user freeze "$unit" 2>/dev/null || { say 'Memory guard: freeze failed for %s.' "$unit"; return 1; }
+  add_entry scope "$unit" -
+}
+freeze_tree() { # freeze_tree <root-pid> <MiB> <label>
+  local members start
+  say 'Memory guard: froze build/test tree pid %s (%s MiB, %s MiB free): %s' "$1" "$2" "$host" "$3"
+  (( ! dry_run )) || exit 0
+  members="$(tree_members "$1")"
+  read -r _ start <<< "$members" || true
+  if [[ -z "${start:-}" ]] || (( $(signal_members STOP "$members") == 0 )); then
+    say 'Memory guard: could not freeze tree pid %s (it exited or was replaced).' "$1"; return 1
+  fi
+  add_entry tree "$1" "$start"
+}
+if (( freeze_on && host < freeze_below && host >= critical )); then
+  tpid=''; tmib=0; spick=''; sbytes=0
+  read -r tpid ttier tmib targs < <(pick_job "$(frozen_entries | awk '$1 == "tree" {printf "%s ", $2}')") || true
+  [[ "${ttier:-}" == 1 ]] || tpid=''
+  read -r _ sbytes _ spick < <(heavy_scopes all | sort -k2,2nr | awk '$1 == 0 {print; exit}') || true
+  smib=$(( ${sbytes:-0} / 1048576 ))
+  order='scope tree'; (( smib >= ${tmib:-0} )) || order='tree scope'
+  for kind in $order; do
+    if [[ "$kind" == scope && -n "${spick:-}" ]]; then
+      if freeze_scope "$spick" "$sbytes"; then
+        alarm normal 60 "Low RAM: ${host} MiB free" "Froze GitGuardex heavy job ${spick##*/}; it resumes when memory recovers."
+        exit 0
+      fi
+    elif [[ "$kind" == tree && -n "${tpid:-}" ]]; then
+      if freeze_tree "$tpid" "$tmib" "$targs"; then
+        alarm normal 60 "Low RAM: ${host} MiB free" "Froze build/test pid ${tpid}; it resumes when memory recovers."
+        exit 0
+      fi
+    fi
+  done
+fi
 
-while read -r bytes target_available target_cgroup; do
+# Stage 1: transient, memory-limited GitGuardex workers only. Try eligible
+# scopes from the largest down (frozen ones first: they hold RAM without
+# progressing); the first that accepts SIGTERM ends the tick.
+candidates="$(heavy_scopes short | sort -k1,1nr -k2,2nr)"
+
+while read -r was_frozen bytes target_available target_cgroup; do
   [[ -n "${target_cgroup:-}" ]] || continue
   target="${target_cgroup##*/}"
+  # A frozen scope waits for its timeout or a thaw until RAM is critical.
+  (( ! (was_frozen && freeze_on && target_available >= critical) )) || continue
   reason="below ${threshold} MiB RAM reserve"
   title="Low RAM: ${target_available} MiB free"
   if (( target_available >= threshold )); then
@@ -340,6 +522,10 @@ while read -r bytes target_available target_cgroup; do
   fi
   say 'Memory warning: %s MiB effective headroom (%s); %s uses %s MiB.' "$target_available" "$reason" "$target" "$((bytes/1024/1024))"
   (( ! dry_run )) || exit 0
+  if (( was_frozen )); then # a frozen scope cannot handle SIGTERM
+    systemctl --user thaw "$target" 2>/dev/null || true
+    drop_entry scope "$target"
+  fi
   if ! systemctl --user kill --kill-whom=all --signal=SIGTERM "$target" 2>/dev/null; then
     say 'Memory guard: SIGTERM failed for %s; trying the next scope.' "$target"
     continue
@@ -354,11 +540,15 @@ while read -r bytes target_available target_cgroup; do
     systemctl --user kill --kill-whom=all --signal=SIGKILL "$target" || true
   fi
   exit 0
-done < <(sort -k1,1nr <<< "$candidates")
+done <<< "$candidates"
 
 # Stage 2: heavy work started outside the queue (agent shells, tmux, Codex).
 if (( host < critical || pressure )); then
-  read -r rpid rtier rmib rargs < <(pick_job) || true
+  prefer=''
+  while read -r kind target start _; do # frozen trees still hold RAM: stop them first
+    [[ "$kind" != tree && -n "$kind" ]] || [[ "$(start_time "$target")" != "$start" ]] || prefer+="$target "
+  done < <(frozen_entries)
+  read -r rpid rtier rmib rargs < <(pick_job '' "$prefer") || true
   if [[ -n "${rpid:-}" ]]; then
     label=('' 'build/test' 'Codex worker' 'interactive Codex')
     if (( host < critical )); then cause="CRITICAL: ${host} MiB host headroom"; title="Low RAM: ${host} MiB free"
@@ -366,9 +556,15 @@ if (( host < critical || pressure )); then
     say '%s; stopping %s tree pid %s (%s MiB): %s' "$cause" "${label[$rtier]}" "$rpid" "$rmib" "$rargs"
     (( ! dry_run )) || exit 0
     members="$(tree_members "$rpid")"
+    was_frozen=0; ! is_frozen tree "$rpid" || was_frozen=1
     if (( $(signal_members TERM "$members") == 0 )); then
+      (( ! was_frozen )) || drop_entry tree "$rpid"
       say 'Memory guard: could not signal %s tree pid %s (it exited or was replaced).' "${label[$rtier]}" "$rpid"
       exit 0
+    fi
+    if (( was_frozen )); then # a stopped process cannot handle SIGTERM
+      signal_members CONT "$members" >/dev/null
+      drop_entry tree "$rpid"
     fi
     mark_stop
     alarm critical 0 "$title" "Stopped ${label[$rtier]} pid ${rpid} (${rmib} MiB)."
