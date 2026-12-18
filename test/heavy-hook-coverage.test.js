@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { chmodSync, mkdirSync,mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
@@ -103,8 +103,14 @@ test('~/.claude-accounts/*/settings.json are covered and get the hook installed'
   assert.match(readFileSync(account, 'utf8'), /skill_guard\.py\\"? --heavy-only --rewrite/);
 });
 
-test('mem-doctor --json includes heavyHookCoverage', () => {
-  const result = run(['mem-doctor', '--json']);
+test('mem-doctor --json includes heavyHookCoverage', (t) => {
+  // Hermetic: a throwaway HOME, never the machine's real agent configs.
+  const home = mkdtempSync(path.join(tmpdir(), 'gx-cov-json-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  // Some python3 shims resolve through $HOME: put the real interpreter's directory first.
+  const python = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).stdout.trim();
+  const PATH = python ? `${path.dirname(python)}${path.delimiter}${process.env.PATH}` : process.env.PATH;
+  const result = run(['mem-doctor', '--json'], { ...process.env, HOME: home, PATH });
   assert.equal(result.status, 0, result.stderr);
   const report = JSON.parse(result.stdout);
   assert.ok(report.heavyHookCoverage);

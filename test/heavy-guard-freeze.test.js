@@ -488,3 +488,52 @@ test('tty_foreground is false for a job without a controlling terminal', { skip:
   const result = spawnSync('bash', ['-c', `source <(sed -n '/^tty_foreground()/,/^}/p' ${JSON.stringify(path.join(root, 'package/gitguardex/src/heavy/memory-guard.sh'))}); tty_foreground ${job.pid}; echo $?`], { encoding: 'utf8' });
   assert.equal(result.stdout.trim(), '1'); // a detached test child has no controlling tty
 });
+
+const STALLS = 'some avg10=60.00 avg60=40.00 avg300=9.00 total=1\nfull avg10=50.00 avg60=30.00 avg300=5.00 total=1\n';
+
+test('a scope that is a candidate only through PSI pressure is not frozen (no freeze/thaw loop)', { skip: !linux }, (t) => {
+  const h = harness(t);
+  const cgroup = path.join(h.dir, 'cg/app.slice/app-gxheavy.slice/run-p.scope');
+  mkdirSync(cgroup, { recursive: true });
+  writeFileSync(path.join(cgroup, 'memory.current'), `${3000 * 1024 * 1024}\n`);
+  writeFileSync(path.join(cgroup, 'memory.max'), `${60 * 1024 ** 3}\n`);
+  writeFileSync(path.join(h.dir, 'run-p.scope.desc'), 'GitGuardex heavy job\n');
+  writeFileSync(path.join(h.dir, 'pressure'), STALLS);
+  const result = h.guard([], 20000);
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, /froze/);
+  assert.ok(!h.calls().some((c) => /freeze run-p/.test(c)), h.calls().join('\n'));
+  assert.deepEqual(h.entries(), []);
+});
+
+test('under PSI pressure above critical a frozen tree is not stopped; a running one is', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const frozen = h.job();
+  const running = h.job();
+  process.kill(frozen.pid, 'SIGSTOP');
+  h.writeEntries([`tree ${frozen.pid} ${START} ${Math.floor(Date.now() / 1000)}`]);
+  assert.equal(await h.waitState(frozen.pid, 'T'), 'T');
+  writeFileSync(path.join(h.dir, 'pressure'), STALLS);
+  // 5000 MiB: above the freeze band and critical, below the thaw level.
+  const result = h.guard(rowsFor({ pid: frozen.pid, mib: 3000 }, { pid: running.pid, mib: 1000 }), 5000);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`stopping build/test tree pid ${running.pid} `));
+  assert.equal(await running.exited, 'SIGTERM');
+  assert.equal(h.state(frozen.pid), 'T');
+  assert.equal(h.entries().length, 1);
+});
+
+test('--thaw keeps a scope listed when it still exists but would not thaw', { skip: !linux }, (t) => {
+  const h = harness(t);
+  const cgroup = path.join(h.dir, 'cg/app.slice/app-gxheavy.slice/run-k.scope');
+  mkdirSync(cgroup, { recursive: true });
+  h.writeEntries([`scope run-k.scope - ${Math.floor(Date.now() / 1000)}`]);
+  writeFileSync(path.join(h.dir, 'thaw-fails'), '');
+  const result = h.guard([], HEALTHY, {}, ['--thaw']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(h.entries()[0] ?? '', /^scope run-k\.scope - \d+$/);
+  // Gone scope: dropped.
+  rmSync(cgroup, { recursive: true, force: true });
+  h.guard([], HEALTHY, {}, ['--thaw']);
+  assert.deepEqual(h.entries(), []);
+});

@@ -389,13 +389,21 @@ thaw_stopped_jobs() {
   done
 }
 thaw_everything() { # resume everything the state file lists; sweep for strays only without a usable file
-  local kind target start at usable=1
+  local kind target start at usable=1 keep=''
   state_usable || usable=0
   while read -r kind target start at; do
-    [[ -z "$kind" ]] || thaw_entry "$kind" "$target" "$start" || true
+    [[ -n "$kind" ]] || continue
+    thaw_entry "$kind" "$target" "$start" && continue
+    # A scope that still exists but would not thaw stays listed, so the next tick retries it.
+    [[ "$kind" == scope ]] && scope_exists "$target" && keep+="$kind $target $start $at"$'\n'
   done < <(frozen_entries)
   (( usable )) || thaw_stopped_jobs
-  [[ -z "$frozen_file" ]] || rm -f -- "$frozen_file" "$frozen_file.tmp" 2>/dev/null || true
+  [[ -n "$frozen_file" ]] || return 0
+  if [[ -n "$keep" ]]; then
+    { printf '%s' "$keep" > "$frozen_file.tmp" && mv -f "$frozen_file.tmp" "$frozen_file"; } 2>/dev/null || true
+  else
+    rm -f -- "$frozen_file" "$frozen_file.tmp" 2>/dev/null || true
+  fi
 }
 
 if [[ "${1:-}" == --thaw ]]; then
@@ -562,7 +570,7 @@ if (( freeze_on && levels_ok && host < freeze_below && host >= critical )) && [[
   for _ in 1 2 3; do # skip terminal foreground jobs (see tty_foreground)
     tpid=''; read -r tpid ttier tmib targs < <(pick_job "$skip_roots") || true
     [[ -n "$tpid" ]] && tty_foreground "$tpid" || break
-    skip_roots+="$tpid "
+    skip_roots+="$tpid "; tpid='' # three foreground picks in a row: freeze nothing this tick
   done
   [[ "${ttier:-}" == 1 ]] || tpid=''
   while read -r fz sbytes_c _ cg; do
@@ -602,7 +610,9 @@ while read -r was_frozen bytes target_available target_cgroup; do
     continue
   fi
   # Above critical a queued scope is paused, not stopped (one per tick), when it can be recorded.
-  if (( ! was_frozen && freeze_on && levels_ok && target_available >= critical )) && [[ -n "$frozen_file" ]]; then
+  # Only a host-RAM shortfall: a cgroup-only or PSI-only candidate would be thawed by the next
+  # tick (host >= threshold) and refrozen after it, forever, never reaching the time limit.
+  if (( ! was_frozen && freeze_on && levels_ok && target_available >= critical && host < threshold )) && [[ -n "$frozen_file" ]]; then
     (( ! dry_run )) || { say 'Memory guard: would freeze %s (%s MiB effective headroom).' "$target" "$target_available"; exit 0; }
     if freeze_scope "$target_cgroup" "$bytes"; then
       alarm normal 60 "Low RAM: ${target_available} MiB free" "Froze GitGuardex heavy job ${target}; it resumes when memory recovers."
@@ -643,7 +653,10 @@ if (( host < critical || pressure )); then
   while read -r kind target start _; do # frozen trees still hold RAM: stop them first
     [[ "$kind" != tree && -n "$kind" ]] || [[ "$(start_time "$target")" != "$start" ]] || prefer+="$target "
   done < <(frozen_entries)
-  read -r rpid rtier rmib rargs < <(pick_job '' "$prefer") || true
+  # Below critical frozen trees go first (they still hold RAM). Under pressure alone they are
+  # skipped: a stopped tree causes no stalls, and its timeout/thaw decides its fate.
+  if (( host < critical )); then read -r rpid rtier rmib rargs < <(pick_job '' "$prefer") || true
+  else read -r rpid rtier rmib rargs < <(pick_job "$prefer") || true; fi
   if [[ -n "${rpid:-}" ]]; then
     label=('' 'build/test' 'Codex worker' 'interactive Codex')
     if (( host < critical )); then cause="CRITICAL: ${host} MiB host headroom"; title="Low RAM: ${host} MiB free"
