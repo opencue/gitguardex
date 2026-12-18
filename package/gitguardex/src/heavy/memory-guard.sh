@@ -76,8 +76,10 @@ host_available_mib() { # fails on a missing or malformed reading: no reading, no
 reclaimable_bytes() { # like MemAvailable: cold cache in full, hot cache and reclaimable slab half
   local out=''
   # No readable memory.stat: nothing counts as reclaimable (the old, conservative headroom).
+  # Dirty and writeback pages must be written first: not reclaimable now. %.0f, not %d: mawk caps %d at 2 GiB.
   [[ -r "$1/memory.stat" ]] && out="$(awk '$1 == "inactive_file" {i = $2} $1 == "active_file" {a = $2}
-    $1 == "slab_reclaimable" {s = $2} END {printf "%d\n", i + int(a / 2) + int(s / 2)}' "$1/memory.stat" 2>/dev/null)"
+    $1 == "slab_reclaimable" {s = $2} $1 == "file_dirty" {d = $2} $1 == "file_writeback" {w = $2}
+    END {f = i - d - w; if (f < 0) f = 0; printf "%.0f\n", f + int(a / 2) + int(s / 2)}' "$1/memory.stat" 2>/dev/null)"
   if [[ "$out" =~ ^[0-9]+$ ]]; then echo "$out"; else echo 0; fi
 }
 available_mib() {

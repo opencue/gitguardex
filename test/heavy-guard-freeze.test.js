@@ -812,6 +812,7 @@ test(
     });
     assert.match(acted.stdout, /Memory warning: 5120 MiB effective headroom/);
     assert.equal(acted.status, 0, acted.stderr);
+    assert.notDeepEqual(full.calls(), []);
     assert.equal(acted.stderr, '');
     // Reclaim larger than memory.current is clamped: headroom never exceeds the slice limit.
     const over = setup(40000);
@@ -846,6 +847,9 @@ test(
       ).stdout;
     };
     assert.equal(call('anon 9\ninactive_file 100\nactive_file 50\nslab_reclaimable 31\n'), '140\n');
+    assert.equal(call('inactive_file 100\nfile_dirty 30\nfile_writeback 20\n'), '50\n');
+    assert.equal(call('inactive_file 10\nfile_dirty 30\n'), '0\n');
+    assert.equal(call('inactive_file 6000000000\n'), '6000000000\n'); // above 2^31
     assert.equal(call('anon 9\n'), '0\n');
     assert.equal(call(null), '0\n'); // exactly one number, never "0\n0"
   }
