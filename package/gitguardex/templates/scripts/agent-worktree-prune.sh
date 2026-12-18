@@ -2466,6 +2466,8 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       echo "[agent-worktree-prune] Remote merged-PR pass: failed to enumerate branches, skipping." >&2
     fi
 
+    _rmp_protected_raw="${GUARDEX_PROTECTED_BRANCHES:-$(git -C "$repo_root" config --get multiagent.protectedBranches 2>/dev/null || true)}"
+
     # Process each remote branch.
     for _rmp_b in "${!_rmp_remote_shas[@]}"; do
       [[ -z "$_rmp_b" ]] && continue
@@ -2479,6 +2481,12 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
         main|master|trunk|dev|develop|staging|stage|production|prod|stable|gh-pages|release/*|releases/*) continue ;;
       esac
       [[ "$_rmp_b" == "$BASE_BRANCH" ]] && continue
+      # Repo-configured protected branches (what `gx protect add` writes).
+      _rmp_is_prot=0
+      for _rmp_prot in ${_rmp_protected_raw//,/ }; do
+        [[ "$_rmp_b" == "$_rmp_prot" ]] && { _rmp_is_prot=1; break; }
+      done
+      [[ "$_rmp_is_prot" -eq 1 ]] && continue
       if [[ "$_rmp_fork_network" -eq 1 && ( "$_rmp_b" == agent/* || "$_rmp_b" == work/* ) ]]; then
         echo "[agent-worktree-prune] Preserved remote branch: fork network, open PRs in other forks cannot be ruled out: ${_rmp_b}" >&2
         continue
@@ -2512,6 +2520,12 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
         # Remote sha advanced past the merged PR head → preserve.
         continue
       fi
+      # Out of capacity: skip before the per-branch API rechecks.
+      if [[ "$MAX_BRANCHES" -gt 0 && "$processed_branches" -ge "$MAX_BRANCHES" ]]; then
+        skipped_limited=$((skipped_limited + 1))
+        echo "[agent-worktree-prune] Skipping branch limit: ${_rmp_b}"
+        continue
+      fi
       # Cut the gap between the batch open-PR snapshot and deletion. The
       # lease protects branch changes; GitHub's PR state is not part of it.
       if ! remote_pr_has_no_open_pr "$_rmp_b"; then
@@ -2533,21 +2547,11 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
       # merge is detected and the branch is preserved rather than deleted.
       if remote_pr_git push \
           --force-with-lease="refs/heads/${_rmp_b}:${_rmp_remote_sha}" \
-          "$_rmp_remote" ":refs/heads/${_rmp_b}" --no-follow-tags >/dev/null 2>&1; then
+          "$_rmp_remote" ":refs/heads/${_rmp_b}" --no-follow-tags --recurse-submodules=no >/dev/null 2>&1; then
         removed_branches=$((removed_branches + 1))
         echo "[agent-worktree-prune] Deleted remote merged-PR branch: ${_rmp_b}"
         remote_pr_prune_tracking_refs "$_rmp_b"
-        # Also prune the local counterpart when it exists and has no worktree.
-        # Safe-delete first. Force-delete only when the local tip IS the merged
-        # PR head (squash merge): a local branch with unpushed commits is kept.
-        _rmp_local_tip="$(branch_tip "$_rmp_b")"
-        if [[ -n "$_rmp_local_tip" ]] && ! branch_has_worktree "$_rmp_b"; then
-          if git -C "$repo_root" branch -d "$_rmp_b" >/dev/null 2>&1 || \
-             { [[ "$_rmp_local_tip" == "$_rmp_remote_sha" ]] && \
-               git -C "$repo_root" update-ref -d "refs/heads/${_rmp_b}" "$_rmp_local_tip" >/dev/null 2>&1; }; then
-            echo "[agent-worktree-prune] Deleted local merged-PR branch: ${_rmp_b}"
-          fi
-        fi
+        # Local branches are left to the ownership-aware local pass.
       else
         echo "[agent-worktree-prune] Preserved advanced remote branch: ${_rmp_b}" >&2
       fi

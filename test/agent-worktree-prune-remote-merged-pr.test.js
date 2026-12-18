@@ -856,4 +856,50 @@ defineSpawnSuite('agent-worktree-prune — remote merged-PR pass', () => {
     assert.equal(local.status, 0, 'local branch with unpushed commits must be kept');
     assert.equal(local.stdout.trim(), localTip, 'local tip must be unchanged');
   });
+
+  test('remote cleanup keeps a local branch whose tip equals the merged head', () => {
+    const extraBranch = 'perf/local-same-tip';
+    const { repoDir, branchSha } = makeRepoWithRemoteBranch('main', extraBranch);
+    const { fakeBin } = makeFakeGh({ mergedBranch: extraBranch, mergedSha: branchSha });
+    const res = runWorktreePrune(['--base', 'main', '--delete-remote-branches', '--include-pr-merged'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /Deleted remote merged-PR branch/);
+    assert.doesNotMatch(res.stdout, /Deleted local merged-PR branch/);
+    const local = runHumanCmd('git', ['rev-parse', '--verify', `refs/heads/${extraBranch}`], repoDir);
+    assert.equal(local.stdout.trim(), branchSha, 'local branch must survive remote cleanup');
+  });
+
+  test('configured protected branch (gx protect add) is never deleted remotely', () => {
+    const extraBranch = 'work/integration';
+    const { repoDir, originPath, branchSha } = makeRepoWithRemoteBranch('main', extraBranch);
+    assert.equal(runHumanCmd('git', ['branch', '-D', extraBranch], repoDir).status, 0);
+    assert.equal(runHumanCmd('git', ['config', 'multiagent.protectedBranches', 'dev main master work/integration'], repoDir).status, 0);
+    const { fakeBin } = makeFakeGh({ mergedBranch: extraBranch, mergedSha: branchSha });
+    const res = runWorktreePrune(['--base', 'main', '--delete-remote-branches', '--include-pr-merged'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.doesNotMatch(res.stdout, /Deleted remote merged-PR branch/);
+    const refs = runHumanCmd('git', [`--git-dir=${originPath}`, 'for-each-ref', '--format=%(objectname)', `refs/heads/${extraBranch}`], repoDir);
+    assert.equal(refs.stdout.trim(), branchSha);
+  });
+
+  test('push.recurseSubmodules=only does not stop the remote branch deletion', () => {
+    const extraBranch = 'perf/recurse-only';
+    const { repoDir, originPath, branchSha } = makeRepoWithRemoteBranch('main', extraBranch);
+    assert.equal(runHumanCmd('git', ['config', 'push.recurseSubmodules', 'only'], repoDir).status, 0);
+    const { fakeBin } = makeFakeGh({ mergedBranch: extraBranch, mergedSha: branchSha });
+    const res = runWorktreePrune(['--base', 'main', '--delete-remote-branches', '--include-pr-merged'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /Deleted remote merged-PR branch/);
+    const refs = runHumanCmd('git', [`--git-dir=${originPath}`, 'for-each-ref', '--format=%(objectname)', `refs/heads/${extraBranch}`], repoDir);
+    assert.equal(refs.stdout.trim(), '', 'branch must be gone on the bare remote');
+  });
 });
