@@ -195,7 +195,12 @@ const gxBin = path.join(__dirname, '..', '..', 'bin', 'multiagent-safety.js');
 // Escape systemd specifiers (%) and environment references ($) in a quoted word.
 const unitWord = (value) => JSON.stringify(value).replace(/%/g, '%%').replace(/\$/g, '$$$$');
 
-function hooksUnits(bin = gxBin) {
+// The user manager does not see the shell's config dirs: carry them into the hooks service,
+// or configs under a custom CLAUDE_CONFIG_DIR/CODEX_HOME would never get the hook.
+const HOOK_ENV = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'XDG_CONFIG_HOME'];
+
+function hooksUnits(bin = gxBin, env = {}) {
+  const environment = HOOK_ENV.filter((name) => env[name]).map((name) => `Environment=${unitWord(`${name}=${env[name]}`)}`);
   return {
     service: [
       '[Unit]',
@@ -204,6 +209,7 @@ function hooksUnits(bin = gxBin) {
       '[Service]',
       'Type=oneshot',
       'TimeoutStartSec=60s',
+      ...environment,
       `ExecStart=${unitWord(process.execPath)} ${unitWord(bin)} mem-doctor --install-hooks --quiet`,
       '',
     ].join('\n'),
@@ -255,7 +261,7 @@ function installMemoryGuard({ home = homedir(), env = process.env, systemctl = s
   const enable = [['daemon-reload'], ['enable', '--now', `${GUARD_UNIT}.timer`]];
   if (hooksTimer) {
     // A second user timer re-installs the heavy-job hook into agent configs created later.
-    const hooks = hooksUnits();
+    const hooks = hooksUnits(gxBin, env);
     for (const kind of ['service', 'timer']) {
       const file = path.join(unitDir, `${HOOKS_UNIT}.${kind}`);
       results.push({ file, status: writeIfChanged(file, hooks[kind], 0o644) });
@@ -270,6 +276,24 @@ function installMemoryGuard({ home = homedir(), env = process.env, systemctl = s
     }
   }
   return { script, results };
+}
+
+/** Self-heal timer for the heavy-job hook; installed by an explicit `gx mem-doctor --install-hooks`. */
+function installHooksTimer({ home = homedir(), env = process.env, systemctl = systemctlUser } = {}) {
+  const unitDir = path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'systemd', 'user');
+  const hooks = hooksUnits(gxBin, env);
+  const results = ['service', 'timer'].map((kind) => {
+    const file = path.join(unitDir, `${HOOKS_UNIT}.${kind}`);
+    return { file, status: writeIfChanged(file, hooks[kind], 0o644) };
+  });
+  for (const args of [['daemon-reload'], ['enable', '--now', `${HOOKS_UNIT}.timer`]]) {
+    const result = systemctl(...args);
+    if (result.status !== 0) {
+      const detail = (result.stderr || result.error?.message || '').trim();
+      return { results, error: `systemctl --user ${args.join(' ')} failed${detail ? `: ${detail}` : ''}` };
+    }
+  }
+  return { results };
 }
 
 function guardLogFile(env = process.env, home = homedir()) {
@@ -297,17 +321,18 @@ function memoryGuardStatus(systemctl = systemctlUser) {
 function memDoctor(args) {
   if (args[0] === '--install-guard' && args.length === 1) {
     if (process.platform !== 'linux') throw new Error('The host memory guard needs Linux with a systemd user manager');
-    const { script, results } = installMemoryGuard({ hooksTimer: true });
+    const { script, results } = installMemoryGuard();
     console.log(`[gx] Host memory guard: ${script}`);
     for (const { file, status } of results) console.log(`  ${status.padEnd(9)} ${file}`);
     console.log(`[gx] ${GUARD_UNIT}.timer is active: every 5s it stops builds, tests, then Codex jobs when free RAM runs critically low (3.5 GiB on 32 GiB hosts, scaled to RAM)`);
     console.log(`[gx] and raises a desktop alarm. Tune with GX_GUARD_CRITICAL_MIB / GX_GUARD_NOTIFY_MIB (systemctl --user edit ${GUARD_UNIT}.service, Environment=).`);
-    console.log(`[gx] ${HOOKS_UNIT}.timer re-runs 'gx mem-doctor --install-hooks --quiet' 2 min after boot and every 15 min, so new agent configs get the heavy-job hook too.`);
     return;
   }
   const quiet = args.length === 2 && args.includes('--quiet');
   if (args[0] === '--install-hooks' && (args.length === 1 || (quiet && args[1] === '--quiet'))) {
     const { hook, results } = installHeavyHooks();
+    // Only an explicit, interactive --install-hooks (consent to config edits) sets up the self-heal timer.
+    const timer = !quiet && process.platform === 'linux' ? installHooksTimer() : null;
     if (quiet && !results.some(({ status }) => status === 'updated')) return;
     console.log(`[gx] Heavy-job guard: ${hook}`);
     for (const { file, status, reason } of results) {
@@ -315,6 +340,8 @@ function memDoctor(args) {
     }
     console.log('[gx] Claude Code queues supported foreground builds and tests automatically. In Codex, use gx run-heavy -- <command>.');
     console.log('[gx] Running sessions pick this up on their next start (Codex: accept the hook once via /hooks).');
+    if (timer?.error) console.log(`[gx] ${HOOKS_UNIT}.timer not installed: ${timer.error}`);
+    else if (timer) console.log(`[gx] ${HOOKS_UNIT}.timer re-runs 'gx mem-doctor --install-hooks --quiet' 2 min after boot and every 15 min, so new agent configs get the hook too.`);
     return;
   }
   if (args.length && (args.length !== 1 || args[0] !== '--json')) {
@@ -410,6 +437,7 @@ module.exports = {
   installHeavyHooks,
   heavyHookCoverage,
   installMemoryGuard,
+  installHooksTimer,
   hooksUnits,
   memoryGuardStatus,
   writeIfChanged,

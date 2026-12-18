@@ -189,3 +189,10 @@ first = m.read_scope_working()
 print(json.dumps({'first': first, 'noanon': m.read_scope_working()}))`);
   assert.deepEqual(out, { first: 1024, noanon: null });
 });
+
+test('wrappers (bash -c, env, timeout, …) never get a learned signature', () => {
+  const out = py(`print(json.dumps([m.command_signature(c) for c in [
+  ['bash', '-c', 'pnpm build'], ['sh', '-c', 'x'], ['env', 'FOO=1', 'tsc'], ['timeout', '60', 'vitest'],
+  ['/usr/bin/nice', 'make'], ['tsc', '-b']]]))`);
+  assert.deepEqual(out, [null, null, null, null, null, 'tsc']);
+});

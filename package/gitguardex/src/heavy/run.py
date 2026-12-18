@@ -145,6 +145,10 @@ def clean_word(word):
     return word
 
 
+WRAPPERS = {"bash", "sh", "dash", "zsh", "fish", "env", "timeout", "nice", "ionice", "xargs",
+            "nohup", "time", "stdbuf", "setsid", "sudo", "exec"}
+
+
 def command_signature(command):
     """Coarse, deterministic job label: program, plus the script for package managers."""
     if not command:
@@ -152,6 +156,8 @@ def command_signature(command):
     program = clean_word(os.path.basename(str(command[0])))
     if program is None:
         return None
+    if program in WRAPPERS:
+        return None  # a wrapper says nothing about the job it runs: never learn under its name
     if program not in PACKAGE_MANAGERS:
         return program
     args = [str(arg) for arg in command[1:]]

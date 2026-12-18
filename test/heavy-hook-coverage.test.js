@@ -252,3 +252,30 @@ test('installMemoryGuard leaves the heavy-hooks timer off unless asked', (t) => 
   heavy.installMemoryGuard({ home, env: {}, systemctl });
   assert.deepEqual(calls, ['daemon-reload', 'enable --now gx-build-memory-guard.timer']);
 });
+
+test('gx-heavy-hooks service carries the shell config dirs into the user manager', () => {
+  const { service } = heavy.hooksUnits('/opt/gx.js', { CLAUDE_CONFIG_DIR: '/cfg/claude', CODEX_HOME: '/cfg/codex', HOME: '/h' });
+  assert.match(service, /^Environment="CLAUDE_CONFIG_DIR=\/cfg\/claude"$/m);
+  assert.match(service, /^Environment="CODEX_HOME=\/cfg\/codex"$/m);
+  assert.doesNotMatch(service, /XDG_CONFIG_HOME|HOME=\/h/);
+  assert.doesNotMatch(heavy.hooksUnits('/opt/gx.js').service, /Environment=/);
+});
+
+test('installHooksTimer writes and enables the hooks units; --install-guard alone never does', (t) => {
+  const home = mkdtempSync(path.join(tmpdir(), 'gx-hooks-timer-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const calls = [];
+  const systemctl = (...args) => { calls.push(args.join(' ')); return { status: 0 }; };
+  const result = heavy.installHooksTimer({ home, env: {}, systemctl });
+  assert.equal(result.error, undefined);
+  assert.equal(result.results.length, 2);
+  assert.deepEqual(calls, ['daemon-reload', 'enable --now gx-heavy-hooks.timer']);
+  const failing = heavy.installHooksTimer({ home, env: {}, systemctl: () => ({ status: 1, stderr: 'no bus' }) });
+  assert.match(failing.error, /daemon-reload failed: no bus/);
+
+  const guardHome = mkdtempSync(path.join(tmpdir(), 'gx-guard-only-'));
+  t.after(() => rmSync(guardHome, { recursive: true, force: true }));
+  const guardCalls = [];
+  heavy.installMemoryGuard({ home: guardHome, env: {}, systemctl: (...args) => { guardCalls.push(args.join(' ')); return { status: 0 }; } });
+  assert.ok(!guardCalls.some((c) => /gx-heavy-hooks/.test(c)), guardCalls.join('\n'));
+});

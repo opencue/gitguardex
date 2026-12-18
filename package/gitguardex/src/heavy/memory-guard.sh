@@ -9,9 +9,9 @@
 # it freezes the largest build/test job (systemctl freeze for queued scopes,
 # SIGSTOP for an unqueued tree) so the work survives; it thaws one job per tick
 # once RAM is back above the notify level (GX_GUARD_THAW_MIB), and stops a job
-# frozen longer than GX_GUARD_FREEZE_MAX_S while RAM is below the critical level;
-# above it such a job is resumed and exempted from further freezing (never worse
-# than before freezing existed). GX_GUARD_FREEZE=0 restores kill-only;
+# frozen longer than GX_GUARD_FREEZE_MAX_S (an unqueued tree only below the critical
+# level; above it the tree is resumed and exempted from further freezing). Never
+# worse than before freezing existed. GX_GUARD_FREEZE=0 restores kill-only;
 # `memory-guard.sh --thaw` thaws everything it froze.
 # It also raises a desktop alarm, so the user sees why work stopped.
 set -euo pipefail
@@ -458,8 +458,10 @@ if (( ! dry_run )) && [[ -n "$frozen_file" ]]; then
       elif (( now_epoch - at > freeze_max )); then
         if thaw_entry "$kind" "$target" "$start"; then
           drop_entry "$kind" "$target"
-          if (( host >= critical )); then
-            # Never worse than before freezing: it kept running here, so let it run, and do not freeze it again.
+          if [[ "$kind" == tree ]] && (( host >= critical )); then
+            # Never worse than before freezing: an unqueued tree kept running above critical, so let it
+            # run and do not freeze it again. A queued scope was stopped by stage 1 before freezing
+            # existed, so a timed-out scope falls through to the stop below.
             add_exempt "$kind" "$target" "$start"
             say 'Memory guard: %s %s frozen for %s s (limit %s s); resumed, will not freeze it again.' "$kind" "$target" "$(( now_epoch - at ))" "$freeze_max"
             exit 0
@@ -602,13 +604,8 @@ candidates="$(heavy_scopes short | sort -k1,1nr -k2,2nr)"
 while read -r was_frozen bytes target_available target_cgroup; do
   [[ -n "${target_cgroup:-}" ]] || continue
   target="${target_cgroup##*/}"
-  # A frozen scope waits for its timeout or a thaw until RAM is critical; so does a scope
-  # resumed after its freeze timed out (exempt), or the 'resumed' promise would be broken.
+  # A frozen scope waits for its timeout or a thaw until RAM is critical.
   (( ! (was_frozen && freeze_on && target_available >= critical) )) || continue
-  if (( freeze_on && target_available >= critical )) &&
-    exempt_entries | awk -v u="${target_cgroup##*/}" '$1 == "scope" && $2 == u {f = 1} END {exit !f}'; then
-    continue
-  fi
   # Above critical a queued scope is paused, not stopped (one per tick), when it can be recorded.
   # Only a host-RAM shortfall: a cgroup-only or PSI-only candidate would be thawed by the next
   # tick (host >= threshold) and refrozen after it, forever, never reaching the time limit.
