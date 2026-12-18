@@ -553,3 +553,19 @@ test('a frozen scope at critical is thawed, dropped from the list, then stopped'
   assert.ok(thaw >= 0 && kill > thaw, `${result.stdout}\n${calls.join('\n')}`);
   assert.deepEqual(h.entries(), []);
 });
+
+test('a scope past the time limit with RAM back above the reserve (below the thaw margin) is resumed, not stopped', { skip: !linux }, (t) => {
+  const h = harness(t);
+  const cgroup = path.join(h.dir, 'cg/app.slice/app-gxheavy.slice/run-r.scope');
+  mkdirSync(cgroup, { recursive: true });
+  writeFileSync(path.join(cgroup, 'memory.current'), `${3000 * 1024 * 1024}\n`);
+  writeFileSync(path.join(cgroup, 'memory.max'), `${6 * 1024 ** 3}\n`);
+  writeFileSync(path.join(h.dir, 'run-r.scope.desc'), 'GitGuardex heavy job\n');
+  h.writeEntries([`scope run-r.scope - ${Math.floor(Date.now() / 1000) - 700}`]);
+  // The reserve is 7168 MiB here; 7300 is above it but below reserve + 512.
+  const result = h.guard([], 7300, { GX_BUILD_GUARD_AVAILABLE_MIB: '7168' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /scope run-r\.scope frozen for 7\d\d s \(limit 600 s\); RAM is above the reserve, resumed/);
+  assert.ok(!h.calls().some((c) => /SIGTERM/.test(c)), h.calls().join('\n'));
+  assert.deepEqual(h.entries(), []);
+});

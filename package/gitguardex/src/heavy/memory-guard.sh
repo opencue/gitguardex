@@ -468,6 +468,11 @@ if (( ! dry_run )) && [[ -n "$frozen_file" ]]; then
             say 'Memory guard: %s %s frozen for %s s (limit %s s); resumed, will not freeze it again.' "$kind" "$target" "$(( now_epoch - at ))" "$freeze_max"
             exit 0
           fi
+          if [[ "$kind" == scope ]] && (( host >= threshold )); then
+            # Above the reserve stage 1 would not stop it either: let it run.
+            say 'Memory guard: scope %s frozen for %s s (limit %s s); RAM is above the reserve, resumed.' "$target" "$(( now_epoch - at ))" "$freeze_max"
+            exit 0
+          fi
           say 'Memory guard: %s %s frozen for %s s (limit %s s); thawed, now stopping it.' "$kind" "$target" "$(( now_epoch - at ))" "$freeze_max"
           mark_stop
           stop_entry "$kind" "$target"

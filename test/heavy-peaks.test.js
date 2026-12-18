@@ -139,6 +139,7 @@ spec = importlib.util.spec_from_file_location('heavy_run', sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 d = ${JSON.stringify(dir)}
 m.record_peak(d, 'tsc', 4 * ${GIB})
+m.repo_key = lambda start=None: None
 m.cpu_count = lambda: 16
 m.guard_reserve = lambda total: 0
 m.require_scope = lambda: False
@@ -170,6 +171,7 @@ d = ${JSON.stringify(dir)}
 m.in_heavy_scope = lambda: True
 m.read_scope_peak = lambda: 999999999  # page cache included: must not be recorded
 m.read_scope_working = lambda: 123456789
+m.repo_key = lambda start=None: None
 m.queue_dir = lambda: pathlib.Path(d)
 (pathlib.Path(d) / 'job.py').write_text('import os, signal, sys\\nif sys.argv[1] == \\'kill\\': os.kill(os.getpid(), signal.SIGKILL)\\nraise SystemExit(3)\\n')
 codes = [
@@ -199,4 +201,20 @@ test('wrappers (bash -c, env, timeout, …) never get a learned signature', () =
   ['bash', '-c', 'pnpm build'], ['sh', '-c', 'x'], ['env', 'FOO=1', 'tsc'], ['timeout', '60', 'vitest'],
   ['/usr/bin/nice', 'make'], ['tsc', '-b']]]))`);
   assert.deepEqual(out, [null, null, null, null, null, 'tsc']);
+});
+
+test('learned peaks are scoped to the repository', (t) => {
+  const dir = tmpDir(t);
+  const out = py(`
+import pathlib
+root = pathlib.Path(${JSON.stringify(dir)})
+for name in ('a', 'b'):
+    (root / name / '.git').mkdir(parents=True)
+(root / 'a' / 'pkg').mkdir()
+ka, kpkg, kb = m.repo_key(root / 'a'), m.repo_key(root / 'a' / 'pkg'), m.repo_key(root / 'b')
+print(json.dumps({'same': ka == kpkg, 'differ': ka != kb, 'len': len(ka), 'nopath': ${JSON.stringify(dir)} not in ka}))`);
+  assert.deepEqual(out, { same: true, differ: true, len: 8, nopath: true });
+  const key = py(`m.repo_key = lambda start=None: 'abcd1234'
+print(json.dumps([m.job_key(['pnpm', 'test']), m.job_key(['bash', '-c', 'x'])]))`);
+  assert.deepEqual(key, ['abcd1234:pnpm test', null]);
 });

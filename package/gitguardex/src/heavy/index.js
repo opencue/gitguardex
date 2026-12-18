@@ -336,7 +336,8 @@ function memDoctor(args) {
     const { hook, results } = installHeavyHooks();
     // Only an explicit, interactive --install-hooks (consent to config edits) sets up the self-heal timer.
     const timer = !quiet && process.platform === 'linux' ? installHooksTimer() : null;
-    if (quiet && !results.some(({ status }) => status === 'updated')) return;
+    // Quiet (the timer): stay silent only when nothing changed; skipped/failed configs reach the journal.
+    if (quiet && results.every(({ status }) => status === 'unchanged')) return;
     console.log(`[gx] Heavy-job guard: ${hook}`);
     for (const { file, status, reason } of results) {
       console.log(`  ${status.padEnd(9)} ${file}${reason ? ` (${reason})` : ''}`);

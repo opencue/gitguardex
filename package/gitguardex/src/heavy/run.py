@@ -172,6 +172,27 @@ def interpreter_signature(program, args):
     return None
 
 
+def repo_key(start=None):
+    """Short, path-free key of the enclosing repository (nearest .git upwards), or None."""
+    import hashlib
+    with contextlib.suppress(OSError):
+        here = Path(start or os.getcwd()).resolve()
+        for folder in (here, *here.parents):
+            if (folder / ".git").exists():
+                return hashlib.sha256(str(folder).encode()).hexdigest()[:8]
+    return None
+
+
+def job_key(command):
+    """Learned-peak key: the signature, scoped to the repository, so a small `pnpm test` in one
+    repo never lowers the estimate for a monorepo's `pnpm test`."""
+    signature = command_signature(command)
+    if signature is None:
+        return None
+    repo = repo_key()
+    return f"{repo}:{signature}" if repo else signature
+
+
 def command_signature(command):
     """Coarse, deterministic job label: program, plus the script for package managers."""
     if not command:
@@ -663,7 +684,8 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
     if strict:
         return scope_unavailable()
     # Only our own gxheavy scope: a shared session cgroup's peak would poison the table.
-    if measure and learning_enabled() and in_heavy_scope() and read_scope_peak() is not None:
+    # memory.stat (sampled below) exists on every cgroup-v2 kernel; memory.peak needs 5.19+.
+    if measure and learning_enabled() and in_heavy_scope() and read_scope_working() is not None:
         # Inside our own scope: supervise instead of exec so the peak can be read at exit.
         pass_fds = () if slot_fd is None else (slot_fd,)
         with WorkingSetSampler() as sampler:
@@ -671,7 +693,7 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
         with contextlib.suppress(Exception):
             # Working set, not memory.peak: page cache is reclaimable and must not block admission.
             if sampler.peak:
-                record_peak(queue_dir(), command_signature(command), sampler.peak)
+                record_peak(queue_dir(), job_key(command), sampler.peak)
         return exit_status(status)
     if seconds is not None:
         # Keep the slot locked if the supervisor dies while the child is running.
@@ -700,7 +722,7 @@ def run(command, seconds=None):
         raise ValueError("GUARDEX_HEAVY_WAIT_SECONDS must be a non-negative integer")
     deadline = time.monotonic() + timeout
     warned = False
-    signature = command_signature(command)
+    signature = job_key(command)
     while True:
         admission = admit(directory, signature)
         if admission is not None:
