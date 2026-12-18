@@ -73,15 +73,29 @@ say() { # say <printf-format> [args...]: journal line + timestamped log file ent
 host_available_mib() { # fails on a missing or malformed reading: no reading, no action
   awk '/^MemAvailable:/ && $2 ~ /^[0-9]+$/ {print int($2/1024); found=1; exit} END {exit !found}' "$meminfo" 2>/dev/null
 }
+reclaimable_bytes() { # like MemAvailable: cold cache in full, hot cache and reclaimable slab half
+  local out=''
+  # No readable memory.stat: nothing counts as reclaimable (the old, conservative headroom).
+  # Dirty and writeback pages must be written first: not reclaimable now. %.0f, not %d: mawk caps %d at 2 GiB.
+  [[ -r "$1/memory.stat" ]] && out="$(awk '$1 == "inactive_file" {i = $2} $1 == "active_file" {a = $2}
+    $1 == "slab_reclaimable" {s = $2} $1 == "file_dirty" {d = $2} $1 == "file_writeback" {w = $2}
+    END {f = i - d - w; if (f < 0) f = 0; printf "%.0f\n", f + int(a / 2) + int(s / 2)}' "$1/memory.stat" 2>/dev/null)"
+  if [[ "$out" =~ ^[0-9]+$ ]]; then echo "$out"; else echo 0; fi
+}
 available_mib() {
   # A separate app.slice limit can get much closer to OOM than MemAvailable
   # suggests. Start at the worker's shared app/session slice, not its own cap.
-  local host="$1" parent="${2%/*}" limit bytes headroom
+  local host="$1" parent="${2%/*}" limit bytes headroom reclaim
   parent="${parent%/*}"
-  while [[ "$parent" == /sys/fs/cgroup/* ]]; do
+  while [[ "$parent" == "${GX_GUARD_CGROUP_ROOT:-/sys/fs/cgroup}"/* ]]; do
     if [[ -r "$parent/memory.max" && -r "$parent/memory.current" ]] &&
       IFS= read -r limit < "$parent/memory.max" && IFS= read -r bytes < "$parent/memory.current" &&
       [[ "$limit" =~ ^[0-9]+$ && "$bytes" =~ ^[0-9]+$ ]]; then
+      # memory.current counts page cache and reclaimable slab as used, while MemAvailable
+      # counts them as free: without this a desktop slice full of cache looks out of RAM
+      # and queued jobs are stopped with gigabytes available (same rule as run.py).
+      reclaim="$(reclaimable_bytes "$parent")"
+      if (( bytes > reclaim )); then bytes=$(( bytes - reclaim )); else bytes=0; fi
       headroom=$(( (limit - bytes) / 1024 / 1024 ))
       (( headroom >= host )) || host="$headroom"
     fi

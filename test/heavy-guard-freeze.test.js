@@ -773,3 +773,84 @@ test(
     assert.ok(!existsSync(path.join(h.dir, `gx-memory-guard/tree-${root.pid}.members`)));
   }
 );
+
+test(
+  'page cache in a limited parent slice counts as available, like MemAvailable',
+  { skip: !linux },
+  (t) => {
+    const MIB = 1024 * 1024;
+    const setup = (inactiveFileMiB) => {
+      const h = harness(t);
+      const slice = path.join(h.dir, 'cg/app.slice');
+      const cgroup = path.join(slice, 'app-gxheavy.slice/run-c.scope');
+      mkdirSync(cgroup, { recursive: true });
+      writeFileSync(path.join(slice, 'memory.max'), `${20480 * MIB}\n`);
+      writeFileSync(path.join(slice, 'memory.current'), `${15360 * MIB}\n`);
+      writeFileSync(
+        path.join(slice, 'memory.stat'),
+        `anon ${11264 * MIB}\ninactive_file ${inactiveFileMiB * MIB}\nactive_file 0\nslab_reclaimable 0\n`
+      );
+      writeFileSync(path.join(cgroup, 'memory.current'), `${2000 * MIB}\n`);
+      writeFileSync(path.join(cgroup, 'memory.max'), `${6 * 1024 * MIB}\n`);
+      writeFileSync(path.join(h.dir, 'run-c.scope.desc'), 'GitGuardex heavy job\n');
+      return h;
+    };
+    // 20 GiB limit, 15 GiB used of which 4 GiB is cold cache: ~9 GiB headroom, above the reserve.
+    const cached = setup(4096);
+    const ok = cached.guard([], 20000, {
+      GX_GUARD_CGROUP_ROOT: cached.dir,
+      GX_BUILD_GUARD_AVAILABLE_MIB: '7168'
+    });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.doesNotMatch(ok.stdout, /Memory warning|froze|SIGTERM/);
+    assert.deepEqual(cached.calls(), []);
+    // Same usage without reclaimable cache: 5 GiB headroom, below the reserve, so the guard acts.
+    const full = setup(0);
+    const acted = full.guard([], 20000, {
+      GX_GUARD_CGROUP_ROOT: full.dir,
+      GX_BUILD_GUARD_AVAILABLE_MIB: '7168'
+    });
+    assert.match(acted.stdout, /Memory warning: 5120 MiB effective headroom/);
+    assert.equal(acted.status, 0, acted.stderr);
+    assert.notDeepEqual(full.calls(), []);
+    assert.equal(acted.stderr, '');
+    // Reclaim larger than memory.current is clamped: headroom never exceeds the slice limit.
+    const over = setup(40000);
+    const clamped = over.guard([], 20000, {
+      GX_GUARD_CGROUP_ROOT: over.dir,
+      GX_BUILD_GUARD_AVAILABLE_MIB: '7168'
+    });
+    assert.equal(clamped.stderr, '');
+    assert.doesNotMatch(clamped.stdout, /Memory warning/);
+  }
+);
+
+test(
+  'reclaimable_bytes halves hot cache and slab, and falls back to 0 without memory.stat',
+  { skip: !linux },
+  (t) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'gx-reclaim-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const script = path.join(root, 'package/gitguardex/src/heavy/memory-guard.sh');
+    const call = (stat) => {
+      if (stat === null) rmSync(path.join(dir, 'memory.stat'), { force: true });
+      else writeFileSync(path.join(dir, 'memory.stat'), stat);
+      return spawnSync(
+        'bash',
+        [
+          '-c',
+          `source <(sed -n '/^reclaimable_bytes()/,/^}/p' ${JSON.stringify(script)}); reclaimable_bytes ${JSON.stringify(dir)}`
+        ],
+        {
+          encoding: 'utf8'
+        }
+      ).stdout;
+    };
+    assert.equal(call('anon 9\ninactive_file 100\nactive_file 50\nslab_reclaimable 31\n'), '140\n');
+    assert.equal(call('inactive_file 100\nfile_dirty 30\nfile_writeback 20\n'), '50\n');
+    assert.equal(call('inactive_file 10\nfile_dirty 30\n'), '0\n');
+    assert.equal(call('inactive_file 6000000000\n'), '6000000000\n'); // above 2^31
+    assert.equal(call('anon 9\n'), '0\n');
+    assert.equal(call(null), '0\n'); // exactly one number, never "0\n0"
+  }
+);
