@@ -575,6 +575,54 @@ def read_scope_peak():
     return number(group / "memory.peak") if group else None
 
 
+def read_scope_working():
+    """Memory the job itself needs: anon + kernel from memory.stat. memory.peak also counts
+    reclaimable page cache, which tsc/vitest/bundlers fill up to memory.high, so it would
+    overstate every IO-heavy job and starve admission."""
+    group = current_group()
+    if group is None:
+        return None
+    try:
+        stats = counters(group / "memory.stat")
+    except (OSError, ValueError):
+        return None
+    if "anon" not in stats:
+        return None
+    return stats["anon"] + stats.get("kernel", 0)
+
+
+class WorkingSetSampler:
+    """Keeps the largest working-set sample of the current scope while a job runs."""
+
+    def __init__(self, interval=1.0):
+        import threading
+        self.peak = 0
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def sample(self):
+        with contextlib.suppress(Exception):
+            value = read_scope_working()
+            if value and value > self.peak:
+                self.peak = value
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            self.sample()
+
+    def __enter__(self):
+        self.sample()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self._stop.set()
+        self._thread.join(timeout=2)
+        self.sample()
+        return False
+
+
 def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False, measure=False):
     if scope:
         status = run_scope(command, seconds, scope, high, slot_fd, strict=strict)
@@ -586,11 +634,12 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
     if measure and learning_enabled() and in_heavy_scope() and read_scope_peak() is not None:
         # Inside our own scope: supervise instead of exec so the peak can be read at exit.
         pass_fds = () if slot_fd is None else (slot_fd,)
-        status, _ = supervise(command, seconds, pass_fds, new_session=seconds is not None)
+        with WorkingSetSampler() as sampler:
+            status, _ = supervise(command, seconds, pass_fds, new_session=seconds is not None)
         with contextlib.suppress(Exception):
-            peak = read_scope_peak()
-            if peak:
-                record_peak(queue_dir(), command_signature(command), peak)
+            # Working set, not memory.peak: page cache is reclaimable and must not block admission.
+            if sampler.peak:
+                record_peak(queue_dir(), command_signature(command), sampler.peak)
         return exit_status(status)
     if seconds is not None:
         # Keep the slot locked if the supervisor dies while the child is running.

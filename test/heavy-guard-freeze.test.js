@@ -442,3 +442,24 @@ test('inconsistent freeze levels disable freezing, but listed jobs are still tha
   assert.match(thawed.stdout, /thawed tree/);
   assert.notEqual(await h.waitState(job.pid, 'S'), 'T');
 });
+
+test('a scope resumed after its freeze timed out is not stopped by stage 1 above critical', { skip: !linux }, (t) => {
+  const h = harness(t);
+  const cgroup = path.join(h.dir, 'cg/app.slice/app-gxheavy.slice/run-b.scope');
+  mkdirSync(cgroup, { recursive: true });
+  writeFileSync(path.join(cgroup, 'memory.current'), `${3000 * 1024 * 1024}\n`);
+  writeFileSync(path.join(cgroup, 'memory.max'), `${6 * 1024 ** 3}\n`);
+  writeFileSync(path.join(h.dir, 'run-b.scope.desc'), 'GitGuardex heavy job\n');
+  const now = Math.floor(Date.now() / 1000);
+  h.writeEntries([`scope run-b.scope - ${now - 700}`]);
+  const resumed = h.guard([], FREEZE_ZONE);
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.match(resumed.stdout, /scope run-b\.scope frozen for 7\d\d s \(limit 600 s\); resumed, will not freeze it again/);
+  // Next ticks in the freeze band: neither refrozen nor stopped.
+  const next = h.guard([], FREEZE_ZONE);
+  assert.doesNotMatch(next.stdout, /froze|stopping|accepted SIGTERM/);
+  assert.ok(!h.calls().some((c) => /SIGTERM|freeze run-b/.test(c)), h.calls().join('\n'));
+  // Below critical it may still be stopped.
+  const critical = h.guard([], CRITICAL);
+  assert.ok(h.calls().some((c) => /SIGTERM/.test(c)), `${critical.stdout}\n${h.calls().join('\n')}`);
+});

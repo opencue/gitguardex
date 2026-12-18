@@ -159,13 +159,14 @@ sys.exit(m.run(['tsc']))
   assert.match(result.stderr, /2\/4 slots occupied; needs 4\.0 GiB more available RAM/);
 });
 
-test('measure path propagates the exit code, maps signals to 128+n and records the peak', { skip: !linux }, (t) => {
+test('measure path propagates the exit code, maps signals to 128+n and records the working-set peak, not memory.peak', { skip: !linux }, (t) => {
   const dir = tmpDir(t);
   const out = py(`
 import pathlib
 d = ${JSON.stringify(dir)}
 m.in_heavy_scope = lambda: True
-m.read_scope_peak = lambda: 123456789
+m.read_scope_peak = lambda: 999999999  # page cache included: must not be recorded
+m.read_scope_working = lambda: 123456789
 m.queue_dir = lambda: pathlib.Path(d)
 codes = [
   m.execute(['python3', '-c', 'raise SystemExit(3)'], None, measure=True),
@@ -174,4 +175,17 @@ codes = [
 print(json.dumps({'codes': codes, 'peaks': m.load_peaks(d)}))`);
   assert.deepEqual(out.codes, [3, 137]);
   assert.deepEqual(out.peaks.python3, [123456789, 123456789]);
+});
+
+test('read_scope_working counts anon + kernel, never page cache', { skip: !linux }, (t) => {
+  const dir = tmpDir(t);
+  const out = py(`
+import pathlib
+g = pathlib.Path(${JSON.stringify(dir)})
+(g / 'memory.stat').write_text('anon 1000\\nfile 900000\\nkernel 24\\nactive_file 5\\n')
+m.current_group = lambda: g
+first = m.read_scope_working()
+(g / 'memory.stat').write_text('file 900000\\n')
+print(json.dumps({'first': first, 'noanon': m.read_scope_working()}))`);
+  assert.deepEqual(out, { first: 1024, noanon: null });
 });

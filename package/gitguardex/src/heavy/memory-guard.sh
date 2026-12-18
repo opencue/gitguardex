@@ -580,8 +580,13 @@ candidates="$(heavy_scopes short | sort -k1,1nr -k2,2nr)"
 while read -r was_frozen bytes target_available target_cgroup; do
   [[ -n "${target_cgroup:-}" ]] || continue
   target="${target_cgroup##*/}"
-  # A frozen scope waits for its timeout or a thaw until RAM is critical.
+  # A frozen scope waits for its timeout or a thaw until RAM is critical; so does a scope
+  # resumed after its freeze timed out (exempt), or the 'resumed' promise would be broken.
   (( ! (was_frozen && freeze_on && target_available >= critical) )) || continue
+  if (( freeze_on && target_available >= critical )) &&
+    exempt_entries | awk -v u="${target_cgroup##*/}" '$1 == "scope" && $2 == u {f = 1} END {exit !f}'; then
+    continue
+  fi
   reason="below ${threshold} MiB RAM reserve"
   title="Low RAM: ${target_available} MiB free"
   if (( target_available >= threshold )); then
