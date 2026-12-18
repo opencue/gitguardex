@@ -422,6 +422,56 @@ function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {
   };
 }
 
+test('Codex heavy hook never approves from unmatched or changed disk rules', { skip: process.platform !== 'linux' }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-policy-'));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  const rules = path.join(root, '.codex', 'rules');
+  fs.mkdirSync(rules, { recursive: true });
+  const remaining = path.join(rules, 'default.rules');
+  const restriction = path.join(rules, 'session.rules');
+  fs.writeFileSync(remaining, '');
+  const driver = [
+    'import io, os, pwd, runpy, sys, types',
+    'sys.stdin = io.StringIO(os.environ["PAYLOAD"])',
+    'from pathlib import Path',
+    'from unittest.mock import Mock',
+    'sys.argv.pop(0)',
+    'main = runpy.run_path(sys.argv[0])["main"]',
+    'pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=os.getcwd())',
+    'main.__globals__["CODEX_SYSTEM_CONFIG"] = Path.cwd() / "system"',
+    'main.__globals__["codex_parent_session"] = lambda: (Path("/usr/bin/codex"), {})',
+    'main.__globals__["shutil"].which = Mock(return_value="/usr/bin/gx")',
+    'main.__globals__["subprocess"].run = Mock(return_value=types.SimpleNamespace(stdout=os.environ["REPORT"]))',
+    'main()',
+  ].join('; ');
+  const run = (command, report = {}) => cp.spawnSync('python3', [
+    '-c', driver, hookPath, '--heavy-only', '--rewrite-codex',
+  ], {
+    cwd: root,
+    encoding: 'utf8',
+    env: {
+      ...process.env, REPORT: JSON.stringify(report),
+      PAYLOAD: JSON.stringify({ ...bashPayload(command, root), hook_event_name: 'PreToolUse' }),
+    },
+  });
+  const unmatched = run('pnpm test', { matchedRules: [] });
+  const emptyAllow = run('pnpm test', { matchedRules: [], decision: 'allow' });
+  fs.writeFileSync(restriction, 'prefix_rule(pattern=["pnpm"], decision="forbidden")\n');
+  fs.writeFileSync(remaining, 'prefix_rule(pattern=["pnpm"], decision="allow")\n');
+  fs.unlinkSync(restriction);
+  const stale = run('pnpm test', { matchedRules: [{}], decision: 'allow' });
+  for (const result of [unmatched, emptyAllow, stale, run('pnpm test; echo done')]) {
+    assert.equal(result.status, 2, result.stderr || result.stdout);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /gx run-heavy/);
+  }
+  for (const command of ['gx run-heavy -- pnpm test', 'git status', 'pnpm dev &']) {
+    const result = run(command);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '');
+  }
+});
+
 test('skill_guard ALLOWS writing a file OUTSIDE the repo on a protected branch (memory writes)', () => {
   const dir = makeRepoOn('main');
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-guard-outside-'));

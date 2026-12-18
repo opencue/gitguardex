@@ -100,7 +100,7 @@ function installHeavyHooks({ home = homedir(), env = process.env, source } = {})
   const base = `${JSON.stringify(python)} ${JSON.stringify(hook)} --heavy-only`;
   const results = [];
   const files = agentConfigFiles(home, env);
-  for (const [kind, command] of [['claude', `${base} --rewrite`], ['codex', base]]) {
+  for (const [kind, command] of [['claude', `${base} --rewrite`], ['codex', `${base} --rewrite-codex`]]) {
     for (const file of files[kind]) {
       if (!fs.existsSync(file)) continue;
       try {
@@ -233,7 +233,7 @@ function memDoctor(args) {
     for (const { file, status, reason } of results) {
       console.log(`  ${status.padEnd(9)} ${file}${reason ? ` (${reason})` : ''}`);
     }
-    console.log('[gx] Claude Code queues direct builds and tests automatically; Codex is told to use gx run-heavy.');
+    console.log('[gx] Claude Code queues supported foreground builds and tests automatically. In Codex, use gx run-heavy -- <command>.');
     console.log('[gx] Running sessions pick this up on their next start (Codex: accept the hook once via /hooks).');
     return;
   }
