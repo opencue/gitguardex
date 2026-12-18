@@ -156,6 +156,8 @@ PNPM_FLAGS = {"-w", "--workspace", "--workspace-root"}
 # Interpreters: the script (or `-m module`, `--test`) names the job; inline code (-c/-e) has no stable name.
 INTERPRETERS = {"node", "python", "python3", "deno", "ruby", "perl"}
 INLINE_CODE = {"-c", "-e", "--eval", "-p", "--print"}
+SUBCOMMAND_VALUE_OPTIONS = {"-C", "-f", "-j", "-l", "-p", "-pl", "--file", "--directory", "--jobs",
+                            "--manifest-path", "--project-dir", "--settings-file", "-o", "--output"}
 SUBCOMMAND_TOOLS = {"cargo", "go", "gradle", "gradlew", "mvn", "dotnet", "bazel", "mix", "make", "turbo", "nx"}
 INTERPRETER_VALUE_OPTIONS = {"-r", "--require", "--import", "--loader", "--experimental-loader",
                              "--env-file", "--conditions", "-C", "-W", "-X", "-I"}
@@ -242,7 +244,16 @@ def command_signature(command):
         return interpreter_signature(program, [str(arg) for arg in command[1:]])
     if program in SUBCOMMAND_TOOLS:
         # `cargo build` and `cargo fmt` differ by gigabytes: key on the first subcommand.
-        sub = next((str(a) for a in command[1:] if not str(a).startswith("-")), None)
+        sub, skip = None, False
+        for word in map(str, command[1:]):
+            if skip:
+                skip = False
+            elif word.startswith("-"):
+                # make -C dir, make -j 4, gradle -p sub, mvn -pl mod: the value is not the subcommand.
+                skip = "=" not in word and word in SUBCOMMAND_VALUE_OPTIONS
+            elif not word.isdigit():
+                sub = word
+                break
         sub = clean_word(sub) if sub else None
         return f"{program} {sub}" if sub else program
     if program not in PACKAGE_MANAGERS:
