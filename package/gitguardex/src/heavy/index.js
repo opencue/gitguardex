@@ -61,6 +61,9 @@ function agentConfigFiles(home, env) {
   return { claude: unique(claude), codex: unique(codex) };
 }
 
+const HEAVY_HOOK_PATTERN = /skill_guard\.py['"]?\s+--heavy-only/;
+const isHeavyHook = (hook) => HEAVY_HOOK_PATTERN.test(String((hook && hook.command) || ''));
+
 function withHeavyHook(config, command) {
   const hooks = config.hooks && typeof config.hooks === 'object' ? config.hooks : {};
   const groups = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
@@ -69,12 +72,36 @@ function withHeavyHook(config, command) {
     .map((group) => ({
       ...group,
       hooks: (group.hooks || []).filter(
-        (hook) => !/skill_guard\.py['"]?\s+--heavy-only/.test(String(hook.command || ''))
+        (hook) => !isHeavyHook(hook)
       ),
     }))
     .filter((group) => group.hooks.length);
   const entry = { matcher: SHELL_TOOLS, hooks: [{ type: 'command', command, timeout: 5 }] };
   return { ...config, hooks: { ...hooks, PreToolUse: [entry, ...kept] } };
+}
+
+/** How many existing agent configs carry the heavy-job hook, and which ones do not. */
+function heavyHookCoverage({ home = homedir(), env = process.env } = {}) {
+  const files = agentConfigFiles(home, env);
+  const coverage = {};
+  for (const kind of ['claude', 'codex']) {
+    const missing = [];
+    let total = 0;
+    for (const file of files[kind]) {
+      if (!fs.existsSync(file)) continue;
+      total += 1;
+      let covered = false;
+      try {
+        const groups = JSON.parse(fs.readFileSync(file, 'utf8'))?.hooks?.PreToolUse;
+        covered = Array.isArray(groups) && groups.some((group) => (group?.hooks || []).some(isHeavyHook));
+      } catch (_error) {
+        // Unreadable or invalid JSON counts as not covered.
+      }
+      if (!covered) missing.push(file);
+    }
+    coverage[kind] = { covered: total - missing.length, total, missing };
+  }
+  return coverage;
 }
 
 function writeJsonAtomic(file, value) {
@@ -156,6 +183,39 @@ function guardUnits(script, logFile = guardLogFile()) {
   };
 }
 
+const HOOKS_UNIT = 'gx-heavy-hooks';
+const gxBin = path.join(__dirname, '..', '..', 'bin', 'multiagent-safety.js');
+// Escape systemd specifiers (%) and environment references ($) in a quoted word.
+const unitWord = (value) => JSON.stringify(value).replace(/%/g, '%%').replace(/\$/g, '$$$$');
+
+function hooksUnits(bin = gxBin) {
+  return {
+    service: [
+      '[Unit]',
+      'Description=GitGuardex: keep the heavy-job hook in every Claude Code and Codex config',
+      '',
+      '[Service]',
+      'Type=oneshot',
+      'TimeoutStartSec=60s',
+      `ExecStart=${unitWord(process.execPath)} ${unitWord(bin)} mem-doctor --install-hooks --quiet`,
+      '',
+    ].join('\n'),
+    timer: [
+      '[Unit]',
+      'Description=Re-install the GitGuardex heavy-job hook into new agent configs',
+      '',
+      '[Timer]',
+      'OnBootSec=2min',
+      'OnUnitActiveSec=15min',
+      `Unit=${HOOKS_UNIT}.service`,
+      '',
+      '[Install]',
+      'WantedBy=timers.target',
+      '',
+    ].join('\n'),
+  };
+}
+
 function writeIfChanged(file, content, mode) {
   let before = null;
   try {
@@ -175,7 +235,7 @@ const systemctlUser = (...args) =>
   spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8', timeout: 10000 });
 
 /** Install the host memory guard as a systemd user timer (replaces an older gx-build-memory-guard). */
-function installMemoryGuard({ home = homedir(), env = process.env, systemctl = systemctlUser, source = guardScript } = {}) {
+function installMemoryGuard({ home = homedir(), env = process.env, systemctl = systemctlUser, source = guardScript, hooksTimer = false } = {}) {
   const script = path.join(home, '.local', 'share', 'gitguardex', 'memory-guard.sh');
   const unitDir = path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'systemd', 'user');
   const units = guardUnits(script, guardLogFile(env, home));
@@ -185,7 +245,17 @@ function installMemoryGuard({ home = homedir(), env = process.env, systemctl = s
     [path.join(unitDir, `${GUARD_UNIT}.timer`), writeIfChanged(path.join(unitDir, `${GUARD_UNIT}.timer`), units.timer, 0o644)],
   ].map(([file, status]) => ({ file, status }));
   fs.chmodSync(script, 0o755);
-  for (const args of [['daemon-reload'], ['enable', '--now', `${GUARD_UNIT}.timer`]]) {
+  const enable = [['daemon-reload'], ['enable', '--now', `${GUARD_UNIT}.timer`]];
+  if (hooksTimer) {
+    // A second user timer re-installs the heavy-job hook into agent configs created later.
+    const hooks = hooksUnits();
+    for (const kind of ['service', 'timer']) {
+      const file = path.join(unitDir, `${HOOKS_UNIT}.${kind}`);
+      results.push({ file, status: writeIfChanged(file, hooks[kind], 0o644) });
+    }
+    enable.push(['enable', '--now', `${HOOKS_UNIT}.timer`]);
+  }
+  for (const args of enable) {
     const result = systemctl(...args);
     if (result.status !== 0) {
       const detail = (result.stderr || result.error?.message || '').trim();
@@ -220,15 +290,18 @@ function memoryGuardStatus(systemctl = systemctlUser) {
 function memDoctor(args) {
   if (args[0] === '--install-guard' && args.length === 1) {
     if (process.platform !== 'linux') throw new Error('The host memory guard needs Linux with a systemd user manager');
-    const { script, results } = installMemoryGuard();
+    const { script, results } = installMemoryGuard({ hooksTimer: true });
     console.log(`[gx] Host memory guard: ${script}`);
     for (const { file, status } of results) console.log(`  ${status.padEnd(9)} ${file}`);
     console.log(`[gx] ${GUARD_UNIT}.timer is active: every 5s it stops builds, tests, then Codex jobs when free RAM runs critically low (3.5 GiB on 32 GiB hosts, scaled to RAM)`);
     console.log(`[gx] and raises a desktop alarm. Tune with GX_GUARD_CRITICAL_MIB / GX_GUARD_NOTIFY_MIB (systemctl --user edit ${GUARD_UNIT}.service, Environment=).`);
+    console.log(`[gx] ${HOOKS_UNIT}.timer re-runs 'gx mem-doctor --install-hooks --quiet' 2 min after boot and every 15 min, so new agent configs get the heavy-job hook too.`);
     return;
   }
-  if (args[0] === '--install-hooks' && args.length === 1) {
+  const quiet = args.length === 2 && args.includes('--quiet');
+  if (args[0] === '--install-hooks' && (args.length === 1 || (quiet && args[1] === '--quiet'))) {
     const { hook, results } = installHeavyHooks();
+    if (quiet && !results.some(({ status }) => status === 'updated')) return;
     console.log(`[gx] Heavy-job guard: ${hook}`);
     for (const { file, status, reason } of results) {
       console.log(`  ${status.padEnd(9)} ${file}${reason ? ` (${reason})` : ''}`);
@@ -238,9 +311,9 @@ function memDoctor(args) {
     return;
   }
   if (args.length && (args.length !== 1 || args[0] !== '--json')) {
-    throw new Error('Usage: gx mem-doctor [--json | --install-hooks | --install-guard]');
+    throw new Error('Usage: gx mem-doctor [--json | --install-hooks [--quiet] | --install-guard]');
   }
-  const report = { ...inspect(), memoryGuard: memoryGuardStatus() };
+  const report = { ...inspect(), memoryGuard: memoryGuardStatus(), heavyHookCoverage: heavyHookCoverage() };
   if (args[0] === '--json') {
     console.log(JSON.stringify(report, null, 2));
     return;
@@ -263,6 +336,12 @@ function memDoctor(args) {
   );
   console.log(
     `Host memory guard: ${report.memoryGuard}${['active', 'unsupported'].includes(report.memoryGuard) ? '' : ' (run gx mem-doctor --install-guard)'}`
+  );
+  const { claude, codex } = report.heavyHookCoverage;
+  const hooked = claude.covered + codex.covered;
+  const configs = claude.total + codex.total;
+  console.log(
+    `Heavy-job hook: ${hooked}/${configs} agent configs${hooked < configs ? ' (run gx mem-doctor --install-hooks)' : ''}`
   );
   const recent = guardLogTail();
   if (recent.lines.length) {
@@ -322,7 +401,9 @@ async function runHeavy(args) {
 module.exports = {
   installReport,
   installHeavyHooks,
+  heavyHookCoverage,
   installMemoryGuard,
+  hooksUnits,
   memoryGuardStatus,
   writeIfChanged,
   guardLogTail,
