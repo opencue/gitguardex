@@ -40,6 +40,7 @@ function harness(t) {
       [
         `d=${JSON.stringify(dir)}; echo "$*" >> "$d/systemctl.log"; for u; do :; done`,
         'case "$*" in',
+        '  *thaw*) [ ! -e "$d/thaw-fails" ];;',
         '  *show*) cat "$d/$u.desc" 2>/dev/null || exit 1;;',
         '  *is-active*) grep -qx "$u" "$d/active" 2>/dev/null;;',
         'esac',
@@ -195,19 +196,34 @@ test('thaws one frozen tree per tick, oldest first, above the notify level', { s
   assert.match(h.guard(rows, 7500, { GX_GUARD_THAW_MIB: '7000' }).stdout, /thawed tree/);
 });
 
-test('a job frozen past GX_GUARD_FREEZE_MAX_S is resumed, then stopped with SIGTERM', { skip: !linux }, async (t) => {
+test('a job frozen past GX_GUARD_FREEZE_MAX_S above critical is resumed and never frozen again', { skip: !linux }, async (t) => {
   const h = harness(t);
   const old = h.job();
   process.kill(old.pid, 'SIGSTOP');
   const now = Math.floor(Date.now() / 1000);
   h.writeEntries([`tree ${old.pid} ${START} ${now - 700}`]);
   assert.equal(await h.waitState(old.pid, 'T'), 'T');
-  const result = h.guard(rowsFor({ pid: old.pid, mib: 2000 }), FREEZE_ZONE);
+  const rows = rowsFor({ pid: old.pid, mib: 2000 });
+  const result = h.guard(rows, FREEZE_ZONE);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, new RegExp(`tree ${old.pid} frozen for 7\\d\\d s \\(limit 600 s\\); thawed, now stopping it`));
-  // A stopped process cannot die of SIGTERM until it gets SIGCONT: dying by SIGTERM proves both.
-  assert.equal(await old.exited, 'SIGTERM');
+  assert.match(result.stdout, new RegExp(`tree ${old.pid} frozen for 7\\d\\d s \\(limit 600 s\\); resumed, will not freeze it again`));
+  assert.doesNotMatch(result.stdout, /stopping/);
+  assert.notEqual(await h.waitState(old.pid, 'S'), 'T');
+  assert.notEqual(h.state(old.pid), 'gone');
   assert.deepEqual(h.entries(), []);
+  const exempt = path.join(h.dir, 'gx-memory-guard/exempt');
+  assert.match(readFileSync(exempt, 'utf8'), new RegExp(`^tree ${old.pid} ${START}$`, 'm'));
+
+  // The next tick in the freeze band leaves it running.
+  const next = h.guard(rows, FREEZE_ZONE);
+  assert.doesNotMatch(next.stdout, /froze|stopping/);
+  assert.notEqual(h.state(old.pid), 'T');
+
+  // The exemption disappears with the process.
+  process.kill(old.pid, 'SIGKILL');
+  await old.exited;
+  h.guard([], FREEZE_ZONE);
+  assert.equal(readFileSync(exempt, 'utf8').trim(), '');
 
   // Within the limit the job is left frozen; a tighter limit applies.
   const young = h.job();
@@ -216,8 +232,45 @@ test('a job frozen past GX_GUARD_FREEZE_MAX_S is resumed, then stopped with SIGT
   assert.equal(await h.waitState(young.pid, 'T'), 'T');
   assert.doesNotMatch(h.guard(rowsFor({ pid: young.pid, mib: 2000 }), FREEZE_ZONE).stdout, /froze|stopping|thawed/);
   assert.equal(h.state(young.pid), 'T');
-  h.guard(rowsFor({ pid: young.pid, mib: 2000 }), FREEZE_ZONE, { GX_GUARD_FREEZE_MAX_S: '10' });
-  assert.equal(await young.exited, 'SIGTERM');
+  const tight = h.guard(rowsFor({ pid: young.pid, mib: 2000 }), FREEZE_ZONE, { GX_GUARD_FREEZE_MAX_S: '10' });
+  assert.match(tight.stdout, /resumed, will not freeze it again/);
+  assert.notEqual(await h.waitState(young.pid, 'S'), 'T');
+});
+
+test('below critical a job frozen past the time limit is resumed, then stopped with SIGTERM', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const old = h.job();
+  process.kill(old.pid, 'SIGSTOP');
+  const now = Math.floor(Date.now() / 1000);
+  h.writeEntries([`tree ${old.pid} ${START} ${now - 700}`]);
+  assert.equal(await h.waitState(old.pid, 'T'), 'T');
+  const result = h.guard(rowsFor({ pid: old.pid, mib: 2000 }), CRITICAL);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`tree ${old.pid} frozen for 7\\d\\d s \\(limit 600 s\\); thawed, now stopping it`));
+  // A stopped process cannot die of SIGTERM until it gets SIGCONT: dying by SIGTERM proves both.
+  assert.equal(await old.exited, 'SIGTERM');
+  assert.deepEqual(h.entries(), []);
+});
+
+test('a scope that will not thaw stays listed while it exists, and is dropped once gone', { skip: !linux }, (t) => {
+  const h = harness(t);
+  const cgroup = path.join(h.dir, 'cg/app.slice/app-gxheavy.slice/run-a.scope');
+  mkdirSync(cgroup, { recursive: true });
+  writeFileSync(path.join(h.dir, 'thaw-fails'), '');
+  const now = Math.floor(Date.now() / 1000);
+
+  h.writeEntries([`scope run-a.scope - ${now - 5}`]);
+  assert.doesNotMatch(h.guard([], HEALTHY).stdout, /thawed/);
+  assert.equal(h.entries().length, 1);
+
+  // Timeout branch, RAM still short of the thaw level.
+  h.writeEntries([`scope run-a.scope - ${now - 5000}`]);
+  h.guard([], FREEZE_ZONE);
+  assert.equal(h.entries().length, 1);
+
+  rmSync(cgroup, { recursive: true, force: true });
+  h.guard([], HEALTHY);
+  assert.deepEqual(h.entries(), []);
 });
 
 test('a reused pid (different start time) is never signalled', { skip: !linux }, async (t) => {
@@ -343,4 +396,49 @@ test('a job past the time limit is resumed, not stopped, once RAM is back', { sk
   assert.doesNotMatch(result.stdout, /stopping/);
   assert.notEqual(await h.waitState(old.pid, 'S'), 'T');
   assert.deepEqual(h.entries(), []);
+});
+
+test('--thaw and the freeze-off path resume only what the readable state file lists', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const listed = h.job();
+  const stray = h.job(); // suspended by the user, not by the guard
+  for (const j of [listed, stray]) process.kill(j.pid, 'SIGSTOP');
+  assert.equal(await h.waitState(listed.pid, 'T'), 'T');
+  assert.equal(await h.waitState(stray.pid, 'T'), 'T');
+  const rows = rowsFor({ pid: listed.pid, mib: 800 }, { pid: stray.pid, mib: 900 });
+  h.writeEntries([`tree ${listed.pid} ${START} ${Math.floor(Date.now() / 1000)}`]);
+  assert.equal(h.guard(rows, HEALTHY, {}, ['--thaw']).status, 0);
+  assert.notEqual(await h.waitState(listed.pid, 'S'), 'T');
+  assert.equal(h.state(stray.pid), 'T');
+
+  process.kill(listed.pid, 'SIGSTOP');
+  assert.equal(await h.waitState(listed.pid, 'T'), 'T');
+  h.writeEntries([`tree ${listed.pid} ${START} ${Math.floor(Date.now() / 1000)}`]);
+  h.guard(rows, FREEZE_ZONE, { GX_GUARD_FREEZE: '0' });
+  assert.notEqual(await h.waitState(listed.pid, 'S'), 'T');
+  assert.equal(h.state(stray.pid), 'T');
+
+  // A damaged file is the last resort: sweep for stray stopped jobs too.
+  h.writeEntries(['garbage line']);
+  h.guard(rows, HEALTHY, {}, ['--thaw']);
+  assert.notEqual(await h.waitState(stray.pid, 'S'), 'T');
+});
+
+test('inconsistent freeze levels disable freezing, but listed jobs are still thawed', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const job = h.job();
+  const rows = rowsFor({ pid: job.pid, mib: 2000 });
+  for (const env of [{ GX_GUARD_FREEZE_MIB: '3000' }, { GX_GUARD_FREEZE_MIB: '6000', GX_GUARD_THAW_MIB: '5000' }]) {
+    const result = h.guard(rows, FREEZE_ZONE, env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /^Memory guard: freeze levels inconsistent \(.*\); freezing disabled\.?$/m);
+    assert.doesNotMatch(result.stdout, /froze/);
+    assert.notEqual(h.state(job.pid), 'T');
+  }
+  process.kill(job.pid, 'SIGSTOP');
+  assert.equal(await h.waitState(job.pid, 'T'), 'T');
+  h.writeEntries([`tree ${job.pid} ${START} ${Math.floor(Date.now() / 1000)}`]);
+  const thawed = h.guard(rows, 8000, { GX_GUARD_FREEZE_MIB: '3000' });
+  assert.match(thawed.stdout, /thawed tree/);
+  assert.notEqual(await h.waitState(job.pid, 'S'), 'T');
 });

@@ -259,6 +259,7 @@ def policy(total, available, active, signature=None, directory=None):
         "admissibleJobs": max(0, additional),
         "reserveBytes": reserve,
         "estimatedJobBytes": job,
+        "defaultJobBytes": default_job,
         "learning": learning_enabled(),
         "memoryHighBytes": high,
         "memoryMaxBytes": maximum,
@@ -412,7 +413,7 @@ def refine(plan, directory, signature):
     learned = learned_job_bytes(directory, signature, plan["memoryHighBytes"])
     if learned is None:
         return plan
-    default_job = plan["estimatedJobBytes"]
+    default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
     active = plan["activeJobs"]
     free = plan["availableBytes"] - plan["reserveBytes"] - active * default_job
     return {**plan, "estimatedJobBytes": learned,
@@ -631,7 +632,9 @@ def run(command, seconds=None):
             with inspect_slots(directory) as slots:
                 plan = refine(snapshot(sum(busy for _, busy in slots)), directory, signature)
             active = plan["activeJobs"]
-            needed = max(0, plan["reserveBytes"] + plan["estimatedJobBytes"] * (active + 1)
+            # Same rule as refine()/policy(): active jobs at the default estimate, only this one learned.
+            default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
+            needed = max(0, plan["reserveBytes"] + default_job * active + plan["estimatedJobBytes"]
                          - plan["availableBytes"])
             detail = f"{active}/{plan['maxJobs']} slots occupied"
             if needed:

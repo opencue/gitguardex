@@ -9,7 +9,9 @@
 # it freezes the largest build/test job (systemctl freeze for queued scopes,
 # SIGSTOP for an unqueued tree) so the work survives; it thaws one job per tick
 # once RAM is back above the notify level (GX_GUARD_THAW_MIB), and stops a job
-# frozen longer than GX_GUARD_FREEZE_MAX_S. GX_GUARD_FREEZE=0 restores kill-only;
+# frozen longer than GX_GUARD_FREEZE_MAX_S while RAM is below the critical level;
+# above it such a job is resumed and exempted from further freezing (never worse
+# than before freezing existed). GX_GUARD_FREEZE=0 restores kill-only;
 # `memory-guard.sh --thaw` thaws everything it froze.
 # It also raises a desktop alarm, so the user sees why work stopped.
 set -euo pipefail
@@ -44,8 +46,11 @@ mkdir -p "$state_dir" 2>/dev/null || true
 if [[ -L "$state_dir" || ! -d "$state_dir" || ! -O "$state_dir" ]]; then state_dir=''; fi
 dry_run=0
 [[ "${1:-}" != --dry-run ]] || dry_run=1
-frozen_file=''
+frozen_file=''; exempt_file=''
 [[ -z "$state_dir" ]] || frozen_file="$state_dir/frozen" # "kind target start frozen-at-epoch"
+[[ -z "$state_dir" ]] || exempt_file="$state_dir/exempt" # "kind target start": timed out in the freeze band, never frozen again
+# Freezing needs critical < freeze level <= thaw level, or a frozen job could be stopped yet never resumed.
+levels_ok=1; (( critical < freeze_below && freeze_below <= thaw_above )) || levels_ok=0
 shopt -s nullglob
 
 # Never stopped, and never signalled as part of another job's tree.
@@ -304,6 +309,43 @@ drop_entry() { # drop_entry <kind> <target>
   [[ -n "$frozen_file" && -e "$frozen_file" ]] || return 0
   { awk -v k="$1" -v t="$2" '!($1 == k && $2 == t)' "$frozen_file" > "$frozen_file.tmp" && mv -f "$frozen_file.tmp" "$frozen_file"; } 2>/dev/null || true
 }
+# Exempt jobs: frozen past the time limit with RAM above critical, then resumed.
+exempt_entries() { # malformed lines are ignored
+  [[ -n "$exempt_file" && -r "$exempt_file" ]] || return 0
+  awk 'NF == 3 && ($1 == "tree" || $1 == "scope")' "$exempt_file" 2>/dev/null || true
+}
+add_exempt() { # add_exempt <kind> <target> <start>
+  [[ -n "$exempt_file" ]] || return 0
+  { printf '%s %s %s\n' "$1" "$2" "$3" >> "$exempt_file"; } 2>/dev/null || true
+}
+scope_exists() { # scope_exists <unit>: its cgroup is there, or systemd still knows it as running
+  local cgroup state
+  for cgroup in "$manager"/{app,session}.slice/{app,session}-gxheavy.slice/"$1"; do
+    [[ -d "$cgroup" ]] && return 0
+  done
+  state="$(systemctl --user show --property=ActiveState --value "$1" 2>/dev/null)" || return 1
+  [[ "$state" =~ ^(active|activating|deactivating|reloading)$ ]]
+}
+prune_exempt() { # drop exempt entries whose process or scope is gone
+  local kind target start keep=''
+  [[ -n "$exempt_file" && -s "$exempt_file" ]] || return 0
+  while read -r kind target start; do
+    [[ -n "$kind" ]] || continue
+    case "$kind" in
+      tree) [[ "$(start_time "$target")" == "$start" ]] || continue ;;
+      scope) scope_exists "$target" || continue ;;
+    esac
+    keep+="$kind $target $start"$'\n'
+  done < <(exempt_entries)
+  { printf '%s' "$keep" > "$exempt_file.tmp" && mv -f "$exempt_file.tmp" "$exempt_file"; } 2>/dev/null || true
+}
+# State file readable and well formed; anything else sends --thaw on the last-resort sweep.
+state_usable() {
+  [[ -n "$frozen_file" ]] || return 1
+  [[ -e "$frozen_file" ]] || return 0
+  [[ -r "$frozen_file" ]] || return 1
+  ! awk 'NF && !(NF == 4 && ($1 == "tree" || $1 == "scope") && $4 ~ /^[0-9]+$/) {bad = 1} END {exit !bad}' "$frozen_file" 2>/dev/null
+}
 # thaw_entry <kind> <target> <start>: true when something was resumed. A tree is
 # resumed only while its root still has the recorded start time (PIDs get reused).
 thaw_entry() {
@@ -346,12 +388,13 @@ thaw_stopped_jobs() {
     systemctl --user thaw "$unit" 2>/dev/null || true
   done
 }
-thaw_everything() { # resume everything the state file lists, then sweep for strays
-  local kind target start at
+thaw_everything() { # resume everything the state file lists; sweep for strays only without a usable file
+  local kind target start at usable=1
+  state_usable || usable=0
   while read -r kind target start at; do
     [[ -z "$kind" ]] || thaw_entry "$kind" "$target" "$start" || true
   done < <(frozen_entries)
-  thaw_stopped_jobs
+  (( usable )) || thaw_stopped_jobs
   [[ -z "$frozen_file" ]] || rm -f -- "$frozen_file" "$frozen_file.tmp" 2>/dev/null || true
 }
 
@@ -377,7 +420,10 @@ fi
 # Frozen jobs: never leave work stopped. Freezing off or an unreadable state file
 # resumes everything; otherwise stop what outstayed GX_GUARD_FREEZE_MAX_S, and
 # once RAM is back above the thaw level resume the oldest frozen job (one per tick).
+(( ! freeze_on || levels_ok )) ||
+  say 'Memory guard: freeze levels inconsistent (critical %s, freeze %s, thaw %s MiB; need critical < freeze <= thaw); freezing disabled.' "$critical" "$freeze_below" "$thaw_above"
 if (( ! dry_run )) && [[ -n "$frozen_file" ]]; then
+  prune_exempt
   if [[ -e "$frozen_file" && ! -r "$frozen_file" ]]; then
     say 'Memory guard: freeze state unreadable; thawing every stopped job.'
     thaw_everything
@@ -397,17 +443,24 @@ if (( ! dry_run )) && [[ -n "$frozen_file" ]]; then
           say 'Memory guard: thawed %s %s (%s MiB free, thaw level %s MiB).' "$kind" "$target" "$host" "$thaw_above"
           exit 0
         fi
-        drop_entry "$kind" "$target"
+        # A scope that still exists but would not thaw stays listed; trees are gone on a start-time mismatch.
+        [[ "$kind" == scope ]] && scope_exists "$target" || drop_entry "$kind" "$target"
       elif (( now_epoch - at > freeze_max )); then
         if thaw_entry "$kind" "$target" "$start"; then
-          say 'Memory guard: %s %s frozen for %s s (limit %s s); thawed, now stopping it.' "$kind" "$target" "$(( now_epoch - at ))" "$freeze_max"
           drop_entry "$kind" "$target"
+          if (( host >= critical )); then
+            # Never worse than before freezing: it kept running here, so let it run, and do not freeze it again.
+            add_exempt "$kind" "$target" "$start"
+            say 'Memory guard: %s %s frozen for %s s (limit %s s); resumed, will not freeze it again.' "$kind" "$target" "$(( now_epoch - at ))" "$freeze_max"
+            exit 0
+          fi
+          say 'Memory guard: %s %s frozen for %s s (limit %s s); thawed, now stopping it.' "$kind" "$target" "$(( now_epoch - at ))" "$freeze_max"
           mark_stop
           stop_entry "$kind" "$target"
           alarm critical 0 'Frozen job timed out' "Stopped frozen ${kind} ${target} after ${freeze_max} s."
           exit 0
         fi
-        drop_entry "$kind" "$target" # gone, or the PID was reused
+        [[ "$kind" == scope ]] && scope_exists "$target" || drop_entry "$kind" "$target" # gone, or the PID was reused
       fi
     done < <(frozen_entries)
   fi
@@ -490,11 +543,18 @@ freeze_tree() { # freeze_tree <root-pid> <MiB> <label>
   fi
 }
 # No usable state file = no way to thaw later: skip the freeze stage entirely.
-if (( freeze_on && host < freeze_below && host >= critical )) && [[ -n "$frozen_file" ]]; then
-  tpid=''; tmib=0; spick=''; sbytes=0
-  read -r tpid ttier tmib targs < <(pick_job "$(frozen_entries | awk '$1 == "tree" {printf "%s ", $2}')") || true
+if (( freeze_on && levels_ok && host < freeze_below && host >= critical )) && [[ -n "$frozen_file" ]]; then
+  tpid=''; tmib=0; spick=''; sbytes=0; skip_roots=''; exempt_scopes=' '
+  while read -r kind target start; do # exempt jobs (and frozen trees) are never picked
+    if [[ "$kind" == scope ]]; then exempt_scopes+="$target "
+    elif [[ "$(start_time "$target")" == "$start" ]]; then skip_roots+="$target "; fi
+  done < <(exempt_entries)
+  read -r tpid ttier tmib targs < <(pick_job "$skip_roots$(frozen_entries | awk '$1 == "tree" {printf "%s ", $2}')") || true
   [[ "${ttier:-}" == 1 ]] || tpid=''
-  read -r _ sbytes _ spick < <(heavy_scopes all | sort -k2,2nr | awk '$1 == 0 {print; exit}') || true
+  while read -r fz sbytes_c _ cg; do
+    [[ -n "$cg" && "$exempt_scopes" != *" ${cg##*/} "* && "$fz" == 0 ]] || continue
+    spick="$cg"; sbytes="$sbytes_c"; break
+  done < <(heavy_scopes all | sort -k2,2nr)
   smib=$(( ${sbytes:-0} / 1048576 ))
   order='scope tree'; (( smib >= ${tmib:-0} )) || order='tree scope'
   for kind in $order; do

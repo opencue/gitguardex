@@ -127,3 +127,51 @@ m.queue_dir = lambda: __import__('pathlib').Path(d)
 print(json.dumps(m.snapshot(0)['learnedSignatures']))`);
   assert.equal(out, 2);
 });
+
+test('wait-timeout message counts active jobs at the default estimate, only the new job at the learned one', { skip: !linux }, (t) => {
+  const dir = tmpDir(t);
+  const code = `
+import importlib.util, sys, contextlib, pathlib
+spec = importlib.util.spec_from_file_location('heavy_run', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+d = ${JSON.stringify(dir)}
+m.record_peak(d, 'tsc', 4 * ${GIB})
+m.cpu_count = lambda: 16
+m.guard_reserve = lambda total: 0
+m.require_scope = lambda: False
+m.queue_dir = lambda: pathlib.Path(d)
+m.check_directory = lambda *a, **k: True
+m.admit = lambda *a, **k: None
+@contextlib.contextmanager
+def slots(directory):
+    yield []
+m.inspect_slots = slots
+total, avail = 64 * ${GIB}, 12 * ${GIB}
+m.snapshot = lambda active: {**m.policy(total, avail, 2), 'availableBytes': avail}
+sys.exit(m.run(['tsc']))
+`;
+  const result = spawnSync('python3', ['-c', code, runner], {
+    encoding: 'utf8',
+    env: { ...process.env, GUARDEX_HEAVY_MAX_JOBS: '4', GUARDEX_HEAVY_ACTIVE: '0', GUARDEX_HEAVY_QUEUE: '1', GUARDEX_HEAVY_WAIT_SECONDS: '0' },
+  });
+  assert.equal(result.status, 75, result.stderr);
+  // reserve 8 GiB + 2 active x 2 GiB default + 4 GiB learned - 12 GiB available = 4 GiB (not 8).
+  assert.match(result.stderr, /2\/4 slots occupied; needs 4\.0 GiB more available RAM/);
+});
+
+test('measure path propagates the exit code, maps signals to 128+n and records the peak', { skip: !linux }, (t) => {
+  const dir = tmpDir(t);
+  const out = py(`
+import pathlib
+d = ${JSON.stringify(dir)}
+m.in_heavy_scope = lambda: True
+m.read_scope_peak = lambda: 123456789
+m.queue_dir = lambda: pathlib.Path(d)
+codes = [
+  m.execute(['python3', '-c', 'raise SystemExit(3)'], None, measure=True),
+  m.execute(['python3', '-c', 'import os, signal; os.kill(os.getpid(), signal.SIGKILL)'], None, measure=True),
+]
+print(json.dumps({'codes': codes, 'peaks': m.load_peaks(d)}))`);
+  assert.deepEqual(out.codes, [3, 137]);
+  assert.deepEqual(out.peaks.python3, [123456789, 123456789]);
+});
