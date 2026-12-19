@@ -17,6 +17,12 @@ Strict mode refuses to launch if it cannot establish a hard-limited scope
 In optional mode, GitGuardex retries rejected hard limits with `MemoryHigh` alone
 and can run through the queue without a scope if setup still fails.
 
+Waiting is fair: for the first 60 seconds any job that fits may start, after that
+older jobs go first. A first-in-line job that still cannot start after 10 minutes
+stops holding the others back. A job that gives up (`GUARDEX_HEAVY_WAIT_SECONDS`,
+default 120) loses its place, so prefer one long wait to a retry loop. For running
+jobs the queue reserves only the memory they have not taken yet.
+
 The queue admits one job per 4 CPU cores (and per 8 GiB RAM), and each scope
 gets an equal share of the CPU (`CPUQuota`), because test runners such as
 `node --test`, Jest, and Vitest start a worker per core. Override the share with

@@ -517,6 +517,95 @@ def inspect_slots(directory, create=False):
         yield slots
 
 
+def note_slot(fd, **fields):
+    """Describe the running job in its slot file. Optional: readers fall back to the default estimate."""
+    with contextlib.suppress(OSError):
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps(fields).encode(), 0)
+
+
+def note_scope(fd):
+    """From inside the job's own scope: let the queue see how much it already uses."""
+    if not in_heavy_scope():
+        return
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+        estimate = json.loads(os.pread(fd, 4096, 0))["estimate"]
+        note_slot(fd, estimate=estimate, scope=str(current_group()))
+
+
+def slot_need(directory, index, default_job):
+    """Memory one running job may still claim: its estimate minus what it already uses.
+
+    MemAvailable has already dropped by the used part, so counting the full
+    estimate again would keep the queue shut while there is room. Without a
+    readable scope the whole estimate stays reserved.
+    """
+    try:
+        note = json.loads(read(directory / f"slot-{index}"))
+        estimate = max(default_job, int(note["estimate"]))
+        scope = Path(note["scope"])
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return default_job
+    if CGROUP not in scope.parents or ".." in scope.parts:
+        return estimate
+    return max(0, estimate - (working_bytes(scope) or 0))
+
+
+def credit_running(plan, directory, slots):
+    """Reserve only the memory running jobs have not taken yet."""
+    default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
+    need = sum(slot_need(directory, index, default_job) for index, (_, busy) in enumerate(slots) if busy)
+    free = plan["availableBytes"] - plan["reserveBytes"] - need
+    room = min(plan["maxJobs"] - plan["activeJobs"], free // max(1, plan["estimatedJobBytes"]))
+    return {**plan, "activeNeedBytes": need, "admissibleJobs": max(0, room)}
+
+
+def active_need(plan):
+    default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
+    return plan.get("activeNeedBytes", plan["activeJobs"] * default_job)
+
+
+TICKET = re.compile(r"ticket-([0-9]{20})-[0-9]+")
+QUEUE_PATIENCE = 60  # seconds a job waits before younger ones must let it go first
+QUEUE_MAX_BLOCK = 600  # a first-in-line job that still cannot start stops holding the others back
+
+
+def take_ticket(directory):
+    """Join the line: a locked file named by arrival time. The kernel drops the lock if we die."""
+    name = f"ticket-{time.monotonic_ns():020d}-{os.getpid()}"
+    # Lock under a temporary name, so nobody sees the ticket unlocked and clears it as stale.
+    temporary = directory / f".{name}"
+    fd, _ = try_lock(temporary, create=True)
+    os.rename(temporary, directory / name)
+    return fd, name
+
+
+def drop_ticket(directory, ticket):
+    fd, name = ticket
+    with contextlib.suppress(OSError):
+        (directory / name).unlink()
+    os.close(fd)
+
+
+def first_in_line(directory, own):
+    """Name of an older live ticket that has run out of patience, or None if we may try."""
+    now = time.monotonic_ns()
+    for name in sorted(entry for entry in os.listdir(directory) if TICKET.fullmatch(entry)):
+        if name >= own or now - int(TICKET.fullmatch(name)[1]) < QUEUE_PATIENCE * 10**9:
+            return None
+        try:
+            fd, busy = try_lock(directory / name)
+        except (OSError, RuntimeError):
+            continue  # vanished while we looked, or not a ticket of ours
+        if busy:
+            return name
+        if fd is not None:  # its owner is gone
+            with contextlib.suppress(OSError):
+                (directory / name).unlink()
+            os.close(fd)
+    return None
+
+
 def refine(plan, directory, signature):
     """Re-estimate admission for one job from its learned peak; unchanged if unknown."""
     learned = learned_job_bytes(directory, signature, plan["memoryHighBytes"])
@@ -524,7 +613,7 @@ def refine(plan, directory, signature):
         return plan
     default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
     active = plan["activeJobs"]
-    free = plan["availableBytes"] - plan["reserveBytes"] - active * default_job
+    free = plan["availableBytes"] - plan["reserveBytes"] - active_need(plan)
     # With nothing queued, a big learned peak must not block the job where the default would
     # have let it in: no running job can finish to free memory, so it would only time out.
     need = learned if active else min(learned, default_job)
@@ -538,10 +627,12 @@ def admit(directory, signature=None):
         return None
     try:
         with inspect_slots(directory, create=True) as slots:
-            plan = refine(snapshot(sum(busy for _, busy in slots)), directory, signature)
+            plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+            plan = refine(plan, directory, signature)
             if plan["admissibleJobs"]:
                 # dup keeps the same kernel lock after the probe releases its fd.
                 fd = next(fd for fd, _ in slots if fd is not None)
+                note_slot(fd, estimate=plan["estimatedJobBytes"])
                 return os.dup(fd), plan["memoryHighBytes"]
     finally:
         os.close(guard)
@@ -692,8 +783,10 @@ def read_scope_working():
     reclaimable page cache, which tsc/vitest/bundlers fill up to memory.high, so it would
     overstate every IO-heavy job and starve admission."""
     group = current_group()
-    if group is None:
-        return None
+    return working_bytes(group) if group else None
+
+
+def working_bytes(group):
     try:
         stats = counters(group / "memory.stat")
     except (OSError, ValueError):
@@ -789,37 +882,49 @@ def run(command, seconds=None):
     deadline = time.monotonic() + timeout
     warned = False
     signature = job_key(command)
-    while True:
-        admission = admit(directory, signature)
-        if admission is not None:
-            fd, high = admission
-            os.set_inheritable(fd, True)
-            os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
-            return execute(command, seconds, scope or worker_slice(), high, fd, strict=strict)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            with inspect_slots(directory) as slots:
-                plan = refine(snapshot(sum(busy for _, busy in slots)), directory, signature)
-            active = plan["activeJobs"]
-            # Same rule as refine()/policy(): active jobs at the default estimate, only this one learned.
-            default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
-            needed = max(0, plan["reserveBytes"] + default_job * active + plan["estimatedJobBytes"]
-                         - plan["availableBytes"])
-            detail = f"{active}/{plan['maxJobs']} slots occupied"
-            if needed:
-                detail += f"; needs {needed / GIB:.1f} GiB more available RAM"
-            print(f"[gx] Heavy job not started before timeout ({detail}). Run gx mem-doctor.", file=sys.stderr)
-            return 75
-        if not warned:
-            print("[gx] Waiting for a heavy-job slot and available RAM…", file=sys.stderr)
-            warned = True
-        time.sleep(min(1, remaining))
+    ticket = take_ticket(directory)
+    blocker, blocked_since = None, 0
+    try:
+        while True:
+            now = time.monotonic()
+            ahead = first_in_line(directory, ticket[1])
+            if ahead != blocker:
+                blocker, blocked_since = ahead, now
+            patient = ahead is not None and now - blocked_since < QUEUE_MAX_BLOCK
+            admission = None if patient else admit(directory, signature)
+            if admission is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                report_timeout(directory, signature)
+                return 75
+            if not warned:
+                print("[gx] Waiting for a heavy-job slot and available RAM…", file=sys.stderr)
+                warned = True
+            time.sleep(min(1, remaining))
+    finally:
+        drop_ticket(directory, ticket)
+    fd, high = admission
+    os.set_inheritable(fd, True)
+    os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
+    return execute(command, seconds, scope or worker_slice(), high, fd, strict=strict)
+
+
+def report_timeout(directory, signature):
+    with inspect_slots(directory) as slots:
+        plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+        plan = refine(plan, directory, signature)
+    needed = max(0, plan["reserveBytes"] + active_need(plan) + plan["estimatedJobBytes"] - plan["availableBytes"])
+    detail = f"{plan['activeJobs']}/{plan['maxJobs']} slots occupied"
+    if needed:
+        detail += f"; needs {needed / GIB:.1f} GiB more available RAM"
+    print(f"[gx] Heavy job not started before timeout ({detail}). Run gx mem-doctor.", file=sys.stderr)
 
 
 def diagnose():
     directory = queue_dir()
     with inspect_slots(directory) if check_directory(directory) else contextlib.nullcontext([]) as slots:
-        report = snapshot(sum(busy for _, busy in slots))
+        report = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
     pressure = read("/proc/pressure/memory")
     group = worker_slice()
     report.update(
@@ -847,6 +952,7 @@ def main(args):
         os.close(int(ready))
         if require_scope() and not in_heavy_scope():
             return scope_unavailable()
+        note_scope(int(slot_fd))
         return execute(args[4:], int(seconds) if seconds else None, slot_fd=int(slot_fd), measure=True)
     elif len(args) >= 2 and args[0] == "--":
         return run(args[1:])

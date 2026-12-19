@@ -4,6 +4,8 @@
 
 ### Features
 
+* **heavy queue:** `gx run-heavy` is now fair: after 60 seconds a waiting job goes ahead of every younger one (a first-in-line job that still cannot start stops blocking after 10 minutes)
+* **heavy queue:** a running job reserves only the memory it has not taken yet, instead of being counted twice; a waiting `gx run-heavy` no longer keeps an idle Node process (Node 22.15+)
 * **cleanup:** `gx cleanup --install-timer [--root <dir>]` installs the `gx-worktree-cleanup` systemd user timer, which runs `gx cleanup --discover --apply` every hour so worktrees of merged PRs go away without a manual cleanup; `--uninstall-timer` removes it
 * **cleanup:** `gx cleanup --discover` finds every repository and submodule with linked worktrees under `--root` (default `$HOME`) and prunes merged lanes idle for 60+ minutes in each; dry run unless `--apply`, dirty/active/open-PR worktrees kept, remote branches never deleted in this mode
 * **cleanup:** delete remote branches of merged PRs for any branch name, not just agent/*/work/* (`gx cleanup` / `--delete-remote-branches`); agents instructed to run `gx cleanup` after out-of-band merges
