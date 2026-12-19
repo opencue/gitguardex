@@ -188,7 +188,7 @@ m.check_directory = lambda *a, **k: True
 m.admit = lambda *a, **k: None
 @contextlib.contextmanager
 def slots(directory):
-    yield []
+    yield [(None, True), (None, True)]  # two running jobs without notes
 m.inspect_slots = slots
 total, avail = 64 * ${GIB}, 12 * ${GIB}
 m.snapshot = lambda active: {**m.policy(total, avail, 2), 'availableBytes': avail}

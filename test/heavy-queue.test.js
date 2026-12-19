@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
-const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, mkdtempSync, readFileSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
@@ -215,7 +215,6 @@ test('the launcher becomes the waiter and passes on the exit code and signals', 
   assert.equal(stderr, '');
   assert.ok(existsSync(pidFile));
   assert.equal(Number(readFileSync(pidFile, 'utf8')), child.pid, 'no extra process stays behind');
-  writeFileSync(path.join(cwd, 'python3'), 'not executable');
   const missing = spawnSync(process.execPath, ['-e', launch, index, '--', '/bin/echo', 'ran'], {
     env: { ...env, PATH: cwd },
     encoding: 'utf8'
