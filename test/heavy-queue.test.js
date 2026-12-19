@@ -73,8 +73,21 @@ os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "15"
 started = time.monotonic()
 assert ns["run"](["true"]) == 0
 assert time.monotonic() - started >= 1
-left = [n for n in os.listdir(root / "slots") if "ticket" in n]
-assert left == [stuck[1]], left
+tickets = lambda: [n for n in os.listdir(root / "slots") if "ticket" in n]
+assert tickets() == [stuck[1]], tickets()
+impl["QUEUE_MAX_BLOCK"] = 60
+os.environ.pop("GUARDEX_HEAVY_ACTIVE")  # set by the successful run above
+pid = os.fork()
+if pid == 0:
+    ns["run"](["true"])
+    os._exit(1)
+deadline = time.monotonic() + 10
+while len(tickets()) < 2 and time.monotonic() < deadline:
+    time.sleep(0.02)
+assert len(tickets()) == 2
+os.kill(pid, 15)
+os.waitpid(pid, 0)
+assert tickets() == [stuck[1]], "a stopped waiter leaves the line"
 `
   );
 });

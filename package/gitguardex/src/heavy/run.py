@@ -882,6 +882,9 @@ def run(command, seconds=None):
     deadline = time.monotonic() + timeout
     warned = False
     signature = job_key(command)
+    # A stopped waiter must leave the line cleanly: the default action skips `finally`.
+    leaving = (signal.SIGTERM, signal.SIGHUP)
+    previous = {signum: signal.signal(signum, lambda number, _frame: sys.exit(128 + number)) for signum in leaving}
     ticket = take_ticket(directory)
     blocker, blocked_since = None, 0
     try:
@@ -904,6 +907,8 @@ def run(command, seconds=None):
             time.sleep(min(1, remaining))
     finally:
         drop_ticket(directory, ticket)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
     fd, high = admission
     os.set_inheritable(fd, True)
     os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"

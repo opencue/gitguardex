@@ -442,7 +442,11 @@ async function runHeavy(args) {
   const python = invocation.queued && typeof process.execve === 'function' ? onPath('python3') : null;
   if (python) {
     process.removeAllListeners('warning'); // execve is still marked experimental
-    process.execve(python, ['python3', ...invocation.args], process.env);
+    try {
+      process.execve(python, ['python3', ...invocation.args], process.env);
+    } catch {
+      // Could not switch: wait for a child process instead, as older Node versions do.
+    }
   }
   function launch({ command, args }) {
     return new Promise((resolve, reject) => {
