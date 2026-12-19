@@ -20,14 +20,20 @@ impl = ns["run"].__globals__
 root = Path(sys.argv[2])
 gib = impl["GIB"]
 `;
-  const result = spawnSync('python3', ['-c', prelude + body, runner, cwd], { encoding: 'utf8', timeout: 20000 });
+  const result = spawnSync('python3', ['-c', prelude + body, runner, cwd], {
+    encoding: 'utf8',
+    timeout: 20000
+  });
   assert.equal(result.status, 0, result.stderr);
 }
 
-test('an impatient older waiter goes first; young and dead ones hold nobody back', { skip: !linux }, (t) => {
-  python(
-    t,
-    `
+test(
+  'an impatient older waiter goes first; young and dead ones hold nobody back',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
 def ticket(age):
     real = time.monotonic_ns
     impl["time"].monotonic_ns = lambda: real() - int(age * 10**9)
@@ -49,13 +55,17 @@ assert not (root / dead[1]).exists(), "stale ticket is cleared"
 os.symlink("/etc/passwd", root / ("ticket-" + "0" * 20 + "-1"))
 assert first(root, mine[1]) is None, "a planted symlink is ignored"
 `
-  );
-});
+    );
+  }
+);
 
-test('a first-in-line job that cannot start stops blocking after a while', { skip: !linux }, (t) => {
-  python(
-    t,
-    `
+test(
+  'a first-in-line job that cannot start stops blocking after a while',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
 impl["queue_dir"] = lambda: root / "slots"
 impl["worker_slice"] = lambda: None
 impl["QUEUE_PATIENCE"] = 0
@@ -89,13 +99,17 @@ os.kill(pid, 15)
 os.waitpid(pid, 0)
 assert tickets() == [stuck[1]], "a stopped waiter leaves the line"
 `
-  );
-});
+    );
+  }
+);
 
-test('a job gives way to its repository priority marks before it takes a slot', { skip: !linux }, (t) => {
-  python(
-    t,
-    `
+test(
+  'a job gives way to its repository priority marks before it takes a slot',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
 import subprocess
 repo = root / "repo"
 repo.mkdir()
@@ -146,8 +160,9 @@ task.kill()
 task.wait()
 assert ns["run"](["true"]) == 0, "a mark whose owner is gone does not count"
 `
-  );
-});
+    );
+  }
+);
 
 test('a background process that outlives its job does not keep the slot', { skip: !linux }, (t) => {
   python(
@@ -199,26 +214,34 @@ assert ns["credit_running"]({**plan, "availableBytes": 9 * gib}, root, [(None, T
   );
 });
 
-test('the launcher becomes the waiter and passes on the exit code and signals', { skip: !linux || !process.execve }, async (t) => {
-  const cwd = mkdtempSync(path.join(tmpdir(), 'gx-launch-'));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const env = { ...process.env, GUARDEX_HEAVY_ACTIVE: '1', GUARDEX_HEAVY_QUEUE: '1' };
-  delete env.GUARDEX_HEAVY_REQUIRE_SCOPE;
-  const launch = 'require(process.argv[1]).runHeavy(process.argv.slice(2))';
-  const index = path.join(root, 'package/gitguardex/src/heavy/index.js');
-  const pidFile = path.join(cwd, 'pid');
-  const child = spawn(process.execPath, ['-e', launch, index, '--', 'sh', '-c', `echo $$ > ${pidFile}; exit 7`], { env });
-  let stderr = '';
-  child.stderr.on('data', (chunk) => (stderr += chunk));
-  const [code] = await require('node:events').once(child, 'close');
-  assert.equal(code, 7, stderr);
-  assert.equal(stderr, '');
-  assert.ok(existsSync(pidFile));
-  assert.equal(Number(readFileSync(pidFile, 'utf8')), child.pid, 'no extra process stays behind');
-  const missing = spawnSync(process.execPath, ['-e', launch, index, '--', '/bin/echo', 'ran'], {
-    env: { ...env, PATH: cwd },
-    encoding: 'utf8'
-  });
-  assert.equal(missing.status, 0, missing.stderr);
-  assert.match(missing.stdout, /ran/);
-});
+test(
+  'the launcher becomes the waiter and passes on the exit code and signals',
+  { skip: !linux || !process.execve },
+  async (t) => {
+    const cwd = mkdtempSync(path.join(tmpdir(), 'gx-launch-'));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const env = { ...process.env, GUARDEX_HEAVY_ACTIVE: '1', GUARDEX_HEAVY_QUEUE: '1' };
+    delete env.GUARDEX_HEAVY_REQUIRE_SCOPE;
+    const launch = 'require(process.argv[1]).runHeavy(process.argv.slice(2))';
+    const index = path.join(root, 'package/gitguardex/src/heavy/index.js');
+    const pidFile = path.join(cwd, 'pid');
+    const child = spawn(
+      process.execPath,
+      ['-e', launch, index, '--', 'sh', '-c', `echo $$ > ${pidFile}; exit 7`],
+      { env }
+    );
+    let stderr = '';
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    const [code] = await require('node:events').once(child, 'close');
+    assert.equal(code, 7, stderr);
+    assert.equal(stderr, '');
+    assert.ok(existsSync(pidFile));
+    assert.equal(Number(readFileSync(pidFile, 'utf8')), child.pid, 'no extra process stays behind');
+    const missing = spawnSync(process.execPath, ['-e', launch, index, '--', '/bin/echo', 'ran'], {
+      env: { ...env, PATH: cwd },
+      encoding: 'utf8'
+    });
+    assert.equal(missing.status, 0, missing.stderr);
+    assert.match(missing.stdout, /ran/);
+  }
+);
