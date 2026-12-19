@@ -1,6 +1,7 @@
 """Per-user Linux admission control for foreground build and test commands."""
 import contextlib
 import fcntl
+import glob
 import json
 import os
 from pathlib import Path
@@ -517,6 +518,155 @@ def inspect_slots(directory, create=False):
         yield slots
 
 
+def note_slot(fd, **fields):
+    """Describe the running job in its slot file. Optional: readers fall back to the default estimate."""
+    with contextlib.suppress(OSError):
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps(fields).encode(), 0)
+
+
+def note_scope(fd):
+    """From inside the job's own scope: let the queue see how much it already uses."""
+    if not in_heavy_scope():
+        return
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+        estimate = json.loads(os.pread(fd, 4096, 0))["estimate"]
+        note_slot(fd, estimate=estimate, scope=str(current_group()))
+
+
+def slot_need(directory, index, default_job):
+    """Memory one running job may still claim: its estimate minus what it already uses.
+
+    MemAvailable has already dropped by the used part, so counting the full
+    estimate again would keep the queue shut while there is room. Without a
+    readable scope the whole estimate stays reserved.
+    """
+    try:
+        note = json.loads(read(directory / f"slot-{index}"))
+        estimate = max(default_job, int(note["estimate"]))
+        scope = Path(note["scope"])
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return default_job
+    if CGROUP not in scope.parents or ".." in scope.parts:
+        return estimate
+    return max(0, estimate - (working_bytes(scope) or 0))
+
+
+def credit_running(plan, directory, slots):
+    """Reserve only the memory running jobs have not taken yet."""
+    default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
+    need = sum(slot_need(directory, index, default_job) for index, (_, busy) in enumerate(slots) if busy)
+    free = plan["availableBytes"] - plan["reserveBytes"] - need
+    room = min(plan["maxJobs"] - plan["activeJobs"], free // max(1, plan["estimatedJobBytes"]))
+    return {**plan, "activeNeedBytes": need, "admissibleJobs": max(0, room)}
+
+
+def active_need(plan):
+    default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
+    return plan.get("activeNeedBytes", plan["activeJobs"] * default_job)
+
+
+TICKET = re.compile(r"ticket-([0-9]{20})-[0-9]+")
+QUEUE_PATIENCE = 60  # seconds a job waits before younger ones must let it go first
+QUEUE_MAX_BLOCK = 600  # a first-in-line job that still cannot start stops holding the others back
+
+
+def take_ticket(directory, arrival=None):
+    """Join the line: a locked file named by arrival time. The kernel drops the lock if we die."""
+    name = f"ticket-{arrival or time.monotonic_ns():020d}-{os.getpid()}"
+    # Lock under a temporary name, so nobody sees the ticket unlocked and clears it as stale.
+    temporary = directory / f".{name}"
+    fd, _ = try_lock(temporary, create=True)
+    os.rename(temporary, directory / name)
+    return fd, name
+
+
+def drop_ticket(directory, ticket):
+    fd, name = ticket
+    with contextlib.suppress(OSError):
+        (directory / name).unlink()
+    os.close(fd)
+
+
+QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks in total
+
+
+def load_holds():
+    """This repository's priority marks: `git config guardex.heavyHold "<glob> <minutes>"`.
+
+    A project's own lock can make a job wait after we gave it a slot, so the slot
+    stays taken while nothing runs. With the project's marks known here, the job
+    waits before it gets one. Linked worktrees share the setting.
+    """
+    try:
+        result = subprocess.run(["git", "config", "--local", "--get-all", "guardex.heavyHold"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    holds = []
+    for line in result.stdout.splitlines() if result.returncode == 0 else []:
+        match = re.fullmatch(r"(/.+?)\s+([1-9][0-9]{0,3})", line.strip())
+        if match:
+            holds.append((match[1], int(match[2]) * 60))
+        else:
+            print(f"[gx] Ignoring guardex.heavyHold {line!r}: expected '<absolute glob> <minutes>'.", file=sys.stderr)
+    return holds
+
+
+def ancestors():
+    """Our own pid and every parent's, so work inside a priority task never waits for that task."""
+    pids, pid = set(), os.getpid()
+    while pid > 1 and pid not in pids:
+        pids.add(pid)
+        fields = read(f"/proc/{pid}/stat").rpartition(")")[2].split()
+        pid = int(fields[1]) if len(fields) > 1 else 0
+    return pids
+
+
+def process_start(pid):
+    """Wall-clock start of a live process in epoch seconds, or None."""
+    fields = read(f"/proc/{pid}/stat").rpartition(")")[2].split()
+    uptime = read("/proc/uptime").split()
+    if len(fields) < 20 or not uptime:
+        return None
+    return time.time() - float(uptime[0]) + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+
+
+def active_hold(holds, own):
+    """Path of a live priority mark (`<pid>:<start in epoch ms>`), or None."""
+    for pattern, max_age in holds:
+        for name in sorted(glob.glob(pattern)):
+            match = re.fullmatch(r"([0-9]{1,10}):([0-9]{1,16})", read(name).strip())
+            if not match or int(match[1]) <= 1 or int(match[1]) in own:
+                continue
+            if not 0 <= time.time() - int(match[2]) / 1000 < max_age:
+                continue
+            started = process_start(int(match[1]))
+            # A process younger than the mark got a recycled pid (2 s of clock tolerance).
+            if started is not None and started <= int(match[2]) / 1000 + 2:
+                return name
+    return None
+
+
+def first_in_line(directory, own):
+    """Name of an older live ticket that has run out of patience, or None if we may try."""
+    now = time.monotonic_ns()
+    for name in sorted(entry for entry in os.listdir(directory) if TICKET.fullmatch(entry)):
+        if name >= own or now - int(TICKET.fullmatch(name)[1]) < QUEUE_PATIENCE * 10**9:
+            return None
+        try:
+            fd, busy = try_lock(directory / name)
+        except (OSError, RuntimeError):
+            continue  # vanished while we looked, or not a ticket of ours
+        if busy:
+            return name
+        if fd is not None:  # its owner is gone
+            with contextlib.suppress(OSError):
+                (directory / name).unlink()
+            os.close(fd)
+    return None
+
+
 def refine(plan, directory, signature):
     """Re-estimate admission for one job from its learned peak; unchanged if unknown."""
     learned = learned_job_bytes(directory, signature, plan["memoryHighBytes"])
@@ -524,7 +674,7 @@ def refine(plan, directory, signature):
         return plan
     default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
     active = plan["activeJobs"]
-    free = plan["availableBytes"] - plan["reserveBytes"] - active * default_job
+    free = plan["availableBytes"] - plan["reserveBytes"] - active_need(plan)
     # With nothing queued, a big learned peak must not block the job where the default would
     # have let it in: no running job can finish to free memory, so it would only time out.
     need = learned if active else min(learned, default_job)
@@ -538,10 +688,12 @@ def admit(directory, signature=None):
         return None
     try:
         with inspect_slots(directory, create=True) as slots:
-            plan = refine(snapshot(sum(busy for _, busy in slots)), directory, signature)
+            plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+            plan = refine(plan, directory, signature)
             if plan["admissibleJobs"]:
                 # dup keeps the same kernel lock after the probe releases its fd.
                 fd = next(fd for fd, _ in slots if fd is not None)
+                note_slot(fd, estimate=plan["estimatedJobBytes"])
                 return os.dup(fd), plan["memoryHighBytes"]
     finally:
         os.close(guard)
@@ -692,8 +844,10 @@ def read_scope_working():
     reclaimable page cache, which tsc/vitest/bundlers fill up to memory.high, so it would
     overstate every IO-heavy job and starve admission."""
     group = current_group()
-    if group is None:
-        return None
+    return working_bytes(group) if group else None
+
+
+def working_bytes(group):
     try:
         stats = counters(group / "memory.stat")
     except (OSError, ValueError):
@@ -738,6 +892,17 @@ class WorkingSetSampler:
         return False
 
 
+def release_slot(fd):
+    """Free the slot when the command is done, even if it left a background process behind.
+
+    Every process the job started inherited the lock, so a dev server that outlives
+    its job kept the slot for hours. Unlocking acts on the shared open file.
+    """
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False, measure=False):
     if scope:
         status = run_scope(command, seconds, scope, high, slot_fd, strict=strict)
@@ -752,6 +917,7 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
         pass_fds = () if slot_fd is None else (slot_fd,)
         with WorkingSetSampler() as sampler:
             status, _ = supervise(command, seconds, pass_fds, new_session=seconds is not None)
+        release_slot(slot_fd)
         with contextlib.suppress(Exception):
             # Working set, not memory.peak: page cache is reclaimable and must not block admission.
             # Only complete runs: a failed, interrupted or guard-killed run stops early and
@@ -765,6 +931,7 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
         # Keep the slot locked if the supervisor dies while the child is running.
         pass_fds = () if slot_fd is None else (slot_fd,)
         status, _ = supervise(command, seconds, pass_fds, new_session=True)
+        release_slot(slot_fd)
         return exit_status(status)
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     os.execvp(command[0], command)
@@ -789,37 +956,78 @@ def run(command, seconds=None):
     deadline = time.monotonic() + timeout
     warned = False
     signature = job_key(command)
-    while True:
-        admission = admit(directory, signature)
-        if admission is not None:
-            fd, high = admission
-            os.set_inheritable(fd, True)
-            os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
-            return execute(command, seconds, scope or worker_slice(), high, fd, strict=strict)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            with inspect_slots(directory) as slots:
-                plan = refine(snapshot(sum(busy for _, busy in slots)), directory, signature)
-            active = plan["activeJobs"]
-            # Same rule as refine()/policy(): active jobs at the default estimate, only this one learned.
-            default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
-            needed = max(0, plan["reserveBytes"] + default_job * active + plan["estimatedJobBytes"]
-                         - plan["availableBytes"])
-            detail = f"{active}/{plan['maxJobs']} slots occupied"
-            if needed:
-                detail += f"; needs {needed / GIB:.1f} GiB more available RAM"
-            print(f"[gx] Heavy job not started before timeout ({detail}). Run gx mem-doctor.", file=sys.stderr)
-            return 75
-        if not warned:
-            print("[gx] Waiting for a heavy-job slot and available RAM…", file=sys.stderr)
-            warned = True
-        time.sleep(min(1, remaining))
+    # A stopped waiter must leave the line cleanly: the default action skips `finally`.
+    leaving = (signal.SIGTERM, signal.SIGHUP)
+    previous = {signum: signal.signal(signum, lambda number, _frame: sys.exit(128 + number)) for signum in leaving}
+    hold_shown = None
+    holds = load_holds()
+    own = ancestors() if holds else set()
+    arrival = time.monotonic_ns()
+    ticket, blocker, blocked_since, held_since, held_for = None, None, 0, None, 0
+    try:
+        while True:
+            now = time.monotonic()
+            if held_since is not None:
+                held_for += now - held_since
+            hold = active_hold(holds, own) if held_for < QUEUE_MAX_HOLD else None
+            held_since = now if hold else None
+            if hold:
+                # Step out of line so other repositories can use the slot; our arrival time is kept.
+                if ticket:
+                    # Clear it first: a signal in between must not make `finally` drop it twice.
+                    leaving_ticket, ticket = ticket, None
+                    drop_ticket(directory, leaving_ticket)
+                if hold != hold_shown:
+                    print(f"[gx] Waiting for a priority task to finish ({os.path.basename(hold)})…", file=sys.stderr)
+                    hold_shown = hold
+                admission = None
+            else:
+                ticket = ticket or take_ticket(directory, arrival)
+                ahead = first_in_line(directory, ticket[1])
+                if ahead != blocker:
+                    blocker, blocked_since = ahead, now
+                patient = ahead is not None and now - blocked_since < QUEUE_MAX_BLOCK
+                admission = None if patient else admit(directory, signature)
+            if admission is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if hold:
+                    print(f"[gx] Heavy job not started before timeout (priority task {os.path.basename(hold)}).",
+                          file=sys.stderr)
+                else:
+                    report_timeout(directory, signature)
+                return 75
+            if not warned and not hold:
+                print("[gx] Waiting for a heavy-job slot and available RAM…", file=sys.stderr)
+                warned = True
+            time.sleep(min(1, remaining))
+    finally:
+        if ticket:
+            drop_ticket(directory, ticket)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    fd, high = admission
+    os.set_inheritable(fd, True)
+    os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
+    return execute(command, seconds, scope or worker_slice(), high, fd, strict=strict)
+
+
+def report_timeout(directory, signature):
+    with inspect_slots(directory) as slots:
+        plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+        plan = refine(plan, directory, signature)
+    needed = max(0, plan["reserveBytes"] + active_need(plan) + plan["estimatedJobBytes"] - plan["availableBytes"])
+    detail = f"{plan['activeJobs']}/{plan['maxJobs']} slots occupied"
+    if needed:
+        detail += f"; needs {needed / GIB:.1f} GiB more available RAM"
+    print(f"[gx] Heavy job not started before timeout ({detail}). Run gx mem-doctor.", file=sys.stderr)
 
 
 def diagnose():
     directory = queue_dir()
     with inspect_slots(directory) if check_directory(directory) else contextlib.nullcontext([]) as slots:
-        report = snapshot(sum(busy for _, busy in slots))
+        report = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
     pressure = read("/proc/pressure/memory")
     group = worker_slice()
     report.update(
@@ -847,6 +1055,7 @@ def main(args):
         os.close(int(ready))
         if require_scope() and not in_heavy_scope():
             return scope_unavailable()
+        note_scope(int(slot_fd))
         return execute(args[4:], int(seconds) if seconds else None, slot_fd=int(slot_fd), measure=True)
     elif len(args) >= 2 and args[0] == "--":
         return run(args[1:])

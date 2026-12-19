@@ -419,10 +419,35 @@ function needsPythonFallback(result, invocation) {
   );
 }
 
+/** Full path of an executable on PATH, or null. */
+function onPath(name) {
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    const file = path.join(dir || '.', name);
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      if (fs.statSync(file).isFile()) return file;
+    } catch {
+      // not here
+    }
+  }
+  return null;
+}
+
 async function runHeavy(args) {
   if (args[0] !== '--' || !args[1]) throw new Error('Usage: gx run-heavy -- <command> [args...]');
   const [, command, ...commandArgs] = args;
   const invocation = heavyInvocation(command, commandArgs);
+  // Become the Python waiter instead of keeping an idle Node process next to it: dozens of
+  // agents can wait at once, and their launchers take memory away from the jobs they wait for.
+  const python = invocation.queued && typeof process.execve === 'function' ? onPath('python3') : null;
+  if (python) {
+    process.removeAllListeners('warning'); // execve is still marked experimental
+    try {
+      process.execve(python, ['python3', ...invocation.args], process.env);
+    } catch {
+      // Could not switch: wait for a child process instead, as older Node versions do.
+    }
+  }
   function launch({ command, args }) {
     return new Promise((resolve, reject) => {
       const child = spawn(command, args, { stdio: 'inherit' });

@@ -1,0 +1,247 @@
+const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+const { existsSync, mkdtempSync, readFileSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+
+const root = path.join(__dirname, '..');
+const runner = path.join(root, 'package/gitguardex/src/heavy/run.py');
+const linux = process.platform === 'linux' && spawnSync('python3', ['--version']).status === 0;
+
+function python(t, body) {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'gx-queue-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const prelude = `
+import json, os, runpy, sys, time
+from pathlib import Path
+ns = runpy.run_path(sys.argv[1])
+impl = ns["run"].__globals__
+root = Path(sys.argv[2])
+gib = impl["GIB"]
+`;
+  const result = spawnSync('python3', ['-c', prelude + body, runner, cwd], {
+    encoding: 'utf8',
+    timeout: 20000
+  });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+test(
+  'an impatient older waiter goes first; young and dead ones hold nobody back',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
+def ticket(age):
+    real = time.monotonic_ns
+    impl["time"].monotonic_ns = lambda: real() - int(age * 10**9)
+    try:
+        return ns["take_ticket"](root)
+    finally:
+        impl["time"].monotonic_ns = real
+old, young, mine = ticket(90), ticket(30), ticket(0)
+first = ns["first_in_line"]
+assert first(root, mine[1]) == old[1]
+assert first(root, young[1]) == old[1]
+assert first(root, old[1]) is None, "the oldest may try"
+ns["drop_ticket"](root, old)
+assert first(root, mine[1]) is None, "a 30 s old waiter only races"
+dead = ticket(100)
+os.close(dead[0])  # what the kernel does when the waiter dies
+assert first(root, mine[1]) is None
+assert not (root / dead[1]).exists(), "stale ticket is cleared"
+os.symlink("/etc/passwd", root / ("ticket-" + "0" * 20 + "-1"))
+assert first(root, mine[1]) is None, "a planted symlink is ignored"
+`
+    );
+  }
+);
+
+test(
+  'a first-in-line job that cannot start stops blocking after a while',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
+impl["queue_dir"] = lambda: root / "slots"
+impl["worker_slice"] = lambda: None
+impl["QUEUE_PATIENCE"] = 0
+impl["QUEUE_MAX_BLOCK"] = 1
+impl["execute"] = lambda *a, **k: 0
+impl["snapshot"] = lambda active: {"availableBytes": 8 * gib, "reserveBytes": gib, "maxJobs": 1, "activeJobs": active,
+    "estimatedJobBytes": gib, "defaultJobBytes": gib, "memoryHighBytes": gib, "admissibleJobs": 1 - active}
+os.environ.pop("GUARDEX_HEAVY_ACTIVE", None); os.environ.pop("GUARDEX_HEAVY_REQUIRE_SCOPE", None)
+os.environ["GUARDEX_HEAVY_QUEUE"] = "1"
+ns["check_directory"](root / "slots", create=True)
+stuck = ns["take_ticket"](root / "slots")
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "0"
+assert ns["run"](["true"]) == 75, "waits behind the older job"
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "15"
+started = time.monotonic()
+assert ns["run"](["true"]) == 0
+assert time.monotonic() - started >= 1
+tickets = lambda: [n for n in os.listdir(root / "slots") if "ticket" in n]
+assert tickets() == [stuck[1]], tickets()
+impl["QUEUE_MAX_BLOCK"] = 60
+os.environ.pop("GUARDEX_HEAVY_ACTIVE")  # set by the successful run above
+pid = os.fork()
+if pid == 0:
+    ns["run"](["true"])
+    os._exit(1)
+deadline = time.monotonic() + 10
+while len(tickets()) < 2 and time.monotonic() < deadline:
+    time.sleep(0.02)
+assert len(tickets()) == 2
+os.kill(pid, 15)
+os.waitpid(pid, 0)
+assert tickets() == [stuck[1]], "a stopped waiter leaves the line"
+`
+    );
+  }
+);
+
+test(
+  'a job gives way to its repository priority marks before it takes a slot',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
+import subprocess
+repo = root / "repo"
+repo.mkdir()
+subprocess.run(["git", "init", "-q", str(repo)], check=True)
+os.chdir(repo)
+assert ns["load_holds"]() == []
+for value in (f"{root}/marks/release 20", f"{root}/marks/browser-* 10", "relative/* 5"):
+    subprocess.run(["git", "config", "--add", "guardex.heavyHold", value], check=True)
+holds = ns["load_holds"]()
+assert holds == [(f"{root}/marks/release", 1200), (f"{root}/marks/browser-*", 600)], holds
+marks = root / "marks"
+marks.mkdir()
+task = subprocess.Popen(["sleep", "30"])
+now = int(time.time() * 1000)
+active = lambda own=(): ns["active_hold"](holds, set(own))
+mark = marks / "browser-1"
+assert active() is None
+mark.write_text(f"{task.pid}:{now}")
+assert active() == str(mark)
+assert active([task.pid]) is None, "work inside the priority task does not wait for it"
+assert os.getpid() in ns["ancestors"]() and os.getppid() in ns["ancestors"]()
+mark.write_text(f"{task.pid}:{now - 601_000}")
+assert active() is None, "an old mark expires"
+mark.write_text(f"{task.pid}:{now - 60_000}")
+assert active() is None, "a process younger than the mark only reuses the pid"
+mark.write_text("garbage")
+assert active() is None
+
+impl["queue_dir"] = lambda: root / "slots"
+impl["worker_slice"] = lambda: None
+impl["execute"] = lambda *a, **k: 0
+impl["snapshot"] = lambda active: {"availableBytes": 8 * gib, "reserveBytes": gib, "maxJobs": 2, "activeJobs": active,
+    "estimatedJobBytes": gib, "defaultJobBytes": gib, "memoryHighBytes": gib, "admissibleJobs": 1 - active}
+for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE"):
+    os.environ.pop(name, None)
+os.environ["GUARDEX_HEAVY_QUEUE"] = "1"
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "1"
+mark.write_text(f"{task.pid}:{now}")
+assert ns["run"](["true"]) == 75, "held"
+left = os.listdir(root / "slots")
+assert not [n for n in left if "ticket" in n or n.startswith("slot")], "a held job takes no slot and blocks nobody"
+impl["QUEUE_MAX_HOLD"] = 1
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "15"
+assert ns["run"](["true"]) == 0, "endless marks stop holding a job back"
+os.environ.pop("GUARDEX_HEAVY_ACTIVE")
+impl["QUEUE_MAX_HOLD"] = 1200
+task.kill()
+task.wait()
+assert ns["run"](["true"]) == 0, "a mark whose owner is gone does not count"
+`
+    );
+  }
+);
+
+test('a background process that outlives its job does not keep the slot', { skip: !linux }, (t) => {
+  python(
+    t,
+    `
+import signal
+slot = root / "slot-0"
+fd, _ = ns["try_lock"](slot, create=True)
+os.set_inheritable(fd, True)
+job = "sleep 30 >/dev/null 2>&1 & echo $! > " + str(root / "pid")
+assert ns["execute"](["sh", "-c", job], 20, slot_fd=fd) == 0
+pid = int((root / "pid").read_text())
+try:
+    assert any(os.path.realpath(f"/proc/{pid}/fd/{n}") == str(slot) for n in os.listdir(f"/proc/{pid}/fd")), "inherited"
+    assert ns["try_lock"](slot)[1] is False, "the slot is free again"
+finally:
+    os.kill(pid, signal.SIGKILL)
+`
+  );
+});
+
+test('running jobs reserve only what they have not taken yet', { skip: !linux }, (t) => {
+  python(
+    t,
+    `
+impl["CGROUP"] = root
+scope = root / "a.scope"
+scope.mkdir()
+(scope / "memory.stat").write_text(f"anon {gib * 3 // 2}\\nfile {9 * gib}\\nkernel 0\\n")
+slot = root / "slot-0"
+need = lambda: ns["slot_need"](root, 0, 2 * gib)
+assert need() == 2 * gib, "no note: full default"
+slot.write_text(json.dumps({"estimate": 3 * gib}))
+assert need() == 2 * gib, "started, scope not known yet"
+slot.write_text(json.dumps({"estimate": 3 * gib, "scope": str(scope)}))
+assert need() == 3 * gib // 2, "page cache does not count as used"
+slot.write_text(json.dumps({"estimate": gib, "scope": str(root / "gone.scope")}))
+assert need() == 2 * gib, "a vanished scope keeps the full reserve"
+slot.write_text(json.dumps({"estimate": 3 * gib, "scope": "/etc"}))
+assert need() == 3 * gib, "never read outside the cgroup tree"
+slot.write_text(json.dumps({"estimate": 2 * gib, "scope": str(scope)}))
+plan = {"availableBytes": 10 * gib, "reserveBytes": 7 * gib, "maxJobs": 3, "activeJobs": 1,
+        "estimatedJobBytes": 2 * gib, "defaultJobBytes": 2 * gib, "memoryHighBytes": 4 * gib}
+credited = ns["credit_running"](plan, root, [(None, True), (3, False), (4, False)])
+assert credited["activeNeedBytes"] == gib // 2
+assert credited["admissibleJobs"] == 1
+assert ns["credit_running"]({**plan, "availableBytes": 9 * gib}, root, [(None, True)])["admissibleJobs"] == 0
+`
+  );
+});
+
+test(
+  'the launcher becomes the waiter and passes on the exit code and signals',
+  { skip: !linux || !process.execve },
+  async (t) => {
+    const cwd = mkdtempSync(path.join(tmpdir(), 'gx-launch-'));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const env = { ...process.env, GUARDEX_HEAVY_ACTIVE: '1', GUARDEX_HEAVY_QUEUE: '1' };
+    delete env.GUARDEX_HEAVY_REQUIRE_SCOPE;
+    const launch = 'require(process.argv[1]).runHeavy(process.argv.slice(2))';
+    const index = path.join(root, 'package/gitguardex/src/heavy/index.js');
+    const pidFile = path.join(cwd, 'pid');
+    const child = spawn(
+      process.execPath,
+      ['-e', launch, index, '--', 'sh', '-c', `echo $$ > ${pidFile}; exit 7`],
+      { env }
+    );
+    let stderr = '';
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    const [code] = await require('node:events').once(child, 'close');
+    assert.equal(code, 7, stderr);
+    assert.equal(stderr, '');
+    assert.ok(existsSync(pidFile));
+    assert.equal(Number(readFileSync(pidFile, 'utf8')), child.pid, 'no extra process stays behind');
+    const missing = spawnSync(process.execPath, ['-e', launch, index, '--', '/bin/echo', 'ran'], {
+      env: { ...env, PATH: cwd },
+      encoding: 'utf8'
+    });
+    assert.equal(missing.status, 0, missing.stderr);
+    assert.match(missing.stdout, /ran/);
+  }
+);
