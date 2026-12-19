@@ -23,6 +23,20 @@ stops holding the others back. A job that gives up (`GUARDEX_HEAVY_WAIT_SECONDS`
 default 120) loses its place, so prefer one long wait to a retry loop. For running
 jobs the queue reserves only the memory they have not taken yet.
 
+If a project has its own lock for priority work, tell the queue about it. Otherwise
+a job gets a slot and then idles inside it. The setting belongs to one repository
+and covers all its linked worktrees:
+
+```bash
+git config --add guardex.heavyHold '/tmp/my-lock/release 20'
+git config --add guardex.heavyHold '/tmp/my-lock/browser-* 10'
+```
+
+Each value is an absolute path or glob and the number of minutes a mark stays
+valid. A mark contains `<pid>:<start in epoch ms>` and counts while that process
+lives. New jobs of that repository wait, for 20 minutes in total at most; running
+jobs, other repositories and work started by the marked process are not affected.
+
 The queue admits one job per 4 CPU cores (and per 8 GiB RAM), and each scope
 gets an equal share of the CPU (`CPUQuota`), because test runners such as
 `node --test`, Jest, and Vitest start a worker per core. Override the share with

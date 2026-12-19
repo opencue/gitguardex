@@ -1,6 +1,7 @@
 """Per-user Linux admission control for foreground build and test commands."""
 import contextlib
 import fcntl
+import glob
 import json
 import os
 from pathlib import Path
@@ -570,9 +571,9 @@ QUEUE_PATIENCE = 60  # seconds a job waits before younger ones must let it go fi
 QUEUE_MAX_BLOCK = 600  # a first-in-line job that still cannot start stops holding the others back
 
 
-def take_ticket(directory):
+def take_ticket(directory, arrival=None):
     """Join the line: a locked file named by arrival time. The kernel drops the lock if we die."""
-    name = f"ticket-{time.monotonic_ns():020d}-{os.getpid()}"
+    name = f"ticket-{arrival or time.monotonic_ns():020d}-{os.getpid()}"
     # Lock under a temporary name, so nobody sees the ticket unlocked and clears it as stale.
     temporary = directory / f".{name}"
     fd, _ = try_lock(temporary, create=True)
@@ -585,6 +586,55 @@ def drop_ticket(directory, ticket):
     with contextlib.suppress(OSError):
         (directory / name).unlink()
     os.close(fd)
+
+
+QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks in total
+
+
+def load_holds():
+    """This repository's priority marks: `git config guardex.heavyHold "<glob> <minutes>"`.
+
+    A project's own lock can make a job wait after we gave it a slot, so the slot
+    stays taken while nothing runs. With the project's marks known here, the job
+    waits before it gets one. Linked worktrees share the setting.
+    """
+    try:
+        result = subprocess.run(["git", "config", "--local", "--get-all", "guardex.heavyHold"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    holds = []
+    for line in result.stdout.splitlines() if result.returncode == 0 else []:
+        match = re.fullmatch(r"(/.+?)\s+([1-9][0-9]{0,3})", line.strip())
+        if match:
+            holds.append((match[1], int(match[2]) * 60))
+        else:
+            print(f"[gx] Ignoring guardex.heavyHold {line!r}: expected '<absolute glob> <minutes>'.", file=sys.stderr)
+    return holds
+
+
+def ancestors():
+    """Our own pid and every parent's, so work inside a priority task never waits for that task."""
+    pids, pid = set(), os.getpid()
+    while pid > 1 and pid not in pids:
+        pids.add(pid)
+        fields = read(f"/proc/{pid}/stat").rpartition(")")[2].split()
+        pid = int(fields[1]) if len(fields) > 1 else 0
+    return pids
+
+
+def active_hold(holds, own):
+    """Path of a live priority mark (`<pid>:<start in epoch ms>`), or None."""
+    for pattern, max_age in holds:
+        for name in sorted(glob.glob(pattern)):
+            match = re.fullmatch(r"([0-9]{1,10}):([0-9]{1,16})", read(name).strip())
+            if not match or int(match[1]) <= 1 or int(match[1]) in own:
+                continue
+            if not 0 <= time.time() - int(match[2]) / 1000 < max_age:
+                continue
+            if Path(f"/proc/{match[1]}").exists():
+                return name
+    return None
 
 
 def first_in_line(directory, own):
@@ -885,28 +935,51 @@ def run(command, seconds=None):
     # A stopped waiter must leave the line cleanly: the default action skips `finally`.
     leaving = (signal.SIGTERM, signal.SIGHUP)
     previous = {signum: signal.signal(signum, lambda number, _frame: sys.exit(128 + number)) for signum in leaving}
-    ticket = take_ticket(directory)
-    blocker, blocked_since = None, 0
+    hold_shown = False
+    holds = load_holds()
+    own = ancestors() if holds else set()
+    arrival = time.monotonic_ns()
+    ticket, blocker, blocked_since, held_since, held_for = None, None, 0, None, 0
     try:
         while True:
             now = time.monotonic()
-            ahead = first_in_line(directory, ticket[1])
-            if ahead != blocker:
-                blocker, blocked_since = ahead, now
-            patient = ahead is not None and now - blocked_since < QUEUE_MAX_BLOCK
-            admission = None if patient else admit(directory, signature)
+            if held_since is not None:
+                held_for += now - held_since
+            hold = active_hold(holds, own) if held_for < QUEUE_MAX_HOLD else None
+            held_since = now if hold else None
+            if hold:
+                # Step out of line so other repositories can use the slot; our arrival time is kept.
+                if ticket:
+                    drop_ticket(directory, ticket)
+                    ticket = None
+                if not hold_shown:
+                    print(f"[gx] Waiting for a priority task to finish ({os.path.basename(hold)})…", file=sys.stderr)
+                    hold_shown = True
+                admission = None
+            else:
+                ticket = ticket or take_ticket(directory, arrival)
+                ahead = first_in_line(directory, ticket[1])
+                if ahead != blocker:
+                    blocker, blocked_since = ahead, now
+                patient = ahead is not None and now - blocked_since < QUEUE_MAX_BLOCK
+                admission = None if patient else admit(directory, signature)
             if admission is not None:
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                report_timeout(directory, signature)
+                if hold:
+                    print(f"[gx] Heavy job not started before timeout (priority task {os.path.basename(hold)}).",
+                          file=sys.stderr)
+                else:
+                    report_timeout(directory, signature)
                 return 75
-            if not warned:
+            if not warned and not hold:
                 print("[gx] Waiting for a heavy-job slot and available RAM…", file=sys.stderr)
                 warned = True
             time.sleep(min(1, remaining))
     finally:
-        drop_ticket(directory, ticket)
+        if ticket:
+            drop_ticket(directory, ticket)
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     fd, high = admission

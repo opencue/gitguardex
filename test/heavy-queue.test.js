@@ -92,6 +92,61 @@ assert tickets() == [stuck[1]], "a stopped waiter leaves the line"
   );
 });
 
+test('a job gives way to its repository priority marks before it takes a slot', { skip: !linux }, (t) => {
+  python(
+    t,
+    `
+import subprocess
+repo = root / "repo"
+repo.mkdir()
+subprocess.run(["git", "init", "-q", str(repo)], check=True)
+os.chdir(repo)
+assert ns["load_holds"]() == []
+for value in (f"{root}/marks/release 20", f"{root}/marks/browser-* 10", "relative/* 5"):
+    subprocess.run(["git", "config", "--add", "guardex.heavyHold", value], check=True)
+holds = ns["load_holds"]()
+assert holds == [(f"{root}/marks/release", 1200), (f"{root}/marks/browser-*", 600)], holds
+marks = root / "marks"
+marks.mkdir()
+task = subprocess.Popen(["sleep", "30"])
+now = int(time.time() * 1000)
+active = lambda own=(): ns["active_hold"](holds, set(own))
+mark = marks / "browser-1"
+assert active() is None
+mark.write_text(f"{task.pid}:{now}")
+assert active() == str(mark)
+assert active([task.pid]) is None, "work inside the priority task does not wait for it"
+assert os.getpid() in ns["ancestors"]() and os.getppid() in ns["ancestors"]()
+mark.write_text(f"{task.pid}:{now - 601_000}")
+assert active() is None, "an old mark expires"
+mark.write_text("garbage")
+assert active() is None
+
+impl["queue_dir"] = lambda: root / "slots"
+impl["worker_slice"] = lambda: None
+impl["execute"] = lambda *a, **k: 0
+impl["snapshot"] = lambda active: {"availableBytes": 8 * gib, "reserveBytes": gib, "maxJobs": 2, "activeJobs": active,
+    "estimatedJobBytes": gib, "defaultJobBytes": gib, "memoryHighBytes": gib, "admissibleJobs": 1 - active}
+for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE"):
+    os.environ.pop(name, None)
+os.environ["GUARDEX_HEAVY_QUEUE"] = "1"
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "1"
+mark.write_text(f"{task.pid}:{now}")
+assert ns["run"](["true"]) == 75, "held"
+left = os.listdir(root / "slots")
+assert not [n for n in left if "ticket" in n or n.startswith("slot")], "a held job takes no slot and blocks nobody"
+impl["QUEUE_MAX_HOLD"] = 1
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "15"
+assert ns["run"](["true"]) == 0, "endless marks stop holding a job back"
+os.environ.pop("GUARDEX_HEAVY_ACTIVE")
+impl["QUEUE_MAX_HOLD"] = 1200
+task.kill()
+task.wait()
+assert ns["run"](["true"]) == 0, "a mark whose owner is gone does not count"
+`
+  );
+});
+
 test('running jobs reserve only what they have not taken yet', { skip: !linux }, (t) => {
   python(
     t,
