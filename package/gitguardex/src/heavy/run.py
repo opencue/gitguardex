@@ -892,6 +892,17 @@ class WorkingSetSampler:
         return False
 
 
+def release_slot(fd):
+    """Free the slot when the command is done, even if it left a background process behind.
+
+    Every process the job started inherited the lock, so a dev server that outlives
+    its job kept the slot for hours. Unlocking acts on the shared open file.
+    """
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False, measure=False):
     if scope:
         status = run_scope(command, seconds, scope, high, slot_fd, strict=strict)
@@ -906,6 +917,7 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
         pass_fds = () if slot_fd is None else (slot_fd,)
         with WorkingSetSampler() as sampler:
             status, _ = supervise(command, seconds, pass_fds, new_session=seconds is not None)
+        release_slot(slot_fd)
         with contextlib.suppress(Exception):
             # Working set, not memory.peak: page cache is reclaimable and must not block admission.
             # Only complete runs: a failed, interrupted or guard-killed run stops early and
@@ -919,6 +931,7 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
         # Keep the slot locked if the supervisor dies while the child is running.
         pass_fds = () if slot_fd is None else (slot_fd,)
         status, _ = supervise(command, seconds, pass_fds, new_session=True)
+        release_slot(slot_fd)
         return exit_status(status)
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     os.execvp(command[0], command)

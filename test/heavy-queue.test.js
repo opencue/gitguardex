@@ -149,6 +149,26 @@ assert ns["run"](["true"]) == 0, "a mark whose owner is gone does not count"
   );
 });
 
+test('a background process that outlives its job does not keep the slot', { skip: !linux }, (t) => {
+  python(
+    t,
+    `
+import signal
+slot = root / "slot-0"
+fd, _ = ns["try_lock"](slot, create=True)
+os.set_inheritable(fd, True)
+job = "sleep 30 >/dev/null 2>&1 & echo $! > " + str(root / "pid")
+assert ns["execute"](["sh", "-c", job], 20, slot_fd=fd) == 0
+pid = int((root / "pid").read_text())
+try:
+    assert any(os.path.realpath(f"/proc/{pid}/fd/{n}") == str(slot) for n in os.listdir(f"/proc/{pid}/fd")), "inherited"
+    assert ns["try_lock"](slot)[1] is False, "the slot is free again"
+finally:
+    os.kill(pid, signal.SIGKILL)
+`
+  );
+});
+
 test('running jobs reserve only what they have not taken yet', { skip: !linux }, (t) => {
   python(
     t,
