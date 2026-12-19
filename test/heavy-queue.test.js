@@ -119,6 +119,8 @@ assert active([task.pid]) is None, "work inside the priority task does not wait 
 assert os.getpid() in ns["ancestors"]() and os.getppid() in ns["ancestors"]()
 mark.write_text(f"{task.pid}:{now - 601_000}")
 assert active() is None, "an old mark expires"
+mark.write_text(f"{task.pid}:{now - 60_000}")
+assert active() is None, "a process younger than the mark only reuses the pid"
 mark.write_text("garbage")
 assert active() is None
 

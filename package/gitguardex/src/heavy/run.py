@@ -623,6 +623,15 @@ def ancestors():
     return pids
 
 
+def process_start(pid):
+    """Wall-clock start of a live process in epoch seconds, or None."""
+    fields = read(f"/proc/{pid}/stat").rpartition(")")[2].split()
+    uptime = read("/proc/uptime").split()
+    if len(fields) < 20 or not uptime:
+        return None
+    return time.time() - float(uptime[0]) + int(fields[19]) / os.sysconf("SC_CLK_TCK")
+
+
 def active_hold(holds, own):
     """Path of a live priority mark (`<pid>:<start in epoch ms>`), or None."""
     for pattern, max_age in holds:
@@ -632,7 +641,9 @@ def active_hold(holds, own):
                 continue
             if not 0 <= time.time() - int(match[2]) / 1000 < max_age:
                 continue
-            if Path(f"/proc/{match[1]}").exists():
+            started = process_start(int(match[1]))
+            # A process younger than the mark got a recycled pid (2 s of clock tolerance).
+            if started is not None and started <= int(match[2]) / 1000 + 2:
                 return name
     return None
 
@@ -935,7 +946,7 @@ def run(command, seconds=None):
     # A stopped waiter must leave the line cleanly: the default action skips `finally`.
     leaving = (signal.SIGTERM, signal.SIGHUP)
     previous = {signum: signal.signal(signum, lambda number, _frame: sys.exit(128 + number)) for signum in leaving}
-    hold_shown = False
+    hold_shown = None
     holds = load_holds()
     own = ancestors() if holds else set()
     arrival = time.monotonic_ns()
@@ -950,11 +961,12 @@ def run(command, seconds=None):
             if hold:
                 # Step out of line so other repositories can use the slot; our arrival time is kept.
                 if ticket:
-                    drop_ticket(directory, ticket)
-                    ticket = None
-                if not hold_shown:
+                    # Clear it first: a signal in between must not make `finally` drop it twice.
+                    leaving_ticket, ticket = ticket, None
+                    drop_ticket(directory, leaving_ticket)
+                if hold != hold_shown:
                     print(f"[gx] Waiting for a priority task to finish ({os.path.basename(hold)})…", file=sys.stderr)
-                    hold_shown = True
+                    hold_shown = hold
                 admission = None
             else:
                 ticket = ticket or take_ticket(directory, arrival)
