@@ -657,13 +657,14 @@ def boot_id():
 
 
 def load_wait(text):
-    """A wait note as {arrival, waited, blocker, blocked}, or None when it is unusable."""
+    """A wait note as {arrival, waited, held, blocker, blocked}, or None when it is unusable."""
     try:
         note = json.loads(text)
         # Arrival times are monotonic, so they mean nothing after a reboot.
         if note["boot"] != boot_id():
             return None
         return {"arrival": int(note["arrival"]), "waited": max(0.0, float(note["waited"])),
+                "held": max(0.0, float(note.get("held", 0))),  # absent in notes of older versions
                 "blocker": note["blocker"], "blocked": max(0.0, float(note["blocked"]))}
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return None
@@ -698,9 +699,11 @@ def remember_wait(note, earlier, attempt):
             if earlier and saved and saved["arrival"] <= earlier["arrival"]:
                 wait["arrival"] = earlier["arrival"]
                 wait["waited"] += earlier["waited"]
+                wait["held"] += earlier["held"]
             if saved:
                 wait["arrival"] = min(wait["arrival"], saved["arrival"])
                 wait["waited"] = max(wait["waited"], saved["waited"])
+                wait["held"] = max(wait["held"], saved["held"])
                 if saved["blocker"] == wait["blocker"]:
                     wait["blocked"] = max(wait["blocked"], saved["blocked"])
             file.seek(0)
@@ -709,7 +712,7 @@ def remember_wait(note, earlier, attempt):
     return wait["waited"]
 
 
-QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks in total
+QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks, over all its attempts
 
 
 def load_holds(cwd=None):
@@ -753,12 +756,15 @@ def process_start(pid):
     return time.time() - float(uptime[0]) + int(fields[19]) / os.sysconf("SC_CLK_TCK")
 
 
-def active_hold(holds, own):
-    """Path of a live priority mark (`<pid>:<start in epoch ms>`), or None."""
+def active_hold(holds, own, small=False):
+    """Path of a live priority mark (`<pid>:<start in epoch ms>`), or None.
+
+    A mark that ends in `:shared` holds back only big jobs: `small` looks past it.
+    """
     for pattern, max_age in holds:
         for name in sorted(glob.glob(pattern)):
-            match = re.fullmatch(r"([0-9]{1,10}):([0-9]{1,16})", read(name).strip())
-            if not match or int(match[1]) <= 1 or int(match[1]) in own:
+            match = re.fullmatch(r"([0-9]{1,10}):([0-9]{1,16})(:shared)?", read(name).strip())
+            if not match or int(match[1]) <= 1 or int(match[1]) in own or (small and match[3]):
                 continue
             if not 0 <= time.time() - int(match[2]) / 1000 < max_age:
                 continue
@@ -767,6 +773,21 @@ def active_hold(holds, own):
             if started is not None and started <= int(match[2]) / 1000 + 2:
                 return name
     return None
+
+
+SMALL_JOB = 3 * GIB // 2  # learned peak of a job that may run beside a `:shared` priority task
+SHARED_SPARE = GIB  # what must stay available for that task on top of the reserve
+
+
+def fits_beside(directory, signature):
+    """Whether a job known to be small also leaves room for a priority task that shares the machine."""
+    learned = learned_job_bytes(directory, signature, 2 * SMALL_JOB)
+    if learned is None or learned > SMALL_JOB:
+        return False
+    with inspect_slots(directory) as slots:
+        plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+    plan["availableBytes"] -= SHARED_SPARE
+    return refine(plan, directory, signature)["admissibleJobs"] > 0
 
 
 def first_in_line(directory, own):
@@ -817,13 +838,14 @@ def refine(plan, directory, signature, waited=0):
     return {**plan, "admissibleJobs": max(0, min(plan["maxJobs"] - plan["activeJobs"], free // max(1, need)))}
 
 
-def admit(directory, signature=None, waited=0):
+def admit(directory, signature=None, waited=0, spare=0):
     guard, _ = try_lock(directory / "admission", create=True)
     if guard is None:
         return None
     try:
         with inspect_slots(directory, create=True) as slots:
             plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+            plan["availableBytes"] -= spare
             plan = refine(plan, directory, signature, waited)
             if plan["admissibleJobs"]:
                 # dup keeps the same kernel lock after the probe releases its fd.
@@ -1122,13 +1144,16 @@ def run(command, seconds=None):
     blocker, blocked = (earlier["blocker"], earlier["blocked"]) if earlier else (None, 0.0)
     behind_since = None
     waited = None
+    # How long this attempt gave way to priority marks. Earlier attempts count too: otherwise retries never reach the limit.
+    held_since, held_for, held_before = None, 0.0, earlier["held"] if earlier else 0.0
 
     def save_wait():
-        return remember_wait(note, earlier, {"arrival": joined, "waited": time.monotonic() - started,
+        held = held_for + (time.monotonic() - held_since if held_since is not None else 0)
+        return remember_wait(note, earlier, {"arrival": joined, "waited": time.monotonic() - started, "held": held,
                                              "blocker": blocker, "blocked": blocked})
 
     admission = None
-    ticket, held_since, held_for = None, None, 0
+    ticket = None
     try:
         while True:
             now = time.monotonic()
@@ -1136,7 +1161,10 @@ def run(command, seconds=None):
                 held_for += now - held_since
             with contextlib.suppress(OSError):
                 os.utime(note)  # a job that is waiting again has not been given up
-            hold = active_hold(holds, own) if held_for < QUEUE_MAX_HOLD else None
+            hold = active_hold(holds, own) if held_before + held_for < QUEUE_MAX_HOLD else None
+            spare = 0
+            if hold and not active_hold(holds, own, small=True) and fits_beside(directory, signature):
+                hold, spare = None, SHARED_SPARE
             held_since = now if hold else None
             if hold:
                 # Step out of line so other repositories can use the slot; our arrival time is kept.
@@ -1145,7 +1173,9 @@ def run(command, seconds=None):
                     leaving_ticket, ticket = ticket, None
                     drop_ticket(directory, leaving_ticket)
                 if hold != hold_shown:
-                    print(f"[gx] Waiting for a priority task to finish ({os.path.basename(hold)})…", file=sys.stderr)
+                    left = -int(-(QUEUE_MAX_HOLD - held_before - held_for) // 60)
+                    print(f"[gx] Waiting for a priority task to finish ({os.path.basename(hold)}), "
+                          f"at most {left} min more…", file=sys.stderr)
                     hold_shown = hold
                 admission = None
                 behind_since = None
@@ -1161,8 +1191,9 @@ def run(command, seconds=None):
                 behind_since = now if ahead else None
                 patient = ahead is not None and blocked < QUEUE_MAX_BLOCK
                 # Starting small is only safe in a scope whose limit can follow free RAM.
-                in_line = (time.monotonic_ns() - arrival) / 10**9 if scope else 0
-                admission = None if patient else admit(directory, signature, in_line)
+                # Not beside a priority task: there the whole job has to fit.
+                in_line = (time.monotonic_ns() - arrival) / 10**9 if scope and not spare else 0
+                admission = None if patient else admit(directory, signature, in_line, spare)
             if admission is not None:
                 break
             remaining = deadline - time.monotonic()
