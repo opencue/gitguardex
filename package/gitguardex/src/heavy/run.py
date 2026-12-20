@@ -680,9 +680,9 @@ def load_holds(cwd=None):
     return holds
 
 
-def ancestors():
-    """Our own pid and every parent's, so work inside a priority task never waits for that task."""
-    pids, pid = set(), os.getpid()
+def ancestors(pid=None):
+    """The pid (default: ours) and every parent's, so work inside a priority task never waits for that task."""
+    pids, pid = set(), pid or os.getpid()
     while pid > 1 and pid not in pids:
         pids.add(pid)
         fields = read(f"/proc/{pid}/stat").rpartition(")")[2].split()
@@ -1191,7 +1191,12 @@ def running_job(directory, index):
 
 def locked_slots(directory):
     """(None, busy) per slot, read from /proc/locks: probing with a lock could turn a starting job away."""
-    held = {line.split()[5] for line in read("/proc/locks").splitlines() if " FLOCK " in line and "->" not in line}
+    try:
+        table = Path("/proc/locks").read_text()
+    except OSError:
+        with inspect_slots(directory) as slots:
+            return [(None, busy) for _, busy in slots]
+    held = {line.split()[5] for line in table.splitlines() if " FLOCK " in line and "->" not in line}
     slots = []
     for index in range(MAX_SLOTS):
         try:
@@ -1255,7 +1260,7 @@ def queue():
             oldest = len(waiting), arrival
     # A job that gives way to its project's priority task has stepped out of line and has no ticket.
     in_line = {job["pid"] for job in waiting}
-    marks = {}  # one lookup per repository: many jobs usually wait for the same task
+    holds = {}  # one git call per repository: many jobs usually wait for the same task
     for entry in os.listdir("/proc"):
         if not entry.isdigit() or int(entry) in in_line:
             continue
@@ -1264,13 +1269,14 @@ def queue():
         if job and job["kind"] == "waiter" and not read(f"/proc/{entry}/task/{entry}/children").split():
             started = process_start(job["pid"])
             repo = repo_key(job["directory"])
-            if repo not in marks:
-                marks[repo] = active_hold(load_holds(job["directory"]), set()) if repo else None
-            if not marks[repo]:
+            if repo not in holds:
+                holds[repo] = load_holds(job["directory"]) if repo else []
+            mark = active_hold(holds[repo], ancestors(job["pid"])) if holds[repo] else None
+            if not mark:
                 continue  # between two steps, not held
             held.append({"pid": job["pid"], "directory": job["directory"], "command": job["command"],
                          "seconds": started and max(0, round(time.time() - started)),
-                         "reason": "priority", "mark": marks[repo]})
+                         "reason": "priority", "mark": mark})
     print(json.dumps({**plan, "running": running, "waiting": waiting, "held": held}))
 
 
