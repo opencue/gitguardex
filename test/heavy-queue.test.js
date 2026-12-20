@@ -154,6 +154,7 @@ mark.write_text(f"{task.pid}:{now}")
 assert ns["run"](["true"]) == 75, "held"
 left = os.listdir(root / "slots")
 assert not [n for n in left if "ticket" in n or n.startswith("slot")], "a held job takes no slot and blocks nobody"
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "0"  # one look per run is enough here
 mark.write_text(f"{task.pid}:{now}:shared")
 key = ns["job_key"](["true"])
 assert ns["run"](["true"]) == 75, "a job of unknown size waits for a shared mark"
@@ -177,6 +178,7 @@ assert ns["run"](["true"]) == 75, "a mark without :shared holds back small jobs 
 (root / "slots" / "peaks.json").unlink()
 for waited in (root / "slots").glob("wait-*"):
     waited.unlink()
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "1"
 impl["QUEUE_MAX_HOLD"] = 4
 attempts = 0
 while ns["run"](["true"]) == 75:
