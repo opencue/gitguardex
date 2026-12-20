@@ -410,6 +410,7 @@ with tempfile.TemporaryDirectory() as name:
         return ns["load_wait"](note.read_text())
     assert left(100, 100) is None, "its own place is spent"
     assert left(200, 100)["waited"] == 9, "a later attempt keeps its place"
+    assert left(100, 200)["waited"] == 9, "and so does an earlier one"
     assert left(100, None)["waited"] == 9, "a full start spent its place before the scope"
     note.unlink()
     impl["worker_slice"] = lambda: None
@@ -418,6 +419,19 @@ with tempfile.TemporaryDirectory() as name:
     assert not any(busy for _, busy in ns["locked_slots"](directory))
     assert note.exists(), "it keeps its place for the next attempt"
     assert ns["load_wait"](note.read_text())
-    assert ns["wait_and_run"](["true"], None, {}) == 0 and not ns["load_wait"](note.read_text())
+    def execute(*args, **more):
+        assert "GUARDEX_HEAVY_ARRIVAL" not in os.environ, "a full start ignores a value from outside"
+        raise OSError("setup failed")
+    impl["execute"] = execute
+    os.environ["GUARDEX_HEAVY_ARRIVAL"] = "junk"
+    try:
+        ns["wait_and_run"](["true"], None, {})
+    except OSError as error:
+        assert str(error) == "setup failed"
+    else:
+        raise AssertionError("the error is passed on")
+    assert "GUARDEX_HEAVY_ACTIVE" not in os.environ
+    assert not any(busy for _, busy in ns["locked_slots"](directory)), "the slot is free again"
+    assert not ns["load_wait"](note.read_text()), "a full start spends its place"
 `);
 });

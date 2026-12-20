@@ -724,7 +724,7 @@ def remember_wait(note, earlier, attempt):
 
 
 def spend_wait(note, arrival):
-    """Empty the note of a job that has started, unless it belongs to an attempt that came later.
+    """Empty the note of a job that has started, unless it belongs to another attempt.
 
     Emptied under the writers' lock, not deleted: a writer that has the file open would lose its note.
     """
@@ -732,7 +732,7 @@ def spend_wait(note, arrival):
         with os.fdopen(os.open(note, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC), "r+") as file:
             fcntl.flock(file, fcntl.LOCK_EX)
             saved = load_wait(file.read())
-            if saved and saved["arrival"] <= arrival:
+            if saved and saved["arrival"] == arrival:
                 file.seek(0)
                 file.truncate()
 
@@ -1269,14 +1269,22 @@ def wait_and_run(command, seconds, turn):
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     fd, high, small = admission
+    os.environ.pop("GUARDEX_HEAVY_ARRIVAL", None)  # never one from outside
     if small:  # it can still be sent back in line, so the started job does this itself
         os.environ["GUARDEX_HEAVY_ARRIVAL"] = str(arrival)
     else:
         spend_wait(note, arrival)
     os.set_inheritable(fd, True)
     os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
-    status = execute(command, seconds, scope or worker_slice(), high, fd, strict=strict, small=small)
-    os.environ.pop("GUARDEX_HEAVY_ARRIVAL", None)
+    try:
+        status = execute(command, seconds, scope or worker_slice(), high, fd, strict=strict, small=small)
+    except BaseException:
+        os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    finally:
+        os.environ.pop("GUARDEX_HEAVY_ARRIVAL", None)
     if status is REQUEUE:
         # Nothing has started yet: give the slot back and wait on, with the same place and deadline.
         os.environ.pop("GUARDEX_HEAVY_ACTIVE")
