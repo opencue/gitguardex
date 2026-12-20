@@ -1189,24 +1189,43 @@ def running_job(directory, index):
     return job
 
 
-def locked_slots(directory):
-    """(None, busy) per slot, read from /proc/locks: probing with a lock could turn a starting job away."""
+def lock_holders(directory, table):
+    """{file name: pid} of the queue's admission and slot locks in a /proc/locks table."""
+    held = {}
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) > 5 and fields[1] == "FLOCK":  # a blocked waiter has "->" there
+            held[fields[5]] = fields[4]
+    holders = {}
+    for name in ("admission", *(f"slot-{index}" for index in range(MAX_SLOTS))):
+        with contextlib.suppress(OSError):
+            info = (directory / name).lstat()
+            key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+            if key in held:
+                holders[name] = held[key]
+    return holders
+
+
+def locked_slots(directory, pause=0.05):
+    """(None, busy) per slot, read from /proc/locks: probing with a lock could turn a starting job away.
+
+    A waiter that looks for room locks every free slot for a moment. It holds the
+    admission lock meanwhile, and its slot locks are gone in the next sample; a job's stay.
+    """
+    samples = []
     try:
-        table = Path("/proc/locks").read_text()
+        for _ in range(2):
+            if samples:
+                time.sleep(pause)
+            holders = lock_holders(directory, Path("/proc/locks").read_text())
+            prober = holders.pop("admission", None)
+            samples.append({name: pid for name, pid in holders.items() if pid != prober})
     except OSError:
         with inspect_slots(directory) as slots:
             return [(None, busy) for _, busy in slots]
-    held = {line.split()[5] for line in table.splitlines() if " FLOCK " in line and "->" not in line}
-    slots = []
-    for index in range(MAX_SLOTS):
-        try:
-            info = (directory / f"slot-{index}").lstat()
-        except OSError:
-            slots.append((None, False))
-            continue
-        key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
-        slots.append((None, key in held))
-    return slots
+    first, second = samples
+    names = [f"slot-{index}" for index in range(MAX_SLOTS)]
+    return [(None, name in first and first[name] == second.get(name)) for name in names]
 
 
 def blocked_by(directory, job, blocker, now):
