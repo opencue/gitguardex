@@ -630,13 +630,16 @@ def earlier_wait(directory, note):
 
 
 def remember_wait(note, earlier, attempt):
-    """Add this attempt to the note. Overlapping attempts of the same job share it, so never lose progress."""
+    """Add this attempt to the note and return the total wait in seconds.
+
+    Overlapping attempts of the same job share the note, so never lose progress.
+    """
+    wait = dict(attempt)
     with contextlib.suppress(OSError, ValueError):
         fd = os.open(note, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "r+") as file:
             fcntl.flock(file, fcntl.LOCK_EX)
             saved = load_wait(file.read())
-            wait = dict(attempt)
             # A note that is gone or younger means the job started meanwhile: that history is spent.
             if earlier and saved and saved["arrival"] <= earlier["arrival"]:
                 wait["arrival"] = earlier["arrival"]
@@ -649,6 +652,7 @@ def remember_wait(note, earlier, attempt):
             file.seek(0)
             file.truncate()
             file.write(json.dumps({**wait, "boot": boot_id()}))
+    return wait["waited"]
 
 
 QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks in total
@@ -1034,8 +1038,14 @@ def run(command, seconds=None):
     # A retry keeps its first arrival time, so giving up does not cost the place in line.
     joined = time.monotonic_ns()
     arrival = earlier["arrival"] if earlier else joined
-    waited = earlier["waited"] if earlier else 0.0
-    blocker, blocked_since = (earlier["blocker"], started - earlier["blocked"]) if earlier else (None, started)
+    blocker, blocked = (earlier["blocker"], earlier["blocked"]) if earlier else (None, 0.0)
+    behind_since = None
+    waited = None
+
+    def save_wait():
+        return remember_wait(note, earlier, {"arrival": joined, "waited": time.monotonic() - started,
+                                             "blocker": blocker, "blocked": blocked})
+
     admission = None
     ticket, held_since, held_for = None, None, 0
     try:
@@ -1043,6 +1053,8 @@ def run(command, seconds=None):
             now = time.monotonic()
             if held_since is not None:
                 held_for += now - held_since
+            with contextlib.suppress(OSError):
+                os.utime(note)  # a job that is waiting again has not been given up
             hold = active_hold(holds, own) if held_for < QUEUE_MAX_HOLD else None
             held_since = now if hold else None
             if hold:
@@ -1055,14 +1067,18 @@ def run(command, seconds=None):
                     print(f"[gx] Waiting for a priority task to finish ({os.path.basename(hold)})…", file=sys.stderr)
                     hold_shown = hold
                 admission = None
+                behind_since = None
             else:
                 ticket = ticket or take_ticket(directory, arrival)
                 ahead = first_in_line(directory, ticket[1])
                 # Without the pid: a blocker that retries is still the same blocker, also after a gap.
                 ahead = ahead and ahead.rpartition("-")[0]
                 if ahead and ahead != blocker:
-                    blocker, blocked_since = ahead, now
-                patient = ahead is not None and now - blocked_since < QUEUE_MAX_BLOCK
+                    blocker, blocked = ahead, 0.0
+                elif ahead and behind_since is not None:
+                    blocked += now - behind_since
+                behind_since = now if ahead else None
+                patient = ahead is not None and blocked < QUEUE_MAX_BLOCK
                 admission = None if patient else admit(directory, signature)
             if admission is not None:
                 break
@@ -1073,7 +1089,8 @@ def run(command, seconds=None):
                           file=sys.stderr)
                 else:
                     report_timeout(directory, signature)
-                report_wait(waited + time.monotonic() - started, skip_after)
+                waited = save_wait()
+                report_wait(waited, skip_after)
                 return 75
             if not warned and not hold:
                 print("[gx] Waiting for a heavy-job slot and available RAM…", file=sys.stderr)
@@ -1082,11 +1099,9 @@ def run(command, seconds=None):
     finally:
         if ticket:
             drop_ticket(directory, ticket)
-        if admission is None:
-            # Also when the waiter is stopped, for example by an agent's own command timeout.
-            now = time.monotonic()
-            remember_wait(note, earlier, {"arrival": joined, "waited": now - started, "blocker": blocker,
-                                          "blocked": now - blocked_since if blocker else 0.0})
+        if admission is None and waited is None:
+            # A stopped waiter, for example by an agent's own command timeout, keeps its place too.
+            save_wait()
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     with contextlib.suppress(OSError):

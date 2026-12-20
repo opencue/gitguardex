@@ -294,7 +294,7 @@ assert saved() == mine, "an overlapping attempt loses nothing"
 ns["remember_wait"](note, mine, late)
 assert saved()["waited"] == 601 and saved()["arrival"] == 5, saved()
 note.unlink()  # the other attempt started
-ns["remember_wait"](note, mine, late)
+assert ns["remember_wait"](note, mine, late) == 1, "the skip offer does not count spent history"
 assert saved() == late, "spent history does not come back"
 note.write_text(json.dumps({**json.loads(note.read_text()), "boot": "other"}))
 assert saved() is None

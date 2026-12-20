@@ -20,9 +20,10 @@ and can run through the queue without a scope if setup still fails.
 Waiting is fair: for the first 60 seconds any job that fits may start, after that
 older jobs go first. A first-in-line job that still cannot start after 10 minutes
 stops holding the others back. A job gives up after `GUARDEX_HEAVY_WAIT_SECONDS`
-(default 120), prints `Heavy job not started` and exits with 75. Run the same command
-again in the same directory within 10 minutes and it keeps its place. Without that
-message, 75 is the command's own exit status: it ran and failed. For running jobs
+(default 120), prints `Heavy job not started before timeout` and exits with 75. Run the
+same command again in the same directory within 10 minutes and it keeps its place. Any
+other 75 is the command's own exit status, or a missing memory scope in strict mode,
+where retrying does not help (`gx mem-doctor`). For running jobs
 the queue reserves only the memory they have not taken yet.
 
 An agent does not have to wait forever. When an attempt gives up and the job has
