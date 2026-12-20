@@ -275,18 +275,55 @@ with tempfile.TemporaryDirectory() as name:
         assert not any(busy for _, busy in ns["locked_slots"](parent / "queue")), "the slot was given back"
         assert "GUARDEX_HEAVY_ACTIVE" not in os.environ
         swap(roomy, 20)
-    assert attempts(room) == 1 and not launched.pop(), "stuck during setup: back in line, then in full"
+    # The limit works again, but a job that had its turn does not start small a second time.
+    assert attempts(limit.touch, room) == 2 and not launched.pop(), "stuck during setup: back in line, then in full"
+    swap(roomy, 5.1)
+    setup.append(limit.unlink)
+    os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "0"
+    os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
+    assert ns["run"](["true"]) == 75 and not launched, "the first deadline still counts"
+    assert not any(busy for _, busy in ns["locked_slots"](parent / "queue"))
+    os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "60"
     limit.touch()
+    swap(roomy, 20)
     assert attempts() == 0 and not launched.pop(), "a job that fits in full starts in full, without another round"
     os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
     limit.touch()
     swap(roomy, 20)
     assert attempts() == 0 and not launched.pop(), "switched off"
     del os.environ["GUARDEX_HEAVY_ADAPTIVE"]
-    impl["queue_dir"] = lambda: parent / "nobody-waits"
-    for value in (roomy, short, roomy):
-        free["SwapFree"] = value
-        ns["queue"]()
-        assert ns["swap_roomy"](4 * gib) == (value == roomy), "every look at the queue reads swap again"
+`);
+});
+
+test('gx queue reads swap and the writable limit again on every look', { skip: !linux }, () => {
+  python(`
+import io, json
+os.environ.pop("GUARDEX_HEAVY_SWAP_MAX_BYTES")
+os.environ["GUARDEX_HEAVY_REQUIRE_SCOPE"] = "1"
+real, free = ns["counters"], {}
+impl["counters"] = lambda path: free if path == "/proc/meminfo" else real(path)
+impl["snapshot"] = lambda active: plan(4.5, active)
+with tempfile.TemporaryDirectory() as name:
+    parent = Path(name)
+    directory, limit = parent / "queue", parent / "app.slice" / "memory.high"
+    directory.mkdir(mode=0o700)
+    limit.parent.mkdir()
+    impl["queue_dir"] = lambda: directory
+    impl["user_manager_group"] = lambda: parent
+    waiter = {"pid": 7, "directory": name, "command": ["true"], "kind": "waiter"}
+    impl["heavy_process"] = lambda pid: waiter if pid == 7 else None
+    (directory / f"ticket-{time.monotonic_ns() - 90 * 10**9:020d}-7").touch(mode=0o600)
+    def missing(swap, writable):
+        free["SwapFree"] = swap * 1024 ** 2
+        limit.touch() if writable else limit.unlink(missing_ok=True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ns["queue"]()
+        job, = json.loads(out.getvalue())["waiting"]
+        assert job["reason"] == "memory"
+        return job["missingBytes"] / gib
+    assert missing(64, True) == 0.5, "may start small"
+    assert missing(0, True) == 1.5, "swap ran out"
+    assert missing(64, True) == 0.5
+    assert missing(64, False) == 1.5, "the limit is stuck"
 `);
 });
