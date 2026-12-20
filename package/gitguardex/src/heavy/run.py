@@ -1252,7 +1252,7 @@ def run(command, seconds=None):
                           file=sys.stderr)
                 else:
                     seconds_in_line = (time.monotonic_ns() - arrival) / 10**9
-                    report_timeout(directory, signature, seconds_in_line if solo else 0, seconds_in_line)
+                    report_timeout(directory, signature, seconds_in_line if solo and not spare else 0, spare, seconds_in_line)
                 waited = save_wait()
                 report_wait(waited, skip_after)
                 return 75
@@ -1286,9 +1286,10 @@ def run(command, seconds=None):
     return status
 
 
-def report_timeout(directory, signature, waited=0, seconds=0):
+def report_timeout(directory, signature, waited=0, spare=0, seconds=0):
     with inspect_slots(directory) as slots:
         plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+        plan["availableBytes"] -= spare
         plan = refine(plan, directory, signature, waited)
     needed = missing_bytes(plan, waited)
     detail = f"{plan['activeJobs']}/{plan['maxJobs']} slots occupied"
@@ -1437,6 +1438,7 @@ def settings_of(ticket, pid):
         with contextlib.suppress(OSError):
             entries = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0")
             theirs = dict(entry.split("=", 1) for entry in entries if "=" in entry)
+            theirs["GUARDEX_HEAVY_CPU_PRESSURE"] = "0"  # a gx that old does not look at the processor
     try:
         if isinstance(theirs, dict):
             for name in own:
@@ -1480,8 +1482,8 @@ def queue():
         try:
             with settings_of(directory / name, job["pid"]):  # its own rules decide when it starts, not those of this command
                 state = waiting_state(directory, slots, job, seconds, ahead)
-        except ValueError:  # it has a setting that is not valid
-            state = waiting_state(directory, slots, job, seconds, ahead)
+        except ValueError:  # one of its settings is not valid: it ends with an error at its next attempt
+            state = {"estimatedBytes": None, "reason": "settings"}
         waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
                         "command": job["command"], "seconds": seconds, **state})
         if oldest is None and seconds >= QUEUE_PATIENCE:
@@ -1538,7 +1540,9 @@ def load_host_settings():
     Every job in the line has to follow the same rules, whichever gx started it: one with a larger
     reserve cannot start, and holds back the jobs behind it that could. The environment goes first.
     """
-    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    config = os.environ.get("XDG_CONFIG_HOME", "")
+    if not os.path.isabs(config):  # a relative one would let the repository we are in set the rules
+        config = os.path.join(os.path.expanduser("~"), ".config")
     path = os.path.join(config, "gitguardex", "heavy.env")
     for number, line in enumerate(read(path).splitlines(), 1):
         line = line.strip()

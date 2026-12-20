@@ -360,6 +360,7 @@ def read(path):
         return real(path)
     return f"some avg10=99.00 avg60={pressure['avg60']:.2f} avg300=99.00 total=1\\nfull avg10=0.00 avg60=99.00 avg300=0.00 total=0\\n"
 impl["read"] = read
+os.environ.pop("GUARDEX_HEAVY_CPU_PRESSURE", None)
 for value, busy in ((40, False), (40.01, True)):
     pressure["avg60"] = value
     assert ns["cpu_busy"]() is busy, value
@@ -427,6 +428,17 @@ test('the settings file of the machine counts for every gx, after the environmen
     assert.match(after.stderr, /Ignoring line 7 of /);
     assert.doesNotMatch(after.stderr, /nowhere/);
     assert.equal(profile({ GUARDEX_HEAVY_REQUIRE_SCOPE: '0' }).scopeRequired, false, 'the environment goes first');
+    // A relative directory would be looked up in the repository the command runs in.
+    // Some python3 shims resolve through $HOME, so call the real interpreter.
+    const python3 = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
+    const relative = spawnSync(python3.stdout.trim(), [runner, 'profile'], {
+      encoding: 'utf8',
+      cwd: path.dirname(config),
+      env: { ...clean, HOME: '/nonexistent', XDG_CONFIG_HOME: path.basename(config) }
+    });
+    assert.equal(relative.status, 0, relative.stderr);
+    assert.equal(JSON.parse(relative.stdout).reserveBytes, before.reserveBytes);
+    assert.equal(relative.stderr, '');
   } finally {
     rmSync(config, { recursive: true, force: true });
   }
@@ -445,6 +457,8 @@ impl["host_mem_total"] = lambda: 32 * gib
 os.environ["GUARDEX_HEAVY_CPU_PRESSURE"] = "77"  # of the one who looks: counts for nobody else
 jobs = [{}, {"GUARDEX_HEAVY_CPU_PRESSURE": "0"}, {"GUARDEX_HEAVY_CPU_PRESSURE": "0", "GX_BUILD_GUARD_AVAILABLE_MIB": "11264"},
         {"GUARDEX_HEAVY_CPU_PRESSURE": "junk"}]
+reasons = ["cpu", "starting", "memory", "settings"]
+older = ["starting", "starting", "memory", "starting"]  # a gx without this rule has empty tickets and no processor limit
 base = {"PATH": os.environ["PATH"], "XDG_CONFIG_HOME": "/nonexistent"}
 with tempfile.TemporaryDirectory() as name:
     directory = Path(name) / "queue"
@@ -454,15 +468,25 @@ with tempfile.TemporaryDirectory() as name:
     try:
         known = {child.pid for child in children}
         impl["heavy_process"] = lambda pid: {"pid": pid, "directory": name, "command": ["true"], "kind": "waiter"} if pid in known else None
-        for place, child in enumerate(children):
-            (directory / f"ticket-{time.monotonic_ns() + place:020d}-{child.pid}").touch(mode=0o600)
         before = dict(os.environ)
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            ns["queue"]()
-        shown = {job["pid"]: job for job in json.loads(out.getvalue())["waiting"]}
-        assert [shown[child.pid]["reason"] for child in children] == ["cpu", "starting", "memory", "starting"], shown
-        assert shown[children[2].pid]["missingBytes"] == gib
-        assert dict(os.environ) == before
+        for with_settings, expected in ((True, reasons), (False, older)):
+            for old in directory.glob("ticket-*"):
+                old.unlink()
+            for place, child in enumerate(children):
+                ticket = directory / f"ticket-{time.monotonic_ns() + place:020d}-{child.pid}"
+                ticket.write_text(json.dumps(jobs[place]) if with_settings else "")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                ns["queue"]()
+            shown = {job["pid"]: job for job in json.loads(out.getvalue())["waiting"]}
+            assert [shown[child.pid]["reason"] for child in children] == expected, shown
+            assert shown[children[2].pid]["missingBytes"] == gib
+            assert dict(os.environ) == before
+        # Out of time beside a priority task: the RAM kept for that task counts, and no small start.
+        for spare, missing in ((0, False), (8 * gib, True)):
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                os.environ["GUARDEX_HEAVY_CPU_PRESSURE"] = "0"
+                ns["report_timeout"](directory, None, 0, spare, 90)
+            assert ("more available RAM" in said.getvalue()) is missing, said.getvalue()
         # The ticket goes before the environment: it also has what came from the settings file.
         child = children[1]
         for old in directory.glob("ticket-*"):
