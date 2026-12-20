@@ -13,6 +13,11 @@ Set `NODE_OPTIONS=--max-old-space-size=<MiB>` if a Node process also needs a lar
 
 On a shared workstation, set `GUARDEX_HEAVY_MAX_JOBS=2` and
 `GUARDEX_HEAVY_REQUIRE_SCOPE=1` in the environment used to launch GitGuardex.
+Better, put them in `~/.config/gitguardex/heavy.env` (one `NAME=value` per line, only
+`GUARDEX_HEAVY_*` and `GX_BUILD_GUARD_*`). Then they count for every gx on the machine, also one
+that an editor or agent starts with another `PATH`. All jobs in the line need the same rules:
+one that keeps more RAM free than the others cannot start and holds them back. A variable in
+the environment goes before the file. The installed memory guard keeps its own settings.
 Strict mode refuses to launch if it cannot establish a hard-limited scope
 (for example, in a sandbox without access to the systemd user manager).
 In optional mode, GitGuardex retries rejected hard limits with `MemoryHigh` alone
@@ -41,7 +46,8 @@ queue counts too, but gx does not slow it down or stop it. Set another percentag
 
 To see the line, run `gx queue` (or `gx queue --watch`). It lists the running jobs, and
 for every waiting one its command, its directory and what it waits for: an older job's turn,
-a free slot, more free RAM, a less busy processor, or a priority task of its project. It changes nothing.
+a free slot, more free RAM, a less busy processor, or a priority task of its project. Each
+job is judged by the settings it was started with. It changes nothing.
 
 An agent does not have to wait forever. When an attempt gives up and the job has
 waited 10 minutes in total (`GUARDEX_HEAVY_SKIP_AFTER_SECONDS`, 0 = never), gx

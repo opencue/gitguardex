@@ -7,6 +7,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
+// Not the queue settings of the machine the tests run on.
+process.env.XDG_CONFIG_HOME = '/nonexistent';
+
 const runner = path.join(__dirname, '..', 'package/gitguardex/src/heavy/run.py');
 const linux = process.platform === 'linux' && spawnSync('python3', ['--version']).status === 0;
 const GIB = 1024 ** 3;

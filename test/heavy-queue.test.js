@@ -5,6 +5,9 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 
+// Not the queue settings of the machine the tests run on.
+process.env.XDG_CONFIG_HOME = '/nonexistent';
+
 const root = path.join(__dirname, '..');
 const runner = path.join(root, 'package/gitguardex/src/heavy/run.py');
 const linux = process.platform === 'linux' && spawnSync('python3', ['--version']).status === 0;

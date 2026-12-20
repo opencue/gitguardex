@@ -1247,7 +1247,8 @@ def run(command, seconds=None):
                     print(f"[gx] Heavy job not started before timeout (priority task {os.path.basename(hold)}).",
                           file=sys.stderr)
                 else:
-                    report_timeout(directory, signature, (time.monotonic_ns() - arrival) / 10**9 if solo else 0)
+                    seconds_in_line = (time.monotonic_ns() - arrival) / 10**9
+                    report_timeout(directory, signature, seconds_in_line if solo else 0, seconds_in_line)
                 waited = save_wait()
                 report_wait(waited, skip_after)
                 return 75
@@ -1281,7 +1282,7 @@ def run(command, seconds=None):
     return status
 
 
-def report_timeout(directory, signature, waited=0):
+def report_timeout(directory, signature, waited=0, seconds=0):
     with inspect_slots(directory) as slots:
         plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
         plan = refine(plan, directory, signature, waited)
@@ -1289,7 +1290,7 @@ def report_timeout(directory, signature, waited=0):
     detail = f"{plan['activeJobs']}/{plan['maxJobs']} slots occupied"
     if needed:
         detail += f"; needs {needed / GIB:.1f} GiB more available RAM"
-    if plan.get("cpuBusy"):
+    if cpu_blocks(plan, seconds):
         detail += "; the processor is also overloaded" if needed else "; the processor is overloaded"
     print(f"[gx] Heavy job not started before timeout ({detail}). Run gx mem-doctor.", file=sys.stderr)
 
@@ -1420,11 +1421,42 @@ def waiting_reason(plan, ahead, waited=0, seconds=0):
     return {"reason": "memory", "missingBytes": missing_bytes(plan, waited)}
 
 
+@contextlib.contextmanager
+def settings_of(pid):
+    """Work with the queue settings another process was started with, if they can be read."""
+    own = dict(os.environ)
+    try:
+        started_with = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0")
+    except OSError:
+        started_with = None
+    try:
+        if started_with is not None:
+            for name in own:
+                if SETTING.fullmatch(name):
+                    del os.environ[name]
+            for name, found, value in (entry.partition("=") for entry in started_with):
+                if found and SETTING.fullmatch(name):
+                    os.environ[name] = value
+            load_host_settings(quiet=True)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(own)
+
+
+def waiting_state(directory, slots, job, seconds, ahead):
+    """What one waiting job needs and why it has not started, by the settings in force."""
+    solo = require_scope() and limit_movable(user_manager_group() / "app.slice" / "app-gxheavy.slice")
+    patience = seconds if solo else 0
+    plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+    plan = refine(plan, directory, job_key(job["command"], job["directory"]), patience)
+    return {"estimatedBytes": plan["estimatedJobBytes"], **waiting_reason(plan, ahead, patience, seconds)}
+
+
 def queue():
     """The whole line, read-only: what runs, what waits and for what."""
     directory = queue_dir()
     waiting, held = [], []
-    solo = require_scope() and limit_movable(user_manager_group() / "app.slice" / "app-gxheavy.slice")
     present = check_directory(directory)
     slots = locked_slots(directory) if present else []
     plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
@@ -1439,11 +1471,13 @@ def queue():
         arrival = int(TICKET.fullmatch(name)[1])
         seconds = max(0, (now - arrival) // 10**9)
         ahead = oldest and blocked_by(directory, job, oldest[1], now) < QUEUE_MAX_BLOCK and oldest[0]
-        patience = seconds if solo else 0
-        own_plan = refine(plan, directory, job_key(job["command"], job["directory"]), patience)
+        try:
+            with settings_of(job["pid"]):  # its own rules decide when it starts, not those of this command
+                state = waiting_state(directory, slots, job, seconds, ahead)
+        except ValueError:  # it has a setting that is not valid
+            state = waiting_state(directory, slots, job, seconds, ahead)
         waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
-                        "command": job["command"], "seconds": seconds,
-                        "estimatedBytes": own_plan["estimatedJobBytes"], **waiting_reason(own_plan, ahead, patience, seconds)})
+                        "command": job["command"], "seconds": seconds, **state})
         if oldest is None and seconds >= QUEUE_PATIENCE:
             oldest = len(waiting), arrival
     # A job that gives way to its project's priority task has stepped out of line and has no ticket.
@@ -1492,8 +1526,32 @@ def main(args):
     return 0
 
 
+SETTING = re.compile(r"(?:GUARDEX_HEAVY|GX_BUILD_GUARD)_[A-Z_]+")
+
+
+def load_host_settings(quiet=False):
+    """Defaults for this machine from ~/.config/gitguardex/heavy.env (NAME=value lines).
+
+    Every job in the line has to follow the same rules, whichever gx started it: one with a larger
+    reserve cannot start, and holds back the jobs behind it that could. The environment goes first.
+    """
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    path = os.path.join(config, "gitguardex", "heavy.env")
+    for line in read(path).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, found, value = line.partition("=")
+        # GUARDEX_HEAVY_ACTIVE marks a running job: that is no setting.
+        if found and SETTING.fullmatch(name) and name != "GUARDEX_HEAVY_ACTIVE":
+            os.environ.setdefault(name, value)
+        elif not quiet:
+            print(f"[gx] Ignoring {line!r} in {path}: expected GUARDEX_HEAVY_…=value.", file=sys.stderr)
+
+
 if __name__ == "__main__":
     try:
+        load_host_settings()
         sys.exit(main(sys.argv[1:]))
     except KeyboardInterrupt:
         sys.exit(130)

@@ -9,6 +9,9 @@ const root = path.join(__dirname, '..');
 const cli = path.join(root, 'package/gitguardex/bin/multiagent-safety.js');
 const runner = path.join(root, 'package/gitguardex/src/heavy/run.py');
 const { queueLines } = require('../package/gitguardex/src/heavy');
+
+// Not the queue settings of the machine the tests run on.
+process.env.XDG_CONFIG_HOME = '/nonexistent';
 const linux = process.platform === 'linux' && spawnSync('python3', ['--version']).status === 0;
 const GiB = 1024 ** 3;
 

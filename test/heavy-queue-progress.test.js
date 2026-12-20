@@ -1,7 +1,12 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+
+// Not the queue settings of the machine the tests run on.
+process.env.XDG_CONFIG_HOME = '/nonexistent';
 
 const runner = path.join(__dirname, '..', 'package/gitguardex/src/heavy/run.py');
 const linux = process.platform === 'linux';
@@ -393,5 +398,73 @@ for value in ("", "abc", "101", "-1"):
     except ValueError:
         continue
     raise AssertionError(value)
+`);
+});
+
+test('the settings file of the machine counts for every gx, after the environment', { skip: !linux }, () => {
+  const config = mkdtempSync(path.join(tmpdir(), 'gx-heavy-settings-'));
+  const clean = { ...process.env, XDG_CONFIG_HOME: config };
+  for (const name of Object.keys(clean)) if (/^(GUARDEX_HEAVY|GX_BUILD)_/.test(name)) delete clean[name];
+  const profile = (env = {}) => {
+    const result = spawnSync('python3', [runner, 'profile'], { encoding: 'utf8', env: { ...clean, ...env } });
+    assert.equal(result.status, 0, result.stderr);
+    return { ...JSON.parse(result.stdout), stderr: result.stderr };
+  };
+  try {
+    const before = profile();
+    assert.equal(before.stderr, '');
+    mkdirSync(path.join(config, 'gitguardex'));
+    writeFileSync(
+      path.join(config, 'gitguardex', 'heavy.env'),
+      '# this machine\n\nGX_BUILD_GUARD_AVAILABLE_MIB=123\nGUARDEX_HEAVY_MAX_JOBS=1\n' +
+        'GUARDEX_HEAVY_REQUIRE_SCOPE=1\nPATH=/nowhere\nGUARDEX_HEAVY_ACTIVE=1\n'
+    );
+    const after = profile();
+    assert.notEqual(after.reserveBytes, before.reserveBytes);
+    assert.equal(after.maxJobs, 1);
+    assert.equal(after.scopeRequired, true);
+    assert.match(after.stderr, /Ignoring 'PATH=\/nowhere'/);
+    assert.match(after.stderr, /Ignoring 'GUARDEX_HEAVY_ACTIVE=1'/);
+    assert.equal(profile({ GUARDEX_HEAVY_REQUIRE_SCOPE: '0' }).scopeRequired, false, 'the environment goes first');
+  } finally {
+    rmSync(config, { recursive: true, force: true });
+  }
+});
+
+test('gx queue judges every waiting job by its own settings', { skip: !linux }, () => {
+  python(`
+import io, json, subprocess
+real = impl["read"]
+impl["read"] = lambda path: "some avg10=0.00 avg60=50.00 avg300=0.00 total=0" if path == "/proc/pressure/cpu" else real(path)
+meminfo = {"MemTotal": 32 * 1024 ** 2, "MemAvailable": 12 * 1024 ** 2, "SwapFree": 0}
+counters = impl["counters"]
+impl["counters"] = lambda path: meminfo if path == "/proc/meminfo" else counters(path)
+impl["cgroup_headroom"] = lambda total, available: (total, available)
+impl["host_mem_total"] = lambda: 32 * gib
+os.environ["GUARDEX_HEAVY_CPU_PRESSURE"] = "77"  # of the one who looks: counts for nobody else
+jobs = [{}, {"GUARDEX_HEAVY_CPU_PRESSURE": "0"}, {"GUARDEX_HEAVY_CPU_PRESSURE": "0", "GX_BUILD_GUARD_AVAILABLE_MIB": "11264"},
+        {"GUARDEX_HEAVY_CPU_PRESSURE": "junk"}]
+base = {"PATH": os.environ["PATH"], "XDG_CONFIG_HOME": "/nonexistent"}
+with tempfile.TemporaryDirectory() as name:
+    directory = Path(name) / "queue"
+    directory.mkdir(mode=0o700)
+    impl["queue_dir"] = lambda: directory
+    children = [subprocess.Popen(["sleep", "60"], env={**base, **job}) for job in jobs]
+    try:
+        known = {child.pid for child in children}
+        impl["heavy_process"] = lambda pid: {"pid": pid, "directory": name, "command": ["true"], "kind": "waiter"} if pid in known else None
+        for place, child in enumerate(children):
+            (directory / f"ticket-{time.monotonic_ns() + place:020d}-{child.pid}").touch(mode=0o600)
+        before = dict(os.environ)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ns["queue"]()
+        shown = {job["pid"]: job for job in json.loads(out.getvalue())["waiting"]}
+        assert [shown[child.pid]["reason"] for child in children] == ["cpu", "starting", "memory", "starting"], shown
+        assert shown[children[2].pid]["missingBytes"] == gib
+        assert dict(os.environ) == before
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
 `);
 });
