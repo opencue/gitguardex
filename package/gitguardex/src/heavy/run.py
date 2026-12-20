@@ -695,7 +695,7 @@ def earlier_wait(directory, note):
         return None
 
 
-def remember_wait(note, earlier, attempt, requeued=False):
+def remember_wait(note, earlier, attempt):
     """Add this attempt to the note and return the total wait in seconds.
 
     Overlapping attempts of the same job share the note, so never lose progress.
@@ -707,8 +707,7 @@ def remember_wait(note, earlier, attempt, requeued=False):
             fcntl.flock(file, fcntl.LOCK_EX)
             saved = load_wait(file.read())
             # A note that is gone or younger means the job started meanwhile: that history is spent.
-            # Except right after a requeue: that job removed the note itself and then did not start.
-            if earlier and (saved["arrival"] <= earlier["arrival"] if saved else requeued):
+            if earlier and saved and saved["arrival"] <= earlier["arrival"]:
                 wait["arrival"] = earlier["arrival"]
                 wait["waited"] += earlier["waited"]
                 wait["held"] += earlier["held"]
@@ -1178,10 +1177,10 @@ def wait_and_run(command, seconds, turn):
     # How long this attempt gave way to priority marks. Earlier attempts count too: otherwise retries never reach the limit.
     held_since, held_for, held_before = None, 0.0, earlier["held"] if earlier else 0.0
 
-    def save_wait(requeued=False):
+    def save_wait():
         held = held_for + (time.monotonic() - held_since if held_since is not None else 0)
         return remember_wait(note, earlier, {"arrival": joined, "waited": time.monotonic() - started, "held": held,
-                                             "blocker": blocker, "blocked": blocked}, requeued)
+                                             "blocker": blocker, "blocked": blocked})
 
     admission = None
     ticket = None
@@ -1228,6 +1227,9 @@ def wait_and_run(command, seconds, turn):
                 # Not small beside a priority task: there the whole job has to fit.
                 in_line = (time.monotonic_ns() - arrival) / 10**9 if solo and not spare else 0
                 admission = None if patient else admit(directory, signature, in_line, spare)
+            if admission is not None and "requeued" in turn and time.monotonic() >= deadline:
+                os.close(admission[0])  # its time ran out on the way back to a slot
+                admission = None
             if admission is not None:
                 break
             remaining = deadline - time.monotonic()
@@ -1252,9 +1254,10 @@ def wait_and_run(command, seconds, turn):
             save_wait()
         for signum, handler in previous.items():
             signal.signal(signum, handler)
-    with contextlib.suppress(OSError):
-        note.unlink()
     fd, high, small = admission
+    if not small:  # a small start can still be sent back in line, so there the started job does this
+        with contextlib.suppress(OSError):
+            note.unlink()
     os.set_inheritable(fd, True)
     os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
     status = execute(command, seconds, scope or worker_slice(), high, fd, strict=strict, small=small)
@@ -1262,14 +1265,10 @@ def wait_and_run(command, seconds, turn):
         # Nothing has started yet: give the slot back and wait on, with the same place and deadline.
         os.environ.pop("GUARDEX_HEAVY_ACTIVE")
         os.close(fd)
-        save_wait(requeued=True)  # before the pause: a job that is stopped in it keeps its place too
+        turn["requeued"] = True
+        save_wait()  # before the pause: a job that is stopped in it keeps its place too
         time.sleep(min(1, max(0, deadline - time.monotonic())))
-        waited = save_wait()  # if the note is gone by now, another attempt of this job has started
-        # After the pause: the next round asks for a slot before it looks at the clock.
-        if time.monotonic() >= deadline:
-            report_timeout(directory, signature)
-            report_wait(waited, skip_after)
-            return 75
+        save_wait()
     return status
 
 
@@ -1475,6 +1474,8 @@ def main(args):
         if require_scope() and not in_heavy_scope():
             return scope_unavailable()
         note_scope(int(slot_fd))
+        with contextlib.suppress(OSError):
+            wait_note(queue_dir(), args[4:]).unlink()  # it has started: its place in line is spent
         return execute(args[4:], int(seconds) if seconds else None, slot_fd=int(slot_fd), measure=True)
     elif len(args) >= 2 and args[0] == "--":
         return run(args[1:])

@@ -237,6 +237,7 @@ with tempfile.TemporaryDirectory() as name:
         launched.append(f"MemoryHigh={4 * gib}" not in command)  # started small?
         os.write(pass_fds[1], b"1")
         os.close(pass_fds[0])  # frees the slot, like a finished job
+        ns["wait_note"](parent / "queue", ["true"]).unlink(missing_ok=True)
         return 0, False
     impl["supervise"] = supervise
     def attempts(*steps):
@@ -317,12 +318,12 @@ with tempfile.TemporaryDirectory() as name:
     arrival = time.monotonic_ns() - 300 * 10**9
     reported = []
     impl["report_wait"] = lambda waited, skip_after: reported.append(round(waited, 3))
-    def last_second():
+    def last_second(*more):
         note.unlink(missing_ok=True)
         ns["remember_wait"](note, None, {"arrival": arrival, "waited": 300, "held": 100, "blocker": None, "blocked": 0})
         swap(roomy, 5.1)
         limit.touch()
-        setup[:] = [limit.unlink]
+        setup[:] = [lambda: [change() for change in (limit.unlink, *more)]]
         os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
         assert ns["run"](["true"]) == 75 and not launched, "room in the last second comes too late"
         assert state["available"] == 20
@@ -333,6 +334,9 @@ with tempfile.TemporaryDirectory() as name:
     assert reported.pop() == round(kept["waited"], 3) == 301, "earlier attempts and the last pause both count"
     taken = True  # another attempt of the same job starts during the pause
     kept = last_second()
+    assert kept["arrival"] > arrival and kept["held"] == 0 and reported.pop() == 1, "a place is used only once"
+    taken = False  # it starts even earlier, while this one is being set up
+    kept = last_second(note.unlink)
     assert kept["arrival"] > arrival and kept["held"] == 0 and reported.pop() == 1, "a place is used only once"
     impl["time"] = time
     os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "60"
@@ -376,5 +380,30 @@ with tempfile.TemporaryDirectory() as name:
     assert missing(0, True) == 1.5, "swap ran out"
     assert missing(64, True) == 0.5
     assert missing(64, False) == 1.5, "the limit is stuck"
+`);
+});
+
+test('a started job removes its own wait note, and a late slot is given back', { skip: !linux }, () => {
+  python(`
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "60"
+impl["load_holds"] = lambda *a: []
+impl["snapshot"] = lambda active: plan(20, active, admissibleJobs=2 - active)
+with tempfile.TemporaryDirectory() as name:
+    directory = Path(name) / "queue"
+    directory.mkdir(mode=0o700)
+    impl["queue_dir"] = lambda: directory
+    note = ns["wait_note"](directory, ["true"])
+    note.touch(mode=0o600)
+    impl["note_scope"] = lambda fd: None
+    impl["execute"] = lambda *a, **k: 0
+    reader, writer = os.pipe()
+    assert ns["main"](["scoped", str(writer), "", "0", "true"]) == 0
+    assert os.read(reader, 1) and not note.exists()
+    impl["worker_slice"] = lambda: None
+    late = {"deadline": time.monotonic() - 1, "requeued": True}
+    assert ns["wait_and_run"](["true"], None, late) == 75, "its deadline passed on the way back to a slot"
+    assert not any(busy for _, busy in ns["locked_slots"](directory))
+    assert note.exists(), "it keeps its place for the next attempt"
+    assert ns["wait_and_run"](["true"], None, {}) == 0 and not note.exists()
 `);
 });
