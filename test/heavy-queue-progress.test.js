@@ -440,7 +440,8 @@ test('the settings file of the machine counts for every gx, after the environmen
     mkdirSync(account, { recursive: true });
     writeFileSync(path.join(account, 'heavy.env'), 'GX_BUILD_GUARD_AVAILABLE_MIB=321\n');
     const code = `import os, pwd, runpy, sys, types
-pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=sys.argv[1])
+account = sys.argv[1]  # before argv moves on
+pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=account)
 sys.argv = sys.argv[2:]
 runpy.run_path(sys.argv[0], run_name="__main__")`;
     // The reserve, not the number of jobs: a small machine caps that one.
