@@ -275,9 +275,11 @@ with tempfile.TemporaryDirectory() as name:
         assert not any(busy for _, busy in ns["locked_slots"](parent / "queue")), "the slot was given back"
         assert "GUARDEX_HEAVY_ACTIVE" not in os.environ
         swap(roomy, 20)
-    # The limit works again, but a job that had its turn does not start small a second time.
-    assert attempts(limit.touch, room) == 2 and not launched.pop(), "stuck during setup: back in line, then in full"
+    assert attempts(room) == 1 and not launched.pop(), "stuck during setup: back in line, then in full"
+    limit.touch()
     swap(roomy, 5.1)
+    setup.extend([limit.unlink] * 3)
+    assert attempts(*[limit.touch] * 3) == 3 and launched.pop(), "the limit works again: small after all"
     setup.append(limit.unlink)
     os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "0"
     os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)

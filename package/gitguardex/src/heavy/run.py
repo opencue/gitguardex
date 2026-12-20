@@ -1126,8 +1126,15 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
     os.execvp(command[0], command)
 
 
-def run(command, seconds=None, requeued=None):
-    """Wait in line, then run. `requeued`: the deadline of a job that had its turn but could not start small."""
+def run(command, seconds=None):
+    turn = {}  # what a job that has to go back in line keeps
+    while True:
+        status = wait_and_run(command, seconds, turn)
+        if status is not REQUEUE:
+            return status
+
+
+def wait_and_run(command, seconds, turn):
     strict = require_scope()
     if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
         return execute(command, seconds)
@@ -1147,7 +1154,7 @@ def run(command, seconds=None, requeued=None):
     if skip_after < 0:
         raise ValueError("GUARDEX_HEAVY_SKIP_AFTER_SECONDS must be a non-negative integer")
     started = time.monotonic()
-    deadline = started + timeout if requeued is None else requeued
+    deadline = turn.setdefault("deadline", started + timeout)
     note = wait_note(directory, command)
     earlier = earlier_wait(directory, note)
     warned = False
@@ -1184,7 +1191,7 @@ def run(command, seconds=None, requeued=None):
             # Starting small is only safe in a scope whose limit can follow free RAM. Both answers
             # can change during a long wait, so every attempt asks again.
             swap_roomy.cache_clear()
-            solo = scope is not None and requeued is None and limit_movable(scope)
+            solo = scope is not None and limit_movable(scope)
             hold = active_hold(holds, own) if held_before + held_for < QUEUE_MAX_HOLD else None
             spare = 0
             if hold and not active_hold(holds, own, small=True) and fits_beside(directory, signature):
@@ -1249,11 +1256,15 @@ def run(command, seconds=None, requeued=None):
     status = execute(command, seconds, scope or worker_slice(), high, fd, strict=strict, small=small)
     if status is REQUEUE:
         # Nothing has started yet: give the slot back and wait on, with the same place and deadline.
-        # From now on only for the full need, so this happens once at most.
         os.environ.pop("GUARDEX_HEAVY_ACTIVE")
         os.close(fd)
-        save_wait()
-        return run(command, seconds, deadline)
+        waited = save_wait()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            report_timeout(directory, signature)
+            report_wait(waited, skip_after)
+            return 75
+        time.sleep(min(1, remaining))
     return status
 
 
