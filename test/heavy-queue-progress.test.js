@@ -11,7 +11,7 @@ function python(code, env = {}) {
   for (const name of Object.keys(clean))
     if (/^(GUARDEX_HEAVY|GX_BUILD)_/.test(name)) delete clean[name];
   const prelude = `
-import contextlib, os, runpy, sys, tempfile, time
+import contextlib, os, runpy, subprocess, sys, tempfile, time
 from pathlib import Path
 ns = runpy.run_path(sys.argv[1])
 impl = ns["admit"].__globals__
@@ -231,6 +231,7 @@ with tempfile.TemporaryDirectory() as name:
     launched, pause = [], time.sleep
     setup = []
     def supervise(command, seconds, pass_fds, *, new_session):
+        assert ("scoped-small" in command) == (f"MemoryHigh={4 * gib}" not in command)
         if setup:
             setup.pop()()
             return 1, False  # systemd-run failed, the job itself never started
@@ -383,7 +384,7 @@ with tempfile.TemporaryDirectory() as name:
 `);
 });
 
-test('a started job removes its own wait note, and a late slot is given back', { skip: !linux }, () => {
+test('a job that started small removes its wait note, and a late slot is given back', { skip: !linux }, () => {
   python(`
 os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "60"
 impl["load_holds"] = lambda *a: []
@@ -396,9 +397,18 @@ with tempfile.TemporaryDirectory() as name:
     note.touch(mode=0o600)
     impl["note_scope"] = lambda fd: None
     impl["execute"] = lambda *a, **k: 0
-    reader, writer = os.pipe()
-    assert ns["main"](["scoped", str(writer), "", "0", "true"]) == 0
-    assert os.read(reader, 1) and not note.exists()
+    for kind in ("scoped", "scoped-small"):
+        reader, writer = os.pipe()
+        assert ns["main"]([kind, str(writer), "", "0", "true"]) == 0
+        assert os.read(reader, 1)
+        assert note.exists() == (kind == "scoped"), "a full start leaves the note of a newer attempt alone"
+    script = Path(name) / "heavy" / "run.py"
+    script.parent.mkdir()
+    script.write_text("import sys; sys.stdin.read()")
+    for kind in ("scoped", "scoped-small"):
+        with subprocess.Popen([sys.executable, script, kind, "5", "", "4", "pnpm", "test"], stdin=subprocess.PIPE) as child:
+            job = ns["heavy_process"](child.pid)
+        assert job and (job["kind"], job["command"]) == ("job", ["pnpm", "test"]), "gx queue shows the command"
     impl["worker_slice"] = lambda: None
     late = {"deadline": time.monotonic() - 1, "requeued": True}
     assert ns["wait_and_run"](["true"], None, late) == 75, "its deadline passed on the way back to a slot"

@@ -974,7 +974,7 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict, small=False):
         quota = scope_cpu_quota()
         if quota:
             scope_args += ["-p", f"CPUQuota={quota}%"]
-        payload = ["--", sys.executable, os.path.abspath(__file__), "scoped", str(writer),
+        payload = ["--", sys.executable, os.path.abspath(__file__), "scoped-small" if small else "scoped", str(writer),
                    "" if seconds is None else str(seconds), str(slot_fd), *command]
         # Older managers may reject OOMPolicy or the hard limits.
         attempts = [(True, ("-p", "OOMPolicy=kill")), (True, ())]
@@ -1320,7 +1320,7 @@ def heavy_process(pid):
         directory = os.readlink(f"/proc/{pid}/cwd")
     except OSError:
         return None
-    if args[2] == "scoped":
+    if args[2] in ("scoped", "scoped-small"):
         kind, command = "job", args[6:]
     elif "--" in args[2:5]:
         kind, command = "waiter", args[args.index("--", 2) + 1:]
@@ -1467,16 +1467,18 @@ def main(args):
         print(json.dumps(snapshot(0)))
     elif len(args) >= 4 and args[0] == "--run-timeout" and args[2] == "--":
         return run(args[3:], int(args[1]))
-    elif len(args) >= 5 and args[0] == "scoped":
+    elif len(args) >= 5 and args[0] in ("scoped", "scoped-small"):
         ready, seconds, slot_fd = args[1:4]
+        command = args[4:]
         os.write(int(ready), b"1")
         os.close(int(ready))
         if require_scope() and not in_heavy_scope():
             return scope_unavailable()
         note_scope(int(slot_fd))
-        with contextlib.suppress(OSError):
-            wait_note(queue_dir(), args[4:]).unlink()  # it has started: its place in line is spent
-        return execute(args[4:], int(seconds) if seconds else None, slot_fd=int(slot_fd), measure=True)
+        if args[0] == "scoped-small":  # it has started: its place in line is spent; a full start spent it before
+            with contextlib.suppress(OSError):
+                wait_note(queue_dir(), command).unlink()
+        return execute(command, int(seconds) if seconds else None, slot_fd=int(slot_fd), measure=True)
     elif len(args) >= 2 and args[0] == "--":
         return run(args[1:])
     else:
