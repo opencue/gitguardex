@@ -1,0 +1,167 @@
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
+const test = require('node:test');
+
+const runner = path.join(__dirname, '..', 'package/gitguardex/src/heavy/run.py');
+const linux = process.platform === 'linux';
+
+function python(code, env = {}) {
+  const clean = { ...process.env };
+  for (const name of Object.keys(clean))
+    if (/^(GUARDEX_HEAVY|GX_BUILD)_/.test(name)) delete clean[name];
+  const prelude = `
+import contextlib, os, runpy, sys, tempfile, time
+from pathlib import Path
+ns = runpy.run_path(sys.argv[1])
+impl = ns["admit"].__globals__
+gib = 1024 ** 3
+def plan(available, active=0, **more):
+    return {"availableBytes": int(available * gib), "reserveBytes": 4 * gib, "activeJobs": active, "maxJobs": 2,
+            "estimatedJobBytes": 2 * gib, "defaultJobBytes": 2 * gib, "memoryHighBytes": 4 * gib,
+            "admissibleJobs": 0, **more}
+`;
+  const result = spawnSync('python3', ['-c', prelude + code, runner], {
+    encoding: 'utf8',
+    // Plenty of swap, whatever this host has.
+    env: { ...clean, GUARDEX_HEAVY_SWAP_MAX_BYTES: String(4 * 1024 ** 3), ...env }
+  });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+test(
+  'a patient job starts alone with 1 GiB above the reserve, never next to another one',
+  { skip: !linux },
+  () => {
+    python(`
+with tempfile.TemporaryDirectory() as name:
+    root = Path(name)
+    state = {"available": 5.1}
+    impl["snapshot"] = lambda active: plan(state["available"], active)
+    assert ns["admit"](root, None, 59) is None, "not patient yet"
+    state["available"] = 4.9
+    assert ns["admit"](root, None, 600) is None, "the reserve stays"
+    state["available"] = 5.1
+    first = ns["admit"](root, None, 60)
+    assert first and first[1] == 4 * gib
+    assert ns["admit"](root, None, 600) is None, "alone"
+    state["available"] = 7.9  # the first job may still take its full 2 GiB
+    assert ns["admit"](root, None, 600) is None
+    state["available"] = 8.1
+    assert ns["admit"](root, None, 600)
+`);
+  }
+);
+
+test('the missing RAM in the report follows the admission rule', { skip: !linux }, () => {
+  python(`
+low = plan(4.5)
+assert ns["missing_bytes"](low) == 1.5 * gib
+assert ns["missing_bytes"](low, 60) == 0.5 * gib
+assert ns["missing_bytes"]({**low, "estimatedJobBytes": gib // 2}, 60) == 0, "a small job needs less, not more"
+assert ns["waiting_reason"](low, None, 60) == {"reason": "memory", "missingBytes": gib // 2}
+assert ns["refine"](plan(5.1), Path("/nonexistent"), None, 60)["admissibleJobs"] == 1
+os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
+assert ns["missing_bytes"](low, 60) == 1.5 * gib
+assert ns["refine"](plan(5.1), Path("/nonexistent"), None, 60)["admissibleJobs"] == 0
+`);
+});
+
+test(
+  "a job's MemoryHigh follows free RAM between 1 GiB and its full limit",
+  { skip: !linux },
+  () => {
+    python(`
+limit = ns["spare_limit"]
+high = 4 * gib
+assert limit(plan(5.5, 1), 1 * gib, high) == 2.5 * gib
+assert limit(plan(3.5, 1), 3 * gib, high) == 2.5 * gib, "shrinks below the reserve"
+assert limit(plan(1, 1), 2 * gib, high) == gib, "floor"
+assert limit(plan(20, 1), 2 * gib, high) == high, "ceiling"
+assert limit(plan(6, 2), gib, high) == 2 * gib, "two jobs share the spare RAM"
+assert limit(plan(1, 1), 0, gib // 2) == gib // 2, "small hosts keep their smaller limit"
+`);
+  }
+);
+
+test(
+  'the limit is written while the job runs and a failure never reaches the job',
+  { skip: !linux },
+  () => {
+    python(`
+impl["FOLLOW_SECONDS"] = 0.01
+impl["queue_dir"] = lambda: Path("/nonexistent")
+state = {"available": 5}
+impl["snapshot"] = lambda active: plan(state["available"], 1)
+def until(check):
+    end = time.monotonic() + 10
+    while not check():
+        assert time.monotonic() < end
+        time.sleep(0.01)
+with tempfile.TemporaryDirectory() as name:
+    group = Path(name)
+    (group / "memory.stat").write_text(f"anon {gib}\\nshmem 0\\nkernel 0\\n")
+    (group / "memory.high").write_text("0" * 10)
+    with ns["follow_limit"](group, 4 * gib):
+        until(lambda: (group / "memory.high").read_text() == str(2 * gib))
+        state["available"] = 6
+        until(lambda: (group / "memory.high").read_text() == str(3 * gib))
+    gone = group / "gone"
+    with ns["follow_limit"](gone, 4 * gib):
+        time.sleep(0.1)
+    assert not gone.exists()
+`);
+  }
+);
+
+test('a lowered start limit keeps the full Node heap and the exit status', { skip: !linux }, () => {
+  python(`
+impl["queue_dir"] = lambda: Path("/nonexistent")
+impl["snapshot"] = lambda active: plan(5.5, 1, cpuQuotaPercent=100)
+calls = []
+def supervise(command, seconds, pass_fds, *, new_session):
+    calls.append((command, os.environ["NODE_OPTIONS"]))
+    os.write(pass_fds[1], b"1")
+    return 42, False
+impl["supervise"] = supervise
+def started():
+    assert ns["run_scope"](["true"], None, parent / "app-gxheavy.slice", 4 * gib, 0, strict=True) == 42
+    return calls.pop()
+parent = Path(tempfile.mkdtemp())
+assert f"MemoryHigh={4 * gib}" in started()[0], "a limit nobody can raise again must not start low"
+(parent / "memory.high").touch()
+command, options = started()
+assert f"MemoryHigh={3 * gib // 2}" in command, command
+assert "--max-old-space-size=4096" in options
+assert any(arg.startswith("--unit=run-") and arg.endswith(".scope") for arg in command), "the guard looks for run-*.scope"
+os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
+assert f"MemoryHigh={4 * gib}" in started()[0]
+(parent / "memory.high").unlink()
+parent.rmdir()
+`);
+});
+
+test(
+  'swap room grows only while swap is free, and memory pushed to swap counts as used',
+  { skip: !linux },
+  () => {
+    python(`
+os.environ.pop("GUARDEX_HEAVY_SWAP_MAX_BYTES")
+real, free = ns["counters"], {"SwapFree": 8 * 1024 ** 2}
+impl["counters"] = lambda path: free if path == "/proc/meminfo" else real(path)
+assert ns["memory_limits"](4 * gib)[1] == 4 * gib
+free["SwapFree"] -= 1
+assert ns["memory_limits"](4 * gib)[1] == gib
+assert not ns["adaptive"](4 * gib)
+free["SwapFree"] += 1
+os.environ["GUARDEX_HEAVY_SWAP_MAX_BYTES"] = "0"
+assert ns["memory_limits"](4 * gib)[1] == 0
+with tempfile.TemporaryDirectory() as name:
+    impl["current_group"] = lambda: Path(name)
+    (Path(name) / "memory.stat").write_text("anon 100\\nkernel 10\\n")
+    assert ns["read_scope_working"]() == 110
+    (Path(name) / "memory.swap.current").write_text("50\\n")
+    assert ns["read_scope_working"]() == 160
+`);
+  }
+);
