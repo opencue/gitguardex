@@ -185,3 +185,48 @@ with tempfile.TemporaryDirectory() as name:
     assert ns["run"](["true"]) == 0
 `);
 });
+
+test('a waiting job sees swap and a writable limit come and go', { skip: !linux }, () => {
+  python(`
+os.environ.pop("GUARDEX_HEAVY_SWAP_MAX_BYTES")
+roomy, short = 64 * 1024 ** 2, 0
+real, free = ns["counters"], {"SwapFree": roomy}
+state = {"available": 5.1}
+impl["counters"] = lambda path: free if path == "/proc/meminfo" else real(path)
+impl["snapshot"] = lambda active: plan(state["available"], active)
+impl["QUEUE_PATIENCE"] = 1e-6
+impl["load_holds"] = lambda *a: []
+os.environ.update(GUARDEX_HEAVY_REQUIRE_SCOPE="1", GUARDEX_HEAVY_WAIT_SECONDS="60")
+with tempfile.TemporaryDirectory() as name:
+    parent = Path(name)
+    limit = parent / "memory.high"
+    impl["queue_dir"] = lambda: parent / "queue"
+    impl["worker_slice"] = lambda: parent / "app-gxheavy.slice"
+    launched = []
+    def execute(_command, _seconds, scope, high, slot, **_more):
+        launched.append(ns["adaptive"](high) and ns["limit_movable"](scope))
+        os.close(slot)
+        return 0
+    impl["execute"] = execute
+    def attempts(*steps):
+        """Run one job; each step changes the machine while it waits. Returns how often it waited."""
+        os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
+        left = list(steps)
+        impl["time"].sleep = lambda _seconds: left.pop(0)()
+        assert ns["run"](["true"]) == 0
+        return len(steps) - len(left)
+    def swap(value, available):
+        free["SwapFree"] = value
+        state["available"] = available
+    assert attempts(limit.touch) == 1 and launched.pop(), "the limit became writable"
+    swap(short, 5.1)
+    assert attempts(lambda: swap(roomy, 5.1)) == 1 and launched.pop(), "swap became free"
+    swap(roomy, 4.5)
+    assert attempts(lambda: swap(short, 5.1), lambda: swap(short, 20)) == 2 and not launched.pop(), "swap ran out"
+    swap(roomy, 4.5)
+    def lost():
+        limit.unlink()
+        swap(roomy, 5.1)
+    assert attempts(lost, lambda: swap(roomy, 20)) == 2 and not launched.pop(), "the limit is no longer writable"
+`);
+});

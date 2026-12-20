@@ -417,7 +417,7 @@ def follow_enabled():
 
 @functools.lru_cache(maxsize=None)
 def swap_roomy(high):
-    """Asked once per process: a job let in because its limit can move must also start that way."""
+    """One answer per admission attempt (run() clears it): a job let in on it must also start on it."""
     return counters("/proc/meminfo").get("SwapFree", 0) * 1024 >= 2 * high
 
 
@@ -1138,8 +1138,6 @@ def run(command, seconds=None):
         raise ValueError("GUARDEX_HEAVY_SKIP_AFTER_SECONDS must be a non-negative integer")
     started = time.monotonic()
     deadline = started + timeout
-    # Starting small is only safe in a scope whose limit can follow free RAM.
-    solo = scope is not None and limit_movable(scope)
     note = wait_note(directory, command)
     earlier = earlier_wait(directory, note)
     warned = False
@@ -1173,6 +1171,10 @@ def run(command, seconds=None):
                 held_for += now - held_since
             with contextlib.suppress(OSError):
                 os.utime(note)  # a job that is waiting again has not been given up
+            # Starting small is only safe in a scope whose limit can follow free RAM. Both answers
+            # can change during a long wait, so every attempt asks again.
+            swap_roomy.cache_clear()
+            solo = scope is not None and limit_movable(scope)
             hold = active_hold(holds, own) if held_before + held_for < QUEUE_MAX_HOLD else None
             spare = 0
             if hold and not active_hold(holds, own, small=True) and fits_beside(directory, signature):
@@ -1202,8 +1204,7 @@ def run(command, seconds=None):
                     blocked += now - behind_since
                 behind_since = now if ahead else None
                 patient = ahead is not None and blocked < QUEUE_MAX_BLOCK
-                # Starting small needs a limit that can follow free RAM.
-                # Not beside a priority task: there the whole job has to fit.
+                # Not small beside a priority task: there the whole job has to fit.
                 in_line = (time.monotonic_ns() - arrival) / 10**9 if solo and not spare else 0
                 admission = None if patient else admit(directory, signature, in_line, spare)
             if admission is not None:
