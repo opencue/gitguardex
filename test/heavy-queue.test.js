@@ -175,10 +175,10 @@ both.unlink()
 mark.write_text(f"{task.pid}:{now}")
 assert ns["run"](["true"]) == 75, "a mark without :shared holds back small jobs as well"
 (root / "slots" / "peaks.json").unlink()
-for leftover in [n for n in os.listdir(root / "slots") if n not in left]:
-    (root / "slots" / leftover).unlink()
+for waited in (root / "slots").glob("wait-*"):
+    waited.unlink()
 impl["QUEUE_MAX_HOLD"] = 4
-attempts = 1
+attempts = 0
 while ns["run"](["true"]) == 75:
     attempts += 1
     assert attempts < 10, "short retries add up to the limit instead of starting over"
@@ -319,14 +319,14 @@ assert len(notes()) == 2
 for name in notes():
     os.utime(root / "slots" / name, (1, 1))
 note = root / "slots" / "wait-shared"
-mine = {"arrival": 5, "waited": 600.0, "blocker": "ticket-1", "blocked": 90.0}
-late = {"arrival": 9, "waited": 1.0, "blocker": "ticket-1", "blocked": 2.0}
+mine = {"arrival": 5, "waited": 600.0, "held": 30.0, "blocker": "ticket-1", "blocked": 90.0}
+late = {"arrival": 9, "waited": 1.0, "held": 1.0, "blocker": "ticket-1", "blocked": 2.0}
 saved = lambda: ns["earlier_wait"](root / "slots", note)
 ns["remember_wait"](note, None, mine)
 ns["remember_wait"](note, None, late)
 assert saved() == mine, "an overlapping attempt loses nothing"
 ns["remember_wait"](note, mine, late)
-assert saved()["waited"] == 601 and saved()["arrival"] == 5, saved()
+assert saved()["waited"] == 601 and saved()["held"] == 31 and saved()["arrival"] == 5, saved()
 note.unlink()  # the other attempt started
 assert ns["remember_wait"](note, mine, late) == 1, "the skip offer does not count spent history"
 assert saved() == late, "spent history does not come back"
