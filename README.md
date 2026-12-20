@@ -40,6 +40,22 @@ gx ship                                          # commit, PR, AI review, merge,
 
 ![Simulated GitGuardex PR: claim files in a worktree, open the PR, fix a blocking review finding, and squash-merge after checks pass.](./docs/images/pr-workflow.svg)
 
+## Memory-aware agents
+
+Several agents building at once can run a machine out of RAM. With GitGuardex they run
+builds and tests through one shared queue (`gx run-heavy`). When RAM is short, an agent:
+
+- waits its turn, and keeps its place when it runs the same command again
+- does not force the build or stop someone else's job
+- does other useful work meanwhile, such as reviewing the code
+- reports a check that never ran as **not run**, never as passed
+
+![Simulated terminal: the queue needs 5.5 GiB more RAM, so the agent keeps its place, reviews the code and fixes a bug, then builds once RAM is free.](./docs/images/memory-aware-agent.svg)
+
+The queue needs Linux. `gx queue` shows what each job waits for. To queue the builds Claude Code
+starts by itself, run `gx mem-doctor --install-hooks` from a gitguardex checkout.
+[How the queue and the memory guard work](./docs/shared-workstation.md)
+
 ## Commands you'll use
 
 | Command | What it does |

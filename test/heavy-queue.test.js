@@ -137,10 +137,13 @@ mark.write_text(f"{task.pid}:{now - 60_000}")
 assert active() is None, "a process younger than the mark only reuses the pid"
 mark.write_text("garbage")
 assert active() is None
+mark.write_text(f"{task.pid}:{now}:shared")
+assert active() == str(mark), "a shared mark holds too"
+assert ns["active_hold"](holds, set(), small=True) is None, "but a small job looks past it"
 
 impl["queue_dir"] = lambda: root / "slots"
 impl["worker_slice"] = lambda: None
-impl["execute"] = lambda *a, **k: 0
+impl["execute"] = lambda command, seconds, scope, high, fd, **k: os.close(fd) or 0  # frees the slot, like a finished job
 impl["snapshot"] = lambda active: {"availableBytes": 8 * gib, "reserveBytes": gib, "maxJobs": 2, "activeJobs": active,
     "estimatedJobBytes": gib, "defaultJobBytes": gib, "memoryHighBytes": gib, "admissibleJobs": 1 - active}
 for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE"):
@@ -151,6 +154,39 @@ mark.write_text(f"{task.pid}:{now}")
 assert ns["run"](["true"]) == 75, "held"
 left = os.listdir(root / "slots")
 assert not [n for n in left if "ticket" in n or n.startswith("slot")], "a held job takes no slot and blocks nobody"
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "0"  # one look per run is enough here
+mark.write_text(f"{task.pid}:{now}:shared")
+key = ns["job_key"](["true"])
+assert ns["run"](["true"]) == 75, "a job of unknown size waits for a shared mark"
+ns["record_peak"](root / "slots", key, 2 * gib)
+assert ns["run"](["true"]) == 75, "a big job too"
+(root / "slots" / "peaks.json").unlink()
+ns["record_peak"](root / "slots", key, gib // 2)
+assert ns["run"](["true"]) == 0, "a small job runs beside it"
+os.environ.pop("GUARDEX_HEAVY_ACTIVE")
+roomy = impl["snapshot"]
+impl["snapshot"] = lambda active: {**roomy(active), "availableBytes": 2 * gib}
+assert ns["run"](["true"]) == 75, "unless it would take the memory the priority task needs"
+impl["snapshot"] = roomy
+both = marks / "browser-2"
+both.write_text(f"{task.pid}:{now}")
+mark.write_text(f"{task.pid}:{now}:shared")
+assert ns["run"](["true"]) == 75, "an exclusive mark next to a shared one still holds"
+both.unlink()
+mark.write_text(f"{task.pid}:{now}")
+assert ns["run"](["true"]) == 75, "a mark without :shared holds back small jobs as well"
+(root / "slots" / "peaks.json").unlink()
+for waited in (root / "slots").glob("wait-*"):
+    waited.unlink()
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "1"
+impl["QUEUE_MAX_HOLD"] = 4
+attempts = 0
+while ns["run"](["true"]) == 75:
+    attempts += 1
+    assert attempts < 10, "short retries add up to the limit instead of starting over"
+assert attempts >= 3, attempts
+os.environ.pop("GUARDEX_HEAVY_ACTIVE")
+assert ns["run"](["true"]) == 75, "once the job ran, its next run gives way again"
 impl["QUEUE_MAX_HOLD"] = 1
 os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "15"
 assert ns["run"](["true"]) == 0, "endless marks stop holding a job back"
@@ -285,14 +321,14 @@ assert len(notes()) == 2
 for name in notes():
     os.utime(root / "slots" / name, (1, 1))
 note = root / "slots" / "wait-shared"
-mine = {"arrival": 5, "waited": 600.0, "blocker": "ticket-1", "blocked": 90.0}
-late = {"arrival": 9, "waited": 1.0, "blocker": "ticket-1", "blocked": 2.0}
+mine = {"arrival": 5, "waited": 600.0, "held": 30.0, "blocker": "ticket-1", "blocked": 90.0}
+late = {"arrival": 9, "waited": 1.0, "held": 1.0, "blocker": "ticket-1", "blocked": 2.0}
 saved = lambda: ns["earlier_wait"](root / "slots", note)
 ns["remember_wait"](note, None, mine)
 ns["remember_wait"](note, None, late)
 assert saved() == mine, "an overlapping attempt loses nothing"
 ns["remember_wait"](note, mine, late)
-assert saved()["waited"] == 601 and saved()["arrival"] == 5, saved()
+assert saved()["waited"] == 601 and saved()["held"] == 31 and saved()["arrival"] == 5, saved()
 note.unlink()  # the other attempt started
 assert ns["remember_wait"](note, mine, late) == 1, "the skip offer does not count spent history"
 assert saved() == late, "spent history does not come back"

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="487" viewBox="0 0 800 487" role="img" aria-labelledby="title desc">
+  <title id="title">Simulated terminal: a memory-aware agent waits for RAM instead of forcing a build</title>
+  <desc id="desc">The agent queues a build with gx run-heavy. The queue needs 5.5 GiB more free RAM, so the build does not start. The agent keeps its place in line, reviews the code and fixes a bug meanwhile. When enough RAM is free the same command runs, the build passes and the agent opens the PR.</desc>
+  <style>
+    text { font: 15px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; }
+    .w { fill: #f0f6fc } .d { fill: #9da7b3 } .p { fill: #d2a8ff } .b { fill: #79c0ff } .y { fill: #e3b341 } .g { fill: #56d364 }
+    #lo { opacity: 0 } #bar { transform-box: fill-box; transform-origin: 0 50% }
+    @media (prefers-reduced-motion: no-preference) {
+      #l0{animation:k0 24s steps(20,end) infinite}@keyframes k0{0%,2.50%{clip-path:inset(-4px 100% -4px 0)}7.08%,100%{clip-path:inset(-4px 0 -4px 0)}}
+      #l2{animation:k2 24s steps(28,end) infinite}@keyframes k2{0%,10.00%{clip-path:inset(-4px 100% -4px 0)}14.58%,100%{clip-path:inset(-4px 0 -4px 0)}}
+      #l3{animation:k3 24s linear infinite}@keyframes k3{0%,17.50%{opacity:0}18.54%,100%{opacity:1}}
+      #l4{animation:k4 24s linear infinite}@keyframes k4{0%,25.83%{opacity:0}26.88%,100%{opacity:1}}
+      #l5{animation:k5 24s linear infinite}@keyframes k5{0%,25.83%{opacity:0}26.88%,100%{opacity:1}}
+      #l6{animation:k6 24s linear infinite}@keyframes k6{0%,28.33%{opacity:0}29.38%,100%{opacity:1}}
+      #l7{animation:k7 24s linear infinite}@keyframes k7{0%,28.33%{opacity:0}29.38%,100%{opacity:1}}
+      #l9{animation:k9 24s linear infinite}@keyframes k9{0%,35.83%{opacity:0}36.88%,100%{opacity:1}}
+      #l10{animation:k10 24s linear infinite}@keyframes k10{0%,35.83%{opacity:0}36.88%,100%{opacity:1}}
+      #l11{animation:k11 24s linear infinite}@keyframes k11{0%,47.50%{opacity:0}48.54%,100%{opacity:1}}
+      #l13{animation:k13 24s steps(28,end) infinite}@keyframes k13{0%,56.67%{clip-path:inset(-4px 100% -4px 0)}61.25%,100%{clip-path:inset(-4px 0 -4px 0)}}
+      #l14{animation:k14 24s linear infinite}@keyframes k14{0%,70.83%{opacity:0}71.88%,100%{opacity:1}}
+      #l15{animation:k15 24s linear infinite}@keyframes k15{0%,75.83%{opacity:0}76.88%,100%{opacity:1}}
+      #bar{animation:bar 24s ease-in-out infinite}@keyframes bar{0%,63.33%{transform:scaleX(0.351);fill:#e3b341}67.50%,100%{transform:none;fill:#3fb950}}
+      #lo{animation:lo 24s step-end infinite}@keyframes lo{0%{opacity:1}67.50%,100%{opacity:0}}#hi{animation:hi 24s step-end infinite}@keyframes hi{0%{opacity:0}67.50%,100%{opacity:1}}
+    }
+  </style>
+  <rect width="800" height="487" rx="14" fill="#0d1117"/>
+  <path d="M0 40H800" stroke="#30363d"/>
+  <circle cx="26" cy="20" r="6" fill="#ff5f57"/><circle cx="46" cy="20" r="6" fill="#febc2e"/><circle cx="66" cy="20" r="6" fill="#28c840"/>
+  <text x="400" y="25" text-anchor="middle" class="d">agent · simulated session</text>
+  <text id="l0" x="28" y="78"><tspan class="p">❯ </tspan><tspan class="w">ship the new pages</tspan></text>
+  <text id="l2" x="28" y="113"><tspan class="b">● </tspan><tspan class="w">gx run-heavy -- pnpm build</tspan></text>
+  <text id="l3" x="28" y="136"><tspan class="d">  [gx] Waiting for a heavy-job slot and available RAM…</tspan></text>
+  <text id="l4" x="28" y="159"><tspan class="y">  [gx] Heavy job not started before timeout (2/3 slots occupied;</tspan></text>
+  <text id="l5" x="28" y="182"><tspan class="y">  needs 5.5 GiB more available RAM). Run gx mem-doctor.</tspan></text>
+  <text id="l6" x="28" y="205"><tspan class="d">  [gx] Waited 2 min in total. The same command keeps its place in line</tspan></text>
+  <text id="l7" x="28" y="228"><tspan class="d">  if you run it again within 10 minutes.</tspan></text>
+  <text id="l9" x="28" y="263"><tspan class="b">● </tspan><tspan class="w">RAM is short. I won’t force the build or stop other jobs.</tspan></text>
+  <text id="l10" x="28" y="286"><tspan class="w">  I keep my place in line and review the code meanwhile.</tspan></text>
+  <text id="l11" x="28" y="309"><tspan class="g">● </tspan><tspan class="w">The review found a bug. Fixed before the build started.</tspan></text>
+  <text id="l13" x="28" y="344"><tspan class="b">● </tspan><tspan class="w">gx run-heavy -- pnpm build</tspan></text>
+  <text id="l14" x="28" y="367"><tspan class="g">  ✓ built 32 pages</tspan></text>
+  <text id="l15" x="28" y="390"><tspan class="g">● </tspan><tspan class="w">Build passed, with the fix in it. Opening the PR.</tspan></text>
+  <text x="28" y="427" class="d">Free RAM</text>
+  <text id="lo" x="772" y="427" text-anchor="end" class="y">3.3 GiB · starts at 8.8 GiB</text>
+  <text id="hi" x="772" y="427" text-anchor="end" class="g">9.4 GiB · enough, build starts</text>
+  <rect x="28" y="441" width="744" height="12" rx="6" fill="#21262d"/>
+  <rect id="bar" x="28" y="441" width="583" height="12" rx="6" fill="#3fb950"/>
+  <path d="M574 436v22" stroke="#f0f6fc" stroke-width="2"/>
+</svg>
