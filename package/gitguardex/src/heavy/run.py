@@ -952,7 +952,7 @@ def scope_cpu_quota():
         return None
 
 
-def run_scope(command, seconds, scope, high, slot_fd, *, strict):
+def run_scope(command, seconds, scope, high, slot_fd, *, strict, follow=False):
     # Scope setup and the command can fail with the same exit code. Only the
     # in-scope wrapper can attest that it has taken responsibility for the job.
     # Only the scoped child gets the heap ceiling; restore NODE_OPTIONS before an
@@ -966,9 +966,10 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict):
         scope_args = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
                       "--description=GitGuardex heavy job"]
         start = high
-        # Never start low if nothing could raise the limit again.
-        following = adaptive(high) and limit_movable(scope)
-        if following:
+        # Decided at admission and not asked again: a job let in to start small must never get the
+        # full limit, even if the limit cannot be moved any more.
+        if follow:
+            start = min(high, SOLO_START)
             with contextlib.suppress(OSError, ValueError):
                 start = spare_limit(running_plan(), 0, high)
         quota = scope_cpu_quota()
@@ -985,7 +986,7 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict):
         for properties in attempts:
             # The memory guard finds the jobs by this name pattern.
             unit = f"run-gx{os.urandom(8).hex()}.scope"
-            follower = follow_limit(scope / unit, high) if following else contextlib.nullcontext()
+            follower = follow_limit(scope / unit, high) if follow else contextlib.nullcontext()
             try:
                 with follower:
                     status, interrupted = supervise(
@@ -1083,9 +1084,9 @@ def release_slot(fd):
             fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False, measure=False):
+def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False, measure=False, follow=False):
     if scope:
-        status = run_scope(command, seconds, scope, high, slot_fd, strict=strict)
+        status = run_scope(command, seconds, scope, high, slot_fd, strict=strict, follow=follow)
         if status is not None:
             return status
     if strict:
@@ -1236,7 +1237,9 @@ def run(command, seconds=None):
     fd, high = admission
     os.set_inheritable(fd, True)
     os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
-    return execute(command, seconds, scope or worker_slice(), high, fd, strict=strict)
+    target = scope or worker_slice()
+    movable = solo if scope else target is not None and limit_movable(target)
+    return execute(command, seconds, target, high, fd, strict=strict, follow=movable and adaptive(high))
 
 
 def report_timeout(directory, signature, waited=0):
@@ -1380,6 +1383,7 @@ def queue():
     """The whole line, read-only: what runs, what waits and for what."""
     directory = queue_dir()
     waiting, held = [], []
+    swap_roomy.cache_clear()
     solo = require_scope() and limit_movable(user_manager_group() / "app.slice" / "app-gxheavy.slice")
     present = check_directory(directory)
     slots = locked_slots(directory) if present else []

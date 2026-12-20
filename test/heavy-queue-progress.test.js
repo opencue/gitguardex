@@ -124,20 +124,20 @@ def supervise(command, seconds, pass_fds, *, new_session):
     os.write(pass_fds[1], b"1")
     return 42, False
 impl["supervise"] = supervise
-def started():
-    assert ns["run_scope"](["true"], None, parent / "app-gxheavy.slice", 4 * gib, 0, strict=True) == 42
+def started(follow):
+    scope = Path("/nonexistent/app-gxheavy.slice")
+    assert ns["run_scope"](["true"], None, scope, 4 * gib, 0, strict=True, follow=follow) == 42
     return calls.pop()
-parent = Path(tempfile.mkdtemp())
-assert f"MemoryHigh={4 * gib}" in started()[0], "a limit nobody can raise again must not start low"
-(parent / "memory.high").touch()
-command, options = started()
+assert f"MemoryHigh={4 * gib}" in started(False)[0], "a limit nobody can raise again must not start low"
+command, options = started(True)  # the limit is not writable any more: still not the full limit
 assert f"MemoryHigh={3 * gib // 2}" in command, command
 assert "--max-old-space-size=4096" in options
 assert any(arg.startswith("--unit=run-") and arg.endswith(".scope") for arg in command), "the guard looks for run-*.scope"
-os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
-assert f"MemoryHigh={4 * gib}" in started()[0]
-(parent / "memory.high").unlink()
-parent.rmdir()
+impl["scope_cpu_quota"] = lambda: None
+def unreadable(_active):
+    raise OSError
+impl["snapshot"] = unreadable
+assert f"MemoryHigh={gib}" in started(True)[0], "free RAM unknown: start at the floor"
 `);
 });
 
@@ -203,8 +203,8 @@ with tempfile.TemporaryDirectory() as name:
     impl["queue_dir"] = lambda: parent / "queue"
     impl["worker_slice"] = lambda: parent / "app-gxheavy.slice"
     launched = []
-    def execute(_command, _seconds, scope, high, slot, **_more):
-        launched.append(ns["adaptive"](high) and ns["limit_movable"](scope))
+    def execute(_command, _seconds, _scope, _high, slot, *, strict, follow):
+        launched.append(follow)
         os.close(slot)
         return 0
     impl["execute"] = execute
@@ -228,5 +228,22 @@ with tempfile.TemporaryDirectory() as name:
         limit.unlink()
         swap(roomy, 5.1)
     assert attempts(lost, lambda: swap(roomy, 20)) == 2 and not launched.pop(), "the limit is no longer writable"
+    limit.touch()
+    swap(roomy, 5.1)
+    admit = ns["admit"]
+    def lost_after(*args):
+        try:
+            return admit(*args)
+        finally:
+            limit.unlink()
+            swap(short, 5.1)
+    impl["admit"] = lost_after
+    assert attempts() == 0 and launched.pop(), "let in small, so it must launch small"
+    impl["admit"] = admit
+    os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
+    limit.touch()
+    swap(roomy, 20)
+    assert attempts() == 0 and not launched.pop(), "switched off"
+    del os.environ["GUARDEX_HEAVY_ADAPTIVE"]
 `);
 });
