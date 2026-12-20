@@ -417,7 +417,7 @@ def follow_enabled():
 
 @functools.lru_cache(maxsize=None)
 def swap_roomy(high):
-    """One answer per admission attempt (run() clears it): a job let in on it must also start on it."""
+    """One answer per look: callers clear it before every admission and every launch attempt."""
     return counters("/proc/meminfo").get("SwapFree", 0) * 1024 >= 2 * high
 
 
@@ -973,17 +973,19 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict, small=False):
         quota = scope_cpu_quota()
         if quota:
             scope_args += ["-p", f"CPUQuota={quota}%"]
-        maximum, swap = memory_limits(high)
-        hard_limits = ("-p", f"MemoryMax={maximum}", "-p", f"MemorySwapMax={swap}")
         payload = ["--", sys.executable, os.path.abspath(__file__), "scoped", str(writer),
                    "" if seconds is None else str(seconds), str(slot_fd), *command]
         # Older managers may reject OOMPolicy or the hard limits.
-        attempts = [(*hard_limits, "-p", "OOMPolicy=kill"), hard_limits]
+        attempts = [(True, ("-p", "OOMPolicy=kill")), (True, ())]
         if not strict:
-            attempts.append(())
-        for properties in attempts:
-            # Asked right before every start: never start low if nothing could raise the limit again,
-            # and never give the full limit to a job that was let in because it can start small.
+            attempts.append((False, ()))
+        for hard, properties in attempts:
+            # Asked right before every start: never start low if nothing could raise the limit again or
+            # swap ran out, and never give the full limit to a job let in because it can start small.
+            swap_roomy.cache_clear()
+            maximum, swap = memory_limits(high)
+            if hard:
+                properties = ("-p", f"MemoryMax={maximum}", "-p", f"MemorySwapMax={swap}", *properties)
             follow = limit_movable(scope) and adaptive(high)
             if small and not follow:
                 return REQUEUE
@@ -1259,12 +1261,12 @@ def wait_and_run(command, seconds, turn):
         os.environ.pop("GUARDEX_HEAVY_ACTIVE")
         os.close(fd)
         waited = save_wait()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+        # After the pause: the next round asks for a slot before it looks at the clock.
+        if time.monotonic() >= deadline:
             report_timeout(directory, signature)
             report_wait(waited, skip_after)
             return 75
-        time.sleep(min(1, remaining))
     return status
 
 

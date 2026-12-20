@@ -263,7 +263,7 @@ with tempfile.TemporaryDirectory() as name:
                 change()
         return wrapped
     impl["admit"] = after(lambda: swap(short, 5.1))
-    assert attempts() == 0 and launched.pop(), "let in small, so it must launch small"
+    assert attempts(lambda: swap(roomy, 20)) == 1 and not launched.pop(), "swap ran out after admission: wait for the full need"
     swap(roomy, 5.1)
     impl["admit"] = after(lambda: limit.unlink(missing_ok=True))
     assert attempts(lambda: swap(roomy, 20)) == 1 and not launched.pop(), "a stuck limit: wait for the full need"
@@ -280,11 +280,24 @@ with tempfile.TemporaryDirectory() as name:
     swap(roomy, 5.1)
     setup.extend([limit.unlink] * 3)
     assert attempts(*[limit.touch] * 3) == 3 and launched.pop(), "the limit works again: small after all"
+    setup.append(lambda: swap(short, 5.1))
+    assert attempts(room) == 1 and not launched.pop(), "swap ran out between two launch attempts"
+    swap(roomy, 5.1)
     setup.append(limit.unlink)
     os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "0"
     os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
     assert ns["run"](["true"]) == 75 and not launched, "the first deadline still counts"
     assert not any(busy for _, busy in ns["locked_slots"](parent / "queue"))
+    limit.touch()
+    setup.append(limit.unlink)
+    os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "1"
+    def last_second(seconds):
+        pause(seconds)
+        if seconds > 0.5:
+            swap(roomy, 20)
+    impl["time"].sleep = last_second
+    assert ns["run"](["true"]) == 75 and not launched, "room in the last second comes too late"
+    assert state["available"] == 20
     os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "60"
     limit.touch()
     swap(roomy, 20)
