@@ -702,12 +702,15 @@ def process_start(pid):
     return time.time() - float(uptime[0]) + int(fields[19]) / os.sysconf("SC_CLK_TCK")
 
 
-def active_hold(holds, own):
-    """Path of a live priority mark (`<pid>:<start in epoch ms>`), or None."""
+def active_hold(holds, own, small=False):
+    """Path of a live priority mark (`<pid>:<start in epoch ms>`), or None.
+
+    A mark that ends in `:shared` holds back only big jobs: `small` looks past it.
+    """
     for pattern, max_age in holds:
         for name in sorted(glob.glob(pattern)):
-            match = re.fullmatch(r"([0-9]{1,10}):([0-9]{1,16})", read(name).strip())
-            if not match or int(match[1]) <= 1 or int(match[1]) in own:
+            match = re.fullmatch(r"([0-9]{1,10}):([0-9]{1,16})(:shared)?", read(name).strip())
+            if not match or int(match[1]) <= 1 or int(match[1]) in own or (small and match[3]):
                 continue
             if not 0 <= time.time() - int(match[2]) / 1000 < max_age:
                 continue
@@ -716,6 +719,19 @@ def active_hold(holds, own):
             if started is not None and started <= int(match[2]) / 1000 + 2:
                 return name
     return None
+
+
+SMALL_JOB = 3 * GIB // 2  # learned peak of a job that may run beside a `:shared` priority task
+SHARED_SPARE = GIB  # what must stay available for that task on top of the reserve
+
+
+def fits_beside(directory, signature):
+    """Whether a job known to be small also leaves room for a priority task that shares the machine."""
+    with inspect_slots(directory) as slots:
+        plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+    learned = learned_job_bytes(directory, signature, plan["memoryHighBytes"])
+    return (learned is not None and learned <= SMALL_JOB and plan["activeJobs"] < plan["maxJobs"] and
+            plan["availableBytes"] - plan["reserveBytes"] - active_need(plan) >= learned + SHARED_SPARE)
 
 
 def first_in_line(directory, own):
@@ -1062,6 +1078,8 @@ def run(command, seconds=None):
             with contextlib.suppress(OSError):
                 os.utime(note)  # a job that is waiting again has not been given up
             hold = active_hold(holds, own) if held_before + held_for < QUEUE_MAX_HOLD else None
+            if hold and not active_hold(holds, own, small=True) and fits_beside(directory, signature):
+                hold = None
             held_since = now if hold else None
             if hold:
                 # Step out of line so other repositories can use the slot; our arrival time is kept.

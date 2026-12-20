@@ -137,6 +137,9 @@ mark.write_text(f"{task.pid}:{now - 60_000}")
 assert active() is None, "a process younger than the mark only reuses the pid"
 mark.write_text("garbage")
 assert active() is None
+mark.write_text(f"{task.pid}:{now}:shared")
+assert active() == str(mark), "a shared mark holds too"
+assert ns["active_hold"](holds, set(), small=True) is None, "but a small job looks past it"
 
 impl["queue_dir"] = lambda: root / "slots"
 impl["worker_slice"] = lambda: None
@@ -151,6 +154,24 @@ mark.write_text(f"{task.pid}:{now}")
 assert ns["run"](["true"]) == 75, "held"
 left = os.listdir(root / "slots")
 assert not [n for n in left if "ticket" in n or n.startswith("slot")], "a held job takes no slot and blocks nobody"
+mark.write_text(f"{task.pid}:{now}:shared")
+key = ns["job_key"](["true"])
+assert ns["run"](["true"]) == 75, "a job of unknown size waits for a shared mark"
+ns["record_peak"](root / "slots", key, 2 * gib)
+assert ns["run"](["true"]) == 75, "a big job too"
+(root / "slots" / "peaks.json").unlink()
+ns["record_peak"](root / "slots", key, gib // 2)
+assert ns["run"](["true"]) == 0, "a small job runs beside it"
+os.environ.pop("GUARDEX_HEAVY_ACTIVE")
+roomy = impl["snapshot"]
+impl["snapshot"] = lambda active: {**roomy(active), "availableBytes": 2 * gib}
+assert ns["run"](["true"]) == 75, "unless it would take the memory the priority task needs"
+impl["snapshot"] = roomy
+mark.write_text(f"{task.pid}:{now}")
+assert ns["run"](["true"]) == 75, "a mark without `:shared` holds back small jobs as well"
+(root / "slots" / "peaks.json").unlink()
+for leftover in [n for n in os.listdir(root / "slots") if n not in left]:
+    (root / "slots" / leftover).unlink()
 impl["QUEUE_MAX_HOLD"] = 4
 attempts = 1
 while ns["run"](["true"]) == 75:

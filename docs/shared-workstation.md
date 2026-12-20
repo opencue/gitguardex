@@ -51,6 +51,11 @@ lives. New jobs of that repository wait, for 20 minutes in total at most, retrie
 included; running jobs, other repositories and work started by the marked process
 are not affected.
 
+A mark that ends in `:shared` (`<pid>:<start in epoch ms>:shared`) lets small jobs
+run beside the task: jobs whose measured peak is at most 1.5 GiB, while 1 GiB stays
+available on top of the reserve. Leave `:shared` out for a performance measurement,
+where nothing else should start.
+
 The queue admits one job per 4 CPU cores (and per 8 GiB RAM), and each scope
 gets an equal share of the CPU (`CPUQuota`), because test runners such as
 `node --test`, Jest, and Vitest start a worker per core. Override the share with
