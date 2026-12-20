@@ -126,6 +126,22 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as name:
         raise AssertionError("took a lock")
     impl["try_lock"] = forbidden
     assert [busy for _, busy in ns["locked_slots"](Path(name))] == [False, True, False, False]
+    # A waiter looking for room holds "admission" and every free slot: that is no running job.
+    probe = """
+import fcntl, os, sys, time
+for name in ("admission", "slot-0", "slot-2", "slot-3"):
+    fcntl.flock(os.open(os.path.join(sys.argv[1], name), os.O_RDWR | os.O_CREAT, 0o600), fcntl.LOCK_EX)
+print("up", flush=True)
+time.sleep(60)
+"""
+    import subprocess
+    prober = subprocess.Popen([sys.executable, "-c", probe, name], stdout=subprocess.PIPE)
+    try:
+        prober.stdout.readline()
+        assert [busy for _, busy in ns["locked_slots"](Path(name))] == [False, True, False, False]
+    finally:
+        prober.kill()
+        prober.wait()
 `;
   for (const directory of new Set(['/dev/shm', tmpdir()])) {
     const result = spawnSync('python3', ['-c', script, runner, directory], { encoding: 'utf8' });
