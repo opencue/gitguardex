@@ -9,6 +9,10 @@ const root = path.join(__dirname, '..');
 const cli = path.join(root, 'package/gitguardex/bin/multiagent-safety.js');
 const runner = path.join(root, 'package/gitguardex/src/heavy/run.py');
 const { queueLines } = require('../package/gitguardex/src/heavy');
+
+// Not the queue settings or the processor load of the machine the tests run on.
+process.env.XDG_CONFIG_HOME = '/nonexistent';
+process.env.GUARDEX_HEAVY_CPU_PRESSURE = '0';
 const linux = process.platform === 'linux' && spawnSync('python3', ['--version']).status === 0;
 const GiB = 1024 ** 3;
 
@@ -174,11 +178,21 @@ test('the queue text keeps control characters of other jobs out of the terminal'
         estimatedBytes: 2 * GiB,
         reason: 'memory',
         missingBytes: GiB
+      },
+      {
+        position: 2,
+        pid: 9,
+        command: ['tsc'],
+        directory: '/srv/c',
+        seconds: 5,
+        estimatedBytes: GiB,
+        reason: 'cpu'
       }
     ]
   }).join('\n');
   assert.ok(!text.includes('\x1b'));
-  assert.match(text, /1\/2 running, 1 waiting/);
+  assert.match(text, /1\/2 running, 2 waiting/);
+  assert.match(text, /#2 tsc\n.*\/srv\/c\n.*waits for the processor to be less busy/);
   assert.match(text, /for 2 min · uses 1\.0 GiB · pid 7/);
   assert.match(
     text,

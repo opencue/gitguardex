@@ -1,7 +1,13 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+
+// Not the queue settings of the machine the tests run on.
+process.env.XDG_CONFIG_HOME = '/nonexistent';
+process.env.GUARDEX_HEAVY_CPU_PRESSURE = '0';
 
 const runner = path.join(__dirname, '..', 'package/gitguardex/src/heavy/run.py');
 const linux = process.platform === 'linux';
@@ -344,5 +350,161 @@ with tempfile.TemporaryDirectory() as name:
     assert missing(0, True) == 1.5, "swap ran out"
     assert missing(64, True) == 0.5
     assert missing(64, False) == 1.5, "the limit is stuck"
+`);
+});
+
+test('a busy processor keeps a second job out, and the first one only for a minute', { skip: !linux }, () => {
+  python(`
+real, pressure = impl["read"], {"avg60": 0}
+def read(path):
+    if path != "/proc/pressure/cpu":
+        return real(path)
+    return f"some avg10=99.00 avg60={pressure['avg60']:.2f} avg300=99.00 total=1\\nfull avg10=0.00 avg60=99.00 avg300=0.00 total=0\\n"
+impl["read"] = read
+os.environ.pop("GUARDEX_HEAVY_CPU_PRESSURE", None)
+cpu_busy = ns["cpu_busy"]
+for value, busy in ((40, False), (40.01, True)):
+    pressure["avg60"] = value
+    assert ns["cpu_busy"]() is busy, value
+os.environ["GUARDEX_HEAVY_CPU_PRESSURE"] = "0"
+assert not ns["cpu_busy"](), "switched off"
+del os.environ["GUARDEX_HEAVY_CPU_PRESSURE"]
+impl["read"] = lambda path: ""
+assert not ns["cpu_busy"](), "a kernel without pressure figures"
+state = {"busy": True}
+impl["cpu_busy"] = lambda: state["busy"]
+impl["snapshot"] = lambda active: plan(20, active, admissibleJobs=2 - active)
+with tempfile.TemporaryDirectory() as name:
+    root = Path(name)
+    assert ns["admit"](root, None, 0, 0, 59) is None
+    first = ns["admit"](root, None, 0, 0, 60)
+    assert first, "the line always moves"
+    assert ns["admit"](root, None, 0, 0, 6000) is None, "never a second one"
+    state["busy"] = False
+    assert ns["admit"](root, None, 0, 0, 0), "calm again"
+with tempfile.TemporaryDirectory() as name:
+    state["busy"] = True
+    impl["queue_dir"] = lambda: Path(name) / "queue"
+    impl["worker_slice"] = lambda: Path(name) / "app-gxheavy.slice"
+    impl["execute"] = lambda *a, **k: 0
+    impl["load_holds"] = lambda *a: []
+    os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "0"
+    assert ns["run"](["true"]) == 75, "run() waits for the processor"
+    impl["QUEUE_PATIENCE"] = 1e-6
+    assert ns["run"](["true"]) == 0, "run() counts the time in line"
+impl["cpu_busy"] = ns["cpu_busy"] = cpu_busy
+for value in ("", "abc", "101", "-1"):
+    os.environ["GUARDEX_HEAVY_CPU_PRESSURE"] = value
+    try:
+        ns["cpu_busy"]()
+    except ValueError:
+        continue
+    raise AssertionError(value)
+`);
+});
+
+test('the settings file of the machine counts for every gx, after the environment', { skip: !linux }, () => {
+  const config = mkdtempSync(path.join(tmpdir(), 'gx-heavy-settings-'));
+  const clean = { ...process.env, XDG_CONFIG_HOME: config };
+  for (const name of Object.keys(clean)) if (/^(GUARDEX_HEAVY|GX_BUILD)_/.test(name)) delete clean[name];
+  const profile = (env = {}) => {
+    const result = spawnSync('python3', [runner, 'profile'], { encoding: 'utf8', env: { ...clean, ...env } });
+    assert.equal(result.status, 0, result.stderr);
+    return { ...JSON.parse(result.stdout), stderr: result.stderr };
+  };
+  try {
+    const before = profile();
+    assert.equal(before.stderr, '');
+    mkdirSync(path.join(config, 'gitguardex'));
+    writeFileSync(
+      path.join(config, 'gitguardex', 'heavy.env'),
+      '# this machine\n\nGX_BUILD_GUARD_AVAILABLE_MIB=123\nGUARDEX_HEAVY_MAX_JOBS=1\n' +
+        'GUARDEX_HEAVY_REQUIRE_SCOPE=1\nPATH=/nowhere\nGUARDEX_HEAVY_ACTIVE=1\nGUARDEX_HEAVY_MAX_JOBS=1\0\n'
+    );
+    const after = profile();
+    assert.notEqual(after.reserveBytes, before.reserveBytes);
+    assert.equal(after.maxJobs, 1);
+    assert.equal(after.scopeRequired, true);
+    assert.match(after.stderr, /Ignoring line 6 of /);
+    assert.match(after.stderr, /Ignoring line 7 of /);
+    assert.match(after.stderr, /Ignoring line 8 of /);
+    assert.doesNotMatch(after.stderr, /nowhere/);
+    assert.equal(profile({ GUARDEX_HEAVY_REQUIRE_SCOPE: '0' }).scopeRequired, false, 'the environment goes first');
+    // A relative directory would be looked up in the repository the command runs in.
+    // So would a relative home: then the account's own one counts.
+    // Some python3 shims resolve through $HOME, so call the real interpreter.
+    const python3 = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
+    mkdirSync(path.join(config, '.config'));
+    renameSync(path.join(config, 'gitguardex'), path.join(config, '.config', 'gitguardex'));
+    const account = path.join(config, 'account', '.config', 'gitguardex');
+    mkdirSync(account, { recursive: true });
+    writeFileSync(path.join(account, 'heavy.env'), 'GX_BUILD_GUARD_AVAILABLE_MIB=321\n');
+    const code = `import os, pwd, runpy, sys, types
+account = sys.argv[1]  # before argv moves on
+pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=account)
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")`;
+    // The reserve, not the number of jobs: a small machine caps that one.
+    for (const [env, reserve] of [
+      [{ XDG_CONFIG_HOME: '.config', HOME: '/nonexistent' }, before.reserveBytes],
+      [{ XDG_CONFIG_HOME: '', HOME: '.' }, profile({ GX_BUILD_GUARD_AVAILABLE_MIB: '321' }).reserveBytes]
+    ]) {
+      const relative = spawnSync(
+        python3.stdout.trim(),
+        ['-c', code, path.join(config, 'account'), runner, 'profile'],
+        { encoding: 'utf8', cwd: config, env: { ...clean, ...env } }
+      );
+      assert.equal(relative.status, 0, relative.stderr);
+      assert.equal(relative.stderr, '');
+      const { reserveBytes, scopeRequired } = JSON.parse(relative.stdout);
+      assert.deepEqual({ reserveBytes, scopeRequired }, { reserveBytes: reserve, scopeRequired: false });
+    }
+  } finally {
+    rmSync(config, { recursive: true, force: true });
+  }
+});
+
+test('a waiting job notes itself why it has not started, and gx queue shows that', { skip: !linux }, () => {
+  python(`
+import io, json
+free, busy = {"gib": 20}, {"now": True}
+impl["cpu_busy"] = lambda: busy["now"]
+impl["snapshot"] = lambda active: plan(free["gib"], active)
+with tempfile.TemporaryDirectory() as name:
+    directory = Path(name) / "queue"
+    directory.mkdir(mode=0o700)
+    impl["queue_dir"] = lambda: directory
+    waiter = {"pid": os.getpid(), "directory": name, "command": ["true"], "kind": "waiter"}
+    impl["heavy_process"] = lambda pid: waiter if pid == os.getpid() else None
+    def shown():
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ns["queue"]()
+        job, = json.loads(out.getvalue())["waiting"]
+        assert job["estimatedBytes"] > 0, job
+        return job["reason"], job.get("missingBytes", 0) / gib
+    fd, ticket = ns["take_ticket"](directory)
+    assert shown() == ("new", 0)
+    assert ns["admit"](directory, None, 0, 0, 5, fd) is None
+    busy["now"] = False  # whoever looks may see it differently: the job decides
+    assert shown() == ("cpu", 0)
+    # Beside a priority task (only for a job of known size) the RAM kept for that task counts too.
+    learned, impl["learned_job_bytes"] = ns["learned_job_bytes"], lambda *a: gib
+    assert ns["admit"](directory, None, 0, 18 * gib, 5, fd) is None
+    reason, missing = shown()
+    assert reason == "memory" and missing > 0, (reason, missing)
+    with contextlib.redirect_stderr(io.StringIO()) as said:
+        ns["report_timeout"](directory, None, 0, 18 * gib, 5)
+    assert f"needs {missing:.1f} GiB more" in said.getvalue(), said.getvalue()
+    impl["learned_job_bytes"] = learned
+    for junk in ("", "{", "[]", '{"reason": "x"}', '{"reason": "cpu"}', '{"reason": "cpu", "estimatedBytes": "1"}',
+                 '{"reason": "memory", "estimatedBytes": 1}'):
+        (directory / ticket).write_text(junk)
+        assert shown() == ("starting", 0), junk  # as with an older gx
+    (directory / ticket).write_text('{"reason": "cpu", "estimatedBytes": 1, "pid": 1, "command": ["other"]}')
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        ns["queue"]()
+    job, = json.loads(out.getvalue())["waiting"]
+    assert (job["reason"], job["pid"], job["command"]) == ("cpu", os.getpid(), ["true"]), job
+    ns["drop_ticket"](directory, (fd, ticket))
 `);
 });

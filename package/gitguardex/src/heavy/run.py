@@ -379,6 +379,23 @@ def policy(total, available, active, signature=None, directory=None):
     }
 
 
+def cpu_busy():
+    """Whether programs had to wait for a processor too often in the last minute.
+
+    The queue's own jobs are capped, but anything outside it can fill the machine as well.
+    """
+    limit = os.environ.get("GUARDEX_HEAVY_CPU_PRESSURE", "40")
+    if not re.fullmatch(r"[0-9]{1,3}", limit) or int(limit) > 100:
+        raise ValueError("GUARDEX_HEAVY_CPU_PRESSURE must be a percentage from 0 to 100")
+    share = re.search(r"^some .*\bavg60=([0-9.]+)", read("/proc/pressure/cpu"), re.M)
+    return int(limit) > 0 and share is not None and float(share[1]) > int(limit)
+
+
+def cpu_blocks(plan, waited):
+    """A busy processor keeps a second job out; the first one only for a while, so the line always moves."""
+    return cpu_busy() and (plan["activeJobs"] > 0 or waited < QUEUE_PATIENCE)
+
+
 def cpu_quota(cpus, max_jobs):
     configured = os.environ.get("GUARDEX_HEAVY_CPU_PERCENT")
     if configured is not None:
@@ -645,8 +662,31 @@ def take_ticket(directory, arrival=None):
     # Lock under a temporary name, so nobody sees the ticket unlocked and clears it as stale.
     temporary = directory / f".{name}"
     fd, _ = try_lock(temporary, create=True)
+    note_reason(fd, {"reason": "new"})
     os.rename(temporary, directory / name)
     return fd, name
+
+
+def note_reason(fd, state):
+    """Keep in our ticket why we have not started, for `gx queue`: only we know our settings."""
+    with contextlib.suppress(OSError):
+        os.pwrite(fd, json.dumps(state).ljust(200).encode(), 0)  # one write, always the same length
+
+
+def noted_reason(ticket):
+    """What note_reason() kept, or None (an older gx)."""
+    try:
+        with os.fdopen(os.open(ticket, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as file:
+            state = json.loads(file.read(1000))
+    except (OSError, ValueError):
+        return None
+    reason = state.get("reason") if isinstance(state, dict) else None
+    if reason not in ("new", "slot", "cpu", "memory"):
+        return None
+    sizes = {"new": (), "memory": ("estimatedBytes", "missingBytes")}.get(reason, ("estimatedBytes",))
+    if not all(type(state.get(size)) is int and state[size] >= 0 for size in sizes):
+        return None
+    return {"reason": reason, **{size: state[size] for size in sizes}}
 
 
 def drop_ticket(directory, ticket):
@@ -851,7 +891,7 @@ def refine(plan, directory, signature, waited=0):
     return {**plan, "admissibleJobs": max(0, min(plan["maxJobs"] - plan["activeJobs"], free // max(1, need)))}
 
 
-def admit(directory, signature=None, waited=0, spare=0):
+def admit(directory, signature=None, waited=0, spare=0, seconds=0, ticket=None):
     """A free slot as (fd, MemoryHigh, whether the job only fits when it starts small), or None."""
     guard, _ = try_lock(directory / "admission", create=True)
     if guard is None:
@@ -862,11 +902,14 @@ def admit(directory, signature=None, waited=0, spare=0):
             plan["availableBytes"] -= spare
             full = refine(plan, directory, signature)
             plan = refine(plan, directory, signature, waited)
-            if plan["admissibleJobs"]:
+            busy = cpu_blocks(plan, seconds)
+            if plan["admissibleJobs"] and not busy:
                 # dup keeps the same kernel lock after the probe releases its fd.
                 fd = next(fd for fd, _ in slots if fd is not None)
                 note_slot(fd, estimate=plan["estimatedJobBytes"])
                 return os.dup(fd), plan["memoryHighBytes"], not full["admissibleJobs"]
+            if ticket is not None:
+                note_reason(ticket, {"estimatedBytes": plan["estimatedJobBytes"], **waiting_reason(plan, None, waited, busy)})
     finally:
         os.close(guard)
     return None
@@ -1218,8 +1261,10 @@ def run(command, seconds=None):
                 behind_since = now if ahead else None
                 patient = ahead is not None and blocked < QUEUE_MAX_BLOCK
                 # Not small beside a priority task: there the whole job has to fit.
-                in_line = (time.monotonic_ns() - arrival) / 10**9 if solo and not spare else 0
-                admission = None if patient else admit(directory, signature, in_line, spare)
+                seconds_in_line = (time.monotonic_ns() - arrival) / 10**9
+                in_line = seconds_in_line if solo and not spare else 0
+                admission = None if patient else admit(directory, signature, in_line, spare,
+                                                             seconds_in_line, ticket[0])
             if admission is not None:
                 break
             remaining = deadline - time.monotonic()
@@ -1228,7 +1273,8 @@ def run(command, seconds=None):
                     print(f"[gx] Heavy job not started before timeout (priority task {os.path.basename(hold)}).",
                           file=sys.stderr)
                 else:
-                    report_timeout(directory, signature, (time.monotonic_ns() - arrival) / 10**9 if solo else 0)
+                    seconds_in_line = (time.monotonic_ns() - arrival) / 10**9
+                    report_timeout(directory, signature, seconds_in_line if solo and not spare else 0, spare, seconds_in_line)
                 waited = save_wait()
                 report_wait(waited, skip_after)
                 return 75
@@ -1262,14 +1308,17 @@ def run(command, seconds=None):
     return status
 
 
-def report_timeout(directory, signature, waited=0):
+def report_timeout(directory, signature, waited=0, spare=0, seconds=0):
     with inspect_slots(directory) as slots:
         plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+        plan["availableBytes"] -= spare
         plan = refine(plan, directory, signature, waited)
     needed = missing_bytes(plan, waited)
     detail = f"{plan['activeJobs']}/{plan['maxJobs']} slots occupied"
     if needed:
         detail += f"; needs {needed / GIB:.1f} GiB more available RAM"
+    if cpu_blocks(plan, seconds):
+        detail += "; the processor is also overloaded" if needed else "; the processor is overloaded"
     print(f"[gx] Heavy job not started before timeout ({detail}). Run gx mem-doctor.", file=sys.stderr)
 
 
@@ -1388,14 +1437,14 @@ def blocked_by(directory, job, blocker, now):
     return earlier + min(attempt, patient)
 
 
-def waiting_reason(plan, ahead, waited=0):
+def waiting_reason(plan, ahead, waited=0, busy=False):
     """Why one waiting job has not started: {reason, position | bytes}."""
     if ahead:
         return {"reason": "turn", "behind": ahead}
     if plan["activeJobs"] >= plan["maxJobs"]:
         return {"reason": "slot"}
     if plan["admissibleJobs"]:
-        return {"reason": "starting"}
+        return {"reason": "cpu" if busy else "starting"}
     return {"reason": "memory", "missingBytes": missing_bytes(plan, waited)}
 
 
@@ -1418,11 +1467,17 @@ def queue():
         arrival = int(TICKET.fullmatch(name)[1])
         seconds = max(0, (now - arrival) // 10**9)
         ahead = oldest and blocked_by(directory, job, oldest[1], now) < QUEUE_MAX_BLOCK and oldest[0]
+        state = noted_reason(directory / name)
+        # What the job did not note is estimated with our own settings.
         patience = seconds if solo else 0
         own_plan = refine(plan, directory, job_key(job["command"], job["directory"]), patience)
+        if state is None or ahead:
+            # Of an overruled note only the estimate still holds, not its missing RAM.
+            estimate = (state or {}).get("estimatedBytes", own_plan["estimatedJobBytes"])
+            state = {"estimatedBytes": estimate, **waiting_reason(own_plan, ahead, patience)}
+        state = {"estimatedBytes": own_plan["estimatedJobBytes"], **state}
         waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
-                        "command": job["command"], "seconds": seconds,
-                        "estimatedBytes": own_plan["estimatedJobBytes"], **waiting_reason(own_plan, ahead, patience)})
+                        "command": job["command"], "seconds": seconds, **state})
         if oldest is None and seconds >= QUEUE_PATIENCE:
             oldest = len(waiting), arrival
     # A job that gives way to its project's priority task has stepped out of line and has no ticket.
@@ -1471,8 +1526,42 @@ def main(args):
     return 0
 
 
+SETTING = re.compile(r"(?:GUARDEX_HEAVY|GX_BUILD_GUARD)_[A-Z_]+")
+
+
+def load_host_settings():
+    """Defaults for this machine from ~/.config/gitguardex/heavy.env (NAME=value lines).
+
+    Every job in the line has to follow the same rules, whichever gx started it: one with a larger
+    reserve cannot start, and holds back the jobs behind it that could. The environment goes first.
+    """
+    config = os.environ.get("XDG_CONFIG_HOME", "")
+    if not os.path.isabs(config):  # a relative path would let the repository we are in set the rules
+        home = os.environ.get("HOME", "")
+        if not os.path.isabs(home):
+            try:
+                home = pwd.getpwuid(os.getuid()).pw_dir
+            except KeyError:
+                return
+        if not os.path.isabs(home):
+            return
+        config = os.path.join(home, ".config")
+    path = os.path.join(config, "gitguardex", "heavy.env")
+    for number, line in enumerate(read(path).splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, found, value = line.partition("=")
+        # GUARDEX_HEAVY_ACTIVE marks a running job: that is no setting.
+        if found and "\0" not in value and SETTING.fullmatch(name) and name != "GUARDEX_HEAVY_ACTIVE":
+            os.environ.setdefault(name, value)
+        else:  # without the text: it may be a secret that does not belong here
+            print(f"[gx] Ignoring line {number} of {path}: expected GUARDEX_HEAVY_…=value.", file=sys.stderr)
+
+
 if __name__ == "__main__":
     try:
+        load_host_settings()
         sys.exit(main(sys.argv[1:]))
     except KeyboardInterrupt:
         sys.exit(130)
