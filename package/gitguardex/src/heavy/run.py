@@ -662,6 +662,7 @@ def take_ticket(directory, arrival=None):
     # Lock under a temporary name, so nobody sees the ticket unlocked and clears it as stale.
     temporary = directory / f".{name}"
     fd, _ = try_lock(temporary, create=True)
+    note_reason(fd, {"reason": "new"})
     os.rename(temporary, directory / name)
     return fd, name
 
@@ -673,16 +674,19 @@ def note_reason(fd, state):
 
 
 def noted_reason(ticket):
-    """What note_reason() kept, or None (not tried yet, or an older gx)."""
+    """What note_reason() kept, or None (an older gx)."""
     try:
         with os.fdopen(os.open(ticket, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as file:
             state = json.loads(file.read(1000))
     except (OSError, ValueError):
         return None
-    if not isinstance(state, dict) or state.get("reason") not in ("slot", "cpu", "memory"):
+    reason = state.get("reason") if isinstance(state, dict) else None
+    if reason not in ("new", "slot", "cpu", "memory"):
         return None
-    sizes = [state.get("estimatedBytes"), state.get("missingBytes", 0)]
-    return state if all(type(size) is int and size >= 0 for size in sizes) else None
+    sizes = {"new": (), "memory": ("estimatedBytes", "missingBytes")}.get(reason, ("estimatedBytes",))
+    if not all(type(state.get(size)) is int and state[size] >= 0 for size in sizes):
+        return None
+    return {"reason": reason, **{size: state[size] for size in sizes}}
 
 
 def drop_ticket(directory, ticket):
@@ -1464,12 +1468,12 @@ def queue():
         seconds = max(0, (now - arrival) // 10**9)
         ahead = oldest and blocked_by(directory, job, oldest[1], now) < QUEUE_MAX_BLOCK and oldest[0]
         state = noted_reason(directory / name)
-        if state is None:  # estimate it with our own settings
-            patience = seconds if solo else 0
-            own_plan = refine(plan, directory, job_key(job["command"], job["directory"]), patience)
-            state = {"estimatedBytes": own_plan["estimatedJobBytes"], **waiting_reason(own_plan, ahead, patience)}
-        elif ahead:
-            state = {"estimatedBytes": state["estimatedBytes"], **waiting_reason(plan, ahead)}
+        # What the job did not note is estimated with our own settings.
+        patience = seconds if solo else 0
+        own_plan = refine(plan, directory, job_key(job["command"], job["directory"]), patience)
+        if state is None or ahead:
+            state = {**(state or {}), **waiting_reason(own_plan, ahead, patience)}
+        state = {"estimatedBytes": own_plan["estimatedJobBytes"], **state}
         waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
                         "command": job["command"], "seconds": seconds, **state})
         if oldest is None and seconds >= QUEUE_PATIENCE:

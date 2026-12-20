@@ -435,15 +435,26 @@ test('the settings file of the machine counts for every gx, after the environmen
     const python3 = spawnSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
     mkdirSync(path.join(config, '.config'));
     renameSync(path.join(config, 'gitguardex'), path.join(config, '.config', 'gitguardex'));
-    for (const env of [{ XDG_CONFIG_HOME: '.config', HOME: '/nonexistent' }, { XDG_CONFIG_HOME: '', HOME: '.' }]) {
-      const relative = spawnSync(python3.stdout.trim(), [runner, 'profile'], {
-        encoding: 'utf8',
-        cwd: config,
-        env: { ...clean, ...env }
-      });
+    const account = path.join(config, 'account', '.config', 'gitguardex');
+    mkdirSync(account, { recursive: true });
+    writeFileSync(path.join(account, 'heavy.env'), 'GUARDEX_HEAVY_MAX_JOBS=3\n');
+    const code = `import os, pwd, runpy, sys, types
+pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=sys.argv[1])
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")`;
+    for (const [env, jobs] of [
+      [{ XDG_CONFIG_HOME: '.config', HOME: '/nonexistent' }, before.maxJobs],
+      [{ XDG_CONFIG_HOME: '', HOME: '.' }, 3]
+    ]) {
+      const relative = spawnSync(
+        python3.stdout.trim(),
+        ['-c', code, path.join(config, 'account'), runner, 'profile'],
+        { encoding: 'utf8', cwd: config, env: { ...clean, ...env } }
+      );
       assert.equal(relative.status, 0, relative.stderr);
-      assert.notEqual(JSON.parse(relative.stdout).reserveBytes, after.reserveBytes);
-      assert.doesNotMatch(relative.stderr, /Ignoring/);
+      assert.equal(relative.stderr, '');
+      const { maxJobs, scopeRequired } = JSON.parse(relative.stdout);
+      assert.deepEqual({ maxJobs, scopeRequired }, { maxJobs: jobs, scopeRequired: false });
     }
   } finally {
     rmSync(config, { recursive: true, force: true });
@@ -468,7 +479,7 @@ with tempfile.TemporaryDirectory() as name:
         job, = json.loads(out.getvalue())["waiting"]
         return job["reason"], job.get("missingBytes", 0) / gib
     fd, ticket = ns["take_ticket"](directory)
-    assert shown() == ("starting", 0), "nothing noted yet, as with an older gx"
+    assert shown() == ("new", 0)
     assert ns["admit"](directory, None, 0, 0, 5, fd) is None
     busy["now"] = False  # whoever looks may see it differently: the job decides
     assert shown() == ("cpu", 0)
@@ -481,9 +492,15 @@ with tempfile.TemporaryDirectory() as name:
         ns["report_timeout"](directory, None, 0, 18 * gib, 5)
     assert f"needs {missing:.1f} GiB more" in said.getvalue(), said.getvalue()
     impl["learned_job_bytes"] = learned
-    for junk in ("", "{", "[]", '{"reason": "x"}', '{"reason": "cpu"}', '{"reason": "cpu", "estimatedBytes": "1"}'):
+    for junk in ("", "{", "[]", '{"reason": "x"}', '{"reason": "cpu"}', '{"reason": "cpu", "estimatedBytes": "1"}',
+                 '{"reason": "memory", "estimatedBytes": 1}'):
         (directory / ticket).write_text(junk)
-        assert shown() == ("starting", 0), junk
+        assert shown() == ("starting", 0), junk  # as with an older gx
+    (directory / ticket).write_text('{"reason": "cpu", "estimatedBytes": 1, "pid": 1, "command": ["other"]}')
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        ns["queue"]()
+    job, = json.loads(out.getvalue())["waiting"]
+    assert (job["reason"], job["pid"], job["command"]) == ("cpu", os.getpid(), ["true"]), job
     ns["drop_ticket"](directory, (fd, ticket))
 `);
 });
