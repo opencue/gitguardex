@@ -284,10 +284,50 @@ assert "SKIP" not in attempt("true")[1], "0 turns the offer off"
 assert len(notes()) == 2
 for name in notes():
     os.utime(root / "slots" / name, (1, 1))
+note = root / "slots" / "wait-shared"
+mine = {"arrival": 5, "waited": 600.0, "blocker": "ticket-1", "blocked": 90.0}
+ns["remember_wait"](note, mine)
+ns["remember_wait"](note, {"arrival": 9, "waited": 1.0, "blocker": "ticket-1", "blocked": 2.0})
+assert json.loads(note.read_text()) == mine, "an overlapping attempt loses nothing"
+note.unlink()
 room[0] = 1
 assert attempt("true")[0] == 0
 assert arrivals[-1] < 5e8, "a job that stayed away too long starts over"
 assert notes() == []
+`
+    );
+  }
+);
+
+test(
+  'the blocking limit counts across retries of both jobs',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
+impl["queue_dir"] = lambda: root / "slots"
+impl["worker_slice"] = lambda: None
+impl["QUEUE_PATIENCE"] = 0
+impl["QUEUE_MAX_BLOCK"] = 1.5
+impl["execute"] = lambda *a, **k: 0
+impl["admit"] = lambda *a: (os.open(os.devnull, os.O_RDONLY), gib)
+impl["report_timeout"] = lambda *a: None
+for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE"):
+    os.environ.pop(name, None)
+os.environ.update(GUARDEX_HEAVY_QUEUE="1", GUARDEX_HEAVY_WAIT_SECONDS="1")
+slots = root / "slots"
+ns["check_directory"](slots, create=True)
+arrival = time.monotonic_ns()
+blocker = ns["take_ticket"](slots, arrival)
+assert ns["run"](["true"]) == 75, "waits behind the older job"
+ns["drop_ticket"](slots, blocker)
+real = os.getpid
+os.getpid = lambda: 4242  # the older job comes back as another process
+blocker = ns["take_ticket"](slots, arrival)
+os.getpid = real
+assert ns["run"](["true"]) == 0, "both retries count towards the limit"
+ns["drop_ticket"](slots, blocker)
 `
     );
   }
