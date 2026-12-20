@@ -43,12 +43,12 @@ with tempfile.TemporaryDirectory() as name:
     assert ns["admit"](root, None, 600) is None, "the reserve stays"
     state["available"] = 5.1
     first = ns["admit"](root, None, 60)
-    assert first and first[1] == 4 * gib
+    assert first and first[1:] == (4 * gib, True), "fits only when it starts small"
     assert ns["admit"](root, None, 600) is None, "alone"
     state["available"] = 7.9  # the first job may still take its full 2 GiB
     assert ns["admit"](root, None, 600) is None
     state["available"] = 8.1
-    assert ns["admit"](root, None, 600)
+    assert ns["admit"](root, None, 600)[2] is False
 `);
   }
 );
@@ -243,6 +243,9 @@ with tempfile.TemporaryDirectory() as name:
     swap(roomy, 5.1)
     impl["admit"] = after(lambda: limit.unlink(missing_ok=True))
     assert attempts(lambda: swap(roomy, 20)) == 1 and not launched.pop(), "a stuck limit: wait for the full need"
+    limit.touch()
+    swap(roomy, 20)
+    assert attempts() == 0 and not launched.pop(), "a job that fits in full starts in full, without another round"
     impl["admit"] = admit
     os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
     limit.touch()

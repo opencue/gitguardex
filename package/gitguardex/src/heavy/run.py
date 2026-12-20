@@ -849,6 +849,7 @@ def refine(plan, directory, signature, waited=0):
 
 
 def admit(directory, signature=None, waited=0, spare=0):
+    """A free slot as (fd, MemoryHigh, whether the job only fits when it starts small), or None."""
     guard, _ = try_lock(directory / "admission", create=True)
     if guard is None:
         return None
@@ -856,12 +857,13 @@ def admit(directory, signature=None, waited=0, spare=0):
         with inspect_slots(directory, create=True) as slots:
             plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
             plan["availableBytes"] -= spare
+            full = refine(plan, directory, signature)
             plan = refine(plan, directory, signature, waited)
             if plan["admissibleJobs"]:
                 # dup keeps the same kernel lock after the probe releases its fd.
                 fd = next(fd for fd, _ in slots if fd is not None)
                 note_slot(fd, estimate=plan["estimatedJobBytes"])
-                return os.dup(fd), plan["memoryHighBytes"]
+                return os.dup(fd), plan["memoryHighBytes"], not full["admissibleJobs"]
     finally:
         os.close(guard)
     return None
@@ -966,8 +968,8 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict, follow=False):
         scope_args = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
                       "--description=GitGuardex heavy job"]
         start = high
-        # Decided at admission and not asked again: a job let in to start small must never get the
-        # full limit, even if the limit cannot be moved any more.
+        # Decided by run() together with the admission: a job let in to start small must never get
+        # the full limit.
         if follow:
             start = min(high, SOLO_START)
             with contextlib.suppress(OSError, ValueError):
@@ -1208,10 +1210,15 @@ def run(command, seconds=None):
                 # Not small beside a priority task: there the whole job has to fit.
                 in_line = (time.monotonic_ns() - arrival) / 10**9 if solo and not spare else 0
                 admission = None if patient else admit(directory, signature, in_line, spare)
-                if admission and in_line and not limit_movable(scope):
-                    # The limit got stuck meanwhile: started small, the job would stay slow. Try again in full.
-                    os.close(admission[0])
-                    admission = None
+                if admission:
+                    fd, high, small = admission
+                    # The one decision the launch goes by: can the job's limit follow free RAM?
+                    target = scope or worker_slice()
+                    follow = target is not None and limit_movable(target) and adaptive(high)
+                    if small and not follow:
+                        # Started small it would stay slow, in full it would not fit: wait for the full need.
+                        os.close(fd)
+                        admission = None
             if admission is not None:
                 break
             remaining = deadline - time.monotonic()
@@ -1238,12 +1245,9 @@ def run(command, seconds=None):
             signal.signal(signum, handler)
     with contextlib.suppress(OSError):
         note.unlink()
-    fd, high = admission
     os.set_inheritable(fd, True)
     os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
-    target = scope or worker_slice()
-    movable = solo if scope else target is not None and limit_movable(target)
-    return execute(command, seconds, target, high, fd, strict=strict, follow=movable and adaptive(high))
+    return execute(command, seconds, target, high, fd, strict=strict, follow=follow)
 
 
 def report_timeout(directory, signature, waited=0):
