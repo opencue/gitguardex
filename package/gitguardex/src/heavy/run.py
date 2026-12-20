@@ -1208,6 +1208,10 @@ def run(command, seconds=None):
                 # Not small beside a priority task: there the whole job has to fit.
                 in_line = (time.monotonic_ns() - arrival) / 10**9 if solo and not spare else 0
                 admission = None if patient else admit(directory, signature, in_line, spare)
+                if admission and in_line and not limit_movable(scope):
+                    # The limit got stuck meanwhile: started small, the job would stay slow. Try again in full.
+                    os.close(admission[0])
+                    admission = None
             if admission is not None:
                 break
             remaining = deadline - time.monotonic()

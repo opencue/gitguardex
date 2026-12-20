@@ -231,19 +231,28 @@ with tempfile.TemporaryDirectory() as name:
     limit.touch()
     swap(roomy, 5.1)
     admit = ns["admit"]
-    def lost_after(*args):
-        try:
-            return admit(*args)
-        finally:
-            limit.unlink()
-            swap(short, 5.1)
-    impl["admit"] = lost_after
+    def after(change):
+        def wrapped(*args):
+            try:
+                return admit(*args)
+            finally:
+                change()
+        return wrapped
+    impl["admit"] = after(lambda: swap(short, 5.1))
     assert attempts() == 0 and launched.pop(), "let in small, so it must launch small"
+    swap(roomy, 5.1)
+    impl["admit"] = after(lambda: limit.unlink(missing_ok=True))
+    assert attempts(lambda: swap(roomy, 20)) == 1 and not launched.pop(), "a stuck limit: wait for the full need"
     impl["admit"] = admit
     os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
     limit.touch()
     swap(roomy, 20)
     assert attempts() == 0 and not launched.pop(), "switched off"
     del os.environ["GUARDEX_HEAVY_ADAPTIVE"]
+    impl["queue_dir"] = lambda: parent / "nobody-waits"
+    for value in (roomy, short, roomy):
+        free["SwapFree"] = value
+        ns["queue"]()
+        assert ns["swap_roomy"](4 * gib) == (value == roomy), "every look at the queue reads swap again"
 `);
 });
