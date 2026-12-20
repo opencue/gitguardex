@@ -419,7 +419,7 @@ test('the settings file of the machine counts for every gx, after the environmen
     writeFileSync(
       path.join(config, 'gitguardex', 'heavy.env'),
       '# this machine\n\nGX_BUILD_GUARD_AVAILABLE_MIB=123\nGUARDEX_HEAVY_MAX_JOBS=1\n' +
-        'GUARDEX_HEAVY_REQUIRE_SCOPE=1\nPATH=/nowhere\nGUARDEX_HEAVY_ACTIVE=1\n'
+        'GUARDEX_HEAVY_REQUIRE_SCOPE=1\nPATH=/nowhere\nGUARDEX_HEAVY_ACTIVE=1\nGUARDEX_HEAVY_MAX_JOBS=1\0\n'
     );
     const after = profile();
     assert.notEqual(after.reserveBytes, before.reserveBytes);
@@ -427,6 +427,7 @@ test('the settings file of the machine counts for every gx, after the environmen
     assert.equal(after.scopeRequired, true);
     assert.match(after.stderr, /Ignoring line 6 of /);
     assert.match(after.stderr, /Ignoring line 7 of /);
+    assert.match(after.stderr, /Ignoring line 8 of /);
     assert.doesNotMatch(after.stderr, /nowhere/);
     assert.equal(profile({ GUARDEX_HEAVY_REQUIRE_SCOPE: '0' }).scopeRequired, false, 'the environment goes first');
     // A relative directory would be looked up in the repository the command runs in.
@@ -437,14 +438,15 @@ test('the settings file of the machine counts for every gx, after the environmen
     renameSync(path.join(config, 'gitguardex'), path.join(config, '.config', 'gitguardex'));
     const account = path.join(config, 'account', '.config', 'gitguardex');
     mkdirSync(account, { recursive: true });
-    writeFileSync(path.join(account, 'heavy.env'), 'GUARDEX_HEAVY_MAX_JOBS=3\n');
+    writeFileSync(path.join(account, 'heavy.env'), 'GX_BUILD_GUARD_AVAILABLE_MIB=321\n');
     const code = `import os, pwd, runpy, sys, types
 pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=sys.argv[1])
 sys.argv = sys.argv[2:]
 runpy.run_path(sys.argv[0], run_name="__main__")`;
-    for (const [env, jobs] of [
-      [{ XDG_CONFIG_HOME: '.config', HOME: '/nonexistent' }, before.maxJobs],
-      [{ XDG_CONFIG_HOME: '', HOME: '.' }, 3]
+    // The reserve, not the number of jobs: a small machine caps that one.
+    for (const [env, reserve] of [
+      [{ XDG_CONFIG_HOME: '.config', HOME: '/nonexistent' }, before.reserveBytes],
+      [{ XDG_CONFIG_HOME: '', HOME: '.' }, profile({ GX_BUILD_GUARD_AVAILABLE_MIB: '321' }).reserveBytes]
     ]) {
       const relative = spawnSync(
         python3.stdout.trim(),
@@ -453,8 +455,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")`;
       );
       assert.equal(relative.status, 0, relative.stderr);
       assert.equal(relative.stderr, '');
-      const { maxJobs, scopeRequired } = JSON.parse(relative.stdout);
-      assert.deepEqual({ maxJobs, scopeRequired }, { maxJobs: jobs, scopeRequired: false });
+      const { reserveBytes, scopeRequired } = JSON.parse(relative.stdout);
+      assert.deepEqual({ reserveBytes, scopeRequired }, { reserveBytes: reserve, scopeRequired: false });
     }
   } finally {
     rmSync(config, { recursive: true, force: true });

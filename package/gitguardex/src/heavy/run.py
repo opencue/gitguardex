@@ -1472,8 +1472,9 @@ def queue():
         patience = seconds if solo else 0
         own_plan = refine(plan, directory, job_key(job["command"], job["directory"]), patience)
         if state is None or ahead:
-            state = {**(state or {}), **waiting_reason(own_plan, ahead, patience)}
-        state = {"estimatedBytes": own_plan["estimatedJobBytes"], **state}
+            # Of an overruled note only the estimate still holds, not its missing RAM.
+            estimate = (state or {}).get("estimatedBytes", own_plan["estimatedJobBytes"])
+            state = {"estimatedBytes": estimate, **waiting_reason(own_plan, ahead, patience)}
         waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
                         "command": job["command"], "seconds": seconds, **state})
         if oldest is None and seconds >= QUEUE_PATIENCE:
@@ -1551,7 +1552,7 @@ def load_host_settings():
             continue
         name, found, value = line.partition("=")
         # GUARDEX_HEAVY_ACTIVE marks a running job: that is no setting.
-        if found and SETTING.fullmatch(name) and name != "GUARDEX_HEAVY_ACTIVE":
+        if found and "\0" not in value and SETTING.fullmatch(name) and name != "GUARDEX_HEAVY_ACTIVE":
             os.environ.setdefault(name, value)
         else:  # without the text: it may be a secret that does not belong here
             print(f"[gx] Ignoring line {number} of {path}: expected GUARDEX_HEAVY_…=value.", file=sys.stderr)
