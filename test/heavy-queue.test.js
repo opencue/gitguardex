@@ -173,7 +173,7 @@ mark.write_text(f"{task.pid}:{now}:shared")
 assert ns["run"](["true"]) == 75, "an exclusive mark next to a shared one still holds"
 both.unlink()
 mark.write_text(f"{task.pid}:{now}")
-assert ns["run"](["true"]) == 75, "a mark without `:shared` holds back small jobs as well"
+assert ns["run"](["true"]) == 75, "a mark without :shared holds back small jobs as well"
 (root / "slots" / "peaks.json").unlink()
 for leftover in [n for n in os.listdir(root / "slots") if n not in left]:
     (root / "slots" / leftover).unlink()
