@@ -723,28 +723,6 @@ def remember_wait(note, earlier, attempt):
     return wait["waited"]
 
 
-def spend_wait(note, arrival):
-    """Empty the note of a job that has started, unless it belongs to another attempt.
-
-    Emptied under the writers' lock, not deleted: a writer that has the file open would lose its note.
-    The caller holds a slot, so a writer that is frozen with the lock must not stop it for long.
-    """
-    with contextlib.suppress(OSError, ValueError):
-        with os.fdopen(os.open(note, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC), "r+") as file:
-            for attempt in range(10):
-                try:
-                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if attempt == 9:
-                        return
-                    time.sleep(0.05)
-            saved = load_wait(file.read())
-            if saved and saved["arrival"] == arrival:
-                file.seek(0)
-                file.truncate()
-
-
 QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks, over all its attempts
 
 
@@ -977,7 +955,7 @@ def scope_cpu_quota():
         return None
 
 
-REQUEUE = object()  # run_scope(): the job only fits when it starts small, and that is no longer safe
+UNSAFE_START = object()  # run_scope(): the job only fits when it starts small, and that is no longer safe
 
 
 def run_scope(command, seconds, scope, high, slot_fd, *, strict, small=False):
@@ -1011,7 +989,7 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict, small=False):
                 properties = ("-p", f"MemoryMax={maximum}", "-p", f"MemorySwapMax={swap}", *properties)
             follow = limit_movable(scope) and adaptive(high)
             if small and not follow:
-                return REQUEUE
+                return UNSAFE_START
             start = high
             if follow:
                 start = min(high, SOLO_START)
@@ -1152,14 +1130,6 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
 
 
 def run(command, seconds=None):
-    turn = {}  # what a job that has to go back in line keeps
-    while True:
-        status = wait_and_run(command, seconds, turn)
-        if status is not REQUEUE:
-            return status
-
-
-def wait_and_run(command, seconds, turn):
     strict = require_scope()
     if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
         return execute(command, seconds)
@@ -1179,7 +1149,7 @@ def wait_and_run(command, seconds, turn):
     if skip_after < 0:
         raise ValueError("GUARDEX_HEAVY_SKIP_AFTER_SECONDS must be a non-negative integer")
     started = time.monotonic()
-    deadline = turn.setdefault("deadline", started + timeout)
+    deadline = started + timeout
     note = wait_note(directory, command)
     earlier = earlier_wait(directory, note)
     warned = False
@@ -1205,7 +1175,7 @@ def wait_and_run(command, seconds, turn):
                                              "blocker": blocker, "blocked": blocked})
 
     admission = None
-    ticket = turn.pop("ticket", None)
+    ticket = None
     try:
         while True:
             now = time.monotonic()
@@ -1249,9 +1219,6 @@ def wait_and_run(command, seconds, turn):
                 # Not small beside a priority task: there the whole job has to fit.
                 in_line = (time.monotonic_ns() - arrival) / 10**9 if solo and not spare else 0
                 admission = None if patient else admit(directory, signature, in_line, spare)
-            if admission is not None and "requeued" in turn and time.monotonic() >= deadline:
-                os.close(admission[0])  # its time ran out on the way back to a slot
-                admission = None
             if admission is not None:
                 break
             remaining = deadline - time.monotonic()
@@ -1277,29 +1244,18 @@ def wait_and_run(command, seconds, turn):
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     fd, high, small = admission
-    os.environ.pop("GUARDEX_HEAVY_ARRIVAL", None)  # never one from outside
-    if small:  # it can still be sent back in line, so the started job does this itself
-        os.environ["GUARDEX_HEAVY_ARRIVAL"] = str(arrival)
-    else:
-        spend_wait(note, arrival)
+    with contextlib.suppress(OSError):
+        note.unlink()
     os.set_inheritable(fd, True)
     os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
-    try:
-        status = execute(command, seconds, scope or worker_slice(), high, fd, strict=strict, small=small)
-    except BaseException:
-        os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
-        with contextlib.suppress(OSError):
-            os.close(fd)
-        raise
-    finally:
-        os.environ.pop("GUARDEX_HEAVY_ARRIVAL", None)
-    if status is REQUEUE:
-        # Nothing has started yet: give the slot back and wait on, with the same place and deadline.
+    status = execute(command, seconds, scope or worker_slice(), high, fd, strict=strict, small=small)
+    if status is UNSAFE_START:
         os.environ.pop("GUARDEX_HEAVY_ACTIVE")
-        turn["requeued"] = True
-        turn["ticket"] = take_ticket(directory, arrival)  # before the slot is free: no younger job slips in
         os.close(fd)
-        save_wait()
+        print("[gx] Heavy job not started: it only fits when it starts with little memory, and while it was being "
+              "set up that stopped being safe (no free swap, or a fixed memory limit).", file=sys.stderr)
+        report_wait(save_wait(), skip_after)
+        return 75
     return status
 
 
@@ -1500,16 +1456,12 @@ def main(args):
         return run(args[3:], int(args[1]))
     elif len(args) >= 5 and args[0] == "scoped":
         ready, seconds, slot_fd = args[1:4]
-        command = args[4:]
         os.write(int(ready), b"1")
         os.close(int(ready))
         if require_scope() and not in_heavy_scope():
             return scope_unavailable()
         note_scope(int(slot_fd))
-        arrival = os.environ.pop("GUARDEX_HEAVY_ARRIVAL", None)
-        if arrival and arrival.isdigit():  # started small: only now is its place in line spent
-            spend_wait(wait_note(queue_dir(), command), int(arrival))
-        return execute(command, int(seconds) if seconds else None, slot_fd=int(slot_fd), measure=True)
+        return execute(args[4:], int(seconds) if seconds else None, slot_fd=int(slot_fd), measure=True)
     elif len(args) >= 2 and args[0] == "--":
         return run(args[1:])
     else:

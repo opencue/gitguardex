@@ -11,7 +11,7 @@ function python(code, env = {}) {
   for (const name of Object.keys(clean))
     if (/^(GUARDEX_HEAVY|GX_BUILD)_/.test(name)) delete clean[name];
   const prelude = `
-import contextlib, fcntl, os, runpy, sys, tempfile, time
+import contextlib, os, runpy, sys, tempfile, time
 from pathlib import Path
 ns = runpy.run_path(sys.argv[1])
 impl = ns["admit"].__globals__
@@ -136,7 +136,7 @@ with tempfile.TemporaryDirectory() as name:
         assert ns["run_scope"](["true"], None, Path(name) / "x.slice", 4 * gib, 0, strict=True, small=small) == status
         return calls
     assert f"MemoryHigh={4 * gib}" in started()[0][0], "a limit nobody can raise again must not start low"
-    assert started(ns["REQUEUE"], small=True) == [], "let in to start small: never with the full limit"
+    assert started(ns["UNSAFE_START"], small=True) == [], "let in to start small: never with the full limit"
     limit.touch()
     for small in (True, False):
         (command, options), = started(small=small)
@@ -148,7 +148,7 @@ with tempfile.TemporaryDirectory() as name:
     assert f"MemoryHigh={3 * gib // 2}" in first and f"MemoryHigh={4 * gib}" in second, "asked again before a second try"
     limit.touch()
     setup.append(limit.unlink)
-    assert len(started(ns["REQUEUE"], small=True)) == 1, "no second try at a low limit"
+    assert len(started(ns["UNSAFE_START"], small=True)) == 1, "no second try at a low limit"
     limit.touch()
     os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
     assert f"MemoryHigh={4 * gib}" in started()[0][0]
@@ -231,15 +231,12 @@ with tempfile.TemporaryDirectory() as name:
     launched, pause = [], time.sleep
     setup = []
     def supervise(command, seconds, pass_fds, *, new_session):
-        assert ("GUARDEX_HEAVY_ARRIVAL" in os.environ) == (f"MemoryHigh={4 * gib}" not in command)
         if setup:
             setup.pop()()
             return 1, False  # systemd-run failed, the job itself never started
         launched.append(f"MemoryHigh={4 * gib}" not in command)  # started small?
         os.write(pass_fds[1], b"1")
         os.close(pass_fds[0])  # frees the slot, like a finished job
-        if "GUARDEX_HEAVY_ARRIVAL" in os.environ:
-            ns["spend_wait"](ns["wait_note"](parent / "queue", ["true"]), int(os.environ["GUARDEX_HEAVY_ARRIVAL"]))
         return 0, False
     impl["supervise"] = supervise
     def attempts(*steps):
@@ -273,82 +270,29 @@ with tempfile.TemporaryDirectory() as name:
             finally:
                 change()
         return wrapped
-    impl["admit"] = after(lambda: swap(short, 5.1))
-    assert attempts(lambda: swap(roomy, 20)) == 1 and not launched.pop(), "swap ran out after admission: wait for the full need"
-    swap(roomy, 5.1)
-    impl["admit"] = after(lambda: limit.unlink(missing_ok=True))
-    assert attempts(lambda: swap(roomy, 20)) == 1 and not launched.pop(), "a stuck limit: wait for the full need"
-    impl["admit"] = admit
-    limit.touch()
-    swap(roomy, 5.1)
-    setup.append(limit.unlink)
-    def room():
-        assert not any(busy for _, busy in ns["locked_slots"](parent / "queue")), "the slot was given back"
-        assert "GUARDEX_HEAVY_ACTIVE" not in os.environ
-        swap(roomy, 20)
-    remember, in_line = ns["remember_wait"], []
-    def remember_wait(*args):
-        in_line.append(len(list((parent / "queue").glob("ticket-*"))))
-        return remember(*args)
-    impl["remember_wait"] = remember_wait
-    assert attempts(room) == 1 and not launched.pop(), "stuck during setup: back in line, then in full"
-    impl["remember_wait"] = remember
-    assert in_line == [1] and not list((parent / "queue").glob("ticket-*")), "in line again before the slot is free"
-    limit.touch()
-    swap(roomy, 5.1)
-    setup.extend([limit.unlink] * 3)
-    assert attempts(*[limit.touch] * 3) == 3 and launched.pop(), "the limit works again: small after all"
-    setup.append(lambda: swap(short, 5.1))
-    assert attempts(room) == 1 and not launched.pop(), "swap ran out between two launch attempts"
-    swap(roomy, 5.1)
-    setup.append(limit.unlink)
-    os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "0"
-    os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
-    assert ns["run"](["true"]) == 75 and not launched, "the first deadline still counts"
-    assert not any(busy for _, busy in ns["locked_slots"](parent / "queue"))
-    limit.touch()
-    setup.append(limit.unlink)
-    os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "1"
-    class Clock:
-        """Time passes only while the job sleeps."""
-        now = 1000.0
-        def __getattr__(self, name):
-            return getattr(time, name)
-        def monotonic(self):
-            return self.now
-        def sleep(self, seconds):
-            self.now += seconds
-            if seconds > 0.5:  # not the short breaks of locked_slots()
-                swap(roomy, 20)
-                if taken:
-                    ns["spend_wait"](note, arrival)
-    impl["time"] = Clock()
-    note = ns["wait_note"](parent / "queue", ["true"])
-    arrival = time.monotonic_ns() - 300 * 10**9
-    reported = []
-    impl["report_wait"] = lambda waited, skip_after: reported.append(round(waited, 3))
-    def last_second(*more):
-        note.unlink(missing_ok=True)
-        ns["remember_wait"](note, None, {"arrival": arrival, "waited": 300, "held": 100, "blocker": None, "blocked": 0})
-        swap(roomy, 5.1)
-        limit.touch()
-        setup[:] = [lambda: [change() for change in (limit.unlink, *more)]]
+    def refused(why):
+        """The job may only start small, and that stops being safe after it got its slot."""
         os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
-        assert ns["run"](["true"]) == 75 and not launched, "room in the last second comes too late"
-        assert state["available"] == 20
-        return ns["load_wait"](note.read_text())
-    taken = False
-    kept = last_second()
-    assert (kept["arrival"], kept["held"]) == (arrival, 100), "a requeued job keeps its place"
-    assert reported.pop() == round(kept["waited"], 3) == 301, "earlier attempts and the last pause both count"
-    taken = True  # another attempt of the same job starts during the pause
-    kept = last_second()
-    assert kept["arrival"] > arrival and kept["held"] == 0 and round(reported.pop()) == 1, "a place is used only once"
-    taken = False  # it starts even earlier, while this one is being set up
-    kept = last_second(lambda: ns["spend_wait"](note, arrival))
-    assert kept["arrival"] > arrival and kept["held"] == 0 and round(reported.pop()) == 1, "a place is used only once"
-    impl["time"] = time
-    os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "60"
+        impl["time"].sleep = pause
+        assert ns["run"](["true"]) == 75 and not launched, why
+        assert "GUARDEX_HEAVY_ACTIVE" not in os.environ
+        assert not any(busy for _, busy in ns["locked_slots"](parent / "queue")), "the slot is free again"
+        assert ns["earlier_wait"](parent / "queue", ns["wait_note"](parent / "queue", ["true"])), "it is still in line"
+        limit.touch()
+        swap(roomy, 5.1)
+    impl["admit"] = after(lambda: swap(short, 5.1))
+    refused("swap ran out after admission")
+    impl["admit"] = after(lambda: limit.unlink(missing_ok=True))
+    refused("the limit got stuck after admission")
+    impl["admit"] = admit
+    setup.append(limit.unlink)
+    refused("the limit got stuck between two launch attempts")
+    setup.append(lambda: swap(short, 5.1))
+    refused("swap ran out between two launch attempts")
+    assert attempts() == 0 and launched.pop(), "safe again: the same command starts small"
+    swap(roomy, 20)
+    setup.append(limit.unlink)
+    assert attempts() == 0 and not launched.pop(), "a job that fits in full starts whatever happens to the limit"
     limit.touch()
     swap(roomy, 20)
     assert attempts() == 0 and not launched.pop(), "a job that fits in full starts in full, without another round"
@@ -389,63 +333,5 @@ with tempfile.TemporaryDirectory() as name:
     assert missing(0, True) == 1.5, "swap ran out"
     assert missing(64, True) == 0.5
     assert missing(64, False) == 1.5, "the limit is stuck"
-`);
-});
-
-test('a started job spends its own place in line, never that of a later attempt, and a late slot is given back', { skip: !linux }, () => {
-  python(`
-os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "60"
-impl["load_holds"] = lambda *a: []
-impl["snapshot"] = lambda active: plan(20, active, admissibleJobs=2 - active)
-with tempfile.TemporaryDirectory() as name:
-    directory = Path(name) / "queue"
-    directory.mkdir(mode=0o700)
-    impl["queue_dir"] = lambda: directory
-    note = ns["wait_note"](directory, ["true"])
-    impl["note_scope"] = lambda fd: None
-    impl["execute"] = lambda *a, **k: 0
-    def left(saved, started):
-        """What a job that arrived at 'started' leaves of a note that says 'saved'."""
-        note.unlink(missing_ok=True)
-        ns["remember_wait"](note, None, {"arrival": saved, "waited": 9, "held": 0, "blocker": None, "blocked": 0})
-        os.environ.pop("GUARDEX_HEAVY_ARRIVAL", None)
-        if started:
-            os.environ["GUARDEX_HEAVY_ARRIVAL"] = str(started)
-        reader, writer = os.pipe()
-        assert ns["main"](["scoped", str(writer), "", "0", "true"]) == 0
-        assert os.read(reader, 1) and "GUARDEX_HEAVY_ARRIVAL" not in os.environ
-        return ns["load_wait"](note.read_text())
-    assert left(100, 100) is None, "its own place is spent"
-    assert left(200, 100)["waited"] == 9, "a later attempt keeps its place"
-    assert left(100, 200)["waited"] == 9, "and so does an earlier one"
-    assert left(100, None)["waited"] == 9, "a full start spent its place before the scope"
-    assert left(100, "junk")["waited"] == 9, "a value from outside does not stop the job"
-    with open(note) as frozen:
-        fcntl.flock(frozen, fcntl.LOCK_EX)
-        begin = time.monotonic()
-        ns["spend_wait"](note, 100)
-        assert time.monotonic() - begin < 5, "a writer that stands still does not hold the slot"
-    assert ns["load_wait"](note.read_text())
-    note.unlink()
-    impl["worker_slice"] = lambda: None
-    late = {"deadline": time.monotonic() - 1, "requeued": True}
-    assert ns["wait_and_run"](["true"], None, late) == 75, "its deadline passed on the way back to a slot"
-    assert not any(busy for _, busy in ns["locked_slots"](directory))
-    assert note.exists(), "it keeps its place for the next attempt"
-    assert ns["load_wait"](note.read_text())
-    def execute(*args, **more):
-        assert "GUARDEX_HEAVY_ARRIVAL" not in os.environ, "a full start ignores a value from outside"
-        raise OSError("setup failed")
-    impl["execute"] = execute
-    os.environ["GUARDEX_HEAVY_ARRIVAL"] = "junk"
-    try:
-        ns["wait_and_run"](["true"], None, {})
-    except OSError as error:
-        assert str(error) == "setup failed"
-    else:
-        raise AssertionError("the error is passed on")
-    assert "GUARDEX_HEAVY_ACTIVE" not in os.environ
-    assert not any(busy for _, busy in ns["locked_slots"](directory)), "the slot is free again"
-    assert not ns["load_wait"](note.read_text()), "a full start spends its place"
 `);
 });
