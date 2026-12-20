@@ -267,6 +267,7 @@ exec "$@"
 `,
     { mode: 0o700 }
   );
+  env.GUARDEX_HEAVY_ADAPTIVE = '0'; // fixed limits; heavy-queue-progress.test.js covers the moving one
   env.NODE_OPTIONS = '--enable-source-maps';
   const command = ['sh', '-c', 'echo "${IN_TEST_SCOPE:-unscoped}:$NODE_OPTIONS"'];
   const runScoped = () => {
@@ -414,7 +415,8 @@ test(
 );
 
 test('strict scope does not launch a job if containment is unavailable', { skip: !linux }, (t) => {
-  const { cwd, execute } = sandbox(t);
+  const { cwd, env, execute } = sandbox(t);
+  env.GUARDEX_HEAVY_ADAPTIVE = '0';
   for (const kind of ['strict', 'strict-disabled', 'strict-nested']) {
     const result = execute(kind, 'sh', '-c', 'echo launched');
     assert.equal(result.status, 75, result.stderr);

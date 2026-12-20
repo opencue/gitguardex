@@ -398,10 +398,64 @@ def memory_limit(name, default, minimum):
 
 
 def memory_limits(high):
+    swap = GIB
+    # A job held back by a low MemoryHigh moves the rest to swap; give it room there while there is plenty.
+    if follow_enabled() and counters("/proc/meminfo").get("SwapFree", 0) * 1024 >= 2 * high:
+        swap = max(swap, high)
     return (
         memory_limit("GUARDEX_HEAVY_MEMORY_MAX_BYTES", high * 3 // 2, 1),
-        memory_limit("GUARDEX_HEAVY_SWAP_MAX_BYTES", GIB, 0),
+        memory_limit("GUARDEX_HEAVY_SWAP_MAX_BYTES", swap, 0),
     )
+
+
+SOLO_START = GIB  # RAM above the reserve that is enough for a job that would run alone
+FOLLOW_SECONDS = 2
+
+
+def follow_enabled():
+    return os.environ.get("GUARDEX_HEAVY_ADAPTIVE") != "0"
+
+
+def adaptive(high):
+    """Only with room in swap: a job held below its need without it would stand still."""
+    return follow_enabled() and memory_limits(high)[1] >= high
+
+
+def spare_limit(plan, used, high):
+    """MemoryHigh for one job: what it uses plus its share of the RAM above the reserve.
+
+    Other programs take memory while a job runs. Without this the memory guard has to
+    freeze or stop the job; with it the job slows down and speeds up again later.
+    """
+    spare = (plan["availableBytes"] - plan["reserveBytes"]) // max(1, plan["activeJobs"])
+    return min(high, max(SOLO_START, used + spare))
+
+
+def running_plan():
+    return snapshot(sum(busy for _, busy in locked_slots(queue_dir())))
+
+
+@contextlib.contextmanager
+def follow_limit(group, high):
+    """Keep a running job's MemoryHigh in step with free RAM, from outside its (throttled) scope."""
+    import threading
+    stop = threading.Event()
+
+    def follow():
+        while not stop.wait(FOLLOW_SECONDS):
+            with contextlib.suppress(Exception):  # the last limit stays; the job must not notice
+                used = working_bytes(group)
+                if used is not None:
+                    limit = spare_limit(running_plan(), used, high)
+                    with open(group / "memory.high", "r+") as handle:
+                        handle.write(str(limit))
+
+    # Never joined: lowering a limit can block in the kernel while it reclaims memory.
+    threading.Thread(target=follow, daemon=True).start()
+    try:
+        yield
+    finally:
+        stop.set()
 
 
 def require_scope():
@@ -734,29 +788,43 @@ def first_in_line(directory, own):
     return None
 
 
-def refine(plan, directory, signature):
-    """Re-estimate admission for one job from its learned peak; unchanged if unknown."""
-    learned = learned_job_bytes(directory, signature, plan["memoryHighBytes"])
-    if learned is None:
-        return plan
-    default_job = plan.get("defaultJobBytes", plan["estimatedJobBytes"])
-    active = plan["activeJobs"]
-    free = plan["availableBytes"] - plan["reserveBytes"] - active_need(plan)
-    # With nothing queued, a big learned peak must not block the job where the default would
+def start_need(plan, waited=0):
+    """RAM above the reserve that must be free before this job may start."""
+    job = plan["estimatedJobBytes"]
+    if plan["activeJobs"]:
+        return job
+    # With nothing running, a big learned peak must not block the job where the default would
     # have let it in: no running job can finish to free memory, so it would only time out.
-    need = learned if active else min(learned, default_job)
-    return {**plan, "estimatedJobBytes": learned,
-            "admissibleJobs": max(0, min(plan["maxJobs"] - active, free // max(1, need)))}
+    job = min(job, plan.get("defaultJobBytes", job))
+    # Alone and patient: start small, so the line always moves. follow_limit() keeps the job
+    # inside the RAM that is really free.
+    return min(job, SOLO_START) if waited >= QUEUE_PATIENCE and adaptive(plan["memoryHighBytes"]) else job
 
 
-def admit(directory, signature=None):
+def missing_bytes(plan, waited=0):
+    return max(0, plan["reserveBytes"] + active_need(plan) + start_need(plan, waited) - plan["availableBytes"])
+
+
+def refine(plan, directory, signature, waited=0):
+    """Re-estimate admission for one job from its learned peak and the seconds it has waited."""
+    learned = learned_job_bytes(directory, signature, plan["memoryHighBytes"])
+    if learned is not None:
+        plan = {**plan, "estimatedJobBytes": learned}
+    need = start_need(plan, waited)
+    if learned is None and need == plan["estimatedJobBytes"]:
+        return plan
+    free = plan["availableBytes"] - plan["reserveBytes"] - active_need(plan)
+    return {**plan, "admissibleJobs": max(0, min(plan["maxJobs"] - plan["activeJobs"], free // max(1, need)))}
+
+
+def admit(directory, signature=None, waited=0):
     guard, _ = try_lock(directory / "admission", create=True)
     if guard is None:
         return None
     try:
         with inspect_slots(directory, create=True) as slots:
             plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
-            plan = refine(plan, directory, signature)
+            plan = refine(plan, directory, signature, waited)
             if plan["admissibleJobs"]:
                 # dup keeps the same kernel lock after the probe releases its fd.
                 fd = next(fd for fd, _ in slots if fd is not None)
@@ -864,7 +932,13 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict):
     reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     try:
         scope_args = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
-                      "--description=GitGuardex heavy job", "-p", f"MemoryHigh={high}"]
+                      "--description=GitGuardex heavy job"]
+        start = high
+        # Never start low if nothing could raise the limit again. The slice itself may not exist yet.
+        following = adaptive(high) and os.access(scope.parent / "memory.high", os.W_OK)
+        if following:
+            with contextlib.suppress(OSError, ValueError):
+                start = spare_limit(running_plan(), 0, high)
         quota = scope_cpu_quota()
         if quota:
             scope_args += ["-p", f"CPUQuota={quota}%"]
@@ -877,10 +951,15 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict):
         if not strict:
             attempts.append(())
         for properties in attempts:
+            # The memory guard finds the jobs by this name pattern.
+            unit = f"run-gx{os.urandom(8).hex()}.scope"
+            follower = follow_limit(scope / unit, high) if following else contextlib.nullcontext()
             try:
-                status, interrupted = supervise(
-                    [*scope_args, *properties, *payload], None, (slot_fd, writer), new_session=False,
-                )
+                with follower:
+                    status, interrupted = supervise(
+                        [*scope_args, f"--unit={unit}", "-p", f"MemoryHigh={start}", *properties, *payload],
+                        None, (slot_fd, writer), new_session=False,
+                    )
             except (FileNotFoundError, PermissionError):
                 return None
             if interrupted or status < 0:
@@ -911,7 +990,9 @@ def read_scope_working():
     reclaimable page cache, which tsc/vitest/bundlers fill up to memory.high, so it would
     overstate every IO-heavy job and starve admission."""
     group = current_group()
-    return working_bytes(group) if group else None
+    used = working_bytes(group) if group else None
+    # Pages a low MemoryHigh pushed out are still memory the job needs.
+    return used and used + (number(group / "memory.swap.current") or 0)
 
 
 def working_bytes(group):
@@ -1079,7 +1160,9 @@ def run(command, seconds=None):
                     blocked += now - behind_since
                 behind_since = now if ahead else None
                 patient = ahead is not None and blocked < QUEUE_MAX_BLOCK
-                admission = None if patient else admit(directory, signature)
+                # Starting small is only safe in a scope whose limit can follow free RAM.
+                in_line = (time.monotonic_ns() - arrival) / 10**9 if scope else 0
+                admission = None if patient else admit(directory, signature, in_line)
             if admission is not None:
                 break
             remaining = deadline - time.monotonic()
@@ -1088,7 +1171,7 @@ def run(command, seconds=None):
                     print(f"[gx] Heavy job not started before timeout (priority task {os.path.basename(hold)}).",
                           file=sys.stderr)
                 else:
-                    report_timeout(directory, signature)
+                    report_timeout(directory, signature, (time.monotonic_ns() - arrival) / 10**9 if scope else 0)
                 waited = save_wait()
                 report_wait(waited, skip_after)
                 return 75
@@ -1112,11 +1195,11 @@ def run(command, seconds=None):
     return execute(command, seconds, scope or worker_slice(), high, fd, strict=strict)
 
 
-def report_timeout(directory, signature):
+def report_timeout(directory, signature, waited=0):
     with inspect_slots(directory) as slots:
         plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
-        plan = refine(plan, directory, signature)
-    needed = max(0, plan["reserveBytes"] + active_need(plan) + plan["estimatedJobBytes"] - plan["availableBytes"])
+        plan = refine(plan, directory, signature, waited)
+    needed = missing_bytes(plan, waited)
     detail = f"{plan['activeJobs']}/{plan['maxJobs']} slots occupied"
     if needed:
         detail += f"; needs {needed / GIB:.1f} GiB more available RAM"
@@ -1238,7 +1321,7 @@ def blocked_by(directory, job, blocker, now):
     return earlier + min(attempt, patient)
 
 
-def waiting_reason(plan, ahead):
+def waiting_reason(plan, ahead, waited=0):
     """Why one waiting job has not started: {reason, position | bytes}."""
     if ahead:
         return {"reason": "turn", "behind": ahead}
@@ -1246,11 +1329,7 @@ def waiting_reason(plan, ahead):
         return {"reason": "slot"}
     if plan["admissibleJobs"]:
         return {"reason": "starting"}
-    job = plan["estimatedJobBytes"]
-    if not plan["activeJobs"]:
-        job = min(job, plan.get("defaultJobBytes", job))  # as in refine()
-    needed = plan["reserveBytes"] + active_need(plan) + job - plan["availableBytes"]
-    return {"reason": "memory", "missingBytes": max(0, needed)}
+    return {"reason": "memory", "missingBytes": missing_bytes(plan, waited)}
 
 
 def queue():
@@ -1271,10 +1350,11 @@ def queue():
         arrival = int(TICKET.fullmatch(name)[1])
         seconds = max(0, (now - arrival) // 10**9)
         ahead = oldest and blocked_by(directory, job, oldest[1], now) < QUEUE_MAX_BLOCK and oldest[0]
-        own_plan = refine(plan, directory, job_key(job["command"], job["directory"]))
+        patience = seconds if require_scope() else 0
+        own_plan = refine(plan, directory, job_key(job["command"], job["directory"]), patience)
         waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
                         "command": job["command"], "seconds": seconds,
-                        "estimatedBytes": own_plan["estimatedJobBytes"], **waiting_reason(own_plan, ahead)})
+                        "estimatedBytes": own_plan["estimatedJobBytes"], **waiting_reason(own_plan, ahead, patience)})
         if oldest is None and seconds >= QUEUE_PATIENCE:
             oldest = len(waiting), arrival
     # A job that gives way to its project's priority task has stepped out of line and has no ticket.

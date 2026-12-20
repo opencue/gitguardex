@@ -3,7 +3,8 @@
 Run foreground builds, tests, typechecks, and dev servers with `gx run-heavy -- <command>`.
 The shared queue keeps RAM in reserve; `gx mem-doctor` shows admission and scope status.
 Where available, a systemd user scope limits the whole job tree, not just the parent
-Node heap: up to 4 GiB `MemoryHigh`, 6 GiB `MemoryMax`, and 1 GiB swap per job.
+Node heap: up to 4 GiB `MemoryHigh`, 6 GiB `MemoryMax`, and 1 GiB swap per job (4 GiB
+while at least 8 GiB of swap is free).
 Set `GUARDEX_HEAVY_MEMORY_MAX_BYTES` and `GUARDEX_HEAVY_SWAP_MAX_BYTES` for jobs
 that need different caps, for example
 `GUARDEX_HEAVY_MEMORY_MAX_BYTES=8589934592 gx run-heavy -- pnpm build`.
@@ -25,6 +26,12 @@ same command again in the same directory within 10 minutes and it keeps its plac
 other 75 is the command's own exit status, or a missing memory scope in strict mode,
 where retrying does not help (`gx mem-doctor`). For running jobs
 the queue reserves only the memory they have not taken yet.
+
+The line keeps moving when the desktop uses most of the RAM. In strict mode, when nothing
+runs, a job that has waited 60 seconds starts with only 1 GiB free above the reserve.
+While a job runs, its `MemoryHigh` follows the free RAM every 2 seconds (between 1 and
+4 GiB): it slows down when other programs need memory and speeds up again later, instead
+of being frozen or stopped. Both need at least 8 GiB of free swap. `GUARDEX_HEAVY_ADAPTIVE=0` turns both off.
 
 To see the line, run `gx queue` (or `gx queue --watch`). It lists the running jobs, and
 for every waiting one its command, its directory and what it waits for: an older job's turn,
