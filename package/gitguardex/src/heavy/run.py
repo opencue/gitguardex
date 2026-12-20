@@ -727,10 +727,18 @@ def spend_wait(note, arrival):
     """Empty the note of a job that has started, unless it belongs to another attempt.
 
     Emptied under the writers' lock, not deleted: a writer that has the file open would lose its note.
+    The caller holds a slot, so a writer that is frozen with the lock must not stop it for long.
     """
     with contextlib.suppress(OSError, ValueError):
         with os.fdopen(os.open(note, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC), "r+") as file:
-            fcntl.flock(file, fcntl.LOCK_EX)
+            for attempt in range(10):
+                try:
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if attempt == 9:
+                        return
+                    time.sleep(0.05)
             saved = load_wait(file.read())
             if saved and saved["arrival"] == arrival:
                 file.seek(0)
@@ -1197,7 +1205,7 @@ def wait_and_run(command, seconds, turn):
                                              "blocker": blocker, "blocked": blocked})
 
     admission = None
-    ticket = None
+    ticket = turn.pop("ticket", None)
     try:
         while True:
             now = time.monotonic()
@@ -1288,10 +1296,9 @@ def wait_and_run(command, seconds, turn):
     if status is REQUEUE:
         # Nothing has started yet: give the slot back and wait on, with the same place and deadline.
         os.environ.pop("GUARDEX_HEAVY_ACTIVE")
-        os.close(fd)
         turn["requeued"] = True
-        save_wait()  # before the pause: a job that is stopped in it keeps its place too
-        time.sleep(min(1, max(0, deadline - time.monotonic())))
+        turn["ticket"] = take_ticket(directory, arrival)  # before the slot is free: no younger job slips in
+        os.close(fd)
         save_wait()
     return status
 
@@ -1500,7 +1507,7 @@ def main(args):
             return scope_unavailable()
         note_scope(int(slot_fd))
         arrival = os.environ.pop("GUARDEX_HEAVY_ARRIVAL", None)
-        if arrival:  # started small: only now is its place in line spent
+        if arrival and arrival.isdigit():  # started small: only now is its place in line spent
             spend_wait(wait_note(queue_dir(), command), int(arrival))
         return execute(command, int(seconds) if seconds else None, slot_fd=int(slot_fd), measure=True)
     elif len(args) >= 2 and args[0] == "--":

@@ -11,7 +11,7 @@ function python(code, env = {}) {
   for (const name of Object.keys(clean))
     if (/^(GUARDEX_HEAVY|GX_BUILD)_/.test(name)) delete clean[name];
   const prelude = `
-import contextlib, os, runpy, sys, tempfile, time
+import contextlib, fcntl, os, runpy, sys, tempfile, time
 from pathlib import Path
 ns = runpy.run_path(sys.argv[1])
 impl = ns["admit"].__globals__
@@ -286,7 +286,14 @@ with tempfile.TemporaryDirectory() as name:
         assert not any(busy for _, busy in ns["locked_slots"](parent / "queue")), "the slot was given back"
         assert "GUARDEX_HEAVY_ACTIVE" not in os.environ
         swap(roomy, 20)
+    remember, in_line = ns["remember_wait"], []
+    def remember_wait(*args):
+        in_line.append(len(list((parent / "queue").glob("ticket-*"))))
+        return remember(*args)
+    impl["remember_wait"] = remember_wait
     assert attempts(room) == 1 and not launched.pop(), "stuck during setup: back in line, then in full"
+    impl["remember_wait"] = remember
+    assert in_line == [1] and not list((parent / "queue").glob("ticket-*")), "in line again before the slot is free"
     limit.touch()
     swap(roomy, 5.1)
     setup.extend([limit.unlink] * 3)
@@ -314,7 +321,7 @@ with tempfile.TemporaryDirectory() as name:
             if seconds > 0.5:  # not the short breaks of locked_slots()
                 swap(roomy, 20)
                 if taken:
-                    note.unlink()
+                    ns["spend_wait"](note, arrival)
     impl["time"] = Clock()
     note = ns["wait_note"](parent / "queue", ["true"])
     arrival = time.monotonic_ns() - 300 * 10**9
@@ -336,10 +343,10 @@ with tempfile.TemporaryDirectory() as name:
     assert reported.pop() == round(kept["waited"], 3) == 301, "earlier attempts and the last pause both count"
     taken = True  # another attempt of the same job starts during the pause
     kept = last_second()
-    assert kept["arrival"] > arrival and kept["held"] == 0 and reported.pop() == 1, "a place is used only once"
+    assert kept["arrival"] > arrival and kept["held"] == 0 and round(reported.pop()) == 1, "a place is used only once"
     taken = False  # it starts even earlier, while this one is being set up
-    kept = last_second(note.unlink)
-    assert kept["arrival"] > arrival and kept["held"] == 0 and reported.pop() == 1, "a place is used only once"
+    kept = last_second(lambda: ns["spend_wait"](note, arrival))
+    assert kept["arrival"] > arrival and kept["held"] == 0 and round(reported.pop()) == 1, "a place is used only once"
     impl["time"] = time
     os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "60"
     limit.touch()
@@ -412,6 +419,13 @@ with tempfile.TemporaryDirectory() as name:
     assert left(200, 100)["waited"] == 9, "a later attempt keeps its place"
     assert left(100, 200)["waited"] == 9, "and so does an earlier one"
     assert left(100, None)["waited"] == 9, "a full start spent its place before the scope"
+    assert left(100, "junk")["waited"] == 9, "a value from outside does not stop the job"
+    with open(note) as frozen:
+        fcntl.flock(frozen, fcntl.LOCK_EX)
+        begin = time.monotonic()
+        ns["spend_wait"](note, 100)
+        assert time.monotonic() - begin < 5, "a writer that stands still does not hold the slot"
+    assert ns["load_wait"](note.read_text())
     note.unlink()
     impl["worker_slice"] = lambda: None
     late = {"deadline": time.monotonic() - 1, "requeued": True}
