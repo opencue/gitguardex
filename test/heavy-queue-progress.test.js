@@ -15,6 +15,9 @@ import contextlib, os, runpy, sys, tempfile, time
 from pathlib import Path
 ns = runpy.run_path(sys.argv[1])
 impl = ns["admit"].__globals__
+host = impl["counters"]
+# Plenty of swap, whatever this host has.
+impl["counters"] = lambda path: {**host(path), **({"SwapFree": 64 * 1024 ** 2} if path == "/proc/meminfo" else {})}
 gib = 1024 ** 3
 def plan(available, active=0, **more):
     return {"availableBytes": int(available * gib), "reserveBytes": 4 * gib, "activeJobs": active, "maxJobs": 2,
@@ -23,8 +26,7 @@ def plan(available, active=0, **more):
 `;
   const result = spawnSync('python3', ['-c', prelude + code, runner], {
     encoding: 'utf8',
-    // Plenty of swap, whatever this host has.
-    env: { ...clean, GUARDEX_HEAVY_SWAP_MAX_BYTES: String(4 * 1024 ** 3), ...env }
+    env: { ...clean, ...env }
   });
   assert.equal(result.status, 0, result.stderr);
 }
@@ -43,12 +45,12 @@ with tempfile.TemporaryDirectory() as name:
     assert ns["admit"](root, None, 600) is None, "the reserve stays"
     state["available"] = 5.1
     first = ns["admit"](root, None, 60)
-    assert first and first[1] == 4 * gib
+    assert first and first[1:] == (4 * gib, True), "fits only when it starts small"
     assert ns["admit"](root, None, 600) is None, "alone"
     state["available"] = 7.9  # the first job may still take its full 2 GiB
     assert ns["admit"](root, None, 600) is None
     state["available"] = 8.1
-    assert ns["admit"](root, None, 600)
+    assert ns["admit"](root, None, 600)[2] is False
 `);
   }
 );
@@ -118,26 +120,44 @@ test('a lowered start limit keeps the full Node heap and the exit status', { ski
   python(`
 impl["queue_dir"] = lambda: Path("/nonexistent")
 impl["snapshot"] = lambda active: plan(5.5, 1, cpuQuotaPercent=100)
-calls = []
+calls, setup = [], []
 def supervise(command, seconds, pass_fds, *, new_session):
     calls.append((command, os.environ["NODE_OPTIONS"]))
+    if setup:
+        setup.pop()()
+        return 1, False  # systemd-run failed, the job itself never started
     os.write(pass_fds[1], b"1")
     return 42, False
 impl["supervise"] = supervise
-def started():
-    assert ns["run_scope"](["true"], None, parent / "app-gxheavy.slice", 4 * gib, 0, strict=True) == 42
-    return calls.pop()
-parent = Path(tempfile.mkdtemp())
-assert f"MemoryHigh={4 * gib}" in started()[0], "a limit nobody can raise again must not start low"
-(parent / "memory.high").touch()
-command, options = started()
-assert f"MemoryHigh={3 * gib // 2}" in command, command
-assert "--max-old-space-size=4096" in options
-assert any(arg.startswith("--unit=run-") and arg.endswith(".scope") for arg in command), "the guard looks for run-*.scope"
-os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
-assert f"MemoryHigh={4 * gib}" in started()[0]
-(parent / "memory.high").unlink()
-parent.rmdir()
+with tempfile.TemporaryDirectory() as name:
+    limit = Path(name) / "memory.high"
+    def started(status=42, small=False):
+        calls.clear()
+        assert ns["run_scope"](["true"], None, Path(name) / "x.slice", 4 * gib, 0, strict=True, small=small) == status
+        return calls
+    assert f"MemoryHigh={4 * gib}" in started()[0][0], "a limit nobody can raise again must not start low"
+    assert started(ns["UNSAFE_START"], small=True) == [], "let in to start small: never with the full limit"
+    limit.touch()
+    for small in (True, False):
+        (command, options), = started(small=small)
+        assert f"MemoryHigh={3 * gib // 2}" in command, command
+        assert "--max-old-space-size=4096" in options
+    assert any(arg.startswith("--unit=run-") and arg.endswith(".scope") for arg in command), "the guard looks for run-*.scope"
+    setup.append(limit.unlink)
+    first, second = [command for command, _ in started()]
+    assert f"MemoryHigh={3 * gib // 2}" in first and f"MemoryHigh={4 * gib}" in second, "asked again before a second try"
+    limit.touch()
+    setup.append(limit.unlink)
+    assert len(started(ns["UNSAFE_START"], small=True)) == 1, "no second try at a low limit"
+    limit.touch()
+    os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
+    assert f"MemoryHigh={4 * gib}" in started()[0][0]
+    del os.environ["GUARDEX_HEAVY_ADAPTIVE"]
+    impl["scope_cpu_quota"] = lambda: None
+    def unreadable(_active):
+        raise OSError
+    impl["snapshot"] = unreadable
+    assert f"MemoryHigh={gib}" in started()[0][0], "free RAM unknown: start at the floor"
 `);
 });
 
@@ -146,14 +166,21 @@ test(
   { skip: !linux },
   () => {
     python(`
-os.environ.pop("GUARDEX_HEAVY_SWAP_MAX_BYTES")
 real, free = ns["counters"], {"SwapFree": 8 * 1024 ** 2}
 impl["counters"] = lambda path: free if path == "/proc/meminfo" else real(path)
 assert ns["memory_limits"](4 * gib)[1] == 4 * gib
 free["SwapFree"] -= 1
+assert not ns["adaptive"](4 * gib) and ns["adaptive"](4 * gib, True), "asked every time, unless the answer is given"
 assert ns["memory_limits"](4 * gib)[1] == gib
 assert not ns["adaptive"](4 * gib)
-free["SwapFree"] += 1
+free["SwapFree"] = 0
+for high in (gib, 4 * gib):
+    for ceiling in (None, 64 * gib):
+        if ceiling:
+            os.environ["GUARDEX_HEAVY_SWAP_MAX_BYTES"] = str(ceiling)
+        assert not ns["adaptive"](high), "no free swap, whatever the ceiling says"
+        os.environ.pop("GUARDEX_HEAVY_SWAP_MAX_BYTES", None)
+free["SwapFree"] = 8 * 1024 ** 2
 os.environ["GUARDEX_HEAVY_SWAP_MAX_BYTES"] = "0"
 assert ns["memory_limits"](4 * gib)[1] == 0
 with tempfile.TemporaryDirectory() as name:
@@ -165,3 +192,157 @@ with tempfile.TemporaryDirectory() as name:
 `);
   }
 );
+
+test('a job only starts small when its limit can be raised later', { skip: !linux }, () => {
+  python(`
+with tempfile.TemporaryDirectory() as name:
+    parent = Path(name)
+    impl["queue_dir"] = lambda: parent / "queue"
+    impl["worker_slice"] = lambda: parent / "app-gxheavy.slice"
+    impl["snapshot"] = lambda active: plan(5.1, active)
+    impl["execute"] = lambda *a, **k: 0
+    impl["QUEUE_PATIENCE"] = 1e-6
+    impl["load_holds"] = lambda *a: []
+    os.environ.update(GUARDEX_HEAVY_REQUIRE_SCOPE="1", GUARDEX_HEAVY_WAIT_SECONDS="0")
+    assert ns["run"](["true"]) == 75, "memory.high is not writable: the full rule applies"
+    (parent / "memory.high").touch()
+    assert ns["run"](["true"]) == 0
+`);
+});
+
+test('a waiting job sees swap and a writable limit come and go', { skip: !linux }, () => {
+  python(`
+roomy, short = 64 * 1024 ** 2, 0
+real, free = ns["counters"], {"SwapFree": roomy}
+state = {"available": 5.1}
+impl["counters"] = lambda path: free if path == "/proc/meminfo" else real(path)
+impl["snapshot"] = lambda active: plan(state["available"], active)
+impl["QUEUE_PATIENCE"] = 1e-6
+impl["load_holds"] = lambda *a: []
+os.environ.update(GUARDEX_HEAVY_REQUIRE_SCOPE="1", GUARDEX_HEAVY_WAIT_SECONDS="60")
+with tempfile.TemporaryDirectory() as name:
+    parent = Path(name)
+    limit = parent / "memory.high"
+    impl["queue_dir"] = lambda: parent / "queue"
+    impl["worker_slice"] = lambda: parent / "app-gxheavy.slice"
+    launched, pause = [], time.sleep
+    setup = []
+    def supervise(command, seconds, pass_fds, *, new_session):
+        if setup:
+            setup.pop()()
+            return 1, False  # systemd-run failed, the job itself never started
+        launched.append(f"MemoryHigh={4 * gib}" not in command)  # started small?
+        os.write(pass_fds[1], b"1")
+        os.close(pass_fds[0])  # frees the slot, like a finished job
+        return 0, False
+    impl["supervise"] = supervise
+    def attempts(*steps):
+        """Run one job; each step changes the machine while it waits. Returns how often it waited."""
+        os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
+        left = list(steps)
+        # Only the one-second wait in line is a step; locked_slots() takes shorter breaks.
+        impl["time"].sleep = lambda seconds: left.pop(0)() if seconds == 1 else pause(seconds)
+        assert ns["run"](["true"]) == 0
+        return len(steps) - len(left)
+    def swap(value, available):
+        free["SwapFree"] = value
+        state["available"] = available
+    assert attempts(limit.touch) == 1 and launched.pop(), "the limit became writable"
+    swap(short, 5.1)
+    assert attempts(lambda: swap(roomy, 5.1)) == 1 and launched.pop(), "swap became free"
+    swap(roomy, 4.5)
+    assert attempts(lambda: swap(short, 5.1), lambda: swap(short, 20)) == 2 and not launched.pop(), "swap ran out"
+    swap(roomy, 4.5)
+    def lost():
+        limit.unlink()
+        swap(roomy, 5.1)
+    assert attempts(lost, lambda: swap(roomy, 20)) == 2 and not launched.pop(), "the limit is no longer writable"
+    limit.touch()
+    swap(roomy, 5.1)
+    admit = ns["admit"]
+    def after(change):
+        def wrapped(*args):
+            try:
+                return admit(*args)
+            finally:
+                change()
+        return wrapped
+    def refused(why):
+        """The job may only start small, and that stops being safe after it got its slot."""
+        os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
+        impl["time"].sleep = pause
+        assert ns["run"](["true"]) == 75 and not launched, why
+        assert "GUARDEX_HEAVY_ACTIVE" not in os.environ
+        assert not any(busy for _, busy in ns["locked_slots"](parent / "queue")), "the slot is free again"
+        assert ns["earlier_wait"](parent / "queue", ns["wait_note"](parent / "queue", ["true"])), "it is still in line"
+        limit.touch()
+        swap(roomy, 5.1)
+    impl["admit"] = after(lambda: swap(short, 5.1))
+    refused("swap ran out after admission")
+    impl["admit"] = after(lambda: limit.unlink(missing_ok=True))
+    refused("the limit got stuck after admission")
+    impl["admit"] = admit
+    setup.append(limit.unlink)
+    refused("the limit got stuck between two launch attempts")
+    setup.append(lambda: swap(short, 5.1))
+    refused("swap ran out between two launch attempts")
+    note = ns["wait_note"](parent / "queue", ["true"])
+    note.unlink()
+    old = time.monotonic_ns() - 300 * 10**9
+    ns["remember_wait"](note, None, {"arrival": old, "waited": 300, "held": 0, "blocker": None, "blocked": 0})
+    setup.append(limit.unlink)
+    refused("a job with a place from an earlier attempt")
+    kept = ns["load_wait"](note.read_text())
+    assert kept["arrival"] > old + 299 * 10**9 and kept["waited"] < 300, "spent waiting time does not come back"
+    slot, _, small = ns["admit"](parent / "queue", None, 600)
+    os.close(slot)
+    assert small
+    swap(short, 5.1)
+    assert ns["admit"](parent / "queue", None, 600) is None, "admission itself asks for free swap every time"
+    swap(roomy, 5.1)
+    assert attempts() == 0 and launched.pop(), "safe again: the same command starts small"
+    swap(roomy, 20)
+    setup.append(limit.unlink)
+    assert attempts() == 0 and not launched.pop(), "a job that fits in full starts whatever happens to the limit"
+    limit.touch()
+    swap(roomy, 20)
+    assert attempts() == 0 and not launched.pop(), "a job that fits in full starts in full, without another round"
+    os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
+    limit.touch()
+    swap(roomy, 20)
+    assert attempts() == 0 and not launched.pop(), "switched off"
+    del os.environ["GUARDEX_HEAVY_ADAPTIVE"]
+`);
+});
+
+test('gx queue reads swap and the writable limit again on every look', { skip: !linux }, () => {
+  python(`
+import io, json
+os.environ["GUARDEX_HEAVY_REQUIRE_SCOPE"] = "1"
+real, free = ns["counters"], {}
+impl["counters"] = lambda path: free if path == "/proc/meminfo" else real(path)
+impl["snapshot"] = lambda active: plan(4.5, active)
+with tempfile.TemporaryDirectory() as name:
+    parent = Path(name)
+    directory, limit = parent / "queue", parent / "app.slice" / "memory.high"
+    directory.mkdir(mode=0o700)
+    limit.parent.mkdir()
+    impl["queue_dir"] = lambda: directory
+    impl["user_manager_group"] = lambda: parent
+    waiter = {"pid": 7, "directory": name, "command": ["true"], "kind": "waiter"}
+    impl["heavy_process"] = lambda pid: waiter if pid == 7 else None
+    (directory / f"ticket-{time.monotonic_ns() - 90 * 10**9:020d}-7").touch(mode=0o600)
+    def missing(swap, writable):
+        free["SwapFree"] = swap * 1024 ** 2
+        limit.touch() if writable else limit.unlink(missing_ok=True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ns["queue"]()
+        job, = json.loads(out.getvalue())["waiting"]
+        assert job["reason"] == "memory"
+        return job["missingBytes"] / gib
+    assert missing(64, True) == 0.5, "may start small"
+    assert missing(0, True) == 1.5, "swap ran out"
+    assert missing(64, True) == 0.5
+    assert missing(64, False) == 1.5, "the limit is stuck"
+`);
+});

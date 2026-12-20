@@ -301,7 +301,7 @@ for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE"):
 os.environ.update(GUARDEX_HEAVY_QUEUE="1", GUARDEX_HEAVY_WAIT_SECONDS="1", GUARDEX_HEAVY_SKIP_AFTER_SECONDS="2")
 arrivals, take = [], ns["take_ticket"]
 impl["take_ticket"] = lambda directory, arrival: arrivals.append(time.monotonic_ns() - arrival) or take(directory, arrival)
-impl["admit"] = lambda *a: (os.open(os.devnull, os.O_RDONLY), gib) if room[0] else None
+impl["admit"] = lambda *a: (os.open(os.devnull, os.O_RDONLY), gib, False) if room[0] else None
 def attempt(*command):
     shown, sys.stderr = sys.stderr, io.StringIO()
     try:
@@ -358,7 +358,7 @@ impl["worker_slice"] = lambda: None
 impl["QUEUE_PATIENCE"] = 0
 impl["QUEUE_MAX_BLOCK"] = 1.5
 impl["execute"] = lambda *a, **k: 0
-impl["admit"] = lambda *a: (os.open(os.devnull, os.O_RDONLY), gib)
+impl["admit"] = lambda *a: (os.open(os.devnull, os.O_RDONLY), gib, False)
 impl["report_timeout"] = lambda *a: None
 for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE"):
     os.environ.pop(name, None)

@@ -397,11 +397,12 @@ def memory_limit(name, default, minimum):
     return int(value)
 
 
-def memory_limits(high):
-    swap = GIB
+def memory_limits(high, roomy=None):
+    """(MemoryMax, MemorySwapMax). `roomy`: the answer of swap_roomy() to go by, else it is asked now."""
     # A job held back by a low MemoryHigh moves the rest to swap; give it room there while there is plenty.
-    if follow_enabled() and counters("/proc/meminfo").get("SwapFree", 0) * 1024 >= 2 * high:
-        swap = max(swap, high)
+    if roomy is None:
+        roomy = swap_roomy(high)
+    swap = max(GIB, high) if follow_enabled() and roomy else GIB
     return (
         memory_limit("GUARDEX_HEAVY_MEMORY_MAX_BYTES", high * 3 // 2, 1),
         memory_limit("GUARDEX_HEAVY_SWAP_MAX_BYTES", swap, 0),
@@ -416,9 +417,21 @@ def follow_enabled():
     return os.environ.get("GUARDEX_HEAVY_ADAPTIVE") != "0"
 
 
-def adaptive(high):
+def swap_roomy(high):
+    return counters("/proc/meminfo").get("SwapFree", 0) * 1024 >= 2 * high
+
+
+def limit_movable(slice_group):
+    """Whether a job's MemoryHigh can be changed later. Asked of the parent: the slice may not exist yet."""
+    return os.access(slice_group.parent / "memory.high", os.W_OK)
+
+
+def adaptive(high, roomy=None):
     """Only with room in swap: a job held below its need without it would stand still."""
-    return follow_enabled() and memory_limits(high)[1] >= high
+    # Both: a configured ceiling says nothing about the swap that is really free.
+    if roomy is None:
+        roomy = swap_roomy(high)
+    return follow_enabled() and roomy and memory_limits(high, roomy)[1] >= high
 
 
 def spare_limit(plan, used, high):
@@ -839,6 +852,7 @@ def refine(plan, directory, signature, waited=0):
 
 
 def admit(directory, signature=None, waited=0, spare=0):
+    """A free slot as (fd, MemoryHigh, whether the job only fits when it starts small), or None."""
     guard, _ = try_lock(directory / "admission", create=True)
     if guard is None:
         return None
@@ -846,12 +860,13 @@ def admit(directory, signature=None, waited=0, spare=0):
         with inspect_slots(directory, create=True) as slots:
             plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
             plan["availableBytes"] -= spare
+            full = refine(plan, directory, signature)
             plan = refine(plan, directory, signature, waited)
             if plan["admissibleJobs"]:
                 # dup keeps the same kernel lock after the probe releases its fd.
                 fd = next(fd for fd, _ in slots if fd is not None)
                 note_slot(fd, estimate=plan["estimatedJobBytes"])
-                return os.dup(fd), plan["memoryHighBytes"]
+                return os.dup(fd), plan["memoryHighBytes"], not full["admissibleJobs"]
     finally:
         os.close(guard)
     return None
@@ -942,7 +957,10 @@ def scope_cpu_quota():
         return None
 
 
-def run_scope(command, seconds, scope, high, slot_fd, *, strict):
+UNSAFE_START = object()  # run_scope(): the job only fits when it starts small, and that is no longer safe
+
+
+def run_scope(command, seconds, scope, high, slot_fd, *, strict, small=False):
     # Scope setup and the command can fail with the same exit code. Only the
     # in-scope wrapper can attest that it has taken responsibility for the job.
     # Only the scoped child gets the heap ceiling; restore NODE_OPTIONS before an
@@ -955,27 +973,33 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict):
     try:
         scope_args = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
                       "--description=GitGuardex heavy job"]
-        start = high
-        # Never start low if nothing could raise the limit again. The slice itself may not exist yet.
-        following = adaptive(high) and os.access(scope.parent / "memory.high", os.W_OK)
-        if following:
-            with contextlib.suppress(OSError, ValueError):
-                start = spare_limit(running_plan(), 0, high)
         quota = scope_cpu_quota()
         if quota:
             scope_args += ["-p", f"CPUQuota={quota}%"]
-        maximum, swap = memory_limits(high)
-        hard_limits = ("-p", f"MemoryMax={maximum}", "-p", f"MemorySwapMax={swap}")
         payload = ["--", sys.executable, os.path.abspath(__file__), "scoped", str(writer),
                    "" if seconds is None else str(seconds), str(slot_fd), *command]
         # Older managers may reject OOMPolicy or the hard limits.
-        attempts = [(*hard_limits, "-p", "OOMPolicy=kill"), hard_limits]
+        attempts = [(True, ("-p", "OOMPolicy=kill")), (True, ())]
         if not strict:
-            attempts.append(())
-        for properties in attempts:
+            attempts.append((False, ()))
+        for hard, properties in attempts:
+            # Asked right before every start: never start low if nothing could raise the limit again or
+            # swap ran out, and never give the full limit to a job let in because it can start small.
+            roomy = swap_roomy(high)  # one answer for the limits and the start
+            maximum, swap = memory_limits(high, roomy)
+            if hard:
+                properties = ("-p", f"MemoryMax={maximum}", "-p", f"MemorySwapMax={swap}", *properties)
+            follow = limit_movable(scope) and adaptive(high, roomy)
+            if small and not follow:
+                return UNSAFE_START
+            start = high
+            if follow:
+                start = min(high, SOLO_START)
+                with contextlib.suppress(OSError, ValueError):
+                    start = spare_limit(running_plan(), 0, high)
             # The memory guard finds the jobs by this name pattern.
             unit = f"run-gx{os.urandom(8).hex()}.scope"
-            follower = follow_limit(scope / unit, high) if following else contextlib.nullcontext()
+            follower = follow_limit(scope / unit, high) if follow else contextlib.nullcontext()
             try:
                 with follower:
                     status, interrupted = supervise(
@@ -1073,9 +1097,9 @@ def release_slot(fd):
             fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False, measure=False):
+def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False, measure=False, small=False):
     if scope:
-        status = run_scope(command, seconds, scope, high, slot_fd, strict=strict)
+        status = run_scope(command, seconds, scope, high, slot_fd, strict=strict, small=small)
         if status is not None:
             return status
     if strict:
@@ -1161,6 +1185,9 @@ def run(command, seconds=None):
                 held_for += now - held_since
             with contextlib.suppress(OSError):
                 os.utime(note)  # a job that is waiting again has not been given up
+            # Starting small is only safe in a scope whose limit can follow free RAM. That can change
+            # during a long wait, so every attempt asks again.
+            solo = scope is not None and limit_movable(scope)
             hold = active_hold(holds, own) if held_before + held_for < QUEUE_MAX_HOLD else None
             spare = 0
             if hold and not active_hold(holds, own, small=True) and fits_beside(directory, signature):
@@ -1190,9 +1217,8 @@ def run(command, seconds=None):
                     blocked += now - behind_since
                 behind_since = now if ahead else None
                 patient = ahead is not None and blocked < QUEUE_MAX_BLOCK
-                # Starting small is only safe in a scope whose limit can follow free RAM.
-                # Not beside a priority task: there the whole job has to fit.
-                in_line = (time.monotonic_ns() - arrival) / 10**9 if scope and not spare else 0
+                # Not small beside a priority task: there the whole job has to fit.
+                in_line = (time.monotonic_ns() - arrival) / 10**9 if solo and not spare else 0
                 admission = None if patient else admit(directory, signature, in_line, spare)
             if admission is not None:
                 break
@@ -1202,7 +1228,7 @@ def run(command, seconds=None):
                     print(f"[gx] Heavy job not started before timeout (priority task {os.path.basename(hold)}).",
                           file=sys.stderr)
                 else:
-                    report_timeout(directory, signature, (time.monotonic_ns() - arrival) / 10**9 if scope else 0)
+                    report_timeout(directory, signature, (time.monotonic_ns() - arrival) / 10**9 if solo else 0)
                 waited = save_wait()
                 report_wait(waited, skip_after)
                 return 75
@@ -1218,12 +1244,22 @@ def run(command, seconds=None):
             save_wait()
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+    fd, high, small = admission
     with contextlib.suppress(OSError):
         note.unlink()
-    fd, high = admission
     os.set_inheritable(fd, True)
     os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
-    return execute(command, seconds, scope or worker_slice(), high, fd, strict=strict)
+    status = execute(command, seconds, scope or worker_slice(), high, fd, strict=strict, small=small)
+    if status is UNSAFE_START:
+        os.environ.pop("GUARDEX_HEAVY_ACTIVE")
+        os.close(fd)
+        print("[gx] Heavy job not started: it only fits when it starts with little memory, and while it was being "
+              "set up that stopped being safe (no free swap, or a fixed memory limit).", file=sys.stderr)
+        # The note is gone, so this counts from when this attempt joined. Older waiting time is spent:
+        # another attempt of the same job may have started on it meanwhile.
+        report_wait(save_wait(), skip_after)
+        return 75
+    return status
 
 
 def report_timeout(directory, signature, waited=0):
@@ -1367,6 +1403,7 @@ def queue():
     """The whole line, read-only: what runs, what waits and for what."""
     directory = queue_dir()
     waiting, held = [], []
+    solo = require_scope() and limit_movable(user_manager_group() / "app.slice" / "app-gxheavy.slice")
     present = check_directory(directory)
     slots = locked_slots(directory) if present else []
     plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
@@ -1381,7 +1418,7 @@ def queue():
         arrival = int(TICKET.fullmatch(name)[1])
         seconds = max(0, (now - arrival) // 10**9)
         ahead = oldest and blocked_by(directory, job, oldest[1], now) < QUEUE_MAX_BLOCK and oldest[0]
-        patience = seconds if require_scope() else 0
+        patience = seconds if solo else 0
         own_plan = refine(plan, directory, job_key(job["command"], job["directory"]), patience)
         waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
                         "command": job["command"], "seconds": seconds,
