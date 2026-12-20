@@ -1,6 +1,7 @@
 """Per-user Linux admission control for foreground build and test commands."""
 import contextlib
 import fcntl
+import functools
 import glob
 import hashlib
 import json
@@ -398,10 +399,8 @@ def memory_limit(name, default, minimum):
 
 
 def memory_limits(high):
-    swap = GIB
     # A job held back by a low MemoryHigh moves the rest to swap; give it room there while there is plenty.
-    if follow_enabled() and counters("/proc/meminfo").get("SwapFree", 0) * 1024 >= 2 * high:
-        swap = max(swap, high)
+    swap = max(GIB, high) if follow_enabled() and swap_roomy(high) else GIB
     return (
         memory_limit("GUARDEX_HEAVY_MEMORY_MAX_BYTES", high * 3 // 2, 1),
         memory_limit("GUARDEX_HEAVY_SWAP_MAX_BYTES", swap, 0),
@@ -414,6 +413,17 @@ FOLLOW_SECONDS = 2
 
 def follow_enabled():
     return os.environ.get("GUARDEX_HEAVY_ADAPTIVE") != "0"
+
+
+@functools.lru_cache(maxsize=None)
+def swap_roomy(high):
+    """Asked once per process: a job let in because its limit can move must also start that way."""
+    return counters("/proc/meminfo").get("SwapFree", 0) * 1024 >= 2 * high
+
+
+def limit_movable(slice_group):
+    """Whether a job's MemoryHigh can be changed later. Asked of the parent: the slice may not exist yet."""
+    return os.access(slice_group.parent / "memory.high", os.W_OK)
 
 
 def adaptive(high):
@@ -934,8 +944,8 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict):
         scope_args = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
                       "--description=GitGuardex heavy job"]
         start = high
-        # Never start low if nothing could raise the limit again. The slice itself may not exist yet.
-        following = adaptive(high) and os.access(scope.parent / "memory.high", os.W_OK)
+        # Never start low if nothing could raise the limit again.
+        following = adaptive(high) and limit_movable(scope)
         if following:
             with contextlib.suppress(OSError, ValueError):
                 start = spare_limit(running_plan(), 0, high)
@@ -1106,6 +1116,8 @@ def run(command, seconds=None):
         raise ValueError("GUARDEX_HEAVY_SKIP_AFTER_SECONDS must be a non-negative integer")
     started = time.monotonic()
     deadline = started + timeout
+    # Starting small is only safe in a scope whose limit can follow free RAM.
+    solo = scope is not None and limit_movable(scope)
     note = wait_note(directory, command)
     earlier = earlier_wait(directory, note)
     warned = False
@@ -1160,8 +1172,7 @@ def run(command, seconds=None):
                     blocked += now - behind_since
                 behind_since = now if ahead else None
                 patient = ahead is not None and blocked < QUEUE_MAX_BLOCK
-                # Starting small is only safe in a scope whose limit can follow free RAM.
-                in_line = (time.monotonic_ns() - arrival) / 10**9 if scope else 0
+                in_line = (time.monotonic_ns() - arrival) / 10**9 if solo else 0
                 admission = None if patient else admit(directory, signature, in_line)
             if admission is not None:
                 break
@@ -1171,7 +1182,7 @@ def run(command, seconds=None):
                     print(f"[gx] Heavy job not started before timeout (priority task {os.path.basename(hold)}).",
                           file=sys.stderr)
                 else:
-                    report_timeout(directory, signature, (time.monotonic_ns() - arrival) / 10**9 if scope else 0)
+                    report_timeout(directory, signature, (time.monotonic_ns() - arrival) / 10**9 if solo else 0)
                 waited = save_wait()
                 report_wait(waited, skip_after)
                 return 75
@@ -1336,6 +1347,7 @@ def queue():
     """The whole line, read-only: what runs, what waits and for what."""
     directory = queue_dir()
     waiting, held = [], []
+    solo = require_scope() and limit_movable(user_manager_group() / "app.slice" / "app-gxheavy.slice")
     present = check_directory(directory)
     slots = locked_slots(directory) if present else []
     plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
@@ -1350,7 +1362,7 @@ def queue():
         arrival = int(TICKET.fullmatch(name)[1])
         seconds = max(0, (now - arrival) // 10**9)
         ahead = oldest and blocked_by(directory, job, oldest[1], now) < QUEUE_MAX_BLOCK and oldest[0]
-        patience = seconds if require_scope() else 0
+        patience = seconds if solo else 0
         own_plan = refine(plan, directory, job_key(job["command"], job["directory"]), patience)
         waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
                         "command": job["command"], "seconds": seconds,

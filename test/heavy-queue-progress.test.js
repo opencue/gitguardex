@@ -151,9 +151,12 @@ real, free = ns["counters"], {"SwapFree": 8 * 1024 ** 2}
 impl["counters"] = lambda path: free if path == "/proc/meminfo" else real(path)
 assert ns["memory_limits"](4 * gib)[1] == 4 * gib
 free["SwapFree"] -= 1
+assert ns["adaptive"](4 * gib), "one answer for admission and launch"
+ns["swap_roomy"].cache_clear()
 assert ns["memory_limits"](4 * gib)[1] == gib
 assert not ns["adaptive"](4 * gib)
 free["SwapFree"] += 1
+ns["swap_roomy"].cache_clear()
 os.environ["GUARDEX_HEAVY_SWAP_MAX_BYTES"] = "0"
 assert ns["memory_limits"](4 * gib)[1] == 0
 with tempfile.TemporaryDirectory() as name:
@@ -165,3 +168,20 @@ with tempfile.TemporaryDirectory() as name:
 `);
   }
 );
+
+test('a job only starts small when its limit can be raised later', { skip: !linux }, () => {
+  python(`
+with tempfile.TemporaryDirectory() as name:
+    parent = Path(name)
+    impl["queue_dir"] = lambda: parent / "queue"
+    impl["worker_slice"] = lambda: parent / "app-gxheavy.slice"
+    impl["snapshot"] = lambda active: plan(5.1, active)
+    impl["execute"] = lambda *a, **k: 0
+    impl["QUEUE_PATIENCE"] = 1e-6
+    impl["load_holds"] = lambda *a: []
+    os.environ.update(GUARDEX_HEAVY_REQUIRE_SCOPE="1", GUARDEX_HEAVY_WAIT_SECONDS="0")
+    assert ns["run"](["true"]) == 75, "memory.high is not writable: the full rule applies"
+    (parent / "memory.high").touch()
+    assert ns["run"](["true"]) == 0
+`);
+});
