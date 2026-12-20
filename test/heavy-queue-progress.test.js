@@ -15,6 +15,9 @@ import contextlib, os, runpy, sys, tempfile, time
 from pathlib import Path
 ns = runpy.run_path(sys.argv[1])
 impl = ns["admit"].__globals__
+host = impl["counters"]
+# Plenty of swap, whatever this host has.
+impl["counters"] = lambda path: {**host(path), **({"SwapFree": 64 * 1024 ** 2} if path == "/proc/meminfo" else {})}
 gib = 1024 ** 3
 def plan(available, active=0, **more):
     return {"availableBytes": int(available * gib), "reserveBytes": 4 * gib, "activeJobs": active, "maxJobs": 2,
@@ -23,8 +26,7 @@ def plan(available, active=0, **more):
 `;
   const result = spawnSync('python3', ['-c', prelude + code, runner], {
     encoding: 'utf8',
-    // Plenty of swap, whatever this host has.
-    env: { ...clean, GUARDEX_HEAVY_SWAP_MAX_BYTES: String(4 * 1024 ** 3), ...env }
+    env: { ...clean, ...env }
   });
   assert.equal(result.status, 0, result.stderr);
 }
@@ -164,16 +166,23 @@ test(
   { skip: !linux },
   () => {
     python(`
-os.environ.pop("GUARDEX_HEAVY_SWAP_MAX_BYTES")
 real, free = ns["counters"], {"SwapFree": 8 * 1024 ** 2}
 impl["counters"] = lambda path: free if path == "/proc/meminfo" else real(path)
 assert ns["memory_limits"](4 * gib)[1] == 4 * gib
 free["SwapFree"] -= 1
-assert ns["adaptive"](4 * gib), "one answer for admission and launch"
+assert ns["adaptive"](4 * gib), "one answer until the next look"
 ns["swap_roomy"].cache_clear()
 assert ns["memory_limits"](4 * gib)[1] == gib
 assert not ns["adaptive"](4 * gib)
-free["SwapFree"] += 1
+free["SwapFree"] = 0
+for high in (gib, 4 * gib):
+    for ceiling in (None, 64 * gib):
+        if ceiling:
+            os.environ["GUARDEX_HEAVY_SWAP_MAX_BYTES"] = str(ceiling)
+        ns["swap_roomy"].cache_clear()
+        assert not ns["adaptive"](high), "no free swap, whatever the ceiling says"
+        os.environ.pop("GUARDEX_HEAVY_SWAP_MAX_BYTES", None)
+free["SwapFree"] = 8 * 1024 ** 2
 ns["swap_roomy"].cache_clear()
 os.environ["GUARDEX_HEAVY_SWAP_MAX_BYTES"] = "0"
 assert ns["memory_limits"](4 * gib)[1] == 0
@@ -206,7 +215,6 @@ with tempfile.TemporaryDirectory() as name:
 
 test('a waiting job sees swap and a writable limit come and go', { skip: !linux }, () => {
   python(`
-os.environ.pop("GUARDEX_HEAVY_SWAP_MAX_BYTES")
 roomy, short = 64 * 1024 ** 2, 0
 real, free = ns["counters"], {"SwapFree": roomy}
 state = {"available": 5.1}
@@ -291,13 +299,30 @@ with tempfile.TemporaryDirectory() as name:
     limit.touch()
     setup.append(limit.unlink)
     os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "1"
-    def last_second(seconds):
-        pause(seconds)
-        if seconds > 0.5:
-            swap(roomy, 20)
-    impl["time"].sleep = last_second
+    class Clock:
+        """Time passes only while the job sleeps."""
+        now = 1000.0
+        def __getattr__(self, name):
+            return getattr(time, name)
+        def monotonic(self):
+            return self.now
+        def sleep(self, seconds):
+            self.now += seconds
+            if seconds > 0.5:  # not the short breaks of locked_slots()
+                swap(roomy, 20)
+    impl["time"] = Clock()
+    note = ns["wait_note"](parent / "queue", ["true"])
+    arrival = time.monotonic_ns() - 300 * 10**9
+    note.unlink(missing_ok=True)
+    ns["remember_wait"](note, None, {"arrival": arrival, "waited": 300, "held": 100, "blocker": None, "blocked": 0})
+    reported = []
+    impl["report_wait"] = lambda waited, skip_after: reported.append(waited)
     assert ns["run"](["true"]) == 75 and not launched, "room in the last second comes too late"
     assert state["available"] == 20
+    kept = ns["load_wait"](note.read_text())
+    assert (kept["arrival"], kept["held"]) == (arrival, 100), "a requeued job keeps its place"
+    assert reported == [kept["waited"]] and round(reported[0], 3) == 301, "earlier attempts and the last pause both count"
+    impl["time"] = time
     os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "60"
     limit.touch()
     swap(roomy, 20)
@@ -313,7 +338,6 @@ with tempfile.TemporaryDirectory() as name:
 test('gx queue reads swap and the writable limit again on every look', { skip: !linux }, () => {
   python(`
 import io, json
-os.environ.pop("GUARDEX_HEAVY_SWAP_MAX_BYTES")
 os.environ["GUARDEX_HEAVY_REQUIRE_SCOPE"] = "1"
 real, free = ns["counters"], {}
 impl["counters"] = lambda path: free if path == "/proc/meminfo" else real(path)

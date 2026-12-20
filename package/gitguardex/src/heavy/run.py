@@ -428,7 +428,8 @@ def limit_movable(slice_group):
 
 def adaptive(high):
     """Only with room in swap: a job held below its need without it would stand still."""
-    return follow_enabled() and memory_limits(high)[1] >= high
+    # Both: a configured ceiling says nothing about the swap that is really free.
+    return follow_enabled() and swap_roomy(high) and memory_limits(high)[1] >= high
 
 
 def spare_limit(plan, used, high):
@@ -694,7 +695,7 @@ def earlier_wait(directory, note):
         return None
 
 
-def remember_wait(note, earlier, attempt):
+def remember_wait(note, earlier, attempt, requeued=False):
     """Add this attempt to the note and return the total wait in seconds.
 
     Overlapping attempts of the same job share the note, so never lose progress.
@@ -706,7 +707,8 @@ def remember_wait(note, earlier, attempt):
             fcntl.flock(file, fcntl.LOCK_EX)
             saved = load_wait(file.read())
             # A note that is gone or younger means the job started meanwhile: that history is spent.
-            if earlier and saved and saved["arrival"] <= earlier["arrival"]:
+            # A requeued job removed the note itself and then did not start.
+            if earlier and (requeued or saved and saved["arrival"] <= earlier["arrival"]):
                 wait["arrival"] = earlier["arrival"]
                 wait["waited"] += earlier["waited"]
                 wait["held"] += earlier["held"]
@@ -1176,10 +1178,10 @@ def wait_and_run(command, seconds, turn):
     # How long this attempt gave way to priority marks. Earlier attempts count too: otherwise retries never reach the limit.
     held_since, held_for, held_before = None, 0.0, earlier["held"] if earlier else 0.0
 
-    def save_wait():
+    def save_wait(requeued=False):
         held = held_for + (time.monotonic() - held_since if held_since is not None else 0)
         return remember_wait(note, earlier, {"arrival": joined, "waited": time.monotonic() - started, "held": held,
-                                             "blocker": blocker, "blocked": blocked})
+                                             "blocker": blocker, "blocked": blocked}, requeued)
 
     admission = None
     ticket = None
@@ -1260,8 +1262,9 @@ def wait_and_run(command, seconds, turn):
         # Nothing has started yet: give the slot back and wait on, with the same place and deadline.
         os.environ.pop("GUARDEX_HEAVY_ACTIVE")
         os.close(fd)
-        waited = save_wait()
+        save_wait(requeued=True)  # before the pause: a job that is stopped in it keeps its place too
         time.sleep(min(1, max(0, deadline - time.monotonic())))
+        waited = save_wait(requeued=True)
         # After the pause: the next round asks for a slot before it looks at the clock.
         if time.monotonic() >= deadline:
             report_timeout(directory, signature)
