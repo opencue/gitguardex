@@ -1,7 +1,6 @@
 """Per-user Linux admission control for foreground build and test commands."""
 import contextlib
 import fcntl
-import functools
 import glob
 import hashlib
 import json
@@ -398,9 +397,12 @@ def memory_limit(name, default, minimum):
     return int(value)
 
 
-def memory_limits(high):
+def memory_limits(high, roomy=None):
+    """(MemoryMax, MemorySwapMax). `roomy`: the answer of swap_roomy() to go by, else it is asked now."""
     # A job held back by a low MemoryHigh moves the rest to swap; give it room there while there is plenty.
-    swap = max(GIB, high) if follow_enabled() and swap_roomy(high) else GIB
+    if roomy is None:
+        roomy = swap_roomy(high)
+    swap = max(GIB, high) if follow_enabled() and roomy else GIB
     return (
         memory_limit("GUARDEX_HEAVY_MEMORY_MAX_BYTES", high * 3 // 2, 1),
         memory_limit("GUARDEX_HEAVY_SWAP_MAX_BYTES", swap, 0),
@@ -415,9 +417,7 @@ def follow_enabled():
     return os.environ.get("GUARDEX_HEAVY_ADAPTIVE") != "0"
 
 
-@functools.lru_cache(maxsize=None)
 def swap_roomy(high):
-    """One answer per look: callers clear it before every admission and every launch attempt."""
     return counters("/proc/meminfo").get("SwapFree", 0) * 1024 >= 2 * high
 
 
@@ -426,10 +426,12 @@ def limit_movable(slice_group):
     return os.access(slice_group.parent / "memory.high", os.W_OK)
 
 
-def adaptive(high):
+def adaptive(high, roomy=None):
     """Only with room in swap: a job held below its need without it would stand still."""
     # Both: a configured ceiling says nothing about the swap that is really free.
-    return follow_enabled() and swap_roomy(high) and memory_limits(high)[1] >= high
+    if roomy is None:
+        roomy = swap_roomy(high)
+    return follow_enabled() and roomy and memory_limits(high, roomy)[1] >= high
 
 
 def spare_limit(plan, used, high):
@@ -983,11 +985,11 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict, small=False):
         for hard, properties in attempts:
             # Asked right before every start: never start low if nothing could raise the limit again or
             # swap ran out, and never give the full limit to a job let in because it can start small.
-            swap_roomy.cache_clear()
-            maximum, swap = memory_limits(high)
+            roomy = swap_roomy(high)  # one answer for the limits and the start
+            maximum, swap = memory_limits(high, roomy)
             if hard:
                 properties = ("-p", f"MemoryMax={maximum}", "-p", f"MemorySwapMax={swap}", *properties)
-            follow = limit_movable(scope) and adaptive(high)
+            follow = limit_movable(scope) and adaptive(high, roomy)
             if small and not follow:
                 return UNSAFE_START
             start = high
@@ -1183,9 +1185,8 @@ def run(command, seconds=None):
                 held_for += now - held_since
             with contextlib.suppress(OSError):
                 os.utime(note)  # a job that is waiting again has not been given up
-            # Starting small is only safe in a scope whose limit can follow free RAM. Both answers
-            # can change during a long wait, so every attempt asks again.
-            swap_roomy.cache_clear()
+            # Starting small is only safe in a scope whose limit can follow free RAM. That can change
+            # during a long wait, so every attempt asks again.
             solo = scope is not None and limit_movable(scope)
             hold = active_hold(holds, own) if held_before + held_for < QUEUE_MAX_HOLD else None
             spare = 0
@@ -1254,6 +1255,8 @@ def run(command, seconds=None):
         os.close(fd)
         print("[gx] Heavy job not started: it only fits when it starts with little memory, and while it was being "
               "set up that stopped being safe (no free swap, or a fixed memory limit).", file=sys.stderr)
+        # The note is gone, so this counts from when this attempt joined. Older waiting time is spent:
+        # another attempt of the same job may have started on it meanwhile.
         report_wait(save_wait(), skip_after)
         return 75
     return status
@@ -1400,7 +1403,6 @@ def queue():
     """The whole line, read-only: what runs, what waits and for what."""
     directory = queue_dir()
     waiting, held = [], []
-    swap_roomy.cache_clear()
     solo = require_scope() and limit_movable(user_manager_group() / "app.slice" / "app-gxheavy.slice")
     present = check_directory(directory)
     slots = locked_slots(directory) if present else []

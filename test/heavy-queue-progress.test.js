@@ -170,8 +170,7 @@ real, free = ns["counters"], {"SwapFree": 8 * 1024 ** 2}
 impl["counters"] = lambda path: free if path == "/proc/meminfo" else real(path)
 assert ns["memory_limits"](4 * gib)[1] == 4 * gib
 free["SwapFree"] -= 1
-assert ns["adaptive"](4 * gib), "one answer until the next look"
-ns["swap_roomy"].cache_clear()
+assert not ns["adaptive"](4 * gib) and ns["adaptive"](4 * gib, True), "asked every time, unless the answer is given"
 assert ns["memory_limits"](4 * gib)[1] == gib
 assert not ns["adaptive"](4 * gib)
 free["SwapFree"] = 0
@@ -179,11 +178,9 @@ for high in (gib, 4 * gib):
     for ceiling in (None, 64 * gib):
         if ceiling:
             os.environ["GUARDEX_HEAVY_SWAP_MAX_BYTES"] = str(ceiling)
-        ns["swap_roomy"].cache_clear()
         assert not ns["adaptive"](high), "no free swap, whatever the ceiling says"
         os.environ.pop("GUARDEX_HEAVY_SWAP_MAX_BYTES", None)
 free["SwapFree"] = 8 * 1024 ** 2
-ns["swap_roomy"].cache_clear()
 os.environ["GUARDEX_HEAVY_SWAP_MAX_BYTES"] = "0"
 assert ns["memory_limits"](4 * gib)[1] == 0
 with tempfile.TemporaryDirectory() as name:
@@ -289,6 +286,20 @@ with tempfile.TemporaryDirectory() as name:
     refused("the limit got stuck between two launch attempts")
     setup.append(lambda: swap(short, 5.1))
     refused("swap ran out between two launch attempts")
+    note = ns["wait_note"](parent / "queue", ["true"])
+    note.unlink()
+    old = time.monotonic_ns() - 300 * 10**9
+    ns["remember_wait"](note, None, {"arrival": old, "waited": 300, "held": 0, "blocker": None, "blocked": 0})
+    setup.append(limit.unlink)
+    refused("a job with a place from an earlier attempt")
+    kept = ns["load_wait"](note.read_text())
+    assert kept["arrival"] > old + 299 * 10**9 and kept["waited"] < 300, "spent waiting time does not come back"
+    slot, _, small = ns["admit"](parent / "queue", None, 600)
+    os.close(slot)
+    assert small
+    swap(short, 5.1)
+    assert ns["admit"](parent / "queue", None, 600) is None, "admission itself asks for free swap every time"
+    swap(roomy, 5.1)
     assert attempts() == 0 and launched.pop(), "safe again: the same command starts small"
     swap(roomy, 20)
     setup.append(limit.unlink)
