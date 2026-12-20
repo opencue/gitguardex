@@ -19,6 +19,7 @@ MIB = 1024 ** 2
 GIB = 1024 * MIB
 MAX_SLOTS = 4
 CGROUP = Path("/sys/fs/cgroup")
+SETTING = re.compile(r"(?:GUARDEX_HEAVY|GX_BUILD_GUARD)_[A-Z_]+")
 
 
 def read(path):
@@ -663,6 +664,9 @@ def take_ticket(directory, arrival=None):
     # Lock under a temporary name, so nobody sees the ticket unlocked and clears it as stale.
     temporary = directory / f".{name}"
     fd, _ = try_lock(temporary, create=True)
+    with contextlib.suppress(OSError):  # for `gx queue`: the settings that decide when this job starts
+        os.ftruncate(fd, 0)
+        os.write(fd, json.dumps({key: value for key, value in os.environ.items() if SETTING.fullmatch(key)}).encode())
     os.rename(temporary, directory / name)
     return fd, name
 
@@ -1422,22 +1426,24 @@ def waiting_reason(plan, ahead, waited=0, seconds=0):
 
 
 @contextlib.contextmanager
-def settings_of(pid):
-    """Work with the queue settings another process was started with, if they can be read."""
+def settings_of(ticket, pid):
+    """Work with the queue settings of a waiting job: from its ticket, or its environment (older gx)."""
     own = dict(os.environ)
+    theirs = None
+    with contextlib.suppress(OSError, ValueError):
+        with os.fdopen(os.open(ticket, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as file:
+            theirs = json.loads(file.read())
+    if not isinstance(theirs, dict):
+        with contextlib.suppress(OSError):
+            entries = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0")
+            theirs = dict(entry.split("=", 1) for entry in entries if "=" in entry)
     try:
-        started_with = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0")
-    except OSError:
-        started_with = None
-    try:
-        if started_with is not None:
+        if isinstance(theirs, dict):
             for name in own:
                 if SETTING.fullmatch(name):
                     del os.environ[name]
-            for name, found, value in (entry.partition("=") for entry in started_with):
-                if found and SETTING.fullmatch(name):
-                    os.environ[name] = value
-            load_host_settings(quiet=True)
+            os.environ.update({name: value for name, value in theirs.items()
+                               if SETTING.fullmatch(name) and isinstance(value, str)})
         yield
     finally:
         os.environ.clear()
@@ -1472,7 +1478,7 @@ def queue():
         seconds = max(0, (now - arrival) // 10**9)
         ahead = oldest and blocked_by(directory, job, oldest[1], now) < QUEUE_MAX_BLOCK and oldest[0]
         try:
-            with settings_of(job["pid"]):  # its own rules decide when it starts, not those of this command
+            with settings_of(directory / name, job["pid"]):  # its own rules decide when it starts, not those of this command
                 state = waiting_state(directory, slots, job, seconds, ahead)
         except ValueError:  # it has a setting that is not valid
             state = waiting_state(directory, slots, job, seconds, ahead)
@@ -1526,10 +1532,7 @@ def main(args):
     return 0
 
 
-SETTING = re.compile(r"(?:GUARDEX_HEAVY|GX_BUILD_GUARD)_[A-Z_]+")
-
-
-def load_host_settings(quiet=False):
+def load_host_settings():
     """Defaults for this machine from ~/.config/gitguardex/heavy.env (NAME=value lines).
 
     Every job in the line has to follow the same rules, whichever gx started it: one with a larger
@@ -1537,7 +1540,7 @@ def load_host_settings(quiet=False):
     """
     config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
     path = os.path.join(config, "gitguardex", "heavy.env")
-    for line in read(path).splitlines():
+    for number, line in enumerate(read(path).splitlines(), 1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -1545,8 +1548,8 @@ def load_host_settings(quiet=False):
         # GUARDEX_HEAVY_ACTIVE marks a running job: that is no setting.
         if found and SETTING.fullmatch(name) and name != "GUARDEX_HEAVY_ACTIVE":
             os.environ.setdefault(name, value)
-        elif not quiet:
-            print(f"[gx] Ignoring {line!r} in {path}: expected GUARDEX_HEAVY_…=value.", file=sys.stderr)
+        else:  # without the text: it may be a secret that does not belong here
+            print(f"[gx] Ignoring line {number} of {path}: expected GUARDEX_HEAVY_…=value.", file=sys.stderr)
 
 
 if __name__ == "__main__":

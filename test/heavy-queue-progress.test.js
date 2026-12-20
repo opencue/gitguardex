@@ -423,8 +423,9 @@ test('the settings file of the machine counts for every gx, after the environmen
     assert.notEqual(after.reserveBytes, before.reserveBytes);
     assert.equal(after.maxJobs, 1);
     assert.equal(after.scopeRequired, true);
-    assert.match(after.stderr, /Ignoring 'PATH=\/nowhere'/);
-    assert.match(after.stderr, /Ignoring 'GUARDEX_HEAVY_ACTIVE=1'/);
+    assert.match(after.stderr, /Ignoring line 6 of /);
+    assert.match(after.stderr, /Ignoring line 7 of /);
+    assert.doesNotMatch(after.stderr, /nowhere/);
     assert.equal(profile({ GUARDEX_HEAVY_REQUIRE_SCOPE: '0' }).scopeRequired, false, 'the environment goes first');
   } finally {
     rmSync(config, { recursive: true, force: true });
@@ -462,6 +463,21 @@ with tempfile.TemporaryDirectory() as name:
         assert [shown[child.pid]["reason"] for child in children] == ["cpu", "starting", "memory", "starting"], shown
         assert shown[children[2].pid]["missingBytes"] == gib
         assert dict(os.environ) == before
+        # The ticket goes before the environment: it also has what came from the settings file.
+        child = children[1]
+        for old in directory.glob("ticket-*"):
+            old.unlink()
+        real_pid = os.getpid
+        os.getpid = lambda: child.pid
+        os.environ.update(GUARDEX_HEAVY_CPU_PRESSURE="40", NOT_A_SETTING="secret")
+        fd, name = ns["take_ticket"](directory)
+        os.getpid = real_pid
+        os.environ["GUARDEX_HEAVY_CPU_PRESSURE"] = "0"
+        assert "secret" not in (directory / name).read_text()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ns["queue"]()
+        assert [job["reason"] for job in json.loads(out.getvalue())["waiting"]] == ["cpu"]
+        ns["drop_ticket"](directory, (fd, name))
     finally:
         for child in children:
             child.kill()
