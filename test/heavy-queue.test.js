@@ -286,9 +286,20 @@ for name in notes():
     os.utime(root / "slots" / name, (1, 1))
 note = root / "slots" / "wait-shared"
 mine = {"arrival": 5, "waited": 600.0, "blocker": "ticket-1", "blocked": 90.0}
-ns["remember_wait"](note, mine)
-ns["remember_wait"](note, {"arrival": 9, "waited": 1.0, "blocker": "ticket-1", "blocked": 2.0})
-assert json.loads(note.read_text()) == mine, "an overlapping attempt loses nothing"
+late = {"arrival": 9, "waited": 1.0, "blocker": "ticket-1", "blocked": 2.0}
+saved = lambda: ns["earlier_wait"](root / "slots", note)
+ns["remember_wait"](note, None, mine)
+ns["remember_wait"](note, None, late)
+assert saved() == mine, "an overlapping attempt loses nothing"
+ns["remember_wait"](note, mine, late)
+assert saved()["waited"] == 601 and saved()["arrival"] == 5, saved()
+note.unlink()  # the other attempt started
+ns["remember_wait"](note, mine, late)
+assert saved() == late, "spent history does not come back"
+note.write_text(json.dumps({**json.loads(note.read_text()), "boot": "other"}))
+assert saved() is None
+ns["remember_wait"](note, None, late)
+assert saved() == late, "a note from before a reboot is not merged"
 note.unlink()
 room[0] = 1
 assert attempt("true")[0] == 0
@@ -322,6 +333,11 @@ arrival = time.monotonic_ns()
 blocker = ns["take_ticket"](slots, arrival)
 assert ns["run"](["true"]) == 75, "waits behind the older job"
 ns["drop_ticket"](slots, blocker)
+impl["admit"], admit = lambda *a: None, impl["admit"]
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "0"
+assert ns["run"](["true"]) == 75, "does not fit while the older job is away"
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "1"
+impl["admit"] = admit
 real = os.getpid
 os.getpid = lambda: 4242  # the older job comes back as another process
 blocker = ns["take_ticket"](slots, arrival)

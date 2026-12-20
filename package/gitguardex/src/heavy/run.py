@@ -598,10 +598,17 @@ def wait_note(directory, command):
     return directory / f"wait-{hashlib.sha256(job.encode()).hexdigest()[:32]}"
 
 
+def boot_id():
+    return read("/proc/sys/kernel/random/boot_id").strip()
+
+
 def load_wait(text):
     """A wait note as {arrival, waited, blocker, blocked}, or None when it is unusable."""
     try:
         note = json.loads(text)
+        # Arrival times are monotonic, so they mean nothing after a reboot.
+        if note["boot"] != boot_id():
+            return None
         return {"arrival": int(note["arrival"]), "waited": max(0.0, float(note["waited"])),
                 "blocker": note["blocker"], "blocked": max(0.0, float(note["blocked"]))}
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
@@ -609,34 +616,39 @@ def load_wait(text):
 
 
 def earlier_wait(directory, note):
-    """What earlier attempts of this job left behind; notes nobody came back for are cleared."""
+    """What earlier attempts of this job left behind, or None; notes nobody came back for are cleared."""
     for path in directory.glob("wait-*"):
         with contextlib.suppress(OSError):
             if not 0 <= time.time() - path.lstat().st_mtime < WAIT_MEMORY:
                 path.unlink()
-    now = time.monotonic_ns()
-    wait = load_wait(read(note))
-    # An arrival in the future comes from before a reboot.
-    if wait is None or not 0 < wait["arrival"] <= now:
-        return {"arrival": now, "waited": 0.0, "blocker": None, "blocked": 0.0}
-    return wait
+    try:
+        with os.fdopen(os.open(note, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)) as file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            return load_wait(file.read())
+    except (OSError, ValueError):
+        return None
 
 
-def remember_wait(note, wait):
-    """Save this attempt. Overlapping attempts of the same job share the note, so never lose progress."""
-    with contextlib.suppress(OSError):
+def remember_wait(note, earlier, attempt):
+    """Add this attempt to the note. Overlapping attempts of the same job share it, so never lose progress."""
+    with contextlib.suppress(OSError, ValueError):
         fd = os.open(note, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, "r+") as file:
             fcntl.flock(file, fcntl.LOCK_EX)
             saved = load_wait(file.read())
+            wait = dict(attempt)
+            # A note that is gone or younger means the job started meanwhile: that history is spent.
+            if earlier and saved and saved["arrival"] <= earlier["arrival"]:
+                wait["arrival"] = earlier["arrival"]
+                wait["waited"] += earlier["waited"]
             if saved:
-                wait = {**wait, "arrival": min(wait["arrival"], saved["arrival"]),
-                        "waited": max(wait["waited"], saved["waited"])}
+                wait["arrival"] = min(wait["arrival"], saved["arrival"])
+                wait["waited"] = max(wait["waited"], saved["waited"])
                 if saved["blocker"] == wait["blocker"]:
                     wait["blocked"] = max(wait["blocked"], saved["blocked"])
             file.seek(0)
             file.truncate()
-            file.write(json.dumps(wait))
+            file.write(json.dumps({**wait, "boot": boot_id()}))
 
 
 QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks in total
@@ -1020,8 +1032,10 @@ def run(command, seconds=None):
     holds = load_holds()
     own = ancestors() if holds else set()
     # A retry keeps its first arrival time, so giving up does not cost the place in line.
-    arrival = earlier["arrival"]
-    blocker, blocked_since = earlier["blocker"], started - earlier["blocked"]
+    joined = time.monotonic_ns()
+    arrival = earlier["arrival"] if earlier else joined
+    waited = earlier["waited"] if earlier else 0.0
+    blocker, blocked_since = (earlier["blocker"], started - earlier["blocked"]) if earlier else (None, started)
     admission = None
     ticket, held_since, held_for = None, None, 0
     try:
@@ -1044,9 +1058,9 @@ def run(command, seconds=None):
             else:
                 ticket = ticket or take_ticket(directory, arrival)
                 ahead = first_in_line(directory, ticket[1])
-                # Without the pid: a blocker that retries is still the same blocker.
+                # Without the pid: a blocker that retries is still the same blocker, also after a gap.
                 ahead = ahead and ahead.rpartition("-")[0]
-                if ahead != blocker:
+                if ahead and ahead != blocker:
                     blocker, blocked_since = ahead, now
                 patient = ahead is not None and now - blocked_since < QUEUE_MAX_BLOCK
                 admission = None if patient else admit(directory, signature)
@@ -1059,7 +1073,7 @@ def run(command, seconds=None):
                           file=sys.stderr)
                 else:
                     report_timeout(directory, signature)
-                report_wait(earlier["waited"] + time.monotonic() - started, skip_after)
+                report_wait(waited + time.monotonic() - started, skip_after)
                 return 75
             if not warned and not hold:
                 print("[gx] Waiting for a heavy-job slot and available RAM…", file=sys.stderr)
@@ -1071,8 +1085,8 @@ def run(command, seconds=None):
         if admission is None:
             # Also when the waiter is stopped, for example by an agent's own command timeout.
             now = time.monotonic()
-            remember_wait(note, {"arrival": arrival, "waited": earlier["waited"] + now - started,
-                                 "blocker": blocker, "blocked": now - blocked_since if blocker else 0.0})
+            remember_wait(note, earlier, {"arrival": joined, "waited": now - started, "blocker": blocker,
+                                          "blocked": now - blocked_since if blocker else 0.0})
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     with contextlib.suppress(OSError):
