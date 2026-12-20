@@ -346,3 +346,52 @@ with tempfile.TemporaryDirectory() as name:
     assert missing(64, False) == 1.5, "the limit is stuck"
 `);
 });
+
+test('a busy processor keeps a second job out, and the first one only for a minute', { skip: !linux }, () => {
+  python(`
+real, pressure = impl["read"], {"avg60": 0}
+def read(path):
+    if path != "/proc/pressure/cpu":
+        return real(path)
+    return f"some avg10=99.00 avg60={pressure['avg60']:.2f} avg300=99.00 total=1\\nfull avg10=0.00 avg60=99.00 avg300=0.00 total=0\\n"
+impl["read"] = read
+for value, busy in ((40, False), (40.01, True)):
+    pressure["avg60"] = value
+    assert ns["cpu_busy"]() is busy, value
+    assert ns["snapshot"](0)["cpuBusy"] is busy
+os.environ["GUARDEX_HEAVY_CPU_PRESSURE"] = "0"
+assert not ns["cpu_busy"](), "switched off"
+del os.environ["GUARDEX_HEAVY_CPU_PRESSURE"]
+impl["read"] = lambda path: ""
+assert not ns["cpu_busy"](), "a kernel without pressure figures"
+state = {"cpuBusy": True}
+impl["snapshot"] = lambda active: plan(20, active, admissibleJobs=2 - active, **state)
+with tempfile.TemporaryDirectory() as name:
+    root = Path(name)
+    assert ns["admit"](root, None, 0, 0, 59) is None
+    first = ns["admit"](root, None, 0, 0, 60)
+    assert first, "the line always moves"
+    assert ns["admit"](root, None, 0, 0, 6000) is None, "never a second one"
+    reason = lambda active, seconds: ns["waiting_reason"](impl["snapshot"](active), None, 0, seconds)["reason"]
+    assert [reason(0, 59), reason(0, 60), reason(1, 6000)] == ["cpu", "starting", "cpu"]
+    state["cpuBusy"] = False
+    assert ns["admit"](root, None, 0, 0, 0), "calm again"
+with tempfile.TemporaryDirectory() as name:
+    state["cpuBusy"] = True
+    impl["queue_dir"] = lambda: Path(name) / "queue"
+    impl["worker_slice"] = lambda: Path(name) / "app-gxheavy.slice"
+    impl["execute"] = lambda *a, **k: 0
+    impl["load_holds"] = lambda *a: []
+    os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "0"
+    assert ns["run"](["true"]) == 75, "run() waits for the processor"
+    impl["QUEUE_PATIENCE"] = 1e-6
+    assert ns["run"](["true"]) == 0, "run() counts the time in line"
+for value in ("", "abc", "101", "-1"):
+    os.environ["GUARDEX_HEAVY_CPU_PRESSURE"] = value
+    try:
+        ns["cpu_busy"]()
+    except ValueError:
+        continue
+    raise AssertionError(value)
+`);
+});

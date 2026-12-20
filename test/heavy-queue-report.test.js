@@ -174,11 +174,21 @@ test('the queue text keeps control characters of other jobs out of the terminal'
         estimatedBytes: 2 * GiB,
         reason: 'memory',
         missingBytes: GiB
+      },
+      {
+        position: 2,
+        pid: 9,
+        command: ['tsc'],
+        directory: '/srv/c',
+        seconds: 5,
+        estimatedBytes: GiB,
+        reason: 'cpu'
       }
     ]
   }).join('\n');
   assert.ok(!text.includes('\x1b'));
-  assert.match(text, /1\/2 running, 1 waiting/);
+  assert.match(text, /1\/2 running, 2 waiting/);
+  assert.match(text, /#2 tsc\n.*\/srv\/c\n.*waits for the processor to be less busy/);
   assert.match(text, /for 2 min · uses 1\.0 GiB · pid 7/);
   assert.match(
     text,

@@ -33,9 +33,15 @@ While a job runs, its `MemoryHigh` follows the free RAM every 2 seconds (between
 4 GiB): it slows down when other programs need memory and speeds up again later, instead
 of being frozen or stopped. Both need at least 8 GiB of free swap. `GUARDEX_HEAVY_ADAPTIVE=0` turns both off.
 
+The queue also looks at the processor. While programs had to wait for a processor more than
+40% of the last minute (`some avg60` in `/proc/pressure/cpu`), no second job starts next to a
+running one, and with nothing running the first job waits up to 60 seconds. Work outside the
+queue counts too, but gx does not slow it down or stop it. Set another percentage with
+`GUARDEX_HEAVY_CPU_PRESSURE`; 0 turns this off.
+
 To see the line, run `gx queue` (or `gx queue --watch`). It lists the running jobs, and
 for every waiting one its command, its directory and what it waits for: an older job's turn,
-a free slot, more free RAM, or a priority task of its project. It changes nothing.
+a free slot, more free RAM, a less busy processor, or a priority task of its project. It changes nothing.
 
 An agent does not have to wait forever. When an attempt gives up and the job has
 waited 10 minutes in total (`GUARDEX_HEAVY_SKIP_AFTER_SECONDS`, 0 = never), gx

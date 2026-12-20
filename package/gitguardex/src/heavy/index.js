@@ -422,6 +422,7 @@ function shortDirectory(directory, width = 60) {
 function waitReason(job) {
   if (job.reason === 'turn') return `#${job.behind} to go first`;
   if (job.reason === 'slot') return 'a free slot';
+  if (job.reason === 'cpu') return 'the processor to be less busy';
   if (job.reason === 'memory') return `${gib(job.missingBytes)} more free RAM`;
   if (job.reason === 'priority') return `its project's priority task${job.mark ? ` (${printable(path.basename(job.mark), 40)})` : ''}`;
   return 'nothing, starts now';
