@@ -143,7 +143,7 @@ assert ns["active_hold"](holds, set(), small=True) is None, "but a small job loo
 
 impl["queue_dir"] = lambda: root / "slots"
 impl["worker_slice"] = lambda: None
-impl["execute"] = lambda *a, **k: 0
+impl["execute"] = lambda command, seconds, scope, high, fd, **k: os.close(fd) or 0  # frees the slot, like a finished job
 impl["snapshot"] = lambda active: {"availableBytes": 8 * gib, "reserveBytes": gib, "maxJobs": 2, "activeJobs": active,
     "estimatedJobBytes": gib, "defaultJobBytes": gib, "memoryHighBytes": gib, "admissibleJobs": 1 - active}
 for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE"):
