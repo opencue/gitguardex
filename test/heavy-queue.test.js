@@ -167,6 +167,11 @@ roomy = impl["snapshot"]
 impl["snapshot"] = lambda active: {**roomy(active), "availableBytes": 2 * gib}
 assert ns["run"](["true"]) == 75, "unless it would take the memory the priority task needs"
 impl["snapshot"] = roomy
+both = marks / "browser-2"
+both.write_text(f"{task.pid}:{now}")
+mark.write_text(f"{task.pid}:{now}:shared")
+assert ns["run"](["true"]) == 75, "an exclusive mark next to a shared one still holds"
+both.unlink()
 mark.write_text(f"{task.pid}:{now}")
 assert ns["run"](["true"]) == 75, "a mark without `:shared` holds back small jobs as well"
 (root / "slots" / "peaks.json").unlink()

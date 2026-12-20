@@ -727,11 +727,13 @@ SHARED_SPARE = GIB  # what must stay available for that task on top of the reser
 
 def fits_beside(directory, signature):
     """Whether a job known to be small also leaves room for a priority task that shares the machine."""
+    learned = learned_job_bytes(directory, signature, 2 * SMALL_JOB)
+    if learned is None or learned > SMALL_JOB:
+        return False
     with inspect_slots(directory) as slots:
         plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
-    learned = learned_job_bytes(directory, signature, plan["memoryHighBytes"])
-    return (learned is not None and learned <= SMALL_JOB and plan["activeJobs"] < plan["maxJobs"] and
-            plan["availableBytes"] - plan["reserveBytes"] - active_need(plan) >= learned + SHARED_SPARE)
+    plan["availableBytes"] -= SHARED_SPARE
+    return refine(plan, directory, signature)["admissibleJobs"] > 0
 
 
 def first_in_line(directory, own):
@@ -768,14 +770,14 @@ def refine(plan, directory, signature):
             "admissibleJobs": max(0, min(plan["maxJobs"] - active, free // max(1, need)))}
 
 
-def admit(directory, signature=None):
+def admit(directory, signature=None, spare=0):
     guard, _ = try_lock(directory / "admission", create=True)
     if guard is None:
         return None
     try:
         with inspect_slots(directory, create=True) as slots:
             plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
-            plan = refine(plan, directory, signature)
+            plan = refine({**plan, "availableBytes": plan["availableBytes"] - spare}, directory, signature)
             if plan["admissibleJobs"]:
                 # dup keeps the same kernel lock after the probe releases its fd.
                 fd = next(fd for fd, _ in slots if fd is not None)
@@ -1078,8 +1080,9 @@ def run(command, seconds=None):
             with contextlib.suppress(OSError):
                 os.utime(note)  # a job that is waiting again has not been given up
             hold = active_hold(holds, own) if held_before + held_for < QUEUE_MAX_HOLD else None
+            spare = 0
             if hold and not active_hold(holds, own, small=True) and fits_beside(directory, signature):
-                hold = None
+                hold, spare = None, SHARED_SPARE
             held_since = now if hold else None
             if hold:
                 # Step out of line so other repositories can use the slot; our arrival time is kept.
@@ -1105,7 +1108,7 @@ def run(command, seconds=None):
                     blocked += now - behind_since
                 behind_since = now if ahead else None
                 patient = ahead is not None and blocked < QUEUE_MAX_BLOCK
-                admission = None if patient else admit(directory, signature)
+                admission = None if patient else admit(directory, signature, spare)
             if admission is not None:
                 break
             remaining = deadline - time.monotonic()
