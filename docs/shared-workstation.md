@@ -19,9 +19,18 @@ and can run through the queue without a scope if setup still fails.
 
 Waiting is fair: for the first 60 seconds any job that fits may start, after that
 older jobs go first. A first-in-line job that still cannot start after 10 minutes
-stops holding the others back. A job that gives up (`GUARDEX_HEAVY_WAIT_SECONDS`,
-default 120) loses its place, so prefer one long wait to a retry loop. For running
-jobs the queue reserves only the memory they have not taken yet.
+stops holding the others back. A job gives up after `GUARDEX_HEAVY_WAIT_SECONDS`
+(default 120), prints `Heavy job not started before timeout` and exits with 75. Run the
+same command again in the same directory within 10 minutes and it keeps its place. Any
+other 75 is the command's own exit status, or a missing memory scope in strict mode,
+where retrying does not help (`gx mem-doctor`). For running jobs
+the queue reserves only the memory they have not taken yet.
+
+An agent does not have to wait forever. When an attempt gives up and the job has
+waited 10 minutes in total (`GUARDEX_HEAVY_SKIP_AFTER_SECONDS`, 0 = never), gx
+prints `SKIP ALLOWED` and the agent may continue without that build or test. It must
+report the check as not run, never as passed, and must not skip it before a release
+or deploy. A check that ran and failed is not a skipped check.
 
 If a project has its own lock for priority work, tell the queue about it. Otherwise
 a job gets a slot and then idles inside it. The setting belongs to one repository

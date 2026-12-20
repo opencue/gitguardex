@@ -2,6 +2,7 @@
 import contextlib
 import fcntl
 import glob
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -588,6 +589,72 @@ def drop_ticket(directory, ticket):
     os.close(fd)
 
 
+WAIT_MEMORY = 600  # seconds a job that gave up may take to return without losing its place
+
+
+def wait_note(directory, command):
+    """Where the time this exact command has waited in this directory is kept between attempts."""
+    job = json.dumps([os.getcwd(), *map(str, command)])
+    return directory / f"wait-{hashlib.sha256(job.encode()).hexdigest()[:32]}"
+
+
+def boot_id():
+    return read("/proc/sys/kernel/random/boot_id").strip()
+
+
+def load_wait(text):
+    """A wait note as {arrival, waited, blocker, blocked}, or None when it is unusable."""
+    try:
+        note = json.loads(text)
+        # Arrival times are monotonic, so they mean nothing after a reboot.
+        if note["boot"] != boot_id():
+            return None
+        return {"arrival": int(note["arrival"]), "waited": max(0.0, float(note["waited"])),
+                "blocker": note["blocker"], "blocked": max(0.0, float(note["blocked"]))}
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return None
+
+
+def earlier_wait(directory, note):
+    """What earlier attempts of this job left behind, or None; notes nobody came back for are cleared."""
+    for path in directory.glob("wait-*"):
+        with contextlib.suppress(OSError):
+            if not 0 <= time.time() - path.lstat().st_mtime < WAIT_MEMORY:
+                path.unlink()
+    try:
+        with os.fdopen(os.open(note, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)) as file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            return load_wait(file.read())
+    except (OSError, ValueError):
+        return None
+
+
+def remember_wait(note, earlier, attempt):
+    """Add this attempt to the note and return the total wait in seconds.
+
+    Overlapping attempts of the same job share the note, so never lose progress.
+    """
+    wait = dict(attempt)
+    with contextlib.suppress(OSError, ValueError):
+        fd = os.open(note, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "r+") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            saved = load_wait(file.read())
+            # A note that is gone or younger means the job started meanwhile: that history is spent.
+            if earlier and saved and saved["arrival"] <= earlier["arrival"]:
+                wait["arrival"] = earlier["arrival"]
+                wait["waited"] += earlier["waited"]
+            if saved:
+                wait["arrival"] = min(wait["arrival"], saved["arrival"])
+                wait["waited"] = max(wait["waited"], saved["waited"])
+                if saved["blocker"] == wait["blocker"]:
+                    wait["blocked"] = max(wait["blocked"], saved["blocked"])
+            file.seek(0)
+            file.truncate()
+            file.write(json.dumps({**wait, "boot": boot_id()}))
+    return wait["waited"]
+
+
 QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks in total
 
 
@@ -953,7 +1020,13 @@ def run(command, seconds=None):
     timeout = int(os.environ.get("GUARDEX_HEAVY_WAIT_SECONDS", "120"))
     if timeout < 0:
         raise ValueError("GUARDEX_HEAVY_WAIT_SECONDS must be a non-negative integer")
-    deadline = time.monotonic() + timeout
+    skip_after = int(os.environ.get("GUARDEX_HEAVY_SKIP_AFTER_SECONDS", "600"))
+    if skip_after < 0:
+        raise ValueError("GUARDEX_HEAVY_SKIP_AFTER_SECONDS must be a non-negative integer")
+    started = time.monotonic()
+    deadline = started + timeout
+    note = wait_note(directory, command)
+    earlier = earlier_wait(directory, note)
     warned = False
     signature = job_key(command)
     # A stopped waiter must leave the line cleanly: the default action skips `finally`.
@@ -962,13 +1035,26 @@ def run(command, seconds=None):
     hold_shown = None
     holds = load_holds()
     own = ancestors() if holds else set()
-    arrival = time.monotonic_ns()
-    ticket, blocker, blocked_since, held_since, held_for = None, None, 0, None, 0
+    # A retry keeps its first arrival time, so giving up does not cost the place in line.
+    joined = time.monotonic_ns()
+    arrival = earlier["arrival"] if earlier else joined
+    blocker, blocked = (earlier["blocker"], earlier["blocked"]) if earlier else (None, 0.0)
+    behind_since = None
+    waited = None
+
+    def save_wait():
+        return remember_wait(note, earlier, {"arrival": joined, "waited": time.monotonic() - started,
+                                             "blocker": blocker, "blocked": blocked})
+
+    admission = None
+    ticket, held_since, held_for = None, None, 0
     try:
         while True:
             now = time.monotonic()
             if held_since is not None:
                 held_for += now - held_since
+            with contextlib.suppress(OSError):
+                os.utime(note)  # a job that is waiting again has not been given up
             hold = active_hold(holds, own) if held_for < QUEUE_MAX_HOLD else None
             held_since = now if hold else None
             if hold:
@@ -981,12 +1067,18 @@ def run(command, seconds=None):
                     print(f"[gx] Waiting for a priority task to finish ({os.path.basename(hold)})…", file=sys.stderr)
                     hold_shown = hold
                 admission = None
+                behind_since = None
             else:
                 ticket = ticket or take_ticket(directory, arrival)
                 ahead = first_in_line(directory, ticket[1])
-                if ahead != blocker:
-                    blocker, blocked_since = ahead, now
-                patient = ahead is not None and now - blocked_since < QUEUE_MAX_BLOCK
+                # Without the pid: a blocker that retries is still the same blocker, also after a gap.
+                ahead = ahead and ahead.rpartition("-")[0]
+                if ahead and ahead != blocker:
+                    blocker, blocked = ahead, 0.0
+                elif ahead and behind_since is not None:
+                    blocked += now - behind_since
+                behind_since = now if ahead else None
+                patient = ahead is not None and blocked < QUEUE_MAX_BLOCK
                 admission = None if patient else admit(directory, signature)
             if admission is not None:
                 break
@@ -997,6 +1089,8 @@ def run(command, seconds=None):
                           file=sys.stderr)
                 else:
                     report_timeout(directory, signature)
+                waited = save_wait()
+                report_wait(waited, skip_after)
                 return 75
             if not warned and not hold:
                 print("[gx] Waiting for a heavy-job slot and available RAM…", file=sys.stderr)
@@ -1005,8 +1099,13 @@ def run(command, seconds=None):
     finally:
         if ticket:
             drop_ticket(directory, ticket)
+        if admission is None and waited is None:
+            # A stopped waiter, for example by an agent's own command timeout, keeps its place too.
+            save_wait()
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+    with contextlib.suppress(OSError):
+        note.unlink()
     fd, high = admission
     os.set_inheritable(fd, True)
     os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
@@ -1022,6 +1121,16 @@ def report_timeout(directory, signature):
     if needed:
         detail += f"; needs {needed / GIB:.1f} GiB more available RAM"
     print(f"[gx] Heavy job not started before timeout ({detail}). Run gx mem-doctor.", file=sys.stderr)
+
+
+def report_wait(waited, skip_after):
+    minutes = f"{waited / 60:.0f} min" if waited >= 60 else f"{waited:.0f} s"
+    if skip_after and waited >= skip_after:
+        print(f"[gx] SKIP ALLOWED: this job has waited {minutes} in total. You may continue without it. "
+              "Report it as not run, never as passed. Do not skip it before a release or deploy.", file=sys.stderr)
+    else:
+        print(f"[gx] Waited {minutes} in total. The same command keeps its place in line if you run it again "
+              f"within {WAIT_MEMORY // 60} minutes.", file=sys.stderr)
 
 
 def diagnose():

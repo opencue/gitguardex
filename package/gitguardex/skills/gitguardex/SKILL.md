@@ -19,7 +19,12 @@ Use when a GitGuardex-managed repository needs safe edits or multi-agent coordin
 On Linux, use `gx run-heavy -- <command> [args...]` for foreground builds,
 typechecks and full test suites. Codex and Claude share the same local RAM-based
 queue; `gx mem-doctor` explains why a job would wait. Leave lightweight reads
-and edits unwrapped.
+and edits unwrapped. Exit 75 with `Heavy job not started before timeout` means
+it never ran: run the same command again and it keeps its place. For any other exit 75,
+do not retry blindly: it is the command's own failure, or the memory scope is missing
+(`gx mem-doctor`). When gx prints `SKIP ALLOWED` (10 minutes of waiting
+in total), you may continue without that check. Report it as not run, never as
+passed, and never skip it before a release or deploy.
 
 ## Choose the lane before editing
 

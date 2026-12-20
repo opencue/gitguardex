@@ -245,3 +245,106 @@ test(
     assert.match(missing.stdout, /ran/);
   }
 );
+
+test(
+  'a retried job keeps its waiting time and may be skipped after a long wait',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
+import io
+impl["queue_dir"] = lambda: root / "slots"
+impl["worker_slice"] = lambda: None
+impl["execute"] = lambda *a, **k: 0
+room = [0]
+impl["snapshot"] = lambda active: {"availableBytes": 8 * gib, "reserveBytes": gib, "maxJobs": 1, "activeJobs": active,
+    "estimatedJobBytes": gib, "defaultJobBytes": gib, "memoryHighBytes": gib, "admissibleJobs": room[0]}
+for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE"):
+    os.environ.pop(name, None)
+os.environ.update(GUARDEX_HEAVY_QUEUE="1", GUARDEX_HEAVY_WAIT_SECONDS="1", GUARDEX_HEAVY_SKIP_AFTER_SECONDS="2")
+arrivals, take = [], ns["take_ticket"]
+impl["take_ticket"] = lambda directory, arrival: arrivals.append(time.monotonic_ns() - arrival) or take(directory, arrival)
+impl["admit"] = lambda *a: (os.open(os.devnull, os.O_RDONLY), gib) if room[0] else None
+def attempt(*command):
+    shown, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        return ns["run"](list(command)), sys.stderr.getvalue()
+    finally:
+        sys.stderr = shown
+notes = lambda: [n for n in os.listdir(root / "slots") if "wait-" in n]
+status, text = attempt("true")
+assert status == 75 and "keeps its place" in text and "SKIP" not in text, text
+status, text = attempt("true")
+assert status == 75 and "SKIP ALLOWED" in text and "not run" in text, text
+assert arrivals[0] < 5e8 and arrivals[1] >= 9e8, arrivals
+assert "SKIP" not in attempt("false")[1], "another job has its own waiting time"
+os.environ["GUARDEX_HEAVY_SKIP_AFTER_SECONDS"] = "0"
+assert "SKIP" not in attempt("true")[1], "0 turns the offer off"
+assert len(notes()) == 2
+for name in notes():
+    os.utime(root / "slots" / name, (1, 1))
+note = root / "slots" / "wait-shared"
+mine = {"arrival": 5, "waited": 600.0, "blocker": "ticket-1", "blocked": 90.0}
+late = {"arrival": 9, "waited": 1.0, "blocker": "ticket-1", "blocked": 2.0}
+saved = lambda: ns["earlier_wait"](root / "slots", note)
+ns["remember_wait"](note, None, mine)
+ns["remember_wait"](note, None, late)
+assert saved() == mine, "an overlapping attempt loses nothing"
+ns["remember_wait"](note, mine, late)
+assert saved()["waited"] == 601 and saved()["arrival"] == 5, saved()
+note.unlink()  # the other attempt started
+assert ns["remember_wait"](note, mine, late) == 1, "the skip offer does not count spent history"
+assert saved() == late, "spent history does not come back"
+note.write_text(json.dumps({**json.loads(note.read_text()), "boot": "other"}))
+assert saved() is None
+ns["remember_wait"](note, None, late)
+assert saved() == late, "a note from before a reboot is not merged"
+note.unlink()
+room[0] = 1
+assert attempt("true")[0] == 0
+assert arrivals[-1] < 5e8, "a job that stayed away too long starts over"
+assert notes() == []
+`
+    );
+  }
+);
+
+test(
+  'the blocking limit counts across retries of both jobs',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
+impl["queue_dir"] = lambda: root / "slots"
+impl["worker_slice"] = lambda: None
+impl["QUEUE_PATIENCE"] = 0
+impl["QUEUE_MAX_BLOCK"] = 1.5
+impl["execute"] = lambda *a, **k: 0
+impl["admit"] = lambda *a: (os.open(os.devnull, os.O_RDONLY), gib)
+impl["report_timeout"] = lambda *a: None
+for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE"):
+    os.environ.pop(name, None)
+os.environ.update(GUARDEX_HEAVY_QUEUE="1", GUARDEX_HEAVY_WAIT_SECONDS="1")
+slots = root / "slots"
+ns["check_directory"](slots, create=True)
+arrival = time.monotonic_ns()
+blocker = ns["take_ticket"](slots, arrival)
+assert ns["run"](["true"]) == 75, "waits behind the older job"
+ns["drop_ticket"](slots, blocker)
+impl["admit"], admit = lambda *a: None, impl["admit"]
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "0"
+assert ns["run"](["true"]) == 75, "does not fit while the older job is away"
+os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "1"
+impl["admit"] = admit
+real = os.getpid
+os.getpid = lambda: 4242  # the older job comes back as another process
+blocker = ns["take_ticket"](slots, arrival)
+os.getpid = real
+assert ns["run"](["true"]) == 0, "both retries count towards the limit"
+ns["drop_ticket"](slots, blocker)
+`
+    );
+  }
+);
