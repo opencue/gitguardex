@@ -1475,6 +1475,7 @@ def queue():
             # Of an overruled note only the estimate still holds, not its missing RAM.
             estimate = (state or {}).get("estimatedBytes", own_plan["estimatedJobBytes"])
             state = {"estimatedBytes": estimate, **waiting_reason(own_plan, ahead, patience)}
+        state = {"estimatedBytes": own_plan["estimatedJobBytes"], **state}
         waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
                         "command": job["command"], "seconds": seconds, **state})
         if oldest is None and seconds >= QUEUE_PATIENCE:

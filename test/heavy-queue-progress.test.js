@@ -480,6 +480,7 @@ with tempfile.TemporaryDirectory() as name:
         with contextlib.redirect_stdout(io.StringIO()) as out:
             ns["queue"]()
         job, = json.loads(out.getvalue())["waiting"]
+        assert job["estimatedBytes"] > 0, job
         return job["reason"], job.get("missingBytes", 0) / gib
     fd, ticket = ns["take_ticket"](directory)
     assert shown() == ("new", 0)
