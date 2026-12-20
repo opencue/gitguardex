@@ -355,6 +355,7 @@ async function main() {
   if (command === 'watch') return require('./commands/watch').watch(rest);
   if (command === 'budget') return require('../budget').runBudgetCommand(rest);
   if (command === 'mem-doctor') return require('../heavy').memDoctor(rest);
+  if (command === 'queue') return require('../heavy').queue(rest);
   if (command === 'run-heavy') return require('../heavy').runHeavy(rest);
   if (command === 'ci-init') return require('../ci-init').runCiInitCommand(rest);
   if (command === 'speckit') return require('../speckit').runSpeckitCommand(rest);

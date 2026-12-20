@@ -223,13 +223,13 @@ def repo_key(start=None):
     return None
 
 
-def job_key(command):
+def job_key(command, cwd=None):
     """Learned-peak key: the signature, scoped to the repository, so a small `pnpm test` in one
     repo never lowers the estimate for a monorepo's `pnpm test`."""
     signature = command_signature(command)
     if signature is None:
         return None
-    repo = repo_key()
+    repo = repo_key(cwd)
     return f"{repo}:{signature}" if repo else signature
 
 
@@ -658,7 +658,7 @@ def remember_wait(note, earlier, attempt):
 QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks in total
 
 
-def load_holds():
+def load_holds(cwd=None):
     """This repository's priority marks: `git config guardex.heavyHold "<glob> <minutes>"`.
 
     A project's own lock can make a job wait after we gave it a slot, so the slot
@@ -667,7 +667,7 @@ def load_holds():
     """
     try:
         result = subprocess.run(["git", "config", "--local", "--get-all", "guardex.heavyHold"],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+                                cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return []
     holds = []
@@ -1151,9 +1151,102 @@ def diagnose():
     print(json.dumps(report))
 
 
+def heavy_process(pid):
+    """What a live `run.py` process works on as {pid, directory, command, kind}, or None."""
+    try:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
+        if len(args) < 4 or not args[1].endswith("/heavy/run.py"):
+            return None
+        directory = os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+    if args[2] == "scoped":
+        kind, command = "job", args[6:]
+    elif "--" in args[2:5]:
+        kind, command = "waiter", args[args.index("--", 2) + 1:]
+    else:
+        return None
+    return {"pid": pid, "directory": directory, "command": command, "kind": kind}
+
+
+def running_job(directory, index):
+    """The job in a busy slot; command and directory stay None when it has no readable scope."""
+    job = {"slot": index, "pid": None, "directory": None, "command": None, "seconds": None, "usedBytes": None}
+    try:
+        scope = Path(json.loads(read(directory / f"slot-{index}"))["scope"])
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return job
+    if CGROUP not in scope.parents or ".." in scope.parts:
+        return job
+    job["usedBytes"] = working_bytes(scope)
+    for pid in read(scope / "cgroup.procs").split():
+        found = heavy_process(int(pid))
+        if found and found["kind"] == "job":
+            started = process_start(found["pid"])
+            job.update(pid=found["pid"], directory=found["directory"], command=found["command"],
+                       seconds=started and max(0, round(time.time() - started)))
+            break
+    return job
+
+
+def waiting_reason(plan, ahead):
+    """Why one waiting job has not started: {reason, position | bytes}."""
+    if ahead:
+        return {"reason": "turn", "behind": ahead}
+    if plan["activeJobs"] >= plan["maxJobs"]:
+        return {"reason": "slot"}
+    if plan["admissibleJobs"]:
+        return {"reason": "starting"}
+    needed = plan["reserveBytes"] + active_need(plan) + plan["estimatedJobBytes"] - plan["availableBytes"]
+    return {"reason": "memory", "missingBytes": max(0, needed)}
+
+
+def queue():
+    """The whole line, read-only: what runs, what waits and for what."""
+    directory = queue_dir()
+    running, waiting, held = [], [], []
+    present = check_directory(directory)
+    with inspect_slots(directory) if present else contextlib.nullcontext([]) as slots:
+        plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+        running = [running_job(directory, index) for index, (_, busy) in enumerate(slots) if busy]
+    now = time.monotonic_ns()
+    oldest = None  # position of the first job whose turn blocks everyone behind it
+    for name in sorted(entry for entry in os.listdir(directory) if TICKET.fullmatch(entry)) if present else []:
+        # A ticket outlives a killed owner, so ask /proc instead of locking files a waiter may be checking.
+        job = heavy_process(int(name.rpartition("-")[2]))
+        if not job or job["kind"] != "waiter":
+            continue
+        seconds = max(0, (now - int(TICKET.fullmatch(name)[1])) // 10**9)
+        own_plan = refine(plan, directory, job_key(job["command"], job["directory"]))
+        waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
+                        "command": job["command"], "seconds": seconds,
+                        "estimatedBytes": own_plan["estimatedJobBytes"], **waiting_reason(own_plan, oldest)})
+        if oldest is None and seconds >= QUEUE_PATIENCE:
+            oldest = len(waiting)
+    # A job that gives way to its project's priority task has stepped out of line and has no ticket.
+    in_line = {job["pid"] for job in waiting}
+    marks = {}  # one lookup per repository: many jobs usually wait for the same task
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) in in_line:
+            continue
+        job = heavy_process(int(entry))
+        # A waiter that got its slot has the job as its child.
+        if job and job["kind"] == "waiter" and not read(f"/proc/{entry}/task/{entry}/children").split():
+            started = process_start(job["pid"])
+            repo = repo_key(job["directory"])
+            if repo not in marks:
+                marks[repo] = active_hold(load_holds(job["directory"]), set()) if repo else None
+            held.append({"pid": job["pid"], "directory": job["directory"], "command": job["command"],
+                         "seconds": started and max(0, round(time.time() - started)),
+                         "reason": "priority", "mark": marks[repo]})
+    print(json.dumps({**plan, "running": running, "waiting": waiting, "held": held}))
+
+
 def main(args):
     if args == ["diagnose"]:
         diagnose()
+    elif args == ["queue"]:
+        queue()
     elif args == ["profile"]:
         print(json.dumps(snapshot(0)))
     elif len(args) >= 4 and args[0] == "--run-timeout" and args[2] == "--":
@@ -1169,7 +1262,7 @@ def main(args):
     elif len(args) >= 2 and args[0] == "--":
         return run(args[1:])
     else:
-        raise ValueError("expected diagnose, profile or -- <command>")
+        raise ValueError("expected diagnose, queue, profile or -- <command>")
     return 0
 
 

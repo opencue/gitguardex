@@ -26,6 +26,10 @@ other 75 is the command's own exit status, or a missing memory scope in strict m
 where retrying does not help (`gx mem-doctor`). For running jobs
 the queue reserves only the memory they have not taken yet.
 
+To see the line, run `gx queue` (or `gx queue --watch`). It lists the running jobs, and
+for every waiting one its command, its directory and what it waits for: an older job's turn,
+a free slot, more free RAM, or a priority task of its project. It changes nothing.
+
 An agent does not have to wait forever. When an attempt gives up and the job has
 waited 10 minutes in total (`GUARDEX_HEAVY_SKIP_AFTER_SECONDS`, 0 = never), gx
 prints `SKIP ALLOWED` and the agent may continue without that build or test. It must

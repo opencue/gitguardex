@@ -4,6 +4,7 @@
 
 ### Features
 
+* **heavy queue:** `gx queue` shows which heavy jobs run, which wait, and what each one waits for (its turn, a slot, RAM or a priority task); `--watch` refreshes every 2 seconds, `--json` is for scripts
 * **heavy queue:** `gx run-heavy` is now fair: after 60 seconds a waiting job goes ahead of every younger one (a first-in-line job that still cannot start stops blocking after 10 minutes)
 * **heavy queue:** `git config --add guardex.heavyHold "<glob> <minutes>"` makes a repository's jobs wait for its own priority tasks (a release, a browser check) before they take a slot, instead of idling inside one
 * **heavy queue:** a background process that outlives its job (such as a dev server) no longer keeps the job's slot

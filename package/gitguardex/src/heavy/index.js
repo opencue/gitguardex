@@ -8,9 +8,10 @@ const runner = path.join(__dirname, 'run.py');
 const GiB = 1024 ** 3;
 const gib = (bytes) => `${(bytes / GiB).toFixed(1)} GiB`;
 
-function inspect(profileOnly = false) {
+function inspect(mode = 'diagnose') {
+  const profileOnly = mode === 'profile';
   if (process.platform === 'linux') {
-    const result = spawnSync('python3', [runner, profileOnly ? 'profile' : 'diagnose'], {
+    const result = spawnSync('python3', [runner, mode], {
       encoding: 'utf8',
       timeout: profileOnly ? 1500 : 3500
     });
@@ -30,7 +31,7 @@ function inspect(profileOnly = false) {
 }
 
 function installReport() {
-  const report = inspect(true);
+  const report = inspect('profile');
   const ram = gib(report.hostTotalBytes);
   console.log(
     report.supported
@@ -400,6 +401,79 @@ function memDoctor(args) {
   );
 }
 
+const duration = (seconds) =>
+  seconds == null ? '?' : seconds < 60 ? `${seconds} s` : seconds < 3600 ? `${Math.floor(seconds / 60)} min` : `${Math.floor(seconds / 3600)} h ${Math.floor((seconds % 3600) / 60)} min`;
+
+/** One printable line from process data: other sessions' arguments must not control this terminal. */
+function printable(text, width) {
+  const line = [...text.replace(/[\p{C}\s]+/gu, ' ').trim()];
+  return line.length > width ? `${line.slice(0, width - 1).join('')}…` : line.join('');
+}
+
+/** The end of a path names the worktree or app, so cut the start. */
+function shortDirectory(directory, width = 60) {
+  if (!directory) return '?';
+  const home = homedir();
+  const short = directory === home || directory.startsWith(`${home}/`) ? `~${directory.slice(home.length)}` : directory;
+  const text = [...printable(short, Infinity)];
+  return text.length > width ? `…${text.slice(1 - width).join('')}` : text.join('');
+}
+
+function waitReason(job) {
+  if (job.reason === 'turn') return `#${job.behind} to go first`;
+  if (job.reason === 'slot') return 'a free slot';
+  if (job.reason === 'memory') return `${gib(job.missingBytes)} more free RAM`;
+  if (job.reason === 'priority') return `its project's priority task${job.mark ? ` (${printable(path.basename(job.mark), 40)})` : ''}`;
+  return 'nothing, starts now';
+}
+
+/** The queue report as text lines. */
+function queueLines(report) {
+  const lines = [
+    `Heavy jobs: ${report.running.length}/${report.maxJobs} running, ${report.waiting.length + report.held.length} waiting`,
+    `RAM: ${gib(report.availableBytes)} available, ${gib(report.reserveBytes)} of it always kept free`
+  ];
+  const add = (mark, job, facts) => {
+    lines.push(`  ${mark} ${job.command ? printable(job.command.join(' '), 90) : '(command not readable)'}`);
+    lines.push(`      ${shortDirectory(job.directory)}`);
+    lines.push(`      ${facts.filter(Boolean).join(' · ')}${job.pid ? ` · pid ${job.pid}` : ''}`);
+  };
+  if (report.running.length) lines.push('', 'Running');
+  for (const job of report.running) {
+    add('▶', job, [`for ${duration(job.seconds)}`, job.usedBytes != null && `uses ${gib(job.usedBytes)}`]);
+  }
+  if (report.waiting.length || report.held.length) lines.push('', 'Waiting');
+  for (const job of report.waiting) {
+    add(`#${job.position}`, job, [`waits for ${waitReason(job)}`, `in line ${duration(job.seconds)}`, `needs ${gib(job.estimatedBytes)}`]);
+  }
+  for (const job of report.held) add('-', job, [`waits for ${waitReason(job)}`, `for ${duration(job.seconds)}`]);
+  return lines;
+}
+
+function queue(args = []) {
+  const flag = args[0];
+  if (args.length > 1 || (flag && !['--json', '--watch'].includes(flag))) throw new Error('Usage: gx queue [--json | --watch]');
+  const report = inspect('queue');
+  if (flag === '--json') return console.log(JSON.stringify(report, null, 2));
+  if (!report.supported) return console.log(report.reason);
+  if (flag !== '--watch') return console.log(queueLines(report).join('\n'));
+  const draw = (current) => {
+    const rows = queueLines(current);
+    const room = (process.stdout.rows || Infinity) - 2;
+    const shown = rows.length > room ? [...rows.slice(0, room - 1), `… ${rows.length - room + 1} more lines`] : rows;
+    if (process.stdout.isTTY) process.stdout.write('\x1b[H\x1b[2J');
+    console.log(`${shown.join('\n')}\n${new Date().toLocaleTimeString()} · Ctrl+C to leave`);
+  };
+  draw(report);
+  setInterval(() => {
+    try {
+      draw(inspect('queue'));
+    } catch (error) {
+      console.error(`[gx] ${error.message}`); // a busy machine can miss one refresh
+    }
+  }, 2000);
+}
+
 function heavyInvocation(command, args, executionSeconds) {
   const strict = process.env.GUARDEX_HEAVY_REQUIRE_SCOPE === '1';
   if (process.platform === 'linux' && (strict || process.env.GUARDEX_HEAVY_QUEUE !== '0')) {
@@ -481,6 +555,8 @@ module.exports = {
   writeIfChanged,
   guardLogTail,
   memDoctor,
+  queue,
+  queueLines,
   runHeavy,
   heavyInvocation,
   needsPythonFallback,

@@ -48,6 +48,7 @@ gx ship                                          # commit, PR, AI review, merge,
 | `gx pr-review --pr 123 --post` | AI review of a PR (Codex, falls back to Claude) |
 | `gx cleanup --dry-run` | Preview cleanup candidates. A real `gx cleanup` can also delete eligible merged local **and remote** branches (`--keep-remote` keeps remote ones) |
 | `gx run-heavy -- <cmd>` | Queue builds/tests so the machine doesn't run out of RAM |
+| `gx queue` | See which heavy jobs run or wait, and what each one waits for |
 | `gx usage` | Local agent token usage (via [ccusage](https://github.com/ccusage/ccusage)) |
 | `gx doctor` | Check the repo setup |
 
