@@ -423,7 +423,6 @@ function waitReason(job) {
   if (job.reason === 'turn') return `#${job.behind} to go first`;
   if (job.reason === 'slot') return 'a free slot';
   if (job.reason === 'cpu') return 'the processor to be less busy';
-  if (job.reason === 'settings') return 'nothing, stops because one of its GUARDEX_HEAVY settings is not valid';
   if (job.reason === 'memory') return `${gib(job.missingBytes)} more free RAM`;
   if (job.reason === 'priority') return `its project's priority task${job.mark ? ` (${printable(path.basename(job.mark), 40)})` : ''}`;
   return 'nothing, starts now';
@@ -447,7 +446,7 @@ function queueLines(report) {
   }
   if (report.waiting.length || report.held.length) lines.push('', 'Waiting');
   for (const job of report.waiting) {
-    add(`#${job.position}`, job, [`waits for ${waitReason(job)}`, `in line ${duration(job.seconds)}`, job.estimatedBytes != null && `needs ${gib(job.estimatedBytes)}`]);
+    add(`#${job.position}`, job, [`waits for ${waitReason(job)}`, `in line ${duration(job.seconds)}`, `needs ${gib(job.estimatedBytes)}`]);
   }
   for (const job of report.held) add('-', job, [`waits for ${waitReason(job)}`, `for ${duration(job.seconds)}`]);
   return lines;

@@ -19,7 +19,6 @@ MIB = 1024 ** 2
 GIB = 1024 * MIB
 MAX_SLOTS = 4
 CGROUP = Path("/sys/fs/cgroup")
-SETTING = re.compile(r"(?:GUARDEX_HEAVY|GX_BUILD_GUARD)_[A-Z_]+")
 
 
 def read(path):
@@ -394,7 +393,7 @@ def cpu_busy():
 
 def cpu_blocks(plan, waited):
     """A busy processor keeps a second job out; the first one only for a while, so the line always moves."""
-    return plan.get("cpuBusy", False) and (plan["activeJobs"] > 0 or waited < QUEUE_PATIENCE)
+    return cpu_busy() and (plan["activeJobs"] > 0 or waited < QUEUE_PATIENCE)
 
 
 def cpu_quota(cpus, max_jobs):
@@ -532,7 +531,6 @@ def snapshot(active):
         "swapTotalBytes": mem.get("SwapTotal", 0) * 1024,
         "swapFreeBytes": mem.get("SwapFree", 0) * 1024,
         **policy(total, available, active),
-        "cpuBusy": cpu_busy(),
         "learnedSignatures": len(load_peaks(directory)) if directory and learning_enabled() else 0,
     }
 
@@ -664,11 +662,27 @@ def take_ticket(directory, arrival=None):
     # Lock under a temporary name, so nobody sees the ticket unlocked and clears it as stale.
     temporary = directory / f".{name}"
     fd, _ = try_lock(temporary, create=True)
-    with contextlib.suppress(OSError):  # for `gx queue`: the settings that decide when this job starts
-        os.ftruncate(fd, 0)
-        os.write(fd, json.dumps({key: value for key, value in os.environ.items() if SETTING.fullmatch(key)}).encode())
     os.rename(temporary, directory / name)
     return fd, name
+
+
+def note_reason(fd, state):
+    """Keep in our ticket why we have not started, for `gx queue`: only we know our settings."""
+    with contextlib.suppress(OSError):
+        os.pwrite(fd, json.dumps(state).ljust(200).encode(), 0)  # one write, always the same length
+
+
+def noted_reason(ticket):
+    """What note_reason() kept, or None (not tried yet, or an older gx)."""
+    try:
+        with os.fdopen(os.open(ticket, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as file:
+            state = json.loads(file.read(1000))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict) or state.get("reason") not in ("slot", "cpu", "memory"):
+        return None
+    sizes = [state.get("estimatedBytes"), state.get("missingBytes", 0)]
+    return state if all(type(size) is int and size >= 0 for size in sizes) else None
 
 
 def drop_ticket(directory, ticket):
@@ -873,7 +887,7 @@ def refine(plan, directory, signature, waited=0):
     return {**plan, "admissibleJobs": max(0, min(plan["maxJobs"] - plan["activeJobs"], free // max(1, need)))}
 
 
-def admit(directory, signature=None, waited=0, spare=0, seconds=0):
+def admit(directory, signature=None, waited=0, spare=0, seconds=0, ticket=None):
     """A free slot as (fd, MemoryHigh, whether the job only fits when it starts small), or None."""
     guard, _ = try_lock(directory / "admission", create=True)
     if guard is None:
@@ -884,11 +898,14 @@ def admit(directory, signature=None, waited=0, spare=0, seconds=0):
             plan["availableBytes"] -= spare
             full = refine(plan, directory, signature)
             plan = refine(plan, directory, signature, waited)
-            if plan["admissibleJobs"] and not cpu_blocks(plan, seconds):
+            busy = cpu_blocks(plan, seconds)
+            if plan["admissibleJobs"] and not busy:
                 # dup keeps the same kernel lock after the probe releases its fd.
                 fd = next(fd for fd, _ in slots if fd is not None)
                 note_slot(fd, estimate=plan["estimatedJobBytes"])
                 return os.dup(fd), plan["memoryHighBytes"], not full["admissibleJobs"]
+            if ticket is not None:
+                note_reason(ticket, {"estimatedBytes": plan["estimatedJobBytes"], **waiting_reason(plan, None, waited, busy)})
     finally:
         os.close(guard)
     return None
@@ -1242,7 +1259,8 @@ def run(command, seconds=None):
                 # Not small beside a priority task: there the whole job has to fit.
                 seconds_in_line = (time.monotonic_ns() - arrival) / 10**9
                 in_line = seconds_in_line if solo and not spare else 0
-                admission = None if patient else admit(directory, signature, in_line, spare, seconds_in_line)
+                admission = None if patient else admit(directory, signature, in_line, spare,
+                                                             seconds_in_line, ticket[0])
             if admission is not None:
                 break
             remaining = deadline - time.monotonic()
@@ -1415,56 +1433,22 @@ def blocked_by(directory, job, blocker, now):
     return earlier + min(attempt, patient)
 
 
-def waiting_reason(plan, ahead, waited=0, seconds=0):
+def waiting_reason(plan, ahead, waited=0, busy=False):
     """Why one waiting job has not started: {reason, position | bytes}."""
     if ahead:
         return {"reason": "turn", "behind": ahead}
     if plan["activeJobs"] >= plan["maxJobs"]:
         return {"reason": "slot"}
     if plan["admissibleJobs"]:
-        return {"reason": "cpu" if cpu_blocks(plan, seconds) else "starting"}
+        return {"reason": "cpu" if busy else "starting"}
     return {"reason": "memory", "missingBytes": missing_bytes(plan, waited)}
-
-
-@contextlib.contextmanager
-def settings_of(ticket, pid):
-    """Work with the queue settings of a waiting job: from its ticket, or its environment (older gx)."""
-    own = dict(os.environ)
-    theirs = None
-    with contextlib.suppress(OSError, ValueError):
-        with os.fdopen(os.open(ticket, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as file:
-            theirs = json.loads(file.read())
-    if not isinstance(theirs, dict):
-        with contextlib.suppress(OSError):
-            entries = Path(f"/proc/{pid}/environ").read_bytes().decode(errors="replace").split("\0")
-            theirs = dict(entry.split("=", 1) for entry in entries if "=" in entry)
-            theirs["GUARDEX_HEAVY_CPU_PRESSURE"] = "0"  # a gx that old does not look at the processor
-    try:
-        if isinstance(theirs, dict):
-            for name in own:
-                if SETTING.fullmatch(name):
-                    del os.environ[name]
-            os.environ.update({name: value for name, value in theirs.items()
-                               if SETTING.fullmatch(name) and isinstance(value, str)})
-        yield
-    finally:
-        os.environ.clear()
-        os.environ.update(own)
-
-
-def waiting_state(directory, slots, job, seconds, ahead):
-    """What one waiting job needs and why it has not started, by the settings in force."""
-    solo = require_scope() and limit_movable(user_manager_group() / "app.slice" / "app-gxheavy.slice")
-    patience = seconds if solo else 0
-    plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
-    plan = refine(plan, directory, job_key(job["command"], job["directory"]), patience)
-    return {"estimatedBytes": plan["estimatedJobBytes"], **waiting_reason(plan, ahead, patience, seconds)}
 
 
 def queue():
     """The whole line, read-only: what runs, what waits and for what."""
     directory = queue_dir()
     waiting, held = [], []
+    solo = require_scope() and limit_movable(user_manager_group() / "app.slice" / "app-gxheavy.slice")
     present = check_directory(directory)
     slots = locked_slots(directory) if present else []
     plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
@@ -1479,11 +1463,13 @@ def queue():
         arrival = int(TICKET.fullmatch(name)[1])
         seconds = max(0, (now - arrival) // 10**9)
         ahead = oldest and blocked_by(directory, job, oldest[1], now) < QUEUE_MAX_BLOCK and oldest[0]
-        try:
-            with settings_of(directory / name, job["pid"]):  # its own rules decide when it starts, not those of this command
-                state = waiting_state(directory, slots, job, seconds, ahead)
-        except ValueError:  # one of its settings is not valid: it ends with an error at its next attempt
-            state = {"estimatedBytes": None, "reason": "settings"}
+        state = noted_reason(directory / name)
+        if state is None:  # estimate it with our own settings
+            patience = seconds if solo else 0
+            own_plan = refine(plan, directory, job_key(job["command"], job["directory"]), patience)
+            state = {"estimatedBytes": own_plan["estimatedJobBytes"], **waiting_reason(own_plan, ahead, patience)}
+        elif ahead:
+            state = {"estimatedBytes": state["estimatedBytes"], **waiting_reason(plan, ahead)}
         waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
                         "command": job["command"], "seconds": seconds, **state})
         if oldest is None and seconds >= QUEUE_PATIENCE:
@@ -1534,6 +1520,9 @@ def main(args):
     return 0
 
 
+SETTING = re.compile(r"(?:GUARDEX_HEAVY|GX_BUILD_GUARD)_[A-Z_]+")
+
+
 def load_host_settings():
     """Defaults for this machine from ~/.config/gitguardex/heavy.env (NAME=value lines).
 
@@ -1541,8 +1530,16 @@ def load_host_settings():
     reserve cannot start, and holds back the jobs behind it that could. The environment goes first.
     """
     config = os.environ.get("XDG_CONFIG_HOME", "")
-    if not os.path.isabs(config):  # a relative one would let the repository we are in set the rules
-        config = os.path.join(os.path.expanduser("~"), ".config")
+    if not os.path.isabs(config):  # a relative path would let the repository we are in set the rules
+        home = os.environ.get("HOME", "")
+        if not os.path.isabs(home):
+            try:
+                home = pwd.getpwuid(os.getuid()).pw_dir
+            except KeyError:
+                return
+        if not os.path.isabs(home):
+            return
+        config = os.path.join(home, ".config")
     path = os.path.join(config, "gitguardex", "heavy.env")
     for number, line in enumerate(read(path).splitlines(), 1):
         line = line.strip()

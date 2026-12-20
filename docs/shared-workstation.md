@@ -47,7 +47,7 @@ queue counts too, but gx does not slow it down or stop it. Set another percentag
 To see the line, run `gx queue` (or `gx queue --watch`). It lists the running jobs, and
 for every waiting one its command, its directory and what it waits for: an older job's turn,
 a free slot, more free RAM, a less busy processor, or a priority task of its project. Each
-job is judged by the settings it was started with. It changes nothing.
+job reports this itself, by the settings it was started with. It changes nothing.
 
 An agent does not have to wait forever. When an attempt gives up and the job has
 waited 10 minutes in total (`GUARDEX_HEAVY_SKIP_AFTER_SECONDS`, 0 = never), gx
