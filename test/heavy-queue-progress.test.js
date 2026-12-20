@@ -11,7 +11,7 @@ function python(code, env = {}) {
   for (const name of Object.keys(clean))
     if (/^(GUARDEX_HEAVY|GX_BUILD)_/.test(name)) delete clean[name];
   const prelude = `
-import contextlib, os, runpy, subprocess, sys, tempfile, time
+import contextlib, os, runpy, sys, tempfile, time
 from pathlib import Path
 ns = runpy.run_path(sys.argv[1])
 impl = ns["admit"].__globals__
@@ -231,14 +231,15 @@ with tempfile.TemporaryDirectory() as name:
     launched, pause = [], time.sleep
     setup = []
     def supervise(command, seconds, pass_fds, *, new_session):
-        assert ("scoped-small" in command) == (f"MemoryHigh={4 * gib}" not in command)
+        assert ("GUARDEX_HEAVY_ARRIVAL" in os.environ) == (f"MemoryHigh={4 * gib}" not in command)
         if setup:
             setup.pop()()
             return 1, False  # systemd-run failed, the job itself never started
         launched.append(f"MemoryHigh={4 * gib}" not in command)  # started small?
         os.write(pass_fds[1], b"1")
         os.close(pass_fds[0])  # frees the slot, like a finished job
-        ns["wait_note"](parent / "queue", ["true"]).unlink(missing_ok=True)
+        if "GUARDEX_HEAVY_ARRIVAL" in os.environ:
+            ns["spend_wait"](ns["wait_note"](parent / "queue", ["true"]), int(os.environ["GUARDEX_HEAVY_ARRIVAL"]))
         return 0, False
     impl["supervise"] = supervise
     def attempts(*steps):
@@ -384,7 +385,7 @@ with tempfile.TemporaryDirectory() as name:
 `);
 });
 
-test('a job that started small removes its wait note, and a late slot is given back', { skip: !linux }, () => {
+test('a started job spends its own place in line, never that of a later attempt, and a late slot is given back', { skip: !linux }, () => {
   python(`
 os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "60"
 impl["load_holds"] = lambda *a: []
@@ -394,26 +395,29 @@ with tempfile.TemporaryDirectory() as name:
     directory.mkdir(mode=0o700)
     impl["queue_dir"] = lambda: directory
     note = ns["wait_note"](directory, ["true"])
-    note.touch(mode=0o600)
     impl["note_scope"] = lambda fd: None
     impl["execute"] = lambda *a, **k: 0
-    for kind in ("scoped", "scoped-small"):
+    def left(saved, started):
+        """What a job that arrived at 'started' leaves of a note that says 'saved'."""
+        note.unlink(missing_ok=True)
+        ns["remember_wait"](note, None, {"arrival": saved, "waited": 9, "held": 0, "blocker": None, "blocked": 0})
+        os.environ.pop("GUARDEX_HEAVY_ARRIVAL", None)
+        if started:
+            os.environ["GUARDEX_HEAVY_ARRIVAL"] = str(started)
         reader, writer = os.pipe()
-        assert ns["main"]([kind, str(writer), "", "0", "true"]) == 0
-        assert os.read(reader, 1)
-        assert note.exists() == (kind == "scoped"), "a full start leaves the note of a newer attempt alone"
-    script = Path(name) / "heavy" / "run.py"
-    script.parent.mkdir()
-    script.write_text("import sys; sys.stdin.read()")
-    for kind in ("scoped", "scoped-small"):
-        with subprocess.Popen([sys.executable, script, kind, "5", "", "4", "pnpm", "test"], stdin=subprocess.PIPE) as child:
-            job = ns["heavy_process"](child.pid)
-        assert job and (job["kind"], job["command"]) == ("job", ["pnpm", "test"]), "gx queue shows the command"
+        assert ns["main"](["scoped", str(writer), "", "0", "true"]) == 0
+        assert os.read(reader, 1) and "GUARDEX_HEAVY_ARRIVAL" not in os.environ
+        return ns["load_wait"](note.read_text())
+    assert left(100, 100) is None, "its own place is spent"
+    assert left(200, 100)["waited"] == 9, "a later attempt keeps its place"
+    assert left(100, None)["waited"] == 9, "a full start spent its place before the scope"
+    note.unlink()
     impl["worker_slice"] = lambda: None
     late = {"deadline": time.monotonic() - 1, "requeued": True}
     assert ns["wait_and_run"](["true"], None, late) == 75, "its deadline passed on the way back to a slot"
     assert not any(busy for _, busy in ns["locked_slots"](directory))
     assert note.exists(), "it keeps its place for the next attempt"
-    assert ns["wait_and_run"](["true"], None, {}) == 0 and not note.exists()
+    assert ns["load_wait"](note.read_text())
+    assert ns["wait_and_run"](["true"], None, {}) == 0 and not ns["load_wait"](note.read_text())
 `);
 });

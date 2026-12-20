@@ -723,6 +723,20 @@ def remember_wait(note, earlier, attempt):
     return wait["waited"]
 
 
+def spend_wait(note, arrival):
+    """Empty the note of a job that has started, unless it belongs to an attempt that came later.
+
+    Emptied under the writers' lock, not deleted: a writer that has the file open would lose its note.
+    """
+    with contextlib.suppress(OSError, ValueError):
+        with os.fdopen(os.open(note, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC), "r+") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            saved = load_wait(file.read())
+            if saved and saved["arrival"] <= arrival:
+                file.seek(0)
+                file.truncate()
+
+
 QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks, over all its attempts
 
 
@@ -974,7 +988,7 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict, small=False):
         quota = scope_cpu_quota()
         if quota:
             scope_args += ["-p", f"CPUQuota={quota}%"]
-        payload = ["--", sys.executable, os.path.abspath(__file__), "scoped-small" if small else "scoped", str(writer),
+        payload = ["--", sys.executable, os.path.abspath(__file__), "scoped", str(writer),
                    "" if seconds is None else str(seconds), str(slot_fd), *command]
         # Older managers may reject OOMPolicy or the hard limits.
         attempts = [(True, ("-p", "OOMPolicy=kill")), (True, ())]
@@ -1255,12 +1269,14 @@ def wait_and_run(command, seconds, turn):
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     fd, high, small = admission
-    if not small:  # a small start can still be sent back in line, so there the started job does this
-        with contextlib.suppress(OSError):
-            note.unlink()
+    if small:  # it can still be sent back in line, so the started job does this itself
+        os.environ["GUARDEX_HEAVY_ARRIVAL"] = str(arrival)
+    else:
+        spend_wait(note, arrival)
     os.set_inheritable(fd, True)
     os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
     status = execute(command, seconds, scope or worker_slice(), high, fd, strict=strict, small=small)
+    os.environ.pop("GUARDEX_HEAVY_ARRIVAL", None)
     if status is REQUEUE:
         # Nothing has started yet: give the slot back and wait on, with the same place and deadline.
         os.environ.pop("GUARDEX_HEAVY_ACTIVE")
@@ -1320,7 +1336,7 @@ def heavy_process(pid):
         directory = os.readlink(f"/proc/{pid}/cwd")
     except OSError:
         return None
-    if args[2] in ("scoped", "scoped-small"):
+    if args[2] == "scoped":
         kind, command = "job", args[6:]
     elif "--" in args[2:5]:
         kind, command = "waiter", args[args.index("--", 2) + 1:]
@@ -1467,7 +1483,7 @@ def main(args):
         print(json.dumps(snapshot(0)))
     elif len(args) >= 4 and args[0] == "--run-timeout" and args[2] == "--":
         return run(args[3:], int(args[1]))
-    elif len(args) >= 5 and args[0] in ("scoped", "scoped-small"):
+    elif len(args) >= 5 and args[0] == "scoped":
         ready, seconds, slot_fd = args[1:4]
         command = args[4:]
         os.write(int(ready), b"1")
@@ -1475,9 +1491,9 @@ def main(args):
         if require_scope() and not in_heavy_scope():
             return scope_unavailable()
         note_scope(int(slot_fd))
-        if args[0] == "scoped-small":  # it has started: its place in line is spent; a full start spent it before
-            with contextlib.suppress(OSError):
-                wait_note(queue_dir(), command).unlink()
+        arrival = os.environ.pop("GUARDEX_HEAVY_ARRIVAL", None)
+        if arrival:  # started small: only now is its place in line spent
+            spend_wait(wait_note(queue_dir(), command), int(arrival))
         return execute(command, int(seconds) if seconds else None, slot_fd=int(slot_fd), measure=True)
     elif len(args) >= 2 and args[0] == "--":
         return run(args[1:])
