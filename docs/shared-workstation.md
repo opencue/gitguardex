@@ -47,8 +47,9 @@ git config --add guardex.heavyHold '/tmp/my-lock/browser-* 10'
 
 Each value is an absolute path or glob and the number of minutes a mark stays
 valid. A mark contains `<pid>:<start in epoch ms>` and counts while that process
-lives. New jobs of that repository wait, for 20 minutes in total at most; running
-jobs, other repositories and work started by the marked process are not affected.
+lives. New jobs of that repository wait, for 20 minutes in total at most, retries
+included; running jobs, other repositories and work started by the marked process
+are not affected.
 
 The queue admits one job per 4 CPU cores (and per 8 GiB RAM), and each scope
 gets an equal share of the CPU (`CPUQuota`), because test runners such as

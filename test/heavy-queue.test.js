@@ -151,6 +151,14 @@ mark.write_text(f"{task.pid}:{now}")
 assert ns["run"](["true"]) == 75, "held"
 left = os.listdir(root / "slots")
 assert not [n for n in left if "ticket" in n or n.startswith("slot")], "a held job takes no slot and blocks nobody"
+impl["QUEUE_MAX_HOLD"] = 4
+attempts = 1
+while ns["run"](["true"]) == 75:
+    attempts += 1
+    assert attempts < 10, "short retries add up to the limit instead of starting over"
+assert attempts >= 3, attempts
+os.environ.pop("GUARDEX_HEAVY_ACTIVE")
+assert ns["run"](["true"]) == 75, "once the job ran, its next run gives way again"
 impl["QUEUE_MAX_HOLD"] = 1
 os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "15"
 assert ns["run"](["true"]) == 0, "endless marks stop holding a job back"

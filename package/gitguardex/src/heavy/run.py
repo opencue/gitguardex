@@ -603,13 +603,14 @@ def boot_id():
 
 
 def load_wait(text):
-    """A wait note as {arrival, waited, blocker, blocked}, or None when it is unusable."""
+    """A wait note as {arrival, waited, held, blocker, blocked}, or None when it is unusable."""
     try:
         note = json.loads(text)
         # Arrival times are monotonic, so they mean nothing after a reboot.
         if note["boot"] != boot_id():
             return None
         return {"arrival": int(note["arrival"]), "waited": max(0.0, float(note["waited"])),
+                "held": max(0.0, float(note.get("held", 0))),  # absent in notes of older versions
                 "blocker": note["blocker"], "blocked": max(0.0, float(note["blocked"]))}
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return None
@@ -644,9 +645,11 @@ def remember_wait(note, earlier, attempt):
             if earlier and saved and saved["arrival"] <= earlier["arrival"]:
                 wait["arrival"] = earlier["arrival"]
                 wait["waited"] += earlier["waited"]
+                wait["held"] += earlier["held"]
             if saved:
                 wait["arrival"] = min(wait["arrival"], saved["arrival"])
                 wait["waited"] = max(wait["waited"], saved["waited"])
+                wait["held"] = max(wait["held"], saved["held"])
                 if saved["blocker"] == wait["blocker"]:
                     wait["blocked"] = max(wait["blocked"], saved["blocked"])
             file.seek(0)
@@ -655,7 +658,7 @@ def remember_wait(note, earlier, attempt):
     return wait["waited"]
 
 
-QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks in total
+QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks, over all its attempts
 
 
 def load_holds(cwd=None):
@@ -1041,13 +1044,16 @@ def run(command, seconds=None):
     blocker, blocked = (earlier["blocker"], earlier["blocked"]) if earlier else (None, 0.0)
     behind_since = None
     waited = None
+    # How long this attempt gave way to priority marks. Earlier attempts count too: otherwise retries never reach the limit.
+    held_since, held_for, held_before = None, 0.0, earlier["held"] if earlier else 0.0
 
     def save_wait():
-        return remember_wait(note, earlier, {"arrival": joined, "waited": time.monotonic() - started,
+        held = held_for + (time.monotonic() - held_since if held_since is not None else 0)
+        return remember_wait(note, earlier, {"arrival": joined, "waited": time.monotonic() - started, "held": held,
                                              "blocker": blocker, "blocked": blocked})
 
     admission = None
-    ticket, held_since, held_for = None, None, 0
+    ticket = None
     try:
         while True:
             now = time.monotonic()
@@ -1055,7 +1061,7 @@ def run(command, seconds=None):
                 held_for += now - held_since
             with contextlib.suppress(OSError):
                 os.utime(note)  # a job that is waiting again has not been given up
-            hold = active_hold(holds, own) if held_for < QUEUE_MAX_HOLD else None
+            hold = active_hold(holds, own) if held_before + held_for < QUEUE_MAX_HOLD else None
             held_since = now if hold else None
             if hold:
                 # Step out of line so other repositories can use the slot; our arrival time is kept.
@@ -1064,7 +1070,9 @@ def run(command, seconds=None):
                     leaving_ticket, ticket = ticket, None
                     drop_ticket(directory, leaving_ticket)
                 if hold != hold_shown:
-                    print(f"[gx] Waiting for a priority task to finish ({os.path.basename(hold)})…", file=sys.stderr)
+                    left = -int(-(QUEUE_MAX_HOLD - held_before - held_for) // 60)
+                    print(f"[gx] Waiting for a priority task to finish ({os.path.basename(hold)}), "
+                          f"at most {left} min more…", file=sys.stderr)
                     hold_shown = hold
                 admission = None
                 behind_since = None
