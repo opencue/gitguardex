@@ -118,26 +118,44 @@ test('a lowered start limit keeps the full Node heap and the exit status', { ski
   python(`
 impl["queue_dir"] = lambda: Path("/nonexistent")
 impl["snapshot"] = lambda active: plan(5.5, 1, cpuQuotaPercent=100)
-calls = []
+calls, setup = [], []
 def supervise(command, seconds, pass_fds, *, new_session):
     calls.append((command, os.environ["NODE_OPTIONS"]))
+    if setup:
+        setup.pop()()
+        return 1, False  # systemd-run failed, the job itself never started
     os.write(pass_fds[1], b"1")
     return 42, False
 impl["supervise"] = supervise
-def started(follow):
-    scope = Path("/nonexistent/app-gxheavy.slice")
-    assert ns["run_scope"](["true"], None, scope, 4 * gib, 0, strict=True, follow=follow) == 42
-    return calls.pop()
-assert f"MemoryHigh={4 * gib}" in started(False)[0], "a limit nobody can raise again must not start low"
-command, options = started(True)  # the limit is not writable any more: still not the full limit
-assert f"MemoryHigh={3 * gib // 2}" in command, command
-assert "--max-old-space-size=4096" in options
-assert any(arg.startswith("--unit=run-") and arg.endswith(".scope") for arg in command), "the guard looks for run-*.scope"
-impl["scope_cpu_quota"] = lambda: None
-def unreadable(_active):
-    raise OSError
-impl["snapshot"] = unreadable
-assert f"MemoryHigh={gib}" in started(True)[0], "free RAM unknown: start at the floor"
+with tempfile.TemporaryDirectory() as name:
+    limit = Path(name) / "memory.high"
+    def started(status=42, small=False):
+        calls.clear()
+        assert ns["run_scope"](["true"], None, Path(name) / "x.slice", 4 * gib, 0, strict=True, small=small) == status
+        return calls
+    assert f"MemoryHigh={4 * gib}" in started()[0][0], "a limit nobody can raise again must not start low"
+    assert started(ns["REQUEUE"], small=True) == [], "let in to start small: never with the full limit"
+    limit.touch()
+    for small in (True, False):
+        (command, options), = started(small=small)
+        assert f"MemoryHigh={3 * gib // 2}" in command, command
+        assert "--max-old-space-size=4096" in options
+    assert any(arg.startswith("--unit=run-") and arg.endswith(".scope") for arg in command), "the guard looks for run-*.scope"
+    setup.append(limit.unlink)
+    first, second = [command for command, _ in started()]
+    assert f"MemoryHigh={3 * gib // 2}" in first and f"MemoryHigh={4 * gib}" in second, "asked again before a second try"
+    limit.touch()
+    setup.append(limit.unlink)
+    assert len(started(ns["REQUEUE"], small=True)) == 1, "no second try at a low limit"
+    limit.touch()
+    os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
+    assert f"MemoryHigh={4 * gib}" in started()[0][0]
+    del os.environ["GUARDEX_HEAVY_ADAPTIVE"]
+    impl["scope_cpu_quota"] = lambda: None
+    def unreadable(_active):
+        raise OSError
+    impl["snapshot"] = unreadable
+    assert f"MemoryHigh={gib}" in started()[0][0], "free RAM unknown: start at the floor"
 `);
 });
 
@@ -202,17 +220,23 @@ with tempfile.TemporaryDirectory() as name:
     limit = parent / "memory.high"
     impl["queue_dir"] = lambda: parent / "queue"
     impl["worker_slice"] = lambda: parent / "app-gxheavy.slice"
-    launched = []
-    def execute(_command, _seconds, _scope, _high, slot, *, strict, follow):
-        launched.append(follow)
-        os.close(slot)
-        return 0
-    impl["execute"] = execute
+    launched, pause = [], time.sleep
+    setup = []
+    def supervise(command, seconds, pass_fds, *, new_session):
+        if setup:
+            setup.pop()()
+            return 1, False  # systemd-run failed, the job itself never started
+        launched.append(f"MemoryHigh={4 * gib}" not in command)  # started small?
+        os.write(pass_fds[1], b"1")
+        os.close(pass_fds[0])  # frees the slot, like a finished job
+        return 0, False
+    impl["supervise"] = supervise
     def attempts(*steps):
         """Run one job; each step changes the machine while it waits. Returns how often it waited."""
         os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
         left = list(steps)
-        impl["time"].sleep = lambda _seconds: left.pop(0)()
+        # Only the one-second wait in line is a step; locked_slots() takes shorter breaks.
+        impl["time"].sleep = lambda seconds: left.pop(0)() if seconds == 1 else pause(seconds)
         assert ns["run"](["true"]) == 0
         return len(steps) - len(left)
     def swap(value, available):
@@ -243,10 +267,17 @@ with tempfile.TemporaryDirectory() as name:
     swap(roomy, 5.1)
     impl["admit"] = after(lambda: limit.unlink(missing_ok=True))
     assert attempts(lambda: swap(roomy, 20)) == 1 and not launched.pop(), "a stuck limit: wait for the full need"
-    limit.touch()
-    swap(roomy, 20)
-    assert attempts() == 0 and not launched.pop(), "a job that fits in full starts in full, without another round"
     impl["admit"] = admit
+    limit.touch()
+    swap(roomy, 5.1)
+    setup.append(limit.unlink)
+    def room():
+        assert not any(busy for _, busy in ns["locked_slots"](parent / "queue")), "the slot was given back"
+        assert "GUARDEX_HEAVY_ACTIVE" not in os.environ
+        swap(roomy, 20)
+    assert attempts(room) == 1 and not launched.pop(), "stuck during setup: back in line, then in full"
+    limit.touch()
+    assert attempts() == 0 and not launched.pop(), "a job that fits in full starts in full, without another round"
     os.environ["GUARDEX_HEAVY_ADAPTIVE"] = "0"
     limit.touch()
     swap(roomy, 20)

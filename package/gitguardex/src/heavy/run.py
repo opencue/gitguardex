@@ -954,7 +954,10 @@ def scope_cpu_quota():
         return None
 
 
-def run_scope(command, seconds, scope, high, slot_fd, *, strict, follow=False):
+REQUEUE = object()  # run_scope(): the job only fits when it starts small, and that is no longer safe
+
+
+def run_scope(command, seconds, scope, high, slot_fd, *, strict, small=False):
     # Scope setup and the command can fail with the same exit code. Only the
     # in-scope wrapper can attest that it has taken responsibility for the job.
     # Only the scoped child gets the heap ceiling; restore NODE_OPTIONS before an
@@ -967,13 +970,6 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict, follow=False):
     try:
         scope_args = ["systemd-run", "--user", "--scope", "--quiet", f"--slice={scope.name}",
                       "--description=GitGuardex heavy job"]
-        start = high
-        # Decided by run() together with the admission: a job let in to start small must never get
-        # the full limit.
-        if follow:
-            start = min(high, SOLO_START)
-            with contextlib.suppress(OSError, ValueError):
-                start = spare_limit(running_plan(), 0, high)
         quota = scope_cpu_quota()
         if quota:
             scope_args += ["-p", f"CPUQuota={quota}%"]
@@ -986,6 +982,16 @@ def run_scope(command, seconds, scope, high, slot_fd, *, strict, follow=False):
         if not strict:
             attempts.append(())
         for properties in attempts:
+            # Asked right before every start: never start low if nothing could raise the limit again,
+            # and never give the full limit to a job that was let in because it can start small.
+            follow = limit_movable(scope) and adaptive(high)
+            if small and not follow:
+                return REQUEUE
+            start = high
+            if follow:
+                start = min(high, SOLO_START)
+                with contextlib.suppress(OSError, ValueError):
+                    start = spare_limit(running_plan(), 0, high)
             # The memory guard finds the jobs by this name pattern.
             unit = f"run-gx{os.urandom(8).hex()}.scope"
             follower = follow_limit(scope / unit, high) if follow else contextlib.nullcontext()
@@ -1086,9 +1092,9 @@ def release_slot(fd):
             fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False, measure=False, follow=False):
+def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=False, measure=False, small=False):
     if scope:
-        status = run_scope(command, seconds, scope, high, slot_fd, strict=strict, follow=follow)
+        status = run_scope(command, seconds, scope, high, slot_fd, strict=strict, small=small)
         if status is not None:
             return status
     if strict:
@@ -1120,7 +1126,7 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
     os.execvp(command[0], command)
 
 
-def run(command, seconds=None):
+def run(command, seconds=None, deadline=None):
     strict = require_scope()
     if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
         return execute(command, seconds)
@@ -1140,7 +1146,7 @@ def run(command, seconds=None):
     if skip_after < 0:
         raise ValueError("GUARDEX_HEAVY_SKIP_AFTER_SECONDS must be a non-negative integer")
     started = time.monotonic()
-    deadline = started + timeout
+    deadline = started + timeout if deadline is None else deadline
     note = wait_note(directory, command)
     earlier = earlier_wait(directory, note)
     warned = False
@@ -1210,15 +1216,6 @@ def run(command, seconds=None):
                 # Not small beside a priority task: there the whole job has to fit.
                 in_line = (time.monotonic_ns() - arrival) / 10**9 if solo and not spare else 0
                 admission = None if patient else admit(directory, signature, in_line, spare)
-                if admission:
-                    fd, high, small = admission
-                    # The one decision the launch goes by: can the job's limit follow free RAM?
-                    target = scope or worker_slice()
-                    follow = target is not None and limit_movable(target) and adaptive(high)
-                    if small and not follow:
-                        # Started small it would stay slow, in full it would not fit: wait for the full need.
-                        os.close(fd)
-                        admission = None
             if admission is not None:
                 break
             remaining = deadline - time.monotonic()
@@ -1245,9 +1242,17 @@ def run(command, seconds=None):
             signal.signal(signum, handler)
     with contextlib.suppress(OSError):
         note.unlink()
+    fd, high, small = admission
     os.set_inheritable(fd, True)
     os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
-    return execute(command, seconds, target, high, fd, strict=strict, follow=follow)
+    status = execute(command, seconds, scope or worker_slice(), high, fd, strict=strict, small=small)
+    if status is REQUEUE:
+        # Nothing has started yet: give the slot back and wait on, with the same place and deadline.
+        os.environ.pop("GUARDEX_HEAVY_ACTIVE")
+        os.close(fd)
+        save_wait()
+        return run(command, seconds, deadline)
+    return status
 
 
 def report_timeout(directory, signature, waited=0):
