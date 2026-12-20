@@ -310,18 +310,30 @@ with tempfile.TemporaryDirectory() as name:
             self.now += seconds
             if seconds > 0.5:  # not the short breaks of locked_slots()
                 swap(roomy, 20)
+                if taken:
+                    note.unlink()
     impl["time"] = Clock()
     note = ns["wait_note"](parent / "queue", ["true"])
     arrival = time.monotonic_ns() - 300 * 10**9
-    note.unlink(missing_ok=True)
-    ns["remember_wait"](note, None, {"arrival": arrival, "waited": 300, "held": 100, "blocker": None, "blocked": 0})
     reported = []
-    impl["report_wait"] = lambda waited, skip_after: reported.append(waited)
-    assert ns["run"](["true"]) == 75 and not launched, "room in the last second comes too late"
-    assert state["available"] == 20
-    kept = ns["load_wait"](note.read_text())
+    impl["report_wait"] = lambda waited, skip_after: reported.append(round(waited, 3))
+    def last_second():
+        note.unlink(missing_ok=True)
+        ns["remember_wait"](note, None, {"arrival": arrival, "waited": 300, "held": 100, "blocker": None, "blocked": 0})
+        swap(roomy, 5.1)
+        limit.touch()
+        setup[:] = [limit.unlink]
+        os.environ.pop("GUARDEX_HEAVY_ACTIVE", None)
+        assert ns["run"](["true"]) == 75 and not launched, "room in the last second comes too late"
+        assert state["available"] == 20
+        return ns["load_wait"](note.read_text())
+    taken = False
+    kept = last_second()
     assert (kept["arrival"], kept["held"]) == (arrival, 100), "a requeued job keeps its place"
-    assert reported == [kept["waited"]] and round(reported[0], 3) == 301, "earlier attempts and the last pause both count"
+    assert reported.pop() == round(kept["waited"], 3) == 301, "earlier attempts and the last pause both count"
+    taken = True  # another attempt of the same job starts during the pause
+    kept = last_second()
+    assert kept["arrival"] > arrival and kept["held"] == 0 and reported.pop() == 1, "a place is used only once"
     impl["time"] = time
     os.environ["GUARDEX_HEAVY_WAIT_SECONDS"] = "60"
     limit.touch()

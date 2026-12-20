@@ -707,8 +707,8 @@ def remember_wait(note, earlier, attempt, requeued=False):
             fcntl.flock(file, fcntl.LOCK_EX)
             saved = load_wait(file.read())
             # A note that is gone or younger means the job started meanwhile: that history is spent.
-            # A requeued job removed the note itself and then did not start.
-            if earlier and (requeued or saved and saved["arrival"] <= earlier["arrival"]):
+            # Except right after a requeue: that job removed the note itself and then did not start.
+            if earlier and (saved["arrival"] <= earlier["arrival"] if saved else requeued):
                 wait["arrival"] = earlier["arrival"]
                 wait["waited"] += earlier["waited"]
                 wait["held"] += earlier["held"]
@@ -1264,7 +1264,7 @@ def wait_and_run(command, seconds, turn):
         os.close(fd)
         save_wait(requeued=True)  # before the pause: a job that is stopped in it keeps its place too
         time.sleep(min(1, max(0, deadline - time.monotonic())))
-        waited = save_wait(requeued=True)
+        waited = save_wait()  # if the note is gone by now, another attempt of this job has started
         # After the pause: the next round asks for a slot before it looks at the clock.
         if time.monotonic() >= deadline:
             report_timeout(directory, signature)
