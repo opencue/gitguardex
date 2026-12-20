@@ -56,6 +56,10 @@ test('gx queue names every waiting job and what it waits for, and changes nothin
     waiter('pnpm', 'test'),
     waiter('pnpm', 'typecheck')
   ]);
+  const mark = path.join(temp, 'release');
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd: project }).status, 0);
+  git('init', '-q');
+  git('config', '--add', 'guardex.heavyHold', `${mark} 20`);
   ticket(first, 90);
   ticket(second, 70);
   ticket(process.pid, 80); // a recycled pid that is not a waiter
@@ -77,9 +81,43 @@ test('gx queue names every waiting job and what it waits for, and changes nothin
   assert.ok(low.waiting[0].seconds >= 90);
   assert.deepEqual(low.waiting[0].command, ['pnpm', 'run', 'build']);
   assert.equal(low.waiting[0].directory, project);
-  assert.equal(low.held.find(({ pid }) => pid === held)?.reason, 'priority');
+  const given = (result) => result.held.find(({ pid }) => pid === held);
+  assert.equal(given(low), undefined, 'nothing to give way to');
   assert.equal(inspect(32).waiting[0].reason, 'starting');
+  writeFileSync(mark, `${process.pid}:${Date.now()}`);
+  assert.equal(given(inspect(1)).mark, mark);
   assert.deepEqual(readdirSync(slots), before);
+  // A first-in-line job that could not start for too long no longer holds the others back.
+  const [oldest] = before.filter((name) => name.endsWith(`-${first}`));
+  const note = `import runpy, sys, json, pathlib
+ns = runpy.run_path(sys.argv[1])
+path = ns["wait_note"](pathlib.Path(sys.argv[2]), ["pnpm", "test"], sys.argv[3])
+path.write_text(json.dumps({"arrival": 1, "waited": 700, "blocker": sys.argv[4], "blocked": 700, "boot": ns["boot_id"]()}))`;
+  const wrote = spawnSync('python3', ['-c', note, runner, slots, project, oldest.replace(/-\d+$/, '')], { encoding: 'utf8' });
+  assert.equal(wrote.status, 0, wrote.stderr);
+  assert.equal(inspect(1).waiting[1].reason, 'memory');
+});
+
+test('gx queue sees a taken slot without touching its lock', { skip: !linux }, () => {
+  const script = `
+import fcntl, os, runpy, sys, tempfile
+from pathlib import Path
+ns = runpy.run_path(sys.argv[1])
+impl = ns["queue"].__globals__
+with tempfile.TemporaryDirectory(dir=sys.argv[2]) as name:
+    for index in (0, 1):
+        (Path(name) / f"slot-{index}").touch(0o600)
+    fd = os.open(Path(name) / "slot-1", os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    def forbidden(*_):
+        raise AssertionError("took a lock")
+    impl["try_lock"] = forbidden
+    assert [busy for _, busy in ns["locked_slots"](Path(name))] == [False, True, False, False]
+`;
+  for (const directory of new Set(['/dev/shm', tmpdir()])) {
+    const result = spawnSync('python3', ['-c', script, runner, directory], { encoding: 'utf8' });
+    assert.equal(result.status, 0, `${directory}: ${result.stderr}`);
+  }
 });
 
 test('the queue text keeps control characters of other jobs out of the terminal', () => {

@@ -546,7 +546,7 @@ def slot_need(directory, index, default_job):
         note = json.loads(read(directory / f"slot-{index}"))
         estimate = max(default_job, int(note["estimate"]))
         scope = Path(note["scope"])
-    except (ValueError, TypeError, KeyError, RecursionError):
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return default_job
     if CGROUP not in scope.parents or ".." in scope.parts:
         return estimate
@@ -592,9 +592,9 @@ def drop_ticket(directory, ticket):
 WAIT_MEMORY = 600  # seconds a job that gave up may take to return without losing its place
 
 
-def wait_note(directory, command):
+def wait_note(directory, command, cwd=None):
     """Where the time this exact command has waited in this directory is kept between attempts."""
-    job = json.dumps([os.getcwd(), *map(str, command)])
+    job = json.dumps([cwd or os.getcwd(), *map(str, command)])
     return directory / f"wait-{hashlib.sha256(job.encode()).hexdigest()[:32]}"
 
 
@@ -1189,6 +1189,31 @@ def running_job(directory, index):
     return job
 
 
+def locked_slots(directory):
+    """(None, busy) per slot, read from /proc/locks: probing with a lock could turn a starting job away."""
+    held = {line.split()[5] for line in read("/proc/locks").splitlines() if " FLOCK " in line and "->" not in line}
+    slots = []
+    for index in range(MAX_SLOTS):
+        try:
+            info = (directory / f"slot-{index}").lstat()
+        except OSError:
+            slots.append((None, False))
+            continue
+        key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+        slots.append((None, key in held))
+    return slots
+
+
+def blocked_by(directory, job, blocker, now):
+    """Seconds this job has let `blocker` (its arrival time) go first, over all its attempts."""
+    started = process_start(job["pid"])
+    attempt = max(0.0, time.time() - started) if started else 0.0
+    patient = max(0.0, (now - blocker) / 10**9 - QUEUE_PATIENCE)
+    note = load_wait(read(wait_note(directory, job["command"], job["directory"])))
+    earlier = note["blocked"] if note and note["blocker"] == f"ticket-{blocker:020d}" else 0.0
+    return earlier + min(attempt, patient)
+
+
 def waiting_reason(plan, ahead):
     """Why one waiting job has not started: {reason, position | bytes}."""
     if ahead:
@@ -1197,32 +1222,37 @@ def waiting_reason(plan, ahead):
         return {"reason": "slot"}
     if plan["admissibleJobs"]:
         return {"reason": "starting"}
-    needed = plan["reserveBytes"] + active_need(plan) + plan["estimatedJobBytes"] - plan["availableBytes"]
+    job = plan["estimatedJobBytes"]
+    if not plan["activeJobs"]:
+        job = min(job, plan.get("defaultJobBytes", job))  # as in refine()
+    needed = plan["reserveBytes"] + active_need(plan) + job - plan["availableBytes"]
     return {"reason": "memory", "missingBytes": max(0, needed)}
 
 
 def queue():
     """The whole line, read-only: what runs, what waits and for what."""
     directory = queue_dir()
-    running, waiting, held = [], [], []
+    waiting, held = [], []
     present = check_directory(directory)
-    with inspect_slots(directory) if present else contextlib.nullcontext([]) as slots:
-        plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
-        running = [running_job(directory, index) for index, (_, busy) in enumerate(slots) if busy]
+    slots = locked_slots(directory) if present else []
+    plan = credit_running(snapshot(sum(busy for _, busy in slots)), directory, slots)
+    running = [running_job(directory, index) for index, (_, busy) in enumerate(slots) if busy]
     now = time.monotonic_ns()
-    oldest = None  # position of the first job whose turn blocks everyone behind it
+    oldest = None  # (position, arrival) of the first job that the younger ones must let go first
     for name in sorted(entry for entry in os.listdir(directory) if TICKET.fullmatch(entry)) if present else []:
         # A ticket outlives a killed owner, so ask /proc instead of locking files a waiter may be checking.
         job = heavy_process(int(name.rpartition("-")[2]))
         if not job or job["kind"] != "waiter":
             continue
-        seconds = max(0, (now - int(TICKET.fullmatch(name)[1])) // 10**9)
+        arrival = int(TICKET.fullmatch(name)[1])
+        seconds = max(0, (now - arrival) // 10**9)
+        ahead = oldest and blocked_by(directory, job, oldest[1], now) < QUEUE_MAX_BLOCK and oldest[0]
         own_plan = refine(plan, directory, job_key(job["command"], job["directory"]))
         waiting.append({"position": len(waiting) + 1, "pid": job["pid"], "directory": job["directory"],
                         "command": job["command"], "seconds": seconds,
-                        "estimatedBytes": own_plan["estimatedJobBytes"], **waiting_reason(own_plan, oldest)})
+                        "estimatedBytes": own_plan["estimatedJobBytes"], **waiting_reason(own_plan, ahead)})
         if oldest is None and seconds >= QUEUE_PATIENCE:
-            oldest = len(waiting)
+            oldest = len(waiting), arrival
     # A job that gives way to its project's priority task has stepped out of line and has no ticket.
     in_line = {job["pid"] for job in waiting}
     marks = {}  # one lookup per repository: many jobs usually wait for the same task
@@ -1236,6 +1266,8 @@ def queue():
             repo = repo_key(job["directory"])
             if repo not in marks:
                 marks[repo] = active_hold(load_holds(job["directory"]), set()) if repo else None
+            if not marks[repo]:
+                continue  # between two steps, not held
             held.append({"pid": job["pid"], "directory": job["directory"], "command": job["command"],
                          "seconds": started and max(0, round(time.time() - started)),
                          "reason": "priority", "mark": marks[repo]})
