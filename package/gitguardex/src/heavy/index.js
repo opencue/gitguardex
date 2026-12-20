@@ -434,7 +434,8 @@ function queueLines(report) {
     `RAM: ${gib(report.availableBytes)} available, ${gib(report.reserveBytes)} of it always kept free`
   ];
   const add = (mark, job, facts) => {
-    lines.push(`  ${mark} ${job.command ? printable(job.command.join(' '), 90) : '(command not readable)'}`);
+    lines.push(`  ${mark} ${job.command ? printable(job.command.join(' '), 90) : '(just starting, no details yet)'}`);
+    if (!job.command) return; // its memory scope is still being set up
     lines.push(`      ${shortDirectory(job.directory)}`);
     lines.push(`      ${facts.filter(Boolean).join(' · ')}${job.pid ? ` · pid ${job.pid}` : ''}`);
   };
