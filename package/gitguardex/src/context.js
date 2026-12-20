@@ -398,6 +398,7 @@ const SUGGESTIBLE_COMMANDS = [
   'release',
   'budget',
   'mem-doctor',
+  'queue',
   'run-heavy',
   'ci-init',
   'speckit',
@@ -419,6 +420,7 @@ const CLI_COMMAND_GROUPS = [
       ['status', 'Show GitGuardex CLI + service health without modifying files'],
       ['update', 'Check for a GitGuardex update and ask before installing it'],
       ['mem-doctor', 'Show live RAM, swap, and heavy-job queue capacity'],
+      ['queue', 'Show which heavy jobs run, which wait, and what each one waits for'],
       ['run-heavy', 'Run a local build or test through the adaptive memory queue'],
       ['migrate', 'Convert legacy repo-local installs to the zero-copy CLI-owned surface'],
     ],
@@ -510,6 +512,15 @@ const CLI_COMMAND_HELP = {
     summary: 'Read RAM, swap, memory pressure, and local heavy-job capacity without making changes.',
     flags: [['--json', 'Machine-readable report']],
     examples: ['gx mem-doctor', 'gx mem-doctor --json'],
+  },
+  queue: {
+    usage: 'gx queue [--watch | --json]',
+    summary: 'Show the heavy-job queue on this machine: what runs, what waits, and what each job waits for. Read-only.',
+    flags: [
+      ['--watch', 'Refresh every 2 seconds until Ctrl+C'],
+      ['--json', 'Machine-readable report'],
+    ],
+    examples: ['gx queue', 'gx queue --watch'],
   },
   'run-heavy': {
     usage: 'gx run-heavy -- <command> [args...]',
