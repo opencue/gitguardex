@@ -2,6 +2,7 @@
 import contextlib
 import fcntl
 import glob
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -588,6 +589,34 @@ def drop_ticket(directory, ticket):
     os.close(fd)
 
 
+WAIT_MEMORY = 600  # seconds a job that gave up may take to return without losing its place
+
+
+def wait_note(directory, command):
+    """Where the time this exact command has waited in this directory is kept between attempts."""
+    job = json.dumps([os.getcwd(), *map(str, command)])
+    return directory / f"wait-{hashlib.sha256(job.encode()).hexdigest()[:32]}"
+
+
+def waited_before(directory, note):
+    """Seconds earlier attempts waited; notes nobody came back for are cleared."""
+    for path in directory.glob("wait-*"):
+        with contextlib.suppress(OSError):
+            if not 0 <= time.time() - path.lstat().st_mtime < WAIT_MEMORY:
+                path.unlink()
+    try:
+        return max(0.0, min(float(read(note)), 86400.0))
+    except ValueError:
+        return 0.0
+
+
+def remember_wait(note, seconds):
+    temporary = note.with_name(f".{note.name}-{os.getpid()}")
+    with contextlib.suppress(OSError):
+        temporary.write_text(str(round(seconds, 1)))
+        os.replace(temporary, note)
+
+
 QUEUE_MAX_HOLD = 1200  # seconds one job gives way to priority marks in total
 
 
@@ -953,7 +982,13 @@ def run(command, seconds=None):
     timeout = int(os.environ.get("GUARDEX_HEAVY_WAIT_SECONDS", "120"))
     if timeout < 0:
         raise ValueError("GUARDEX_HEAVY_WAIT_SECONDS must be a non-negative integer")
-    deadline = time.monotonic() + timeout
+    skip_after = int(os.environ.get("GUARDEX_HEAVY_SKIP_AFTER_SECONDS", "600"))
+    if skip_after < 0:
+        raise ValueError("GUARDEX_HEAVY_SKIP_AFTER_SECONDS must be a non-negative integer")
+    started = time.monotonic()
+    deadline = started + timeout
+    note = wait_note(directory, command)
+    earlier = waited_before(directory, note)
     warned = False
     signature = job_key(command)
     # A stopped waiter must leave the line cleanly: the default action skips `finally`.
@@ -962,7 +997,8 @@ def run(command, seconds=None):
     hold_shown = None
     holds = load_holds()
     own = ancestors() if holds else set()
-    arrival = time.monotonic_ns()
+    # A retry counts the time already waited, so giving up does not cost the place in line.
+    arrival = max(1, time.monotonic_ns() - int(earlier * 1e9))
     ticket, blocker, blocked_since, held_since, held_for = None, None, 0, None, 0
     try:
         while True:
@@ -997,6 +1033,9 @@ def run(command, seconds=None):
                           file=sys.stderr)
                 else:
                     report_timeout(directory, signature)
+                waited = earlier + time.monotonic() - started
+                remember_wait(note, waited)
+                report_wait(waited, skip_after)
                 return 75
             if not warned and not hold:
                 print("[gx] Waiting for a heavy-job slot and available RAM…", file=sys.stderr)
@@ -1007,6 +1046,8 @@ def run(command, seconds=None):
             drop_ticket(directory, ticket)
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+    with contextlib.suppress(OSError):
+        note.unlink()
     fd, high = admission
     os.set_inheritable(fd, True)
     os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
@@ -1022,6 +1063,16 @@ def report_timeout(directory, signature):
     if needed:
         detail += f"; needs {needed / GIB:.1f} GiB more available RAM"
     print(f"[gx] Heavy job not started before timeout ({detail}). Run gx mem-doctor.", file=sys.stderr)
+
+
+def report_wait(waited, skip_after):
+    minutes = f"{waited / 60:.0f} min" if waited >= 60 else f"{waited:.0f} s"
+    if skip_after and waited >= skip_after:
+        print(f"[gx] SKIP ALLOWED: this job has waited {minutes} in total. You may continue without it. "
+              "Report it as not run, never as passed. Do not skip it before a release or deploy.", file=sys.stderr)
+    else:
+        print(f"[gx] Waited {minutes} in total. The same command keeps its place in line if you run it again "
+              f"within {WAIT_MEMORY // 60} minutes.", file=sys.stderr)
 
 
 def diagnose():

@@ -245,3 +245,50 @@ test(
     assert.match(missing.stdout, /ran/);
   }
 );
+
+test(
+  'a retried job keeps its waiting time and may be skipped after a long wait',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
+import io
+impl["queue_dir"] = lambda: root / "slots"
+impl["worker_slice"] = lambda: None
+impl["execute"] = lambda *a, **k: 0
+room = [0]
+impl["snapshot"] = lambda active: {"availableBytes": 8 * gib, "reserveBytes": gib, "maxJobs": 1, "activeJobs": active,
+    "estimatedJobBytes": gib, "defaultJobBytes": gib, "memoryHighBytes": gib, "admissibleJobs": room[0]}
+for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE"):
+    os.environ.pop(name, None)
+os.environ.update(GUARDEX_HEAVY_QUEUE="1", GUARDEX_HEAVY_WAIT_SECONDS="1", GUARDEX_HEAVY_SKIP_AFTER_SECONDS="2")
+arrivals, take = [], ns["take_ticket"]
+impl["take_ticket"] = lambda directory, arrival: arrivals.append(time.monotonic_ns() - arrival) or take(directory, arrival)
+impl["admit"] = lambda *a: (os.open(os.devnull, os.O_RDONLY), gib) if room[0] else None
+def attempt(*command):
+    shown, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        return ns["run"](list(command)), sys.stderr.getvalue()
+    finally:
+        sys.stderr = shown
+notes = lambda: [n for n in os.listdir(root / "slots") if "wait-" in n]
+status, text = attempt("true")
+assert status == 75 and "keeps its place" in text and "SKIP" not in text, text
+status, text = attempt("true")
+assert status == 75 and "SKIP ALLOWED" in text and "not run" in text, text
+assert arrivals[0] < 5e8 and arrivals[1] >= 9e8, arrivals
+assert "SKIP" not in attempt("false")[1], "another job has its own waiting time"
+os.environ["GUARDEX_HEAVY_SKIP_AFTER_SECONDS"] = "0"
+assert "SKIP" not in attempt("true")[1], "0 turns the offer off"
+assert len(notes()) == 2
+for name in notes():
+    os.utime(root / "slots" / name, (1, 1))
+room[0] = 1
+assert attempt("true")[0] == 0
+assert arrivals[-1] < 5e8, "a job that stayed away too long starts over"
+assert notes() == []
+`
+    );
+  }
+);
