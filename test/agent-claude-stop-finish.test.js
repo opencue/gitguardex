@@ -47,30 +47,196 @@ function fakeGx(marker) {
 function invokeHook(worktree, extraEnv = {}, payload = {}) {
   return cp.spawnSync('bash', [HOOK], {
     cwd: worktree,
-    input: JSON.stringify({
-      hook_event_name: 'Stop',
-      cwd: worktree,
-      session_id: 'test-claude-stop-finish',
-      ...payload
-    }),
+    timeout: 5000,
+    input:
+      typeof payload === 'string'
+        ? payload
+        : JSON.stringify({
+            hook_event_name: 'Stop',
+            cwd: worktree,
+            session_id: 'test-claude-stop-finish',
+            ...payload
+          }),
     encoding: 'utf8',
     env: { ...stripAgentSessionEnv(process.env), GUARDEX_CLAUDE_STOP_FINISH: 'commit', ...extraEnv }
   });
 }
 
-function startSession(options) {
+function startSession(options, prepare = () => {}) {
   const repoDir = initRepo({ branch: 'main' });
   seedCommit(repoDir);
   const wt = makeLane(repoDir, 'agent/test/session', options);
   const marker = path.join(repoDir, 'finish-called');
   const env = { PATH: `${fakeGx(marker).fakeBin}:${process.env.PATH}` };
+  prepare(wt);
   const start = invokeHook(wt, env, { hook_event_name: 'SessionStart' });
   assert.equal(start.status, 0, start.stderr || start.stdout);
   assert.equal(fs.existsSync(marker), false);
-  return { repoDir, wt, env, marker };
+  const dir = path.join(repoDir, '.git', 'guardex-stop-finish');
+  const baseline = path.join(dir, fs.readdirSync(dir)[0]);
+  return { repoDir, wt, env, marker, dir, baseline };
+}
+
+function claudeTool(name, input = {}) {
+  return { type: 'assistant', message: { content: [{ type: 'tool_use', name, input }] } };
+}
+
+function codexTool(name, args) {
+  return {
+    type: 'response_item',
+    payload:
+      typeof args === 'string'
+        ? { type: 'custom_tool_call', name, input: args }
+        : { type: 'function_call', name, arguments: JSON.stringify(args) }
+  };
+}
+
+function expectStop({ wt, env, marker }, payload, finish) {
+  const stop = invokeHook(wt, env, payload);
+  assert.equal(stop.status, 0, stop.error?.message || stop.stderr);
+  assert.equal(fs.existsSync(marker), finish, stop.stderr || JSON.stringify(payload));
+  if (finish) fs.unlinkSync(marker);
 }
 
 defineSpawnSuite('agent-claude-stop-finish', () => {
+  test('missing Python cannot turn startup or an unidentified event into Stop', () => {
+    const lane = startSession({ commitAhead: true });
+    const { fakeBin } = createFakeBin('python3', 'exit 127');
+    lane.env.PATH = `${fakeBin}:${lane.env.PATH}`;
+    expectStop(lane, '{ "hook_event_name" : "SessionStart" }', false);
+    expectStop(lane, '{}', false);
+    expectStop(lane, { hook_event_name: 'Stop' }, true);
+    expectStop(lane, '', true);
+  });
+
+  test('nonempty payloads with missing or unknown events never finish', () => {
+    const lane = startSession({ commitAhead: true });
+    for (const payload of ['{}', 'broken', { hook_event_name: 'Other' }]) {
+      expectStop(lane, payload, false);
+    }
+  });
+
+  test('reviewers cannot finish another session’s commit, even if a message mentions edits', () => {
+    const lane = startSession({ dirty: true });
+    seedCommit(lane.wt);
+    const transcript = path.join(lane.repoDir, 'review.jsonl');
+    for (const record of [
+      claudeTool('Bash', { command: 'git status', description: 'git commit' }),
+      codexTool('exec_command', { cmd: 'git log' }),
+      codexTool('exec', 'await tools.exec_command({cmd:"git diff"})'),
+      { type: 'response_item', payload: { type: 'message', content: 'apply_patch git commit' } }
+    ]) {
+      fs.writeFileSync(transcript, JSON.stringify(record));
+      expectStop(lane, { transcript_path: transcript }, false);
+    }
+  });
+
+  test('plan and read-only sandbox restrictions override even recorded edits', () => {
+    const lane = startSession();
+    fs.writeFileSync(path.join(lane.wt, 'work.txt'), 'new work');
+    const transcript = path.join(lane.repoDir, 'plan.jsonl');
+    fs.writeFileSync(transcript, JSON.stringify(claudeTool('Write')));
+    for (const restriction of [
+      { permission_mode: 'plan' },
+      { sandbox_mode: 'read-only' },
+      { sandbox_policy: { type: 'read-only' } }
+    ]) {
+      expectStop(lane, { transcript_path: transcript, ...restriction }, false);
+    }
+    fs.appendFileSync(
+      transcript,
+      '\n' +
+        JSON.stringify({
+          type: 'turn_context',
+          payload: { sandbox_policy: { type: 'read-only' } }
+        })
+    );
+    expectStop(lane, { transcript_path: transcript }, false);
+  });
+
+  test('Claude and Codex mutation calls count only with a changed snapshot', () => {
+    const lane = startSession({ commitAhead: true });
+    const transcript = path.join(lane.repoDir, 'tools.jsonl');
+    const payload = { transcript_path: transcript };
+    fs.writeFileSync(transcript, JSON.stringify(claudeTool('Write')));
+    expectStop(lane, payload, false);
+    fs.writeFileSync(path.join(lane.wt, 'work.txt'), 'new work');
+    for (const record of [
+      ...['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].map((name) => claudeTool(name)),
+      claudeTool('Bash', { command: 'cd src && GIT ADD .' }),
+      codexTool('apply_patch', '*** Begin Patch'),
+      codexTool('exec_command', { cmd: 'pwd && git cherry-pick abc' }),
+      codexTool('shell', { command: ['bash', '-lc', 'git commit -m work'] }),
+      codexTool('exec', 'await tools.apply_patch(patch)'),
+      codexTool('exec', 'await tools.exec_command({cmd:"git merge feature"})')
+    ]) {
+      fs.writeFileSync(transcript, JSON.stringify(record));
+      expectStop(lane, payload, true);
+    }
+  });
+
+  test('missing and malformed transcripts fall back to the snapshot', () => {
+    const lane = startSession({ dirty: true });
+    const transcript = path.join(lane.repoDir, 'missing.jsonl');
+    const payload = { transcript_path: transcript };
+    expectStop(lane, payload, false);
+    seedCommit(lane.wt);
+    expectStop(lane, payload, true);
+    fs.writeFileSync(transcript, 'incomplete {');
+    expectStop(lane, payload, true);
+  });
+
+  test('a resumed week-old baseline survives pruning of other sessions', () => {
+    const lane = startSession({ commitAhead: true });
+    const other = path.join(lane.dir, 'other.json');
+    fs.copyFileSync(lane.baseline, other);
+    for (const file of [lane.baseline, other]) fs.utimesSync(file, 1, 1);
+    expectStop(lane, { hook_event_name: 'SessionStart', source: 'resume' }, false);
+    assert.ok(fs.existsSync(lane.baseline));
+    assert.equal(fs.existsSync(other), false);
+    expectStop(lane, {}, false);
+  });
+
+  test('another edit to an already modified tracked file changes the fingerprint', () => {
+    const lane = startSession({ commitAhead: true }, (wt) => {
+      fs.writeFileSync(path.join(wt, 'work.txt'), 'first');
+    });
+    fs.writeFileSync(path.join(lane.wt, 'work.txt'), 'again');
+    expectStop(lane, {}, true);
+  });
+
+  test('editing an untracked file inside an untracked directory changes the fingerprint', () => {
+    const lane = startSession({}, (wt) => {
+      fs.mkdirSync(path.join(wt, 'new'));
+      fs.writeFileSync(path.join(wt, 'new', 'file.txt'), 'first');
+    });
+    fs.writeFileSync(path.join(lane.wt, 'new', 'file.txt'), 'again');
+    expectStop(lane, {}, true);
+  });
+
+  test('unsafe or linked state directories fall back to legacy finish', () => {
+    const lane = startSession({ commitAhead: true });
+    for (const mode of [0o720, 0o702]) {
+      fs.chmodSync(lane.dir, mode);
+      expectStop(lane, {}, true);
+    }
+    fs.chmodSync(lane.dir, 0o700);
+    fs.renameSync(lane.dir, lane.dir + '-target');
+    fs.symlinkSync(lane.dir + '-target', lane.dir);
+    expectStop(lane, {}, true);
+  });
+
+  test('baseline reads reject symlinks and never block on a FIFO', () => {
+    const lane = startSession({ commitAhead: true });
+    const target = lane.baseline + '-target';
+    fs.renameSync(lane.baseline, target);
+    fs.symlinkSync(target, lane.baseline);
+    expectStop(lane, {}, true);
+    fs.unlinkSync(lane.baseline);
+    assert.equal(cp.spawnSync('mkfifo', [lane.baseline]).status, 0);
+    expectStop(lane, {}, true);
+  });
+
   test('SessionStart records a private baseline in the common git directory', () => {
     const { repoDir, wt } = startSession({ commitAhead: true });
     const dir = path.join(repoDir, '.git', 'guardex-stop-finish');
