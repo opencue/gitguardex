@@ -714,7 +714,8 @@ if [[ "$1" == "--version" ]]; then
   exit 0
 fi
 if [[ "$1" == "pr" && "$2" == "create" ]]; then
-  exit 0
+  echo "a pull request for branch ${readyBranch} into branch dev already exists" >&2
+  exit 1
 fi
 if [[ "$1" == "pr" && "$2" == "view" ]]; then
   if [[ " $* " == *" --json body "* ]]; then
@@ -747,9 +748,10 @@ exit 1
   assert.doesNotMatch(ghCalls, /pr list .*--limit 1 /);
   assert.match(
     ghCalls,
-    new RegExp(`pr create --base dev --head ${escapeRegexLiteral(readyBranch)}(?: |$)`),
+    new RegExp(`pr list --head ${escapeRegexLiteral(readyBranch)} --base dev `),
     'doctor must finish the lane against branch.<name>.guardexBase',
   );
+  assert.match(ghCalls, new RegExp(`pr merge ${escapeRegexLiteral(readyBranch)} --squash`));
   assert.doesNotMatch(
     ghCalls,
     new RegExp(`pr create --base main --head ${escapeRegexLiteral(readyBranch)}(?: |$)`),
