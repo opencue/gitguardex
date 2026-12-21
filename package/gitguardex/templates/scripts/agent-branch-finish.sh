@@ -2553,6 +2553,19 @@ delete_local_branch_for_cleanup() {
     fi
   fi
 
+  # `branch -d` compares with the upstream, which still has the pre-sync head.
+  # That head landed; delete only while the local ref adds nothing to base.
+  if [[ "$empty_lane_landed" -eq 1 ]] \
+    && git -C "$repo_root" merge-base --is-ancestor "$branch" "$start_ref"; then
+    # Our own temporary probe may be what still has the branch checked out.
+    if [[ "$created_source_probe" -eq 1 ]]; then
+      git -C "$source_worktree" checkout --detach >/dev/null 2>&1 || true
+    fi
+    if git -C "$repo_root" branch -D "$branch" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+
   echo "$delete_output" >&2
   return 1
 }
@@ -2835,8 +2848,9 @@ wait_for_pr_merge() {
   done
 }
 
+empty_lane_landed=0
 run_pr_flow() {
-  local source_head_sha=""
+  local source_head_sha="" ahead_count="" remote_head_sha="" open_pr_count=""
 
   if ! command -v "$GH_BIN" >/dev/null 2>&1; then
     [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "GitHub CLI unavailable"
@@ -2855,13 +2869,55 @@ run_pr_flow() {
     return 0
   fi
 
+  # Auto-sync drops commits the base already holds, which moves the local head
+  # off the merged PR's head. An empty lane has nothing to submit; publishing it
+  # would reopen the stale remote head as a new PR.
+  if [[ "$FINISH_GATE_DONE" -ne 1 ]]; then
+    ahead_count="$(git -C "$repo_root" rev-list --count "${start_ref}..${SOURCE_BRANCH}")" || return 1
+    if [[ "$ahead_count" -eq 0 ]]; then
+      remote_head_sha="$(git -C "$repo_root" ls-remote origin "refs/heads/${SOURCE_BRANCH}")" || return 1
+      remote_head_sha="${remote_head_sha%%[[:space:]]*}"
+      if [[ -z "$remote_head_sha" ]]; then
+        # GitHub may delete the branch on merge; use its last known head.
+        remote_head_sha="$(git -C "$repo_root" rev-parse --verify --quiet "refs/remotes/origin/${SOURCE_BRANCH}" || true)"
+      fi
+      if read_merged_pr_for_head "$remote_head_sha"; then
+        empty_lane_landed=1
+        finish_progress complete pr "existing merged PR"
+        echo "[agent-branch-finish] '${SOURCE_BRANCH}' has no commits beyond ${start_ref} and its remote head already landed in a merged PR; skipping new PR creation and continuing cleanup." >&2
+        echo "[agent-branch-finish] Merged PR: ${pr_url}" >&2
+        return 0
+      fi
+      finish_progress failed pr "no commits to submit"
+      echo "[agent-branch-finish] '${SOURCE_BRANCH}' has no commits beyond ${start_ref}; refusing to push or open a PR." >&2
+      return 1
+    fi
+  fi
+
   maybe_push_changed_submodule_branches "$start_ref" "$SOURCE_BRANCH"
   assert_reviewed_revision || return 1
   if [[ "$FINISH_GATE_DONE" -eq 1 ]]; then
     # Do not resolve a mutable local branch again after the revision check.
     git -C "$source_worktree" push origin "${GUARDEX_FINISH_REVIEWED_HEAD}:refs/heads/${SOURCE_BRANCH}" || return 1
   else
-    git -C "$source_worktree" push -u origin "$SOURCE_BRANCH"
+    # errexit is off inside `if run_pr_flow`. After a rejected push the remote
+    # still has the old head: reuse an open PR, but never create one from it.
+    if ! git -C "$source_worktree" push -u origin "$SOURCE_BRANCH"; then
+      open_pr_count="$("$GH_BIN" pr list --state open --head "$SOURCE_BRANCH" --base "$BASE_BRANCH" --json number --jq 'length' 2>/dev/null || true)"
+      if [[ ! "$open_pr_count" =~ ^[1-9][0-9]*$ ]]; then
+        finish_progress failed pr "push rejected"
+        echo "[agent-branch-finish] Push of '${SOURCE_BRANCH}' was rejected and it has no open PR; refusing to open a PR from the stale remote head." >&2
+        return 1
+      fi
+      # Reuse the PR only when both heads carry the same patches: neither unsent
+      # local work nor a commit dropped locally may be merged past unnoticed.
+      if ! git -C "$repo_root" fetch origin "+refs/heads/${SOURCE_BRANCH}:refs/remotes/origin/${SOURCE_BRANCH}" >/dev/null 2>&1 \
+        || [[ "$(git -C "$repo_root" rev-list --count --cherry-pick "refs/remotes/origin/${SOURCE_BRANCH}...refs/heads/${SOURCE_BRANCH}" "^${start_ref}")" != "0" ]]; then
+        finish_progress failed pr "push rejected"
+        echo "[agent-branch-finish] Push of '${SOURCE_BRANCH}' was rejected and its open PR could not be confirmed to match the local commits; refusing to merge the stale remote head." >&2
+        return 1
+      fi
+    fi
   fi
 
   # Title the PR after the commit that was pushed. A gated finish pushes the reviewed head, while the
