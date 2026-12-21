@@ -51,22 +51,23 @@ normalize_mode() {
 }
 
 json_field() {
-  local key="$1"
-  python3 -c '
-import json
-import sys
-
-key = sys.argv[1]
+  local key="$1" pattern
+  if python3 -c '
+import json, sys
 try:
-    data = json.loads(sys.stdin.read() or "{}")
-except Exception:
+    data = json.load(sys.stdin)
+except ValueError:
     data = {}
-value = data.get(key, "")
-if isinstance(value, bool):
-    print("true" if value else "false")
-elif value is not None:
+value = data.get(sys.argv[1]) if isinstance(data, dict) else None
+if isinstance(value, str):
     print(value)
-' "$key" 2>/dev/null
+' "$key" <<<"$payload" 2>/dev/null; then
+    return 0
+  fi
+  pattern="\"$key\""'[[:space:]]*:[[:space:]]*"([^"]+)"'
+  if [[ "$payload" =~ $pattern ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
 }
 
 base_ref_for_count() {
@@ -109,12 +110,18 @@ dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 info = os.fstat(dir_fd)
 if info.st_uid != os.geteuid() or info.st_mode & 0o022:
     sys.exit(0)
+keep = False
 try:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
         sys.exit(0)
     with os.fdopen(fd) as stored:
         previous = json.load(stored)
+        keep = isinstance(previous, dict) and previous.get("worktree") == worktree
+        if event == "SessionStart" and keep:
+            # Refresh the original snapshot so another session will not prune it.
+            os.utime(fd, None)
 except (FileNotFoundError, ValueError):
     previous = None
 
@@ -147,8 +154,6 @@ def fingerprint():
         digest.update(hashlib.sha256(content).digest())
     return digest.hexdigest()
 
-# Resume and compaction keep the original snapshot, even after a week.
-keep = isinstance(previous, dict) and previous.get("worktree") == worktree
 if event == "Stop" or not keep:
     snapshot = {"worktree": worktree, "head": head, "dirty": fingerprint()}
 if event == "SessionStart":
@@ -166,81 +171,55 @@ elif previous == snapshot:
 ' "$event" "$session_id" "$worktree_path" 2>/dev/null
 }
 
-# Use the CLI runtime so permission checks still work without Python. Only
-# inspect tool calls, never prompts, assistant prose or command output.
-skip_stop() {
+# These Stop guards must work even when neither Python nor Node is on PATH.
+restricted_stop() (
+  local active='"stop_hook_active"[[:space:]]*:[[:space:]]*true'
+  local plan='"permission_mode"[[:space:]]*:[[:space:]]*"plan"'
+  local sandbox='"(sandbox_policy|sandboxPolicy|sandbox_mode|sandbox|permission_mode)"[[:space:]]*:[[:space:]]*'
+  local nested='(\{[^{}]*"(type|mode)"[[:space:]]*:[[:space:]]*)?'
+  local readonly='"read[-_ ]?only"'
+  shopt -s nocasematch
+  [[ "$payload" =~ $active || "$payload" =~ $plan || "$payload" =~ $sandbox$nested$readonly ]]
+)
+
+# Codex identifies the launcher in the first rollout record. Ignore unreadable
+# files and oversized records, and never wait for a writer on a FIFO.
+codex_delegated() {
+  [[ "$payload" == *'"transcript_path"'* ]] || return 1
   "$NODE_BIN" - 3<<<"$payload" <<'JS'
 const fs = require("node:fs");
 const hook = JSON.parse(fs.readFileSync(3, "utf8"));
-function restricted(data) {
-  const policy = data?.sandbox_policy ?? data?.sandboxPolicy ?? data?.sandbox_mode ?? data?.sandbox;
-  return data?.permission_mode === "plan" ||
-    [data?.permission_mode, policy?.type, policy?.mode, policy].some(
-      value => typeof value === "string" && /^read[-_ ]?only$/i.test(value)
-    );
-}
-if (hook.stop_hook_active === true || restricted(hook)) process.exit(0);
-if (!hook.transcript_path) process.exit(1);
-
-const edit = /^(edit|write|multiedit|notebookedit|apply_patch|edit_file|write_file|replace_file_content)$/i;
-const git = /\bgit\s+(commit|merge|rebase|cherry-pick|am|revert|reset|add|rm|mv|stash)(?=\s|$|[;&|)"'\x60])/i;
-function mutation(call) {
-  const name = call.name ?? "";
-  if (edit.test(name)) return true;
-  let input = call.input ?? call.arguments;
-  if (typeof input === "string" && call.type === "function_call") {
-    try { input = JSON.parse(input); } catch { return false; }
-  }
-  // Codex can wrap tool invocations in an exec custom_tool_call.
-  if (name === "exec" && typeof input === "string") {
-    return /\btools\.apply_patch\s*\(/.test(input) ||
-      (/\btools\.exec_command\s*\(/.test(input) && git.test(input));
-  }
-  if (!/^(bash|shell|shell_command|exec_command|local_shell_call|powershell)$/i.test(name)) return false;
-  const cmd = input?.command ?? input?.cmd ?? input;
-  return git.test(Array.isArray(cmd) ? cmd.join(" ") : cmd);
-}
-
+if (typeof hook.transcript_path !== "string") process.exit(1);
 const fd = fs.openSync(hook.transcript_path, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
-const info = fs.fstatSync(fd);
-if (!info.isFile()) process.exit(1);
-const tail = Buffer.alloc(Math.min(info.size, 4 * 1024 * 1024));
-fs.readSync(fd, tail, 0, tail.length, info.size - tail.length);
-fs.closeSync(fd);
-let parsed = false;
-let changed = false;
-for (const line of tail.toString().split("\n")) {
-  let row;
-  try { row = JSON.parse(line); } catch { continue; } // Partial first or last line.
-  if (!row?.type) continue;
-  parsed = true;
-  const item = row.type === "response_item" ? row.payload : row;
-  if (restricted(row) || restricted(row.payload)) process.exit(0);
-  if (row.type === "assistant" && Array.isArray(row.message?.content)) {
-    changed ||= row.message.content.some(c => c?.type === "tool_use" && mutation(c));
-  } else if (item?.type === "function_call" || item?.type === "custom_tool_call") {
-    changed ||= mutation(item);
-  }
+if (!fs.fstatSync(fd).isFile()) process.exit(1);
+const line = Buffer.alloc(256 * 1024 + 1);
+let length = 0;
+while (length < line.length) {
+  const count = fs.readSync(fd, line, length, Math.min(4096, line.length - length));
+  if (!count) break;
+  const end = line.subarray(length, length + count).indexOf(10);
+  length += end < 0 ? count : end;
+  if (end >= 0) break;
 }
-// No usable records means the snapshot alone decides.
-process.exit(parsed && !changed ? 0 : 1);
+fs.closeSync(fd);
+if (length === line.length) process.exit(1);
+const row = JSON.parse(line.toString("utf8", 0, length));
+const source = row?.payload?.source;
+const delegated = source === "exec" || (source && typeof source === "object" && "subagent" in source);
+process.exit(row?.type === "session_meta" && delegated ? 0 : 1);
 JS
 }
 
 payload="$(cat || true)"
 event="Stop"
 if [[ -n "$payload" ]]; then
-  if ! event="$(json_field hook_event_name <<<"$payload")"; then
-    pattern='"hook_event_name"[[:space:]]*:[[:space:]]*"([^"]+)"'
-    [[ "$payload" =~ $pattern ]] || exit 0
-    event="${BASH_REMATCH[1]}"
-  fi
+  event="$(json_field hook_event_name)"
   [[ "$event" == "Stop" || "$event" == "SessionStart" ]] || exit 0
-  if [[ "$event" == "Stop" ]] && skip_stop 2>/dev/null; then
+  if [[ "$event" == "Stop" ]] && restricted_stop; then
     exit 0
   fi
 fi
-session_cwd="$(json_field cwd <<<"$payload")" || session_cwd=""
+session_cwd="$(json_field cwd)"
 
 mode="$(normalize_mode "${GUARDEX_CLAUDE_STOP_FINISH:-commit}")"
 if [[ "$mode" == "off" ]]; then
@@ -258,9 +237,14 @@ if [[ "$event" != "SessionStart" ]]; then
   if ! branch="$(git -C "$worktree_path" rev-parse --abbrev-ref HEAD 2>/dev/null)" || [[ "$branch" != agent/* ]]; then
     exit 0
   fi
+  # `claude -p` and the Agent SDK report sdk-*; the CLI and IDE extensions are interactive.
+  if [[ "${CLAUDE_CODE_ENTRYPOINT-}" == sdk-* ]] || codex_delegated 2>/dev/null; then
+    echo "[agent-claude-stop-finish] ${branch}: headless or delegated session; leaving the finish to its launcher" >&2
+    exit 0
+  fi
 fi
 
-session_id="$(json_field session_id <<<"$payload")" || session_id=""
+session_id="$(json_field session_id)"
 baseline=""
 if status="$(git -C "$worktree_path" status --porcelain -- . ":(exclude).omx/state/agent-file-locks.json" 2>/dev/null)" &&
    [[ -n "$session_id" ]]; then
