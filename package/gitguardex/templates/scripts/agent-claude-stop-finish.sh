@@ -76,7 +76,7 @@ if (typeof value === "string") process.stdout.write(value + "\n");
   # cwd with quotes, backslashes or \uXXXX is not truncated or left escaped.
   pattern="\"$key\""'[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)"'
   [[ "$payload" =~ $pattern ]] || return 0
-  local raw="${BASH_REMATCH[1]}" out="" ch hex
+  local raw="${BASH_REMATCH[1]}" out="" ch hex esc cp lo
   while [[ -n "$raw" ]]; do
     if [[ "${raw:0:1}" != '\' ]]; then
       out+="${raw:0:1}"; raw="${raw:1}"; continue
@@ -89,7 +89,32 @@ if (typeof value === "string") process.stdout.write(value + "\n");
         hex="${raw:0:4}"
         [[ "$hex" =~ ^[0-9a-fA-F]{4}$ ]] || return 0
         raw="${raw:4}"
-        out+="$(printf "\\u$hex")"
+        cp=$((16#$hex))
+        if (( cp >= 0xD800 && cp <= 0xDBFF )); then
+          # A surrogate pair is one code point outside the BMP.
+          hex="${raw:2:4}"
+          [[ "${raw:0:2}" == '\u' && "$hex" =~ ^[0-9a-fA-F]{4}$ ]] || return 0
+          lo=$((16#$hex))
+          (( lo >= 0xDC00 && lo <= 0xDFFF )) || return 0
+          raw="${raw:6}"
+          cp=$(( 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00) ))
+        elif (( cp == 0 || (cp >= 0xDC00 && cp <= 0xDFFF) )); then
+          return 0
+        fi
+        # Encode UTF-8 by hand: printf's \u depends on the locale, and command
+        # substitution would drop a trailing newline.
+        if (( cp < 0x80 )); then
+          printf -v esc '\\%03o' "$cp"
+        elif (( cp < 0x800 )); then
+          printf -v esc '\\%03o\\%03o' $((0xC0 | cp >> 6)) $((0x80 | (cp & 0x3F)))
+        elif (( cp < 0x10000 )); then
+          printf -v esc '\\%03o\\%03o\\%03o' $((0xE0 | cp >> 12)) $((0x80 | (cp >> 6 & 0x3F))) $((0x80 | (cp & 0x3F)))
+        else
+          printf -v esc '\\%03o\\%03o\\%03o\\%03o' $((0xF0 | cp >> 18)) $((0x80 | (cp >> 12 & 0x3F))) \
+            $((0x80 | (cp >> 6 & 0x3F))) $((0x80 | (cp & 0x3F)))
+        fi
+        printf -v ch "$esc"
+        out+="$ch"
         ;;
       *) return 0 ;;
     esac

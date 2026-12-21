@@ -141,9 +141,15 @@ defineSpawnSuite('agent-claude-stop-finish', () => {
       fs.symlinkSync(binary, path.join(fakeBin, name));
     }
     lane.env.PATH = fakeBin;
-    const odd = path.join(lane.repoDir, 'lane "q" \\b \u00e9 \\u0041');
+    lane.env.LC_ALL = 'C';
+    const odd = path.join(lane.repoDir, 'lane "q" \\b \u00e9 \u{1f600} \\u0041');
     fs.symlinkSync(lane.wt, odd);
     expectStop({ ...lane, wt: lane.repoDir }, { cwd: odd }, true);
+    // Hand-written escapes, as other JSON writers emit them: \u00e9 and a surrogate pair.
+    const escaped = JSON.stringify(odd)
+      .replace('\u00e9', '\\u00e9')
+      .replace('\u{1f600}', '\\ud83d\\ude00');
+    expectStop({ ...lane, wt: lane.repoDir }, `{"hook_event_name":"Stop","cwd":${escaped}}`, true);
   });
 
   test('Claude -p leaves finish to the launcher while CLI edits finish', () => {
