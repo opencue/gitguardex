@@ -405,10 +405,22 @@ test('heavy-only --rewrite queues Claude Bash work instead of rejecting it', { s
   assert.equal(again.stdout, '');
 
   assert.equal(hook(bashPayload('git status', repoRoot)).stdout, '');
+  // A background build/test is queued as well, with a longer wait for its slot.
   const background = hook({ ...bashPayload('pnpm test', repoRoot), tool_input: { command: 'pnpm test', run_in_background: true } });
-  assert.equal(background.status, 2);
-  assert.match(background.stderr, /background commands are not queued automatically/);
-  assert.ok(background.stderr.includes(`Run: ${path.join(bin, 'gx')} run-heavy -- bash -c 'pnpm test'`), background.stderr);
+  assert.equal(background.status, 0, background.stderr);
+  const bgInput = JSON.parse(background.stdout).hookSpecificOutput.updatedInput;
+  assert.equal(bgInput.run_in_background, true);
+  assert.equal(bgInput.command, `GUARDEX_HEAVY_WAIT_SECONDS=1800 ${path.join(bin, 'gx')} run-heavy -- bash -c 'pnpm test'`);
+  const bgChain = 'pnpm -r typecheck && node scripts/build-vercel.mjs';
+  const chained = hook({ ...bashPayload(bgChain, repoRoot), tool_input: { command: bgChain, run_in_background: true } });
+  assert.equal(chained.status, 0, chained.stderr);
+  assert.match(JSON.parse(chained.stdout).hookSpecificOutput.updatedInput.command, /run-heavy -- bash -c /);
+  // A dev server or watch process would hold the slot until killed: still refused, with the reason.
+  for (const server of ['pnpm build && pnpm dev', 'vite build && vite', 'pnpm --filter web build && pnpm --filter web exec vite preview', 'tsc --watch']) {
+    const blocked = hook({ ...bashPayload(server, repoRoot), tool_input: { command: server, run_in_background: true } });
+    assert.equal(blocked.status, 2, server);
+    assert.match(blocked.stderr, /looks like a dev server or watch process/, server);
+  }
   const codex = hook({ ...bashPayload('pnpm test', repoRoot), tool_name: 'exec_command', tool_input: { cmd: 'pnpm test' } });
   assert.equal(codex.status, 2);
   const noGx = hook(bashPayload('pnpm test', repoRoot), { PATH: '/nonexistent' });
