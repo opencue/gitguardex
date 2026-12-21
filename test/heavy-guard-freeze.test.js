@@ -89,6 +89,8 @@ function harness(t) {
         encoding: 'utf8',
         env: {
           ...process.env,
+          // Use the fixture's default reserve, not the invoking gx wrapper's.
+          GX_BUILD_GUARD_AVAILABLE_MIB: '',
           PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
           XDG_RUNTIME_DIR: dir,
           GX_GUARD_LOG: log,

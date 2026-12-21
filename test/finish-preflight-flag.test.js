@@ -1837,11 +1837,15 @@ test('runPreflight() reports human-readable message when spawnSync times out (ET
     return originalLoad.apply(this, arguments);
   };
 
+  // This mocked Python ENOENT exercises the optional queue's direct fallback.
+  const previousScope = process.env.GUARDEX_HEAVY_REQUIRE_SCOPE;
   let result;
   try {
+    delete process.env.GUARDEX_HEAVY_REQUIRE_SCOPE;
     const { runPreflight } = require(preflightPath);
     result = runPreflight(repoRoot, repoRoot, 'HEAD', null, {});
   } finally {
+    if (previousScope !== undefined) process.env.GUARDEX_HEAVY_REQUIRE_SCOPE = previousScope;
     Module._load = originalLoad;
     delete require.cache[preflightPath];
     fs.rmSync(repoRoot, { recursive: true, force: true });
