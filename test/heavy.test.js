@@ -727,6 +727,13 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   const stallOnly = guard(rows.filter(([pid]) => pid === 9000100), 20000).stdout;
   assert.match(stallOnly, /^Memory stalls \(20000 MiB free\); no build\/test\/Codex tree to stop\.$/m);
   assert.doesNotMatch(stallOnly, /CRITICAL/);
+  // Stalls with RAM free never stop an interactive Codex session (someone's terminal); a
+  // headless Codex worker still goes, and a real shortfall still reaches the session.
+  const interactive = rows.filter(([pid]) => pid === 9000100 || pid === 9000300)
+  assert.match(guard(interactive, 20000).stdout, /^Memory stalls \(20000 MiB free\); no build\/test\/Codex tree to stop\.$/m);
+  const worker = [...interactive, [9000600, 1, 300, 'node', 'node /usr/bin/codex exec do-a-task']]
+  assert.match(guard(worker, 20000).stdout, /^Memory stalls \(20000 MiB free\); stopping Codex worker tree pid 9000600/m);
+  assert.match(guard(interactive, 1000).stdout, /stopping interactive Codex tree pid 9000300/);
   mkdirSync(path.join(dir, 'gx-memory-guard'), { recursive: true });
   writeFileSync(path.join(dir, 'gx-memory-guard/last-stop'), `${Math.floor(Date.now() / 1000)}\n`);
   assert.equal(guard(rows, 20000).stdout, '');

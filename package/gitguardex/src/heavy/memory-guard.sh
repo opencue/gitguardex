@@ -235,10 +235,11 @@ classified() {
 
 # Print "<root-pid> <tier> <tree-MiB> <label>" for the unqueued job tree to stop:
 # lowest tier first (build/test, then headless Codex, then interactive Codex), then largest.
-# pick_job [skip-roots] [prefer-roots]: skipped roots (already frozen) are never
-# chosen; preferred roots (frozen trees that still hold RAM) beat everything.
+# pick_job [skip-roots] [prefer-roots] [max-tier]: skipped roots (already frozen) are never
+# chosen; preferred roots (frozen trees that still hold RAM) beat everything; a max tier
+# leaves higher tiers alone (memory stalls with RAM free never stop an interactive session).
 pick_job() {
-  classified | awk -v skip="${1:-}" -v prefer="${2:-}" '
+  classified | awk -v skip="${1:-}" -v prefer="${2:-}" -v maxtier="${3:-0}" '
   { pid=$1; pp[pid]=$2; rss[pid]=$3; t[pid]=$4; q[pid]=$5; c[pid]=$7; kids[$2]=kids[$2] " " pid
     a=$0; for (j=1;j<=7;j++) sub(/^ *[^ ]+ +/, "", a); label[pid]=a }
   # A tree ends at protected processes and queued scopes: they are other workloads.
@@ -249,7 +250,7 @@ pick_job() {
     n=split(skip, sa, " "); for (i=1;i<=n;i++) skipset[sa[i]]=1
     n=split(prefer, pa, " "); for (i=1;i<=n;i++) preferset[pa[i]]=1
     for (p in t) {
-      if (t[p] < 1 || q[p]) continue
+      if (t[p] < 1 || q[p] || (maxtier > 0 && t[p] > maxtier)) continue
       r=p; while ((pp[r] in t) && t[pp[r]]==t[p] && !q[pp[r]]) r=pp[r]  # job root: climb within one tier
       if (r in seen) continue; seen[r]=1
       if (r in skipset) continue
@@ -685,7 +686,9 @@ if (( host < critical || pressure )); then
   # Below critical frozen trees go first (they still hold RAM). Under pressure alone they are
   # skipped: a stopped tree causes no stalls, and its timeout/thaw decides its fate.
   if (( host < critical )); then read -r rpid rtier rmib rargs < <(pick_job '' "$prefer") || true
-  else read -r rpid rtier rmib rargs < <(pick_job "$prefer") || true; fi
+  # Stalls alone (RAM above critical): only builds, tests and headless Codex workers. An
+  # interactive Codex session is someone's terminal; it goes only on a real RAM shortfall.
+  else read -r rpid rtier rmib rargs < <(pick_job "$prefer" '' 2) || true; fi
   if [[ -n "${rpid:-}" ]]; then
     label=('' 'build/test' 'Codex worker' 'interactive Codex')
     if (( host < critical )); then cause="CRITICAL: ${host} MiB host headroom"; title="Low RAM: ${host} MiB free"
