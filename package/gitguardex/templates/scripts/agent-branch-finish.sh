@@ -181,7 +181,8 @@ finish_progress() {
     connector="╰─"
   fi
   finish_event "$stage" "$state" "$number" "$label" "$detail"
-  echo "[gx:finish] ${connector} ${symbol} ${number}/8  ${label}${detail:+ · ${detail}}" >&2 || true
+  # A closed progress reader must not kill the script with SIGPIPE; the subshell takes EPIPE instead.
+  ( trap '' PIPE; echo "[gx:finish] ${connector} ${symbol} ${number}/8  ${label}${detail:+ · ${detail}}" >&2 ) 2>/dev/null || true
 }
 
 finish_on_exit() {
@@ -2000,7 +2001,8 @@ cleanup_missing_merged_source_branch() {
   fi
 
   echo "[agent-branch-finish] Merged '${SOURCE_BRANCH}' into '${BASE_BRANCH}' via pr flow and found source branch/worktree already cleaned."
-  finish_progress finished cleanup "source branch/worktree already cleaned"
+  # In preflight-only mode the review gate still owns the outcome.
+  [[ "$PREFLIGHT_ONLY" == 1 ]] || finish_progress finished cleanup "source branch/worktree already cleaned"
   exit 0
 }
 
