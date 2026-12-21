@@ -1771,6 +1771,24 @@ test('gx doctor preserves stranded worktrees when GUARDEX_SKIP_AUTO_WORKTREE_PRU
 
 });
 
+test('doctor uses the origin to select fallback when the configured gh binary is missing', (t) => {
+  const previous = process.env.GUARDEX_GH_BIN;
+  process.env.GUARDEX_GH_BIN = 'missing-gh';
+  t.after(() => {
+    if (previous === undefined) delete process.env.GUARDEX_GH_BIN;
+    else process.env.GUARDEX_GH_BIN = previous;
+  });
+  const { autoFinishReadyAgentBranches } = require('../package/gitguardex/src/doctor');
+  t.mock.method(cp, 'spawnSync', (cmd, args) => {
+    if (cmd !== 'git') return { status: null };
+    const origin = args.includes('origin') || args.includes('remote.origin.url');
+    return { status: 0, stdout: origin ? `https://${args[1]}/example/repo.git` : '' };
+  });
+  const sweep = (host) => autoFinishReadyAgentBranches(host, { baseBranch: 'main' }).details;
+  assert.match(sweep('github.com')[0], /cannot verify GitHub PR history/);
+  assert.match(sweep('example.org')[0], /falling back to direct merge \+ push/);
+});
+
 // Pure classifier guard: a held merge (--no-auto-promote / guardex:merge-hold)
 // exits 0 with the PR open and the lane deliberately retained. It MUST classify
 // as pending — anything else sends the doctor sandbox cleanup after a live held

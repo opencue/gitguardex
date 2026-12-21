@@ -976,7 +976,7 @@ function autoFinishReadyAgentBranches(repoRoot, options = {}) {
     summary.details.push('origin remote missing; falling back to local direct merge (no push, no PR).');
   } else if (!ghAvailable) {
     fallbackMode = 'direct';
-    if (!explicitGhBin && !originRemoteLooksLikeGithub(repoRoot)) {
+    if (!originRemoteLooksLikeGithub(repoRoot)) {
       summary.details.push('origin remote is not GitHub; falling back to direct merge + push.');
     } else {
       summary.enabled = false;
