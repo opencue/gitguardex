@@ -414,7 +414,9 @@ test('heavy-only --rewrite queues Claude Bash work instead of rejecting it', { s
   const partial = hook({ ...bashPayload(mixed, repoRoot), tool_input: { command: mixed, run_in_background: true } });
   assert.equal(partial.status, 2);
   assert.ok(partial.stderr.includes('Not queued: node scripts/build-vercel.mjs > b.log 2>&1'), partial.stderr);
-  assert.ok(partial.stderr.includes(`Run: ${path.join(bin, 'gx')} run-heavy -- node scripts/build-vercel.mjs > b.log 2>&1`), partial.stderr);
+  assert.match(partial.stderr, /put `gx run-heavy --` in front of that step where it stands/);
+  // The Run line still queues the whole command, so cd, variables and pipes keep their meaning.
+  assert.ok(partial.stderr.includes(`Run: ${path.join(bin, 'gx')} run-heavy -- bash -c 'gx run-heavy -- pnpm test > a.log;`), partial.stderr);
   const codex = hook({ ...bashPayload('pnpm test', repoRoot), tool_name: 'exec_command', tool_input: { cmd: 'pnpm test' } });
   assert.equal(codex.status, 2);
   const noGx = hook(bashPayload('pnpm test', repoRoot), { PATH: '/nonexistent' });

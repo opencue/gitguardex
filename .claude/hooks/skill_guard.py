@@ -2372,19 +2372,17 @@ def heavy_block_message(tool_input: dict, shell_command: str, rewrite: bool) -> 
     # In a long command where most heavy steps are already queued, name the step that is not:
     # "wrap the whole thing" hides which part the guard objected to.
     culprits = unqueued_heavy_parts(shell_command)
+    named = ""
     if culprits:
-        culprit = culprits[0]
-        wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- {culprit}"
-        if len(wrapped) > 600:
-            wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- <that command>"
-        named = "\n[gx] Not queued: " + (culprit if len(culprit) <= 300 else culprit[:297] + "...")
+        culprit = culprits[0] if len(culprits[0]) <= 300 else culprits[0][:297] + "..."
+        named = f"\n[gx] Not queued: {culprit}"
         if len(culprits) > 1:
             named += f" (and {len(culprits) - 1} more)"
-    else:
-        named = ""
-        wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- bash -c {shlex.quote(shell_command)}"
-        if len(wrapped) > 600:
-            wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- <command>"
+        # Prefixing the step where it stands keeps its cd, variables and pipes; the line below queues everything.
+        named += "\n[gx] Either put `gx run-heavy --` in front of that step where it stands, or queue the whole command"
+    wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- bash -c {shlex.quote(shell_command)}"
+    if len(wrapped) > 600:
+        wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- <command>"
     if not gx:
         reason = "gx is not on PATH, so it could not be queued automatically. Install gitguardex or add it to PATH"
     elif rewrite and tool_input.get("run_in_background"):
