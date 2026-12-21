@@ -2313,10 +2313,11 @@ def ensure_main_rs_lock(file_path: str, session_id: str) -> str | None:
 
 # Long-running processes that never finish on their own: queueing one would hold a heavy slot until it is killed.
 LONG_RUNNING_RE = re.compile(
-    r"(?:^|[\s;&|(])(?:"
-    r"(?:pnpm|npm|yarn|bun)(?:\s+--?\S+)*(?:\s+run)?\s+(?:dev|start|serve|preview|watch)\b"
-    r"|(?:npx\s+|pnpm\s+exec\s+)?vite(?:\s+(?:dev|serve|preview))?\s*(?:$|[;&|)])"
-    r"|next\s+(?:dev|start)\b|tsx\s+watch\b|nodemon\b|--watch\b|\bwatch\s+-n\b"
+    r"(?:^|[\s;&|(\"'`])(?:"
+    r"(?:pnpm|npm|yarn|bun)(?:\s+(?:-C|-F|--filter|--prefix|--dir|--cwd|workspace)(?:=\S+|\s+\S+)|\s+--?\S+)*"
+    r"(?:\s+run)?\s+(?:dev|start|serve|preview|watch|[\w-]+:(?:dev|watch|serve))\b"
+    r"|(?:npx\s+|pnpm\s+exec\s+|bunx\s+)?vite(?=\s|$|[;&|)\"'])(?!\s+(?:build|optimize)\b)"
+    r"|next\s+(?:dev|start)\b|tsx\s+watch\b|nodemon\b|--watch\w*\b|\btsc\s+(?:-w|--watch)\b|\bwatch\s+-n\b"
     r")"
 )
 
@@ -2359,6 +2360,7 @@ def heavy_block_message(tool_input: dict, shell_command: str, rewrite: bool) -> 
         reason = ("this background command looks like a dev server or watch process, which never finishes, so it is not "
                   "queued (it would hold a heavy slot until killed). Start the server without the build/test steps, "
                   "and run those separately — they are queued for you, in the background too")
+        return f"[gx] {reason}."
     else:
         reason = "this build, test, or dev server must run in the heavy queue"
     return f"[gx] {reason}.\n[gx] Run: {wrapped}"

@@ -416,11 +416,21 @@ test('heavy-only --rewrite queues Claude Bash work instead of rejecting it', { s
   assert.equal(chained.status, 0, chained.stderr);
   assert.match(JSON.parse(chained.stdout).hookSpecificOutput.updatedInput.command, /run-heavy -- bash -c /);
   // A dev server or watch process would hold the slot until killed: still refused, with the reason.
-  for (const server of ['pnpm build && pnpm dev', 'vite build && vite', 'pnpm --filter web build && pnpm --filter web exec vite preview', 'tsc --watch']) {
+  for (const server of [
+    'pnpm build && pnpm dev', 'vite build && vite', 'pnpm --filter web build && pnpm --filter web exec vite preview',
+    'tsc --watch', 'pnpm build && pnpm --filter web dev', 'npm run build && npm --prefix web run dev',
+    'pnpm build && yarn workspace web dev', 'vite build && vite --port 3000', 'pnpm build && npx vite --host',
+    'pnpm build && vite preview --port 4173', 'pnpm build && pnpm test:watch', 'pnpm build && tsc -w',
+    'pnpm test -- --watchAll', 'bash -c "pnpm build && pnpm dev"',
+  ]) {
     const blocked = hook({ ...bashPayload(server, repoRoot), tool_input: { command: server, run_in_background: true } });
     assert.equal(blocked.status, 2, server);
     assert.match(blocked.stderr, /looks like a dev server or watch process/, server);
+    assert.doesNotMatch(blocked.stderr, /Run: /, server);
   }
+  // A plain vite build stays a queued build.
+  const viteBuild = hook({ ...bashPayload('vite build', repoRoot), tool_input: { command: 'vite build', run_in_background: true } });
+  assert.equal(viteBuild.status, 0, viteBuild.stderr);
   const codex = hook({ ...bashPayload('pnpm test', repoRoot), tool_name: 'exec_command', tool_input: { cmd: 'pnpm test' } });
   assert.equal(codex.status, 2);
   const noGx = hook(bashPayload('pnpm test', repoRoot), { PATH: '/nonexistent' });
