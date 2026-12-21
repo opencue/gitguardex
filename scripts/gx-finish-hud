@@ -43,13 +43,14 @@ MARK = {
     "finished": ("●", "\033[32m"),
 }
 STALE_AFTER = 20 * 60       # a run with no event for this long is dead, not running
+ABORT_GRACE = 30            # allow a final journal write after the process exits
 LINGER_AFTER_END = 3 * 60   # keep a successful result visible for a moment
 LINGER_AFTER_FAIL = 15 * 60  # a stop stays visible long enough to be noticed
 MAX_RUNS = 3
 LOG_TAIL_BYTES = 96 * 1024
 # FINISH_RUN_ID_RE in src/finish/event-location.js, plus the journal suffix.
 JOURNAL = re.compile(
-    r"finish-[a-z0-9]+-[0-9]+-[a-f0-9]{8}(?:-tmux-[1-9]\d*-p(?:0|[1-9]\d*))?\.jsonl", re.ASCII,
+    r"finish-[a-z0-9]+-(?P<pid>[0-9]+)-[a-f0-9]{8}(?:-tmux-[1-9]\d*-p(?:0|[1-9]\d*))?\.jsonl", re.ASCII,
 )
 # Strip terminal strings (including OSC hyperlinks), CSI and short ESC sequences.
 ESCAPES = re.compile(
@@ -185,16 +186,34 @@ def failure_cause(log_path):
     return short(command or count, 40)
 
 
-def summarize(path, stages, branch, mtime, now):
+def process_gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (PermissionError, OverflowError):
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            # The parenthesized process name can itself contain spaces and ')'.
+            return fh.read().rpartition(b") ")[2][:1] in (b"Z", b"X")
+    except OSError:
+        return False  # No readable procfs. Keep the successful signal probe.
+
+
+def summarize(path, stages, branch, mtime, now, pid):
     age = now - mtime
     failed = [k for k, _ in STAGES if stages.get(k, {}).get("state") == "failed"]
+    running = [k for k, _ in STAGES if stages.get(k, {}).get("state") == "running"]
     final = stages.get(STAGES[-1][0], {}).get("state")
     merge = stages.get("merge", {})
     reason = short(merge.get("detail"), 44) if merge.get("state") == "skipped" else ""
     if reason not in ("merge hold active", "PR left pending"):
         reason = ""
     ended = bool(failed or reason) or final in DONE or final == "skipped"
-    if ended and age > (LINGER_AFTER_FAIL if failed else LINGER_AFTER_END):
+    aborted = not ended and age > ABORT_GRACE and process_gone(pid)
+    linger = LINGER_AFTER_FAIL if failed or aborted else LINGER_AFTER_END
+    if (ended or aborted) and age > linger:
         return None
 
     marks = []
@@ -232,9 +251,15 @@ def summarize(path, stages, branch, mtime, now):
         if pr_num:
             body += f"PR #{pr_num.group(1)} · "
         body += f"{DIM}{fmt_age(age)} ezelőtt{RESET}"
+    elif aborted:
+        stage = running[-1] if running else next(
+            k for k, _ in STAGES if stages.get(k, {}).get("state") not in DONE | {"skipped"}
+        )
+        head = f"{RED}{BOLD}GX megszakadt{RESET}"
+        body = f"{RED}{STAGE_KEYS[stage]}{RESET} · {YELLOW}folyamat már nem fut{RESET}"
+        body += f" · {DIM}{fmt_age(age)} ezelőtt{RESET}"
     else:
         settled = sum(stages.get(k, {}).get("state") in DONE | {"skipped"} for k, _ in STAGES)
-        running = [k for k, _ in STAGES if stages.get(k, {}).get("state") == "running"]
         head = f"{BOLD}GX {settled}/{len(STAGES)}{RESET}"
         if running:
             event = stages[running[-1]]
@@ -276,7 +301,8 @@ def main():
         except OSError:
             continue
         for name in names:
-            if not JOURNAL.fullmatch(name) or (own and not name.endswith(own + ".jsonl")):
+            match = JOURNAL.fullmatch(name)
+            if not match or (own and not name.endswith(own + ".jsonl")):
                 continue
             path = os.path.join(directory, name)
             try:
@@ -287,10 +313,10 @@ def main():
             if stat.S_ISREG(info.st_mode) and now - info.st_mtime <= max(STALE_AFTER, LINGER_AFTER_FAIL):
                 # Attempt order comes from the start time createRunId() encodes in base 36;
                 # an older attempt may still append events after a newer one has ended.
-                files.append((int(name.split("-")[1], 36), info.st_mtime, path))
+                files.append((int(name.split("-")[1], 36), info.st_mtime, path, int(match["pid"])))
 
     rows, seen = [], set()
-    for _started, mtime, path in sorted(files, reverse=True):
+    for _started, mtime, path, pid in sorted(files, reverse=True):
         try:
             stages, last = read_run(path)
             if not last:
@@ -298,7 +324,7 @@ def main():
             branch = last.get("branch")
             if branch in seen:
                 continue
-            row = summarize(path, stages, branch, mtime, now)
+            row = summarize(path, stages, branch, mtime, now, pid)
         except Exception:
             continue  # a malformed journal hides nothing else of its branch
         # A hidden successful retry still supersedes an older failure.

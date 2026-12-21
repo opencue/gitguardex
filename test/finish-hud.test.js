@@ -1,5 +1,5 @@
 const { test, assert } = require('./helpers/install-test-helpers');
-const { execFileSync, spawnSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -66,7 +66,8 @@ test(
     );
 
     assert.equal(six.length, 1);
-    assert.match(six[0], /^GX \d\/8 .*feature-one$/);
+    // startRun's child has exited, but the last event is still within the grace period.
+    assert.match(six[0], /^GX 0\/8 .*Review · AI review running .*feature-one$/);
     assert.equal(eight.length, 1);
     assert.match(eight[0], /feature-two$/);
     assert.deepEqual(other, [], 'a pane without its own run shows no GX row');
@@ -96,6 +97,60 @@ function journal(root, branch, events, id = 'finish-a-1-deadbeef') {
 
 const python = { skip: !hasPython && 'python3 missing' };
 const heartbeat = { stage: 'review', kind: 'heartbeat', state: 'running' };
+
+test('a dead finish process between stages lingers like a failure', python, (t) => {
+  const root = repo(t);
+  const { pid } = spawnSync(process.execPath, ['-e', ''], { stdio });
+  const file = journal(
+    root,
+    'aborted',
+    [
+      { stage: 'prepare', state: 'complete' },
+      { stage: 'review', state: 'skipped' },
+      { stage: 'autofix', state: 'skipped' },
+      { stage: 'ci', state: 'skipped' }
+    ],
+    `finish-a-${pid}-deadbeef`
+  );
+  const now = Date.now() / 1000;
+  fs.utimesSync(file, now, now - 20);
+  assert.match(hud(root)[0], /^GX 4\/8 .*vár ·/);
+  fs.utimesSync(file, now, now - 600);
+  assert.match(hud(root)[0], /^GX megszakadt .*Előtesztek · folyamat már nem fut ·/);
+  fs.utimesSync(file, now, now - 901);
+  assert.deepEqual(hud(root), []);
+});
+
+test('a live finish process still waits between stages', python, (t) => {
+  const root = repo(t);
+  const file = journal(
+    root,
+    'live',
+    [{ stage: 'prepare', state: 'complete' }],
+    `finish-a-${process.pid}-deadbeef`
+  );
+  fs.utimesSync(file, 0, Date.now() / 1000 - 60);
+  assert.match(hud(root)[0], /^GX 1\/8 .*vár · .* óta nincs esemény/);
+});
+
+test('an unreaped finish process is gone after the grace period', python, (t) => {
+  if (!fs.existsSync('/proc/self/stat')) return t.skip('requires Linux procfs');
+  const root = repo(t);
+  // Keep the event loop synchronous so Node cannot reap the child before the HUD runs.
+  const child = spawn('true', [], { stdio: 'ignore' });
+  const file = journal(
+    root,
+    'zombie',
+    [{ stage: 'review', state: 'running' }],
+    `finish-a-${child.pid}-deadbeef`
+  );
+  fs.utimesSync(file, 0, Date.now() / 1000 - 60);
+  const deadline = Date.now() + 1000;
+  while (!fs.readFileSync(`/proc/${child.pid}/stat`, 'utf8').includes(') Z ')) {
+    assert.ok(Date.now() < deadline, 'child did not become a zombie');
+  }
+  assert.match(hud(root)[0], /^GX megszakadt .*Review · folyamat már nem fut ·/);
+});
 
 test('late heartbeats cannot reopen settled stages', python, (t) => {
   const root = repo(t);
