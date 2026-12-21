@@ -9,6 +9,7 @@ const { test } = require('node:test');
 // Not the queue settings or the processor load of the machine the tests run on.
 process.env.XDG_CONFIG_HOME = '/nonexistent';
 process.env.GUARDEX_HEAVY_CPU_PRESSURE = '0';
+delete process.env.GX_BUILD_GUARD_AVAILABLE_MIB;
 
 const root = path.join(__dirname, '..');
 const cli = path.join(root, 'package/gitguardex/bin/multiagent-safety.js');

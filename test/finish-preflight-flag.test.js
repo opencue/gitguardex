@@ -463,6 +463,8 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     GIT_CONFIG_VALUE_0: '/dev/null',
     PREFLIGHT_COUNTER: path.join(root, 'counter')
   };
+  // Only the cases simulating generated progress should strip their event IDs.
+  delete env.GUARDEX_FINISH_INTERNAL_EVENTS;
   const git = (...args) =>
     cp.execFileSync('git', args, { cwd: repoDir, env, encoding: 'utf8' }).trim();
   git('init', '-qb', 'main');
@@ -1837,11 +1839,15 @@ test('runPreflight() reports human-readable message when spawnSync times out (ET
     return originalLoad.apply(this, arguments);
   };
 
+  // This mocked Python ENOENT exercises the optional queue's direct fallback.
+  const previousScope = process.env.GUARDEX_HEAVY_REQUIRE_SCOPE;
   let result;
   try {
+    delete process.env.GUARDEX_HEAVY_REQUIRE_SCOPE;
     const { runPreflight } = require(preflightPath);
     result = runPreflight(repoRoot, repoRoot, 'HEAD', null, {});
   } finally {
+    if (previousScope !== undefined) process.env.GUARDEX_HEAVY_REQUIRE_SCOPE = previousScope;
     Module._load = originalLoad;
     delete require.cache[preflightPath];
     fs.rmSync(repoRoot, { recursive: true, force: true });
