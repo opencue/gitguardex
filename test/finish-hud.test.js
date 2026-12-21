@@ -245,3 +245,22 @@ test('merged runs show PR numbers from review-gate details and URLs', python, (t
     assert.match(hud(root)[0], /^GX merge kész .*PR #123 ·/);
   }
 });
+
+test('a newer attempt wins even if an older one wrote last', python, (t) => {
+  const root = repo(t);
+  const older = journal(root, 'overlap', [{ stage: 'cleanup', state: 'finished' }]);
+  const newer = journal(root, 'overlap', [{ stage: 'ci', state: 'failed' }], 'finish-b-2-deadbeef');
+  const now = Date.now() / 1000;
+  fs.utimesSync(older, now, now - 240);
+  fs.utimesSync(newer, now, now - 300);
+  const rows = hud(root);
+  assert.ok(!rows.some((row) => row.includes('merge kész')), rows.join('\n'));
+  assert.match(rows[0], /GX megállt .*CI/);
+});
+
+test('a malformed newer journal does not hide an older failure', python, (t) => {
+  const root = repo(t);
+  journal(root, 'broken', [{ stage: 'ci', state: 'failed' }]);
+  journal(root, 'broken', [{ stage: 'review', state: [] }], 'finish-b-2-deadbeef');
+  assert.match(hud(root)[0], /GX megállt .*CI/);
+});
