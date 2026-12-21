@@ -1259,6 +1259,97 @@ exit 1
   assert.equal(result.stdout.trim(), '', 'agent branch should be deleted on origin');
 });
 
+function setupStaleRemoteLane(branch, { landed }) {
+  const { repoDir } = createBootstrappedRepo({ committed: true });
+  attachOriginRemote(repoDir);
+  let result = runCmd('git', ['checkout', '-b', branch], repoDir);
+  assert.equal(result.status, 0, result.stderr);
+  commitFile(repoDir, 'stale-lane.txt', 'lane\n', 'old lane subject');
+  result = runCmd('git', ['push', '-u', 'origin', branch], repoDir);
+  assert.equal(result.status, 0, result.stderr);
+  const remoteHead = runCmd('git', ['rev-parse', 'HEAD'], repoDir).stdout.trim();
+
+  result = runCmd('git', ['checkout', 'dev'], repoDir);
+  assert.equal(result.status, 0, result.stderr);
+  if (landed) {
+    result = runCmd('git', ['merge', '--squash', branch], repoDir);
+    assert.equal(result.status, 0, result.stderr);
+    commitAll(repoDir, 'squash merge old lane', { allowProtectedBaseWrite: true });
+  }
+  fs.writeFileSync(path.join(repoDir, 'newer.txt'), 'newer\n');
+  commitAll(repoDir, 'unrelated newer base commit', { allowProtectedBaseWrite: true });
+  result = runHumanCmd('git', ['push', 'origin', 'dev'], repoDir);
+  assert.equal(result.status, 0, result.stderr);
+
+  const callLog = path.join(repoDir, '.git', 'gh-calls.log');
+  // Answers the merged lookup only for the head that really landed, as GitHub does.
+  const { fakePath } = createFakeGhScript(`
+echo "$*" >> "${callLog}"
+if [[ "$1" == "pr" && "$2" == "list" && " $* " == *" --state merged "* ]]; then
+  if [[ "\${GX_TEST_LANDED}" == 1 && "$*" == *"${remoteHead}"* ]]; then
+    printf 'MERGED\\x1f2026-04-22T21:37:13Z\\x1fhttps://example.test/pr/landed\\n'
+  fi
+  exit 0
+fi
+if [[ "$1" == "pr" && "$2" == "list" && " $* " == *" --state open "* ]]; then
+  echo "\${GX_TEST_OPEN_PRS:-0}"
+  exit 0
+fi
+if [[ "$1" == "pr" && "$2" == "create" ]]; then
+  echo "a pull request for branch already exists" >&2
+  exit 1
+fi
+if [[ "$1" == "pr" && "$2" == "view" && " $* " == *" --json url "* ]]; then
+  echo "https://example.test/pr/open"
+  exit 0
+fi
+exit 0
+`);
+  const finish = (env = {}) => runBranchFinish(
+    ['--branch', branch, '--base', 'dev', '--mode', 'pr', '--cleanup'],
+    repoDir,
+    { GUARDEX_GH_BIN: fakePath, ...env },
+  );
+  return { repoDir, finish, calls: () => fs.readFileSync(callLog, 'utf8') };
+}
+
+test('agent-branch-finish does not reopen a squash-merged lane whose commits auto-sync dropped', () => {
+  const branch = 'agent/test-landed-lane';
+  const { repoDir, finish, calls } = setupStaleRemoteLane(branch, { landed: true });
+  const result = finish({ GX_TEST_LANDED: '1' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stderr, /remote head already landed in a merged PR; skipping new PR creation/);
+  assert.doesNotMatch(calls(), /^pr (create|merge)/m);
+  const remote = runCmd('git', ['ls-remote', '--heads', 'origin', branch], repoDir);
+  assert.equal(remote.stdout.trim(), '', 'landed lane should be deleted on origin');
+});
+
+test('agent-branch-finish refuses an empty lane without a matching merged PR and keeps its branches', () => {
+  const branch = 'agent/test-empty-lane';
+  const { repoDir, finish, calls } = setupStaleRemoteLane(branch, { landed: true });
+  const result = finish();
+  assert.equal(result.status, 1, result.stderr || result.stdout);
+  assert.match(result.stderr, /no commits beyond origin\/dev; refusing to push or open a PR/);
+  assert.doesNotMatch(calls(), /^pr (create|merge)/m);
+  assert.notEqual(runCmd('git', ['ls-remote', '--heads', 'origin', branch], repoDir).stdout.trim(), '');
+  assert.equal(runCmd('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], repoDir).status, 0);
+});
+
+test('agent-branch-finish opens no PR from a stale remote head after a rejected push', () => {
+  const { finish, calls } = setupStaleRemoteLane('agent/test-rejected-push', { landed: false });
+  const result = finish();
+  assert.equal(result.status, 1, result.stderr || result.stdout);
+  assert.match(result.stderr, /refusing to open a PR from the stale remote head/);
+  assert.doesNotMatch(calls(), /^pr (create|merge)/m);
+});
+
+test('agent-branch-finish still reuses an open PR when the push after auto-sync is rejected', () => {
+  const { finish, calls } = setupStaleRemoteLane('agent/test-rejected-open', { landed: false });
+  const result = finish({ GX_TEST_OPEN_PRS: '1' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(calls(), /^pr merge/m);
+});
+
 test('agent-branch-finish reports why a merged branch still checked out in another worktree is kept', () => {
   const { repoDir } = createBootstrappedRepo({ committed: true });
   attachOriginRemote(repoDir);
