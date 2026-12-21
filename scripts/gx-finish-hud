@@ -285,10 +285,12 @@ def main():
                 continue
             # Older files cannot be visible under any outcome.
             if stat.S_ISREG(info.st_mode) and now - info.st_mtime <= max(STALE_AFTER, LINGER_AFTER_FAIL):
-                files.append((info.st_mtime, path))
+                # Attempt order comes from the start time createRunId() encodes in base 36;
+                # an older attempt may still append events after a newer one has ended.
+                files.append((int(name.split("-")[1], 36), info.st_mtime, path))
 
     rows, seen = [], set()
-    for mtime, path in sorted(files, reverse=True):
+    for _started, mtime, path in sorted(files, reverse=True):
         try:
             stages, last = read_run(path)
             if not last:
@@ -296,11 +298,11 @@ def main():
             branch = last.get("branch")
             if branch in seen:
                 continue
-            # A hidden successful retry still supersedes an older failure.
-            seen.add(branch)
             row = summarize(path, stages, branch, mtime, now)
         except Exception:
-            continue
+            continue  # a malformed journal hides nothing else of its branch
+        # A hidden successful retry still supersedes an older failure.
+        seen.add(branch)
         if not row:
             continue
         rows.append(row)
