@@ -572,8 +572,8 @@ test('doctor never resubmits retired branches or guesses when PR history is unav
 if [[ "$1" == "--version" ]]; then exit 0; fi
 if [[ "$1 $2" == "pr list" && "$*" == *"--base main"* ]]; then
   case "$*" in
-    *"--head ${readyBranch} "*) echo '[{"number":12,"state":"MERGED"}]' ;;
-    *"--head agent/planner/closed "*) echo '[{"number":13,"state":"CLOSED"}]' ;;
+    *"--head ${readyBranch} "*) echo '[{"number":14,"state":"OPEN","isCrossRepository":true},{"number":12,"state":"MERGED","isCrossRepository":false}]' ;;
+    *"--head agent/planner/closed "*) echo '[{"number":13,"state":"CLOSED","isCrossRepository":false}]' ;;
     *"--head agent/planner/offline "*) exit 1 ;;
     *) echo 'invalid' ;;
   esac
@@ -604,7 +604,10 @@ test('doctor auto-finishes clean pending agent branches against the current loca
 
   const ghLogPath = path.join(repoDir, '.doctor-auto-finish-gh.log');
   const { fakePath: fakeGhPath } = createFakeGhScript(`
-if [[ "$1 $2" == "pr list" ]]; then echo '[]'; exit 0; fi
+if [[ "$1 $2" == "pr list" ]]; then
+  echo '[{"number":15,"state":"CLOSED","isCrossRepository":true}]'
+  exit 0
+fi
 LOG_PATH="${ghLogPath}"
 echo "$*" >> "$LOG_PATH"
 if [[ "$1" == "--version" ]]; then
@@ -693,7 +696,7 @@ test('doctor auto-finish preserves each lane recorded base instead of forcing th
   const { fakePath: fakeGhPath } = createFakeGhScript(`
 echo "$*" >> "${ghLogPath}"
 if [[ "$1 $2" == "pr list" && "$*" == *"--base dev"* ]]; then
-  echo '[{"number":42,"state":"OPEN"}]'
+  echo '[{"number":43,"state":"CLOSED","isCrossRepository":false},{"number":42,"state":"OPEN","isCrossRepository":false}]'
   exit 0
 fi
 if [[ "$1" == "--version" ]]; then
@@ -730,6 +733,8 @@ exit 1
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 
   const ghCalls = fs.readFileSync(ghLogPath, 'utf8');
+  assert.match(ghCalls, /pr list .*--state all .*isCrossRepository/);
+  assert.doesNotMatch(ghCalls, /pr list .*--limit 1 /);
   assert.match(
     ghCalls,
     new RegExp(`pr create --base dev --head ${escapeRegexLiteral(readyBranch)}(?: |$)`),

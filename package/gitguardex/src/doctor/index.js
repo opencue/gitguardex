@@ -889,23 +889,32 @@ function runAutoShipGateForBranch({ autoShip, fallbackMode, repoRoot, branch, ba
 // Squash merges leave the old commits ahead of base. A retired lane needs an
 // explicit finish (or a new open PR), not another unattended submission.
 function doctorPrSkipReason(repoRoot, ghBin, branch, base) {
-  const result = run(ghBin, [
-    'pr', 'list', '--head', branch, '--base', base, '--state', 'all',
-    '--limit', '1', '--json', 'number,state',
-  ], { cwd: repoRoot, timeout: 15_000 });
   const unknown = 'unable to verify PR history; retry or finish manually.';
-  if (result.status !== 0) return unknown;
-  let prs;
-  try {
-    prs = JSON.parse(result.stdout);
-  } catch {
-    return unknown;
+  // A full result can hide an older reopened PR or a local PR behind fork PRs.
+  for (let limit = 100; ; limit *= 2) {
+    const result = run(ghBin, [
+      'pr', 'list', '--head', branch, '--base', base, '--state', 'all',
+      '--limit', String(limit), '--json', 'number,state,isCrossRepository',
+    ], { cwd: repoRoot, timeout: 15_000 });
+    if (result.status !== 0) return unknown;
+    let prs;
+    try {
+      prs = JSON.parse(result.stdout);
+    } catch {
+      return unknown;
+    }
+    if (!Array.isArray(prs)) return unknown;
+    let retired;
+    for (const pr of prs) {
+      if (typeof pr?.isCrossRepository !== 'boolean') return unknown;
+      if (pr.isCrossRepository) continue;
+      if (!Number.isInteger(pr.number) || !['OPEN', 'MERGED', 'CLOSED'].includes(pr.state)) return unknown;
+      if (pr.state === 'OPEN') return '';
+      retired ??= pr;
+    }
+    if (prs.length === limit) continue;
+    return retired ? `PR #${retired.number} is ${retired.state}; finish manually to reuse this branch.` : '';
   }
-  if (!Array.isArray(prs)) return unknown;
-  if (prs.length === 0) return '';
-  const [pr] = prs;
-  if (!Number.isInteger(pr?.number) || !['OPEN', 'MERGED', 'CLOSED'].includes(pr.state)) return unknown;
-  return pr.state === 'OPEN' ? '' : `PR #${pr.number} is ${pr.state}; finish manually to reuse this branch.`;
 }
 
 function autoFinishReadyAgentBranches(repoRoot, options = {}) {
