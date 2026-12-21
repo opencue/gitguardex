@@ -2363,7 +2363,10 @@ def unqueued_heavy_parts(shell_command: str) -> list[str]:
         return []
     if len(parts) < 2:
         return []
-    return [part for part in parts if unqueued_heavy_command(part)]
+    # Only simple commands can take a `gx run-heavy --` prefix where they stand: not loop/if bodies or groups.
+    keywords = {"if", "then", "else", "elif", "do", "while", "until", "for", "case", "select", "!", "time", "fi", "done", "esac"}
+    simple = [part for part in parts if part.split(None, 1)[0] not in keywords and not part.startswith(("(", "{"))]
+    return [part for part in simple if unqueued_heavy_command(part)]
 
 
 def heavy_block_message(tool_input: dict, shell_command: str, rewrite: bool) -> str:
