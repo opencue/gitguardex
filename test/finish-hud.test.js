@@ -66,7 +66,8 @@ test(
     );
 
     assert.equal(six.length, 1);
-    assert.match(six[0], /^GX \d\/8 .*feature-one$/);
+    // startRun's child process has already exited.
+    assert.match(six[0], /^GX megszakadt .*Review · folyamat már nem fut .*feature-one$/);
     assert.equal(eight.length, 1);
     assert.match(eight[0], /feature-two$/);
     assert.deepEqual(other, [], 'a pane without its own run shows no GX row');
@@ -96,6 +97,38 @@ function journal(root, branch, events, id = 'finish-a-1-deadbeef') {
 
 const python = { skip: !hasPython && 'python3 missing' };
 const heartbeat = { stage: 'review', kind: 'heartbeat', state: 'running' };
+
+test('a dead finish process between stages lingers like a failure', python, (t) => {
+  const root = repo(t);
+  const { pid } = spawnSync(process.execPath, ['-e', ''], { stdio });
+  const file = journal(
+    root,
+    'aborted',
+    [
+      { stage: 'prepare', state: 'complete' },
+      { stage: 'review', state: 'skipped' },
+      { stage: 'autofix', state: 'skipped' },
+      { stage: 'ci', state: 'skipped' }
+    ],
+    `finish-a-${pid}-deadbeef`
+  );
+  const now = Date.now() / 1000;
+  fs.utimesSync(file, now, now - 600);
+  assert.match(hud(root)[0], /^GX megszakadt .*Előtesztek · folyamat már nem fut ·/);
+  fs.utimesSync(file, now, now - 901);
+  assert.deepEqual(hud(root), []);
+});
+
+test('a live finish process still waits between stages', python, (t) => {
+  const root = repo(t);
+  journal(
+    root,
+    'live',
+    [{ stage: 'prepare', state: 'complete' }],
+    `finish-a-${process.pid}-deadbeef`
+  );
+  assert.match(hud(root)[0], /^GX 1\/8 .*vár · .* óta nincs esemény/);
+});
 
 test('late heartbeats cannot reopen settled stages', python, (t) => {
   const root = repo(t);
