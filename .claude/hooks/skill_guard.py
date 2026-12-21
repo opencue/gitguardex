@@ -2322,12 +2322,69 @@ def queued_heavy_tool_input(tool_input: dict, shell_command: str) -> "dict | Non
     return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- bash -c {shlex.quote(shell_command)}"}
 
 
+def top_level_shell_parts(command: str) -> list[str]:
+    """Split a command at top-level ; && || | & and newlines, outside quotes, groups and substitutions."""
+    parts: list[str] = []
+    start = depth = 0
+    quote = ""
+    i = 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c == "\\":
+            i += 2
+            continue
+        elif c in "'\"":
+            quote = c
+        elif c in "({":
+            depth += 1
+        elif c in ")}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and (c in ";\n|" or (c == "&" and command[i - 1:i] not in {">", "<"} and command[i + 1:i + 2] != ">")):
+            parts.append(command[start:i])
+            while i + 1 < len(command) and command[i + 1] in "&|":
+                i += 1
+            start = i + 1
+        i += 1
+    parts.append(command[start:])
+    return [part.strip() for part in parts if part.strip()]
+
+
+def unqueued_heavy_parts(shell_command: str) -> list[str]:
+    """The standalone parts of a compound command that are heavy and not queued, e.g. one unwrapped build."""
+    try:
+        parts = top_level_shell_parts(shell_command)
+    except (ValueError, IndexError):
+        return []
+    if len(parts) < 2:
+        return []
+    return [part for part in parts if unqueued_heavy_command(part)]
+
+
 def heavy_block_message(tool_input: dict, shell_command: str, rewrite: bool) -> str:
     """Why a heavy command was not queued automatically, with the exact command to run instead."""
     gx = shutil.which("gx")
-    wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- bash -c {shlex.quote(shell_command)}"
-    if len(wrapped) > 600:
-        wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- <command>"
+    # In a long command where most heavy steps are already queued, name the step that is not:
+    # "wrap the whole thing" hides which part the guard objected to.
+    culprits = unqueued_heavy_parts(shell_command)
+    if culprits:
+        culprit = culprits[0]
+        wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- {culprit}"
+        if len(wrapped) > 600:
+            wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- <that command>"
+        named = "\n[gx] Not queued: " + (culprit if len(culprit) <= 300 else culprit[:297] + "...")
+        if len(culprits) > 1:
+            named += f" (and {len(culprits) - 1} more)"
+    else:
+        named = ""
+        wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- bash -c {shlex.quote(shell_command)}"
+        if len(wrapped) > 600:
+            wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- <command>"
     if not gx:
         reason = "gx is not on PATH, so it could not be queued automatically. Install gitguardex or add it to PATH"
     elif rewrite and tool_input.get("run_in_background"):
@@ -2336,7 +2393,7 @@ def heavy_block_message(tool_input: dict, shell_command: str, rewrite: bool) -> 
                   "or run it in the foreground and it is queued for you")
     else:
         reason = "this build, test, or dev server must run in the heavy queue"
-    return f"[gx] {reason}.\n[gx] Run: {wrapped}"
+    return f"[gx] {reason}.{named}\n[gx] Run: {wrapped}"
 
 
 def main() -> None:

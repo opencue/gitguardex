@@ -409,6 +409,12 @@ test('heavy-only --rewrite queues Claude Bash work instead of rejecting it', { s
   assert.equal(background.status, 2);
   assert.match(background.stderr, /background commands are not queued automatically/);
   assert.ok(background.stderr.includes(`Run: ${path.join(bin, 'gx')} run-heavy -- bash -c 'pnpm test'`), background.stderr);
+  // A long command whose builds are mostly queued: the message names the one step that is not.
+  const mixed = 'gx run-heavy -- pnpm test > a.log; node scripts/build-vercel.mjs > b.log 2>&1; echo done=$?';
+  const partial = hook({ ...bashPayload(mixed, repoRoot), tool_input: { command: mixed, run_in_background: true } });
+  assert.equal(partial.status, 2);
+  assert.ok(partial.stderr.includes('Not queued: node scripts/build-vercel.mjs > b.log 2>&1'), partial.stderr);
+  assert.ok(partial.stderr.includes(`Run: ${path.join(bin, 'gx')} run-heavy -- node scripts/build-vercel.mjs > b.log 2>&1`), partial.stderr);
   const codex = hook({ ...bashPayload('pnpm test', repoRoot), tool_name: 'exec_command', tool_input: { cmd: 'pnpm test' } });
   assert.equal(codex.status, 2);
   const noGx = hook(bashPayload('pnpm test', repoRoot), { PATH: '/nonexistent' });
