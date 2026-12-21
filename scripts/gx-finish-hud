@@ -43,6 +43,7 @@ MARK = {
     "finished": ("●", "\033[32m"),
 }
 STALE_AFTER = 20 * 60       # a run with no event for this long is dead, not running
+ABORT_GRACE = 30            # allow a final journal write after the process exits
 LINGER_AFTER_END = 3 * 60   # keep a successful result visible for a moment
 LINGER_AFTER_FAIL = 15 * 60  # a stop stays visible long enough to be noticed
 MAX_RUNS = 3
@@ -191,8 +192,13 @@ def process_gone(pid):
     except ProcessLookupError:
         return True
     except (PermissionError, OverflowError):
-        pass
-    return False
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            # The parenthesized process name can itself contain spaces and ')'.
+            return fh.read().rpartition(b") ")[2][:1] in (b"Z", b"X")
+    except OSError:
+        return False  # No readable procfs. Keep the successful signal probe.
 
 
 def summarize(path, stages, branch, mtime, now, pid):
@@ -205,7 +211,7 @@ def summarize(path, stages, branch, mtime, now, pid):
     if reason not in ("merge hold active", "PR left pending"):
         reason = ""
     ended = bool(failed or reason) or final in DONE or final == "skipped"
-    aborted = not ended and process_gone(pid)
+    aborted = not ended and age > ABORT_GRACE and process_gone(pid)
     linger = LINGER_AFTER_FAIL if failed or aborted else LINGER_AFTER_END
     if (ended or aborted) and age > linger:
         return None

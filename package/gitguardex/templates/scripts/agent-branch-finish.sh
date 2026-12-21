@@ -174,21 +174,24 @@ finish_progress() {
   case "$state:$stage" in
     failed:*|finished:*|skipped:merge) FINISH_TERMINAL=1 ;;
     running:*) FINISH_STAGE="$stage" ;;
-    complete:preflight|skipped:preflight) FINISH_STAGE=pr ;;
     complete:pr|skipped:pr) FINISH_STAGE=merge ;;
     complete:merge) FINISH_STAGE=cleanup ;;
   esac
   if [[ "$stage" == "cleanup" && "$state" != "running" ]]; then
     connector="╰─"
   fi
-  echo "[gx:finish] ${connector} ${symbol} ${number}/8  ${label}${detail:+ · ${detail}}" >&2
   finish_event "$stage" "$state" "$number" "$label" "$detail"
+  echo "[gx:finish] ${connector} ${symbol} ${number}/8  ${label}${detail:+ · ${detail}}" >&2 || true
 }
 
 finish_on_exit() {
   local status="$1"
+  # The review gate reports failures from its preflight-only invocation.
+  [[ "$PREFLIGHT_ONLY" != 1 ]] || return 0
   [[ "$status" -ne 0 && "$FINISH_CHECKLIST" -eq 1 && "$FINISH_TERMINAL" -eq 0 ]] || return 0
   [[ -n "$FINISH_EVENT_FILE" && -n "$FINISH_RUN_ID" ]] || return 0
+  # A disconnected progress reader must not interrupt the EXIT trap or cleanup.
+  trap '' PIPE
   # Preflight and its key probes run in subshells. Only the run journal sees their failures.
   if [[ -f "$FINISH_EVENT_FILE" ]] && grep -Fq -- '"state":"failed"' "$FINISH_EVENT_FILE"; then
     return 0
@@ -1015,6 +1018,7 @@ close_preflight_lock() {
 # the caller propagates so the push is refused.
 run_preflight() {
   run_preflight_checks "$@" || return 1
+  [[ "$PREFLIGHT_ONLY" != 1 ]] || return 0
   # Mirror the subshell's completion. The review gate already handled the PR.
   FINISH_STAGE=pr
   if [[ "${FINISH_GATE_DONE:-0}" -eq 1 ]]; then
@@ -1996,6 +2000,7 @@ cleanup_missing_merged_source_branch() {
   fi
 
   echo "[agent-branch-finish] Merged '${SOURCE_BRANCH}' into '${BASE_BRANCH}' via pr flow and found source branch/worktree already cleaned."
+  finish_progress finished cleanup "source branch/worktree already cleaned"
   exit 0
 }
 
@@ -2964,7 +2969,6 @@ run_pr_flow() {
     "$GH_BIN" pr merge "$pr_url" --disable-auto >/dev/null 2>&1 || true
     "$GH_BIN" pr ready --undo "$pr_url" >/dev/null 2>&1 || true
     place_hold_marker "$pr_url" || true
-    finish_progress skipped merge "merge hold active"
     echo "[agent-branch-finish] Merge held (--no-auto-promote): PR left unmerged for review/e2e." >&2
     return 2
   fi
@@ -3062,6 +3066,7 @@ if [[ "$PUSH_ENABLED" -eq 1 ]]; then
           echo "[agent-branch-finish] PR: ${pr_url}" >&2
         fi
         if [[ "$MERGE_HELD" -eq 1 ]]; then
+          finish_progress skipped merge "merge hold active"
           echo "[agent-branch-finish] Merge hold active; worktree retained. When your gate (review/e2e) passes, lift the hold with: gx branch finish --branch ${SOURCE_BRANCH} --auto-promote" >&2
           echo "MERGE_HELD=1"
           write_finish_context no
