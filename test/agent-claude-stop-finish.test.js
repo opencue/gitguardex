@@ -133,6 +133,19 @@ defineSpawnSuite('agent-claude-stop-finish', () => {
     expectStop({ ...lane, wt: lane.repoDir }, { cwd: lane.wt, stop_hook_active: false }, true);
   });
 
+  test('without Node or Python an escaped payload cwd is decoded, not truncated', () => {
+    const lane = startSession({ commitAhead: true });
+    const { fakeBin } = fakeGx(lane.marker);
+    for (const name of ['bash', 'cat', 'dirname', 'git', 'grep', 'tr']) {
+      const binary = cp.execFileSync('which', [name], { encoding: 'utf8' }).trim();
+      fs.symlinkSync(binary, path.join(fakeBin, name));
+    }
+    lane.env.PATH = fakeBin;
+    const odd = path.join(lane.repoDir, 'lane "q" \\b \u00e9 \\u0041');
+    fs.symlinkSync(lane.wt, odd);
+    expectStop({ ...lane, wt: lane.repoDir }, { cwd: odd }, true);
+  });
+
   test('Claude -p leaves finish to the launcher while CLI edits finish', () => {
     const lane = startSession();
     lane.env.CLAUDE_CODE_ENTRYPOINT = 'sdk-cli';

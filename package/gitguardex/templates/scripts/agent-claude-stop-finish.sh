@@ -64,10 +64,37 @@ if isinstance(value, str):
 ' "$key" <<<"$payload" 2>/dev/null; then
     return 0
   fi
-  pattern="\"$key\""'[[:space:]]*:[[:space:]]*"([^"]+)"'
-  if [[ "$payload" =~ $pattern ]]; then
-    printf '%s' "${BASH_REMATCH[1]}"
+  if "$NODE_BIN" -e '
+let data = {};
+try { data = JSON.parse(require("node:fs").readFileSync(0, "utf8")); } catch {}
+const value = data && typeof data === "object" ? data[process.argv[1]] : undefined;
+if (typeof value === "string") process.stdout.write(value + "\n");
+' "$key" <<<"$payload" 2>/dev/null; then
+    return 0
   fi
+  # Neither python3 nor node: match the string and decode its JSON escapes, so a
+  # cwd with quotes, backslashes or \uXXXX is not truncated or left escaped.
+  pattern="\"$key\""'[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)"'
+  [[ "$payload" =~ $pattern ]] || return 0
+  local raw="${BASH_REMATCH[1]}" out="" ch hex
+  while [[ -n "$raw" ]]; do
+    if [[ "${raw:0:1}" != '\' ]]; then
+      out+="${raw:0:1}"; raw="${raw:1}"; continue
+    fi
+    ch="${raw:1:1}"; raw="${raw:2}"
+    case "$ch" in
+      '"'|'\'|/) out+="$ch" ;;
+      b) out+=$'\b' ;; f) out+=$'\f' ;; n) out+=$'\n' ;; r) out+=$'\r' ;; t) out+=$'\t' ;;
+      u)
+        hex="${raw:0:4}"
+        [[ "$hex" =~ ^[0-9a-fA-F]{4}$ ]] || return 0
+        raw="${raw:4}"
+        out+="$(printf "\\u$hex")"
+        ;;
+      *) return 0 ;;
+    esac
+  done
+  printf '%s' "$out"
 }
 
 base_ref_for_count() {
