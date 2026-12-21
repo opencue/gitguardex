@@ -58,7 +58,12 @@ function invokeHook(worktree, extraEnv = {}, payload = {}) {
             ...payload
           }),
     encoding: 'utf8',
-    env: { ...stripAgentSessionEnv(process.env), GUARDEX_CLAUDE_STOP_FINISH: 'commit', ...extraEnv }
+    env: {
+      ...stripAgentSessionEnv(process.env),
+      CLAUDE_CODE_ENTRYPOINT: undefined,
+      GUARDEX_CLAUDE_STOP_FINISH: 'commit',
+      ...extraEnv
+    }
   });
 }
 
@@ -77,18 +82,8 @@ function startSession(options, prepare = () => {}) {
   return { repoDir, wt, env, marker, dir, baseline };
 }
 
-function claudeTool(name, input = {}) {
-  return { type: 'assistant', message: { content: [{ type: 'tool_use', name, input }] } };
-}
-
-function codexTool(name, args) {
-  return {
-    type: 'response_item',
-    payload:
-      typeof args === 'string'
-        ? { type: 'custom_tool_call', name, input: args }
-        : { type: 'function_call', name, arguments: JSON.stringify(args) }
-  };
+function codexMeta(source) {
+  return JSON.stringify({ type: 'session_meta', payload: { source } });
 }
 
 function expectStop({ wt, env, marker }, payload, finish) {
@@ -96,6 +91,7 @@ function expectStop({ wt, env, marker }, payload, finish) {
   assert.equal(stop.status, 0, stop.error?.message || stop.stderr);
   assert.equal(fs.existsSync(marker), finish, stop.stderr || JSON.stringify(payload));
   if (finish) fs.unlinkSync(marker);
+  return stop;
 }
 
 defineSpawnSuite('agent-claude-stop-finish', () => {
@@ -116,66 +112,58 @@ defineSpawnSuite('agent-claude-stop-finish', () => {
     }
   });
 
-  test('reviewers cannot finish another session’s commit, even if a message mentions edits', () => {
-    const lane = startSession({ dirty: true });
-    seedCommit(lane.wt);
-    const transcript = path.join(lane.repoDir, 'review.jsonl');
-    for (const record of [
-      claudeTool('Bash', { command: 'git status', description: 'git commit' }),
-      codexTool('exec_command', { cmd: 'git log' }),
-      codexTool('exec', 'await tools.exec_command({cmd:"git diff"})'),
-      { type: 'response_item', payload: { type: 'message', content: 'apply_patch git commit' } }
-    ]) {
-      fs.writeFileSync(transcript, JSON.stringify(record));
-      expectStop(lane, { transcript_path: transcript }, false);
+  test('Stop restrictions work with neither Node nor Python on PATH', () => {
+    const lane = startSession({ commitAhead: true });
+    const { fakeBin } = fakeGx(lane.marker);
+    for (const name of ['bash', 'cat', 'dirname', 'git', 'grep', 'tr']) {
+      const binary = cp.execFileSync('which', [name], { encoding: 'utf8' }).trim();
+      fs.symlinkSync(binary, path.join(fakeBin, name));
     }
-  });
-
-  test('plan and read-only sandbox restrictions override even recorded edits', () => {
-    const lane = startSession();
-    fs.writeFileSync(path.join(lane.wt, 'work.txt'), 'new work');
-    const transcript = path.join(lane.repoDir, 'plan.jsonl');
-    fs.writeFileSync(transcript, JSON.stringify(claudeTool('Write')));
+    lane.env.PATH = fakeBin;
     for (const restriction of [
+      { stop_hook_active: true },
       { permission_mode: 'plan' },
       { sandbox_mode: 'read-only' },
-      { sandbox_policy: { type: 'read-only' } }
+      { sandbox_policy: { type: 'read-only' } },
+      { sandboxPolicy: { mode: 'readOnly' } }
     ]) {
-      expectStop(lane, { transcript_path: transcript, ...restriction }, false);
+      expectStop(lane, restriction, false);
     }
-    fs.appendFileSync(
-      transcript,
-      '\n' +
-        JSON.stringify({
-          type: 'turn_context',
-          payload: { sandbox_policy: { type: 'read-only' } }
-        })
-    );
-    expectStop(lane, { transcript_path: transcript }, false);
+    // Prove the same PATH can finish from the payload cwd outside the lane.
+    expectStop({ ...lane, wt: lane.repoDir }, { cwd: lane.wt, stop_hook_active: false }, true);
   });
 
-  test('Claude and Codex mutation calls count only with a changed snapshot', () => {
-    const lane = startSession({ commitAhead: true });
-    const transcript = path.join(lane.repoDir, 'tools.jsonl');
-    const payload = { transcript_path: transcript };
-    fs.writeFileSync(transcript, JSON.stringify(claudeTool('Write')));
-    expectStop(lane, payload, false);
+  test('Claude -p leaves finish to the launcher while CLI edits finish', () => {
+    const lane = startSession();
+    lane.env.CLAUDE_CODE_ENTRYPOINT = 'sdk-cli';
+    assert.equal(expectStop(lane, { permission_mode: 'plan' }, false).stderr, '');
+    assert.match(expectStop(lane, {}, false).stderr, /headless or delegated session/);
     fs.writeFileSync(path.join(lane.wt, 'work.txt'), 'new work');
-    for (const record of [
-      ...['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].map((name) => claudeTool(name)),
-      claudeTool('Bash', { command: 'cd src && GIT ADD .' }),
-      codexTool('apply_patch', '*** Begin Patch'),
-      codexTool('exec_command', { cmd: 'pwd && git cherry-pick abc' }),
-      codexTool('shell', { command: ['bash', '-lc', 'git commit -m work'] }),
-      codexTool('exec', 'await tools.apply_patch(patch)'),
-      codexTool('exec', 'await tools.exec_command({cmd:"git merge feature"})')
-    ]) {
-      fs.writeFileSync(transcript, JSON.stringify(record));
-      expectStop(lane, payload, true);
-    }
+    const stop = expectStop(lane, {}, false);
+    assert.equal(
+      stop.stderr,
+      '[agent-claude-stop-finish] agent/test/session: headless or delegated session; leaving the finish to its launcher\n'
+    );
+    lane.env.CLAUDE_CODE_ENTRYPOINT = 'claude-vscode';
+    expectStop(lane, {}, true);
+    lane.env.CLAUDE_CODE_ENTRYPOINT = 'cli';
+    expectStop(lane, {}, true);
   });
 
-  test('missing and malformed transcripts fall back to the snapshot', () => {
+  test('only the first Codex rollout record determines whether the launcher finishes', () => {
+    const lane = startSession();
+    const transcript = path.join(lane.repoDir, 'rollout.jsonl');
+    const payload = { transcript_path: transcript };
+    fs.writeFileSync(path.join(lane.wt, 'work.txt'), 'new work');
+    for (const source of ['exec', { subagent: { thread_spawn: {} } }]) {
+      fs.writeFileSync(transcript, codexMeta(source));
+      assert.match(expectStop(lane, payload, false).stderr, /headless or delegated session/);
+    }
+    fs.writeFileSync(transcript, [codexMeta('cli'), codexMeta('exec')].join('\n'));
+    expectStop(lane, payload, true);
+  });
+
+  test('unreadable, malformed or oversized rollout headers fall back to the snapshot', () => {
     const lane = startSession({ dirty: true });
     const transcript = path.join(lane.repoDir, 'missing.jsonl');
     const payload = { transcript_path: transcript };
@@ -183,6 +171,11 @@ defineSpawnSuite('agent-claude-stop-finish', () => {
     seedCommit(lane.wt);
     expectStop(lane, payload, true);
     fs.writeFileSync(transcript, 'incomplete {');
+    expectStop(lane, payload, true);
+    fs.writeFileSync(transcript, ' '.repeat(256 * 1024) + codexMeta('exec'));
+    expectStop(lane, payload, true);
+    fs.unlinkSync(transcript);
+    assert.equal(cp.spawnSync('mkfifo', [transcript]).status, 0);
     expectStop(lane, payload, true);
   });
 
@@ -192,7 +185,7 @@ defineSpawnSuite('agent-claude-stop-finish', () => {
     fs.copyFileSync(lane.baseline, other);
     for (const file of [lane.baseline, other]) fs.utimesSync(file, 1, 1);
     expectStop(lane, { hook_event_name: 'SessionStart', source: 'resume' }, false);
-    assert.ok(fs.existsSync(lane.baseline));
+    assert.ok(fs.statSync(lane.baseline).mtimeMs > 1000);
     assert.equal(fs.existsSync(other), false);
     expectStop(lane, {}, false);
   });
@@ -226,8 +219,11 @@ defineSpawnSuite('agent-claude-stop-finish', () => {
     expectStop(lane, {}, true);
   });
 
-  test('baseline reads reject symlinks and never block on a FIFO', () => {
+  test('baseline reads reject writable, linked and non-regular files', () => {
     const lane = startSession({ commitAhead: true });
+    fs.chmodSync(lane.baseline, 0o622);
+    expectStop(lane, {}, true);
+    fs.chmodSync(lane.baseline, 0o600);
     const target = lane.baseline + '-target';
     fs.renameSync(lane.baseline, target);
     fs.symlinkSync(target, lane.baseline);
