@@ -559,6 +559,40 @@ exit 1
 });
 
 
+test('doctor never resubmits retired branches or guesses when PR history is unavailable', () => {
+  const repoDir = initRepoOnBranch('main');
+  seedCommit(repoDir);
+  attachOriginRemoteForBranch(repoDir, 'main');
+  const { readyBranch } = prepareDoctorAutoFinishReadyBranch(repoDir);
+  for (const suffix of ['closed', 'offline', 'invalid']) {
+    const result = runHumanCmd('git', ['branch', 'agent/planner/' + suffix, readyBranch], repoDir);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const { fakePath } = createFakeGhScript(`
+if [[ "$1" == "--version" ]]; then exit 0; fi
+if [[ "$1 $2" == "pr list" && "$*" == *"--base main"* ]]; then
+  case "$*" in
+    *"--head ${readyBranch} "*) echo '[{"number":12,"state":"MERGED"}]' ;;
+    *"--head agent/planner/closed "*) echo '[{"number":13,"state":"CLOSED"}]' ;;
+    *"--head agent/planner/offline "*) exit 1 ;;
+    *) echo 'invalid' ;;
+  esac
+  exit 0
+fi
+exit 1
+`);
+  const result = runNodeWithEnv(
+    ['doctor', '--target', repoDir, '--allow-protected-base-write', '--verbose-auto-finish'],
+    repoDir, { GUARDEX_GH_BIN: fakePath },
+  );
+  const output = result.stdout + result.stderr;
+  assert.match(output, /attempted=0, completed=0, skipped=4, failed=0/);
+  assert.match(output, /PR #12 is MERGED/);
+  assert.match(output, /PR #13 is CLOSED/);
+  assert.match(output, /offline: unable to verify PR history/);
+  assert.match(output, /invalid: unable to verify PR history/);
+});
+
 test('doctor auto-finishes clean pending agent branches against the current local base branch', () => {
   const repoDir = initRepoOnBranch('main');
   seedCommit(repoDir);
@@ -570,6 +604,7 @@ test('doctor auto-finishes clean pending agent branches against the current loca
 
   const ghLogPath = path.join(repoDir, '.doctor-auto-finish-gh.log');
   const { fakePath: fakeGhPath } = createFakeGhScript(`
+if [[ "$1 $2" == "pr list" ]]; then echo '[]'; exit 0; fi
 LOG_PATH="${ghLogPath}"
 echo "$*" >> "$LOG_PATH"
 if [[ "$1" == "--version" ]]; then
@@ -657,6 +692,10 @@ test('doctor auto-finish preserves each lane recorded base instead of forcing th
   );
   const { fakePath: fakeGhPath } = createFakeGhScript(`
 echo "$*" >> "${ghLogPath}"
+if [[ "$1 $2" == "pr list" && "$*" == *"--base dev"* ]]; then
+  echo '[{"number":42,"state":"OPEN"}]'
+  exit 0
+fi
 if [[ "$1" == "--version" ]]; then
   echo "gh version 2.0.0"
   exit 0
@@ -822,6 +861,7 @@ test('doctor forwards --no-wait-for-merge into the auto-finish sweep', () => {
   const ghLogPath = path.join(repoDir, '.doctor-no-wait-gh.log');
   const ghMergeStatePath = path.join(repoDir, '.doctor-no-wait-gh-state');
   const { fakePath: fakeGhPath } = createFakeGhScript(`
+if [[ "$1 $2" == "pr list" ]]; then echo '[]'; exit 0; fi
 LOG_PATH="${ghLogPath}"
 STATE_PATH="${ghMergeStatePath}"
 echo "$*" >> "$LOG_PATH"
@@ -903,6 +943,7 @@ test('doctor treats recoverable auto-finish rebase conflicts as actionable skips
   assert.equal(result.status, 0, result.stderr || result.stdout);
 
   const { fakePath: fakeGhPath } = createFakeGhScript(`
+if [[ "$1 $2" == "pr list" ]]; then echo '[]'; exit 0; fi
 if [[ "$1" == "--version" ]]; then
   echo "gh version 2.0.0"
   exit 0
@@ -965,6 +1006,7 @@ test('doctor colors manual conflict skips yellow and success status lines green'
   assert.equal(result.status, 0, result.stderr || result.stdout);
 
   const { fakePath: fakeGhPath } = createFakeGhScript(`
+if [[ "$1 $2" == "pr list" ]]; then echo '[]'; exit 0; fi
 if [[ "$1" == "--version" ]]; then
   echo "gh version 2.0.0"
   exit 0
