@@ -7,12 +7,13 @@ const path = require('node:path');
 const HUD = path.join(__dirname, '..', 'scripts', 'gx-finish-hud');
 const PROGRESS = require.resolve('../package/gitguardex/src/finish/progress');
 const TMUX = '/tmp/socket,with-comma,42,1';
-const hasPython = spawnSync('python3', ['--version']).status === 0;
+const stdio = ['ignore', 'pipe', 'pipe'];
+const hasPython = spawnSync('python3', ['--version'], { stdio }).status === 0;
 
 function repo(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-hud-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'init', '-q'], { cwd: root });
+  execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'init', '-q'], { cwd: root, stdio });
   return root;
 }
 
@@ -24,6 +25,7 @@ function startRun(root, branch, env) {
     progress.start('review', 'AI review running');
   `;
   execFileSync(process.execPath, ['-e', script, PROGRESS, root, branch], {
+    stdio,
     env: { ...process.env, TMUX: '', TMUX_PANE: '', ...env }
   });
 }
@@ -31,6 +33,8 @@ function startRun(root, branch, env) {
 function hud(root, env) {
   const out = execFileSync('python3', [HUD, root], {
     encoding: 'utf8',
+    stdio,
+    timeout: 5000,
     env: { ...process.env, TMUX: '', TMUX_PANE: '', ...env }
   });
   return out
@@ -80,3 +84,164 @@ test(
     assert.equal(hud(root, {}).length, 1);
   }
 );
+
+function journal(root, branch, events, id = 'finish-a-1-deadbeef') {
+  const dir = path.join(root, '.omx', 'state', 'finish-runs');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${id}.jsonl`);
+  const lines = events.map((e) => JSON.stringify({ branch, timestamp: new Date(), ...e }));
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  return file;
+}
+
+const python = { skip: !hasPython && 'python3 missing' };
+const heartbeat = { stage: 'review', kind: 'heartbeat', state: 'running' };
+
+test('late heartbeats cannot reopen settled stages', python, (t) => {
+  const root = repo(t);
+  for (const [state, mark] of [
+    ['complete', '●'],
+    ['failed', '×'],
+    ['skipped', '–']
+  ]) {
+    journal(root, 'late', [{ stage: 'review', state }, heartbeat]);
+    const [row] = hud(root);
+    assert.ok(row.includes(`[○○○${mark}○○○○]`), row);
+  }
+});
+
+test('heartbeats preserve the review start time', python, (t) => {
+  const root = repo(t);
+  journal(root, 'elapsed', [
+    { stage: 'review', state: 'running', timestamp: new Date(Date.now() - 80000) },
+    heartbeat
+  ]);
+  assert.match(hud(root)[0], /Review · 1m2\ds/);
+});
+
+test('an expired successful retry still supersedes a prior failure', python, (t) => {
+  const root = repo(t);
+  const old = journal(root, 'retry', [{ stage: 'ci', state: 'failed' }]);
+  const retry = journal(
+    root,
+    'retry',
+    [{ stage: 'cleanup', state: 'finished' }],
+    'finish-b-2-deadbeef'
+  );
+  const now = Date.now() / 1000;
+  fs.utimesSync(old, now, now - 600);
+  fs.utimesSync(retry, now, now - 240);
+  assert.deepEqual(hud(root), []);
+});
+
+test('guard failures report the recovery reason over prior success and log text', python, (t) => {
+  const root = repo(t);
+  const file = journal(root, 'guard', [
+    {
+      stage: 'ci',
+      state: 'complete',
+      kind: 'guard-failure',
+      detail: 'green',
+      recovery: { reason: 'base moved' }
+    }
+  ]);
+  fs.writeFileSync(file + '.output.log', 'FAIL: stale failure\n');
+  const [row] = hud(root);
+  assert.match(row, /^GX megállt .*CI · base moved ·/);
+});
+
+test(
+  'held and pending merges end without cleanup and expire like other closed runs',
+  python,
+  (t) => {
+    const root = repo(t);
+    for (const detail of ['merge hold active', 'PR left pending']) {
+      const file = journal(root, 'held', [{ stage: 'merge', state: 'skipped', detail }]);
+      const [row] = hud(root);
+      assert.match(row, /^GX lezárva /);
+      assert.ok(row.includes(detail), row);
+      fs.utimesSync(file, 0, Date.now() / 1000 - 240);
+      assert.deepEqual(hud(root), []);
+    }
+  }
+);
+
+test('invalid run names, symlinks and FIFOs are ignored for journals and logs', python, (t) => {
+  const root = repo(t);
+  const failed = [{ stage: 'ci', state: 'failed', detail: 'real cause' }];
+  const target = journal(root, 'invalid', failed, 'finish-bad');
+  const dir = path.dirname(target);
+  const file = journal(root, 'valid', failed);
+  const log = file + '.output.log';
+  fs.writeFileSync(target + '.output.log', 'FAIL: unsafe\n');
+  fs.symlinkSync(target, path.join(dir, 'finish-c-3-deadbeef.jsonl'));
+  fs.symlinkSync(target + '.output.log', log);
+  const rows = hud(root);
+  assert.equal(rows.length, 1);
+  assert.match(rows[0], /real cause .*valid$/);
+  fs.unlinkSync(log);
+  execFileSync(
+    'python3',
+    [
+      '-c',
+      'import os, sys; os.mkfifo(sys.argv[1]); os.mkfifo(sys.argv[2])',
+      path.join(dir, 'finish-d-4-deadbeef.jsonl'),
+      log
+    ],
+    { stdio }
+  );
+  const fifoRows = hud(root);
+  assert.equal(fifoRows.length, 1);
+  assert.match(fifoRows[0], /real cause .*valid$/);
+});
+
+test(
+  'terminal escapes and controls are removed from journal fields and log causes',
+  python,
+  (t) => {
+    const root = repo(t);
+    const dirty = '\x1b]0;title\x07\x1b[2J\x9b2K\u202e\u2066\x00\r';
+    journal(root, dirty + 'branch', [{ stage: 'ci', state: 'running', detail: dirty + 'busy' }]);
+    assert.match(hud(root)[0], /CI · busy · \d+s  branch$/);
+    const file = journal(root, dirty + 'branch', [
+      {
+        stage: 'ci',
+        state: 'failed',
+        detail: dirty + 'failed',
+        recovery: { nextAction: dirty + 'retry' }
+      }
+    ]);
+    const [row, hint] = hud(root);
+    assert.match(row, /CI · failed · \d+s ezelőtt  branch$/);
+    assert.equal(hint, '  ↳ retry');
+    fs.writeFileSync(file + '.output.log', 'FAIL: ' + dirty + 'command\n');
+    assert.match(hud(root)[0], /CI · command ·/);
+  }
+);
+
+test('the displayed log path opens from a linked worktree', python, (t) => {
+  const root = repo(t);
+  const linked = path.join(root, 'linked checkout');
+  execFileSync(
+    'git',
+    ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--orphan', '-b', 'linked', linked],
+    { cwd: root, stdio }
+  );
+  const log = journal(root, 'linked', [{ stage: 'ci', state: 'failed' }]) + '.output.log';
+  fs.writeFileSync(log, 'FAIL: command\n');
+  const [, hint] = hud(linked);
+  assert.match(hint, /^  ↳ log: /);
+  assert.equal(path.resolve(linked, hint.slice('  ↳ log: '.length)), log);
+});
+
+test('merged runs show PR numbers from review-gate details and URLs', python, (t) => {
+  const root = repo(t);
+  for (const detail of ['PR #123', 'https://github.com/org/repo/pull/123']) {
+    journal(root, 'merged', [
+      { stage: 'pr', state: 'complete', detail },
+      { stage: 'merge', state: 'complete' },
+      { stage: 'cleanup', state: 'finished' }
+    ]);
+    assert.match(hud(root)[0], /^GX merge kész .*PR #123 ·/);
+  }
+});
