@@ -559,6 +559,39 @@ exit 1
 });
 
 
+test('doctor rechecks PR history when the PR closes during auto-ship review', () => {
+  const repoDir = initRepoOnBranch('main');
+  seedCommit(repoDir);
+  attachOriginRemoteForBranch(repoDir, 'main');
+  prepareDoctorAutoFinishReadyBranch(repoDir);
+  const { fakePath } = createFakeGhScript(`
+if [[ "$1" == "--version" ]]; then exit 0; fi
+if [[ "$1 $2" == "pr list" ]]; then
+  state=OPEN
+  if [[ -f .git/reviewed ]]; then state=CLOSED; fi
+  printf '[{"number":42,"state":"%s","isCrossRepository":false}]' "$state"
+  exit 0
+fi
+exit 1
+`);
+  const doctor = require.resolve('../package/gitguardex/src/doctor');
+  const result = cp.spawnSync(process.execPath, ['-e', `
+    const { autoFinishReadyAgentBranches } = require(process.argv[1]);
+    const summary = autoFinishReadyAgentBranches(process.cwd(), {
+      baseBranch: 'main',
+      runReviewGate() { require('node:fs').writeFileSync('.git/reviewed', ''); },
+    });
+    console.log(JSON.stringify(summary));
+  `, doctor], {
+    cwd: repoDir, encoding: 'utf8',
+    env: withGuardexHome({ GUARDEX_GH_BIN: fakePath, GUARDEX_AUTO_SHIP: '1' }),
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.attempted, 0);
+  assert.match(summary.details.join(' '), /PR #42 is CLOSED/);
+});
+
 test('doctor never resubmits retired branches or guesses when PR history is unavailable', () => {
   const repoDir = initRepoOnBranch('main');
   seedCommit(repoDir);
@@ -567,6 +600,12 @@ test('doctor never resubmits retired branches or guesses when PR history is unav
   const remote = 'https://github.com/example/project.git';
   assert.equal(runHumanCmd('git', ['config', `url.${origin}.insteadOf`, remote], repoDir).status, 0);
   assert.equal(runHumanCmd('git', ['remote', 'set-url', 'origin', remote], repoDir).status, 0);
+  const unavailable = runNodeWithEnv(
+    ['doctor', '--target', repoDir, '--allow-protected-base-write'],
+    repoDir, { GUARDEX_GH_BIN: path.join(repoDir, 'missing-gh') },
+  );
+  assert.match(unavailable.stdout + unavailable.stderr, /cannot verify GitHub PR history/);
+  assert.equal(runCmd('git', ['rev-list', '--count', 'main..' + readyBranch], repoDir).stdout.trim(), '1');
   for (const suffix of ['closed', 'offline', 'invalid', 'zero', 'negative']) {
     const result = runHumanCmd('git', ['branch', 'agent/planner/' + suffix, readyBranch], repoDir);
     assert.equal(result.status, 0, result.stderr);
@@ -603,19 +642,30 @@ exit 1
 test('doctor auto-finishes clean pending agent branches against the current local base branch', () => {
   const repoDir = initRepoOnBranch('main');
   seedCommit(repoDir);
-  attachOriginRemoteForBranch(repoDir, 'main');
+  const origin = attachOriginRemoteForBranch(repoDir, 'main');
   const { readyBranch } = prepareDoctorAutoFinishReadyBranch(repoDir, {
     taskName: 'doctor-ready-finish',
     fileName: 'doctor-ready-finish.txt',
   });
 
   const ghLogPath = path.join(repoDir, '.doctor-auto-finish-gh.log');
+  const remote = 'https://github.com/example/project.git';
+  assert.equal(runHumanCmd('git', ['config', `url.${origin}.insteadOf`, remote], repoDir).status, 0);
+  assert.equal(runHumanCmd('git', ['remote', 'set-url', 'origin', remote], repoDir).status, 0);
   const { fakePath: fakeGhPath } = createFakeGhScript(`
 if [[ "$1 $2" == "pr list" ]]; then
+  if [[ "$*" == *"--limit 100 "* ]]; then
+    echo '${JSON.stringify(Array.from({ length: 100 }, (_, i) => ({
+      number: 115 - i, state: 'CLOSED', isCrossRepository: true,
+    })))}'
+    exit 0
+  fi
+  echo "expanded" >> "${ghLogPath}"
   echo '[{"number":15,"state":"CLOSED","isCrossRepository":true}]'
   exit 0
 fi
 LOG_PATH="${ghLogPath}"
+if [[ "$1 $2" == "pr create" ]]; then echo "repo=$GH_REPO" >> "$LOG_PATH"; fi
 echo "$*" >> "$LOG_PATH"
 if [[ "$1" == "--version" ]]; then
   echo "gh version 2.0.0"
@@ -652,6 +702,7 @@ exit 1
 
   result = runNodeWithEnv(['doctor', '--target', repoDir], repoDir, {
     GUARDEX_GH_BIN: fakeGhPath,
+    GH_REPO: 'example/wrong',
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
 
@@ -660,6 +711,8 @@ exit 1
   assert.match(combinedOutput, /\[done\] agent\/planner\/.*doctor-ready-finish.*: auto-finish completed\./);
 
   const ghCalls = fs.readFileSync(ghLogPath, 'utf8');
+  assert.match(ghCalls, /expanded/);
+  assert.match(ghCalls, /repo=github\.com\/example\/project/);
   assert.match(ghCalls, /pr create/);
   assert.match(ghCalls, /pr merge/);
 

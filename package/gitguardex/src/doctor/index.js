@@ -1057,9 +1057,12 @@ function autoFinishReadyAgentBranches(repoRoot, options = {}) {
       { autoShip, fallbackMode, repoRoot, branch, baseBranch: branchBase },
       { runReviewGate: options.runReviewGate },
     );
-    if (gateOutcome.skip) {
+    // Review can take minutes. A PR closed during that wait must stay closed.
+    const skipReason = gateOutcome.skip ? gateOutcome.reason
+      : autoShip && ghAvailable && doctorPrSkipReason(repoRoot, ghBin, branch, branchBase, repo);
+    if (skipReason) {
       summary.skipped += 1;
-      summary.details.push(`[skip] ${branch}: ${gateOutcome.reason}`);
+      summary.details.push(`[skip] ${branch}: ${skipReason}`);
       continue;
     }
 
