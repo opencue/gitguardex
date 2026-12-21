@@ -562,21 +562,24 @@ exit 1
 test('doctor never resubmits retired branches or guesses when PR history is unavailable', () => {
   const repoDir = initRepoOnBranch('main');
   seedCommit(repoDir);
-  attachOriginRemoteForBranch(repoDir, 'main');
+  const origin = attachOriginRemoteForBranch(repoDir, 'main');
   const { readyBranch } = prepareDoctorAutoFinishReadyBranch(repoDir);
+  const remote = 'https://github.com/example/project.git';
+  assert.equal(runHumanCmd('git', ['config', `url.${origin}.insteadOf`, remote], repoDir).status, 0);
+  assert.equal(runHumanCmd('git', ['remote', 'set-url', 'origin', remote], repoDir).status, 0);
   for (const suffix of ['closed', 'offline', 'invalid', 'zero', 'negative']) {
     const result = runHumanCmd('git', ['branch', 'agent/planner/' + suffix, readyBranch], repoDir);
     assert.equal(result.status, 0, result.stderr);
   }
   const { fakePath } = createFakeGhScript(`
 if [[ "$1" == "--version" ]]; then exit 0; fi
-if [[ "$1 $2" == "pr list" && "$*" == *"--base main"* ]]; then
+if [[ "$1 $2" == "pr list" && "$*" == *"--base main"* && "$*" == *"--repo github.com/example/project "* ]]; then
   case "$*" in
     *"--head ${readyBranch} "*) echo '[{"number":14,"state":"OPEN","isCrossRepository":true},{"number":12,"state":"MERGED","isCrossRepository":false}]' ;;
     *"--head agent/planner/closed "*) echo '[{"number":13,"state":"CLOSED","isCrossRepository":false}]' ;;
     *"--head agent/planner/offline "*) exit 1 ;;
     *"--head agent/planner/zero "*) echo '[{"number":0,"state":"OPEN","isCrossRepository":false},{"number":12,"state":"MERGED","isCrossRepository":false}]' ;;
-    *"--head agent/planner/negative "*) echo '[{"number":13,"state":"CLOSED","isCrossRepository":false},{"number":-1,"state":"OPEN","isCrossRepository":false}]' ;;
+    *"--head agent/planner/negative "*) echo '[{"number":13,"state":"OPEN","isCrossRepository":false},{"number":-1,"state":"OPEN","isCrossRepository":false}]' ;;
     *) echo 'invalid' ;;
   esac
   exit 0
@@ -585,7 +588,7 @@ exit 1
 `);
   const result = runNodeWithEnv(
     ['doctor', '--target', repoDir, '--allow-protected-base-write', '--verbose-auto-finish'],
-    repoDir, { GUARDEX_GH_BIN: fakePath },
+    repoDir, { GUARDEX_GH_BIN: fakePath, GH_REPO: 'example/wrong' },
   );
   const output = result.stdout + result.stderr;
   assert.match(output, /attempted=0, completed=0, skipped=6, failed=0/);

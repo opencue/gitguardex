@@ -14,6 +14,7 @@ const {
   envFlagIsTruthy,
 } = require('../context');
 const { runPackageAsset } = require('../core/runtime');
+const { inferGithubRepoFromOrigin } = require('../cli/shared/repo-env');
 
 // Route doctor probe-running calls through the process-scoped probe cache.
 // cachedSpawn falls through to cp.spawnSync for any non-allowlisted call
@@ -888,12 +889,14 @@ function runAutoShipGateForBranch({ autoShip, fallbackMode, repoRoot, branch, ba
 
 // Squash merges leave the old commits ahead of base. A retired lane needs an
 // explicit finish (or a new open PR), not another unattended submission.
-function doctorPrSkipReason(repoRoot, ghBin, branch, base) {
+function doctorPrSkipReason(repoRoot, ghBin, branch, base, repo) {
   const unknown = 'unable to verify PR history; retry or finish manually.';
+  if (!repo && originRemoteLooksLikeGithub(repoRoot)) return unknown;
   // A full result can hide an older reopened PR or a local PR behind fork PRs.
-  for (let limit = 100; ; limit *= 2) {
+  for (let limit = 100; limit <= 800; limit *= 2) {
     const result = run(ghBin, [
       'pr', 'list', '--head', branch, '--base', base, '--state', 'all',
+      ...(repo ? ['--repo', repo] : []),
       '--limit', String(limit), '--json', 'number,state,isCrossRepository',
     ], { cwd: repoRoot, timeout: 15_000 });
     if (result.status !== 0) return unknown;
@@ -905,16 +908,19 @@ function doctorPrSkipReason(repoRoot, ghBin, branch, base) {
     }
     if (!Array.isArray(prs)) return unknown;
     let retired;
+    let open = false;
     for (const pr of prs) {
       if (typeof pr?.isCrossRepository !== 'boolean') return unknown;
       if (pr.isCrossRepository) continue;
-      if (!Number.isInteger(pr.number) || pr.number <= 0 || !['OPEN', 'MERGED', 'CLOSED'].includes(pr.state)) return unknown;
-      if (pr.state === 'OPEN') return '';
-      retired ??= pr;
+      if (!Number.isSafeInteger(pr.number) || pr.number <= 0 || !['OPEN', 'MERGED', 'CLOSED'].includes(pr.state)) return unknown;
+      if (pr.state === 'OPEN') open = true;
+      else retired ??= pr;
     }
-    if (prs.length === limit) continue;
+    if (prs.length >= limit) continue;
+    if (open) return '';
     return retired ? `PR #${retired.number} is ${retired.state}; finish manually to reuse this branch.` : '';
   }
+  return unknown;
 }
 
 function autoFinishReadyAgentBranches(repoRoot, options = {}) {
@@ -986,6 +992,7 @@ function autoFinishReadyAgentBranches(repoRoot, options = {}) {
   }
 
   const branchWorktrees = mapWorktreePathsByBranch(repoRoot);
+  const repo = ghAvailable ? inferGithubRepoFromOrigin(repoRoot) : '';
   const agentBranches = listLocalAgentBranches(repoRoot);
   if (agentBranches.length === 0) {
     summary.enabled = false;
@@ -1038,7 +1045,7 @@ function autoFinishReadyAgentBranches(repoRoot, options = {}) {
     }
 
     if (ghAvailable) {
-      const reason = doctorPrSkipReason(repoRoot, ghBin, branch, branchBase);
+      const reason = doctorPrSkipReason(repoRoot, ghBin, branch, branchBase, repo);
       if (reason) {
         summary.skipped += 1;
         summary.details.push(`[skip] ${branch}: ${reason}`);
@@ -1076,6 +1083,7 @@ function autoFinishReadyAgentBranches(repoRoot, options = {}) {
     const finishResult = runPackageAsset('branchFinish', finishArgs, {
       cwd: repoRoot,
       env: {
+        ...(repo ? { GH_REPO: repo } : {}),
         GUARDEX_FINISH_GATE_DONE: autoShip && fallbackMode === '' ? '1' : '0',
         GUARDEX_FINISH_REVIEWED_HEAD: gateOutcome.gateResult?.reviewedHeadSha || '',
         GUARDEX_FINISH_REVIEWED_BASE: gateOutcome.gateResult?.reviewedBaseSha || '',
