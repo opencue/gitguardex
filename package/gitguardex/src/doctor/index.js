@@ -892,6 +892,7 @@ function runAutoShipGateForBranch({ autoShip, fallbackMode, repoRoot, branch, ba
 function doctorPrSkipReason(repoRoot, ghBin, branch, base, repo) {
   const unknown = 'unable to verify PR history; retry or finish manually.';
   if (!repo && originRemoteLooksLikeGithub(repoRoot)) return unknown;
+  let retired;
   // A full result can hide an older reopened PR or a local PR behind fork PRs.
   for (let limit = 100; limit <= 800; limit *= 2) {
     const result = run(ghBin, [
@@ -907,7 +908,6 @@ function doctorPrSkipReason(repoRoot, ghBin, branch, base, repo) {
       return unknown;
     }
     if (!Array.isArray(prs)) return unknown;
-    let retired;
     let open = false;
     for (const pr of prs) {
       if (typeof pr?.isCrossRepository !== 'boolean') return unknown;
@@ -1058,7 +1058,7 @@ function autoFinishReadyAgentBranches(repoRoot, options = {}) {
       { runReviewGate: options.runReviewGate },
     );
     // Review can take minutes. A PR closed during that wait must stay closed.
-    const skipReason = gateOutcome.skip ? gateOutcome.reason
+    const skipReason = gateOutcome.skip ? (gateOutcome.reason || 'merge gate blocked')
       : autoShip && ghAvailable && doctorPrSkipReason(repoRoot, ghBin, branch, branchBase, repo);
     if (skipReason) {
       summary.skipped += 1;

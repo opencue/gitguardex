@@ -615,7 +615,11 @@ if [[ "$1" == "--version" ]]; then exit 0; fi
 if [[ "$1 $2" == "pr list" && "$*" == *"--base main"* && "$*" == *"--repo github.com/example/project "* ]]; then
   case "$*" in
     *"--head ${readyBranch} "*) echo '[{"number":14,"state":"OPEN","isCrossRepository":true},{"number":12,"state":"MERGED","isCrossRepository":false}]' ;;
-    *"--head agent/planner/closed "*) echo '[{"number":13,"state":"CLOSED","isCrossRepository":false}]' ;;
+    *"--head agent/planner/closed "*"--limit 100 "*)
+      echo '${JSON.stringify(Array.from({ length: 100 }, (_, i) => ({
+        number: 13 + i, state: 'CLOSED', isCrossRepository: i !== 0,
+      })))}' ;;
+    *"--head agent/planner/closed "*) echo '[]' ;;
     *"--head agent/planner/offline "*) exit 1 ;;
     *"--head agent/planner/zero "*) echo '[{"number":0,"state":"OPEN","isCrossRepository":false},{"number":12,"state":"MERGED","isCrossRepository":false}]' ;;
     *"--head agent/planner/negative "*) echo '[{"number":13,"state":"OPEN","isCrossRepository":false},{"number":-1,"state":"OPEN","isCrossRepository":false}]' ;;
