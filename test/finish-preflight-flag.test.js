@@ -463,6 +463,8 @@ test('overlapping preflight verifies only the pinned revision and never publishe
     GIT_CONFIG_VALUE_0: '/dev/null',
     PREFLIGHT_COUNTER: path.join(root, 'counter')
   };
+  // Only the cases simulating generated progress should strip their event IDs.
+  delete env.GUARDEX_FINISH_INTERNAL_EVENTS;
   const git = (...args) =>
     cp.execFileSync('git', args, { cwd: repoDir, env, encoding: 'utf8' }).trim();
   git('init', '-qb', 'main');
