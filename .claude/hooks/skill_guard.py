@@ -2317,7 +2317,8 @@ LONG_RUNNING_RE = re.compile(
     r"(?:pnpm|npm|yarn|bun)(?:\s+(?:-C|-F|--filter|--prefix|--dir|--cwd|workspace)(?:=\S+|\s+\S+)|\s+--?\S+)*"
     r"(?:\s+run)?\s+(?:dev|start|serve|preview|watch|[\w-]+:(?:dev|watch|serve))\b"
     r"|(?:npx\s+|pnpm\s+exec\s+|bunx\s+)?vite(?=\s|$|[;&|)\"'])(?!\s+(?:build|optimize)\b)"
-    r"|next\s+(?:dev|start)\b|tsx\s+watch\b|nodemon\b|--watch\w*\b|\btsc\s+(?:-w|--watch)\b|\bwatch\s+-n\b"
+    r"|turbo(?:\s+run)?\s+(?:dev|watch|start)\b|nx\s+(?:serve|dev|watch)\b|webpack(?:-dev-server\b|\s+serve\b)"
+    r"|next\s+(?:dev|start)\b|tsx\s+watch\b|nodemon\b|--watch\w*\b(?!=(?:false|0)\b)|\btsc\s+(?:-w|--watch)\b|\bwatch\s+-n\b"
     r")"
 )
 

@@ -421,13 +421,18 @@ test('heavy-only --rewrite queues Claude Bash work instead of rejecting it', { s
     'tsc --watch', 'pnpm build && pnpm --filter web dev', 'npm run build && npm --prefix web run dev',
     'pnpm build && yarn workspace web dev', 'vite build && vite --port 3000', 'pnpm build && npx vite --host',
     'pnpm build && vite preview --port 4173', 'pnpm build && pnpm test:watch', 'pnpm build && tsc -w',
-    'pnpm test -- --watchAll', 'bash -c "pnpm build && pnpm dev"',
+    'pnpm test -- --watchAll', 'bash -c "pnpm build && pnpm dev"', 'pnpm build && turbo run dev',
+    'pnpm build && pnpm turbo dev', 'pnpm build && nx serve web', 'pnpm build && webpack serve',
   ]) {
     const blocked = hook({ ...bashPayload(server, repoRoot), tool_input: { command: server, run_in_background: true } });
     assert.equal(blocked.status, 2, server);
     assert.match(blocked.stderr, /looks like a dev server or watch process/, server);
     assert.doesNotMatch(blocked.stderr, /Run: /, server);
   }
+  // An explicit watch opt-out is a one-shot test run, so it is queued.
+  const once = 'pnpm test -- --watchAll=false'
+  const onceRun = hook({ ...bashPayload(once, repoRoot), tool_input: { command: once, run_in_background: true } });
+  assert.equal(onceRun.status, 0, onceRun.stderr);
   // A plain vite build stays a queued build.
   const viteBuild = hook({ ...bashPayload('vite build', repoRoot), tool_input: { command: 'vite build', run_in_background: true } });
   assert.equal(viteBuild.status, 0, viteBuild.stderr);
