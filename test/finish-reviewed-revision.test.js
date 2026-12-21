@@ -123,6 +123,7 @@ test('gated push publishes the reviewed object even if the local branch advances
     );
     assert.ok(start >= 0);
     const end = script.indexOf('\n  pr_body=', start);
+    assert.ok(end > start, 'finish needs the PR body after the title');
     const result = cp.spawnSync(
       'bash',
       [
