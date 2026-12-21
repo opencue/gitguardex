@@ -2311,15 +2311,40 @@ def ensure_main_rs_lock(file_path: str, session_id: str) -> str | None:
     )
 
 
+# Long-running processes that never finish on their own: queueing one would hold a heavy slot until it is killed.
+LONG_RUNNING_RE = re.compile(
+    r"(?:^|[\s;&|(])(?:"
+    r"(?:pnpm|npm|yarn|bun)(?:\s+--?\S+)*(?:\s+run)?\s+(?:dev|start|serve|preview|watch)\b"
+    r"|(?:npx\s+|pnpm\s+exec\s+)?vite(?:\s+(?:dev|serve|preview))?\s*(?:$|[;&|)])"
+    r"|next\s+(?:dev|start)\b|tsx\s+watch\b|nodemon\b|--watch\b|\bwatch\s+-n\b"
+    r")"
+)
+
+# A queued background job may wait longer for a slot than a foreground one: nobody is blocked while it waits.
+BACKGROUND_HEAVY_WAIT_SECONDS = 1800
+
+
+def long_running_command(shell_command: str) -> bool:
+    """True for dev servers and watch processes, which must not take a heavy slot."""
+    return bool(LONG_RUNNING_RE.search(shell_command))
+
+
 def queued_heavy_tool_input(tool_input: dict, shell_command: str) -> "dict | None":
-    """Claude Code Bash input rewritten to run the whole command in the heavy queue."""
-    if not isinstance(tool_input.get("command"), str) or tool_input.get("run_in_background"):
-        # A background shell would hold a slot for its whole lifetime; make the agent decide.
+    """Claude Code Bash input rewritten to run the whole command in the heavy queue.
+
+    A background build or test is queued too (it waits up to BACKGROUND_HEAVY_WAIT_SECONDS for a slot); only a
+    dev server or watch process is left to the agent, because it would hold the slot until it is killed.
+    """
+    if not isinstance(tool_input.get("command"), str):
+        return None
+    background = bool(tool_input.get("run_in_background"))
+    if background and long_running_command(shell_command):
         return None
     gx = shutil.which("gx")
     if not gx:
         return None
-    return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- bash -c {shlex.quote(shell_command)}"}
+    wait = f"GUARDEX_HEAVY_WAIT_SECONDS={BACKGROUND_HEAVY_WAIT_SECONDS} " if background else ""
+    return {**tool_input, "command": f"{wait}{shlex.quote(gx)} run-heavy -- bash -c {shlex.quote(shell_command)}"}
 
 
 def heavy_block_message(tool_input: dict, shell_command: str, rewrite: bool) -> str:
@@ -2331,9 +2356,9 @@ def heavy_block_message(tool_input: dict, shell_command: str, rewrite: bool) -> 
     if not gx:
         reason = "gx is not on PATH, so it could not be queued automatically. Install gitguardex or add it to PATH"
     elif rewrite and tool_input.get("run_in_background"):
-        reason = ("background commands are not queued automatically: a background job would hold its heavy slot for its "
-                  "whole lifetime. Prefix it yourself (a test or build is fine; a dev server would block the queue), "
-                  "or run it in the foreground and it is queued for you")
+        reason = ("this background command looks like a dev server or watch process, which never finishes, so it is not "
+                  "queued (it would hold a heavy slot until killed). Start the server without the build/test steps, "
+                  "and run those separately — they are queued for you, in the background too")
     else:
         reason = "this build, test, or dev server must run in the heavy queue"
     return f"[gx] {reason}.\n[gx] Run: {wrapped}"
