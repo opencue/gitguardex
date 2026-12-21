@@ -2864,7 +2864,13 @@ run_pr_flow() {
     git -C "$source_worktree" push -u origin "$SOURCE_BRANCH"
   fi
 
-  pr_title="$(git -C "$repo_root" log -1 --pretty=%s "$SOURCE_BRANCH" 2>/dev/null || true)"
+  # Title the PR after the commit that was pushed. A gated finish pushes the reviewed head, while the
+  # local branch can point elsewhere (e.g. synced to the base tip): its subject would mislabel the PR.
+  pr_title_rev="$SOURCE_BRANCH"
+  if [[ "$FINISH_GATE_DONE" -eq 1 && -n "${GUARDEX_FINISH_REVIEWED_HEAD:-}" ]]; then
+    pr_title_rev="$GUARDEX_FINISH_REVIEWED_HEAD"
+  fi
+  pr_title="$(git -C "$repo_root" log -1 --pretty=%s "$pr_title_rev" 2>/dev/null || true)"
   if [[ -z "$pr_title" ]]; then
     pr_title="Merge ${SOURCE_BRANCH} into ${BASE_BRANCH}"
   fi
