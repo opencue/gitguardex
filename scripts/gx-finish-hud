@@ -13,10 +13,10 @@ of the repository the session is in (inside tmux: only those started from this p
 It prints nothing when no run is active, so the status line keeps its height.
 Usage: gx-finish-hud [cwd]   (cwd defaults to the current directory)
 """
-import glob
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -47,6 +47,16 @@ LINGER_AFTER_END = 3 * 60   # keep a successful result visible for a moment
 LINGER_AFTER_FAIL = 15 * 60  # a stop stays visible long enough to be noticed
 MAX_RUNS = 3
 LOG_TAIL_BYTES = 96 * 1024
+# FINISH_RUN_ID_RE in src/finish/event-location.js, plus the journal suffix.
+JOURNAL = re.compile(
+    r"finish-[a-z0-9]+-[0-9]+-[a-f0-9]{8}(?:-tmux-[1-9]\d*-p(?:0|[1-9]\d*))?\.jsonl", re.ASCII,
+)
+# Strip terminal strings (including OSC hyperlinks), CSI and short ESC sequences.
+ESCAPES = re.compile(
+    r"(?:\x1b[P\]X^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]"
+)
+CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 GREEN, RED, YELLOW, CYAN = "\033[32m", "\033[31m", "\033[33m", "\033[36m"
 DIM, BOLD, RESET = "\033[2m", "\033[1m", "\033[0m"
@@ -88,26 +98,47 @@ def fmt_age(seconds):
     return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
 
 
+def display_text(text):
+    return CONTROLS.sub(" ", ESCAPES.sub("", text)) if isinstance(text, str) else ""
+
+
 def short(text, width):
-    text = " ".join(str(text).split())
+    text = " ".join(display_text(text).split())
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
 def short_branch(branch):
-    name = re.sub(r"^agent/[^/]+/", "", branch or "")
+    name = re.sub(r"^agent/[^/]+/", "", display_text(branch).strip())
     name = re.sub(r"-\d{4}-\d{2}-\d{2}(-\d{2}-\d{2})?$", "", name)
     return short(name, 30) if name else "?"
 
 
+def open_regular(path, flags):
+    entry = os.lstat(path)
+    if not stat.S_ISREG(entry.st_mode):
+        raise OSError("Not a regular file")
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(entry, info):
+            raise OSError("Unsafe finish file")
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
 def read_run(path):
     stages, last = {}, None
-    with open(path, encoding="utf-8", errors="replace") as fh:
+    with open(path, encoding="utf-8", errors="replace", opener=open_regular) as fh:
         for line in fh:
             try:
                 event = json.loads(line)
             except ValueError:
                 continue
             if not isinstance(event, dict) or event.get("stage") not in STAGE_KEYS:
+                continue
+            if event.get("kind") == "heartbeat":
                 continue
             if event.get("kind") == "guard-failure":
                 event["state"] = "failed"
@@ -124,13 +155,13 @@ def read_run(path):
 def failure_cause(log_path):
     """The concrete reason a run stopped, pulled from the tail of its output log."""
     try:
-        with open(log_path, "rb") as fh:
+        with open(log_path, "rb", opener=open_regular) as fh:
             fh.seek(0, os.SEEK_END)
             fh.seek(max(0, fh.tell() - LOG_TAIL_BYTES))
             text = fh.read().decode("utf-8", "replace")
     except OSError:
-        return ""
-    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+        return None
+    text = ESCAPES.sub("", text)
     command = ""
     for pattern in (r"\[agent-preflight\] FAIL:\s*(.+)", r"FAIL(?:ED)?:\s*(\S.+)"):
         hits = re.findall(pattern, text)
@@ -154,17 +185,15 @@ def failure_cause(log_path):
     return short(command or count, 40)
 
 
-def summarize(path, now):
-    stages, last = read_run(path)
-    if not last:
-        return None
-    mtime = os.path.getmtime(path)
+def summarize(path, stages, branch, mtime, now):
     age = now - mtime
     failed = [k for k, _ in STAGES if stages.get(k, {}).get("state") == "failed"]
     final = stages.get(STAGES[-1][0], {}).get("state")
-    ended = bool(failed) or final in DONE or final == "skipped"
-    if age > STALE_AFTER and not failed:
-        return None
+    merge = stages.get("merge", {})
+    reason = short(merge.get("detail"), 44) if merge.get("state") == "skipped" else ""
+    if reason not in ("merge hold active", "PR left pending"):
+        reason = ""
+    ended = bool(failed or reason) or final in DONE or final == "skipped"
     if ended and age > (LINGER_AFTER_FAIL if failed else LINGER_AFTER_END):
         return None
 
@@ -173,31 +202,36 @@ def summarize(path, now):
         glyph, color = MARK.get(stages.get(key, {}).get("state"), MARK["pending"])
         marks.append(f"{color}{glyph}{RESET}")
     bar = f"{DIM}[{RESET}{''.join(marks)}{DIM}]{RESET}"
-    branch = f"{DIM}{short_branch(last.get('branch'))}{RESET}"
+    branch = f"{DIM}{short_branch(branch)}{RESET}"
     extra = ""
 
     if failed:
         event = stages[failed[0]]
-        cause = failure_cause(path + ".output.log") or short(event.get("detail", ""), 40)
+        recovery = event.get("recovery") or {}
+        log = path + ".output.log"
+        log_cause = failure_cause(log)
+        guard = event.get("kind") == "guard-failure"
+        cause = short(recovery.get("reason"), 40) if guard else ""
+        cause = cause or log_cause or short(event.get("detail"), 40)
         head = f"{RED}{BOLD}GX megállt{RESET}"
         body = f"{RED}{STAGE_KEYS[failed[0]]}{RESET}"
         if cause:
             body += f" · {YELLOW}{cause}{RESET}"
         body += f" · {DIM}{fmt_age(age)} ezelőtt{RESET}"
-        recovery = event.get("recovery") or {}
-        hint = recovery.get("nextAction") or ""
-        log = path + ".output.log"
-        repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(path))))
-        if os.path.exists(log):
-            extra = f"\n  {DIM}↳ log: {os.path.relpath(log, repo_root)}{RESET}"
+        hint = short(recovery.get("nextAction"), 70)
+        if log_cause is not None:
+            extra = f"\n  {DIM}↳ log: {display_text(log)}{RESET}"
         elif hint:
-            extra = f"\n  {DIM}↳ {short(hint, 70)}{RESET}"
+            extra = f"\n  {DIM}↳ {hint}{RESET}"
     elif ended:
-        merged = stages.get("merge", {}).get("state") in DONE
+        merged = merge.get("state") in DONE
         head = f"{GREEN}{BOLD}GX merge kész{RESET}" if merged else f"{DIM}GX lezárva{RESET}"
         pr = stages.get("pr", {}).get("detail", "")
-        pr_num = re.search(r"/pull/(\d+)", pr or "")
-        body = (f"PR #{pr_num.group(1)} · " if pr_num else "") + f"{DIM}{fmt_age(age)} ezelőtt{RESET}"
+        pr_num = re.search(r"(?:/pull/|PR #)([0-9]+)", display_text(pr))
+        body = f"{reason} · " if reason else ""
+        if pr_num:
+            body += f"PR #{pr_num.group(1)} · "
+        body += f"{DIM}{fmt_age(age)} ezelőtt{RESET}"
     else:
         settled = sum(stages.get(k, {}).get("state") in DONE | {"skipped"} for k, _ in STAGES)
         running = [k for k, _ in STAGES if stages.get(k, {}).get("state") == "running"]
@@ -214,7 +248,7 @@ def summarize(path, now):
             body = f"{DIM}vár · {fmt_age(age)} óta nincs esemény{RESET}"
         if age > 5 * 60:
             body += f" {YELLOW}(csendes {fmt_age(age)}){RESET}"
-    return f"{head} {bar} {body}  {branch}{extra}", last.get("branch")
+    return f"{head} {bar} {body}  {branch}{extra}"
 
 
 def own_pane_tag():
@@ -230,28 +264,45 @@ def own_pane_tag():
 
 def main():
     cwd = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else os.getcwd()
+    now = time.time()
+    own = own_pane_tag()
     files = []
     for root in repo_roots(cwd):
-        files += glob.glob(os.path.join(root, ".omx/state/finish-runs/*.jsonl"))
-    now = time.time()
-    files = [f for f in files if now - os.path.getmtime(f) <= max(STALE_AFTER, LINGER_AFTER_FAIL)]
-    files.sort(key=os.path.getmtime, reverse=True)
-    own = own_pane_tag()
-    if own:  # in tmux: only the runs started from this pane
-        files = [f for f in files if os.path.basename(f)[: -len(".jsonl")].endswith(own)]
+        directory = os.path.join(root, ".omx/state/finish-runs")
+        if os.path.realpath(directory) != directory:
+            continue
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        for name in names:
+            if not JOURNAL.fullmatch(name) or (own and not name.endswith(own + ".jsonl")):
+                continue
+            path = os.path.join(directory, name)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            # Older files cannot be visible under any outcome.
+            if stat.S_ISREG(info.st_mode) and now - info.st_mtime <= max(STALE_AFTER, LINGER_AFTER_FAIL):
+                files.append((info.st_mtime, path))
 
     rows, seen = [], set()
-    for path in files:
+    for mtime, path in sorted(files, reverse=True):
         try:
-            result = summarize(path, now)
+            stages, last = read_run(path)
+            if not last:
+                continue
+            branch = last.get("branch")
+            if branch in seen:
+                continue
+            # A hidden successful retry still supersedes an older failure.
+            seen.add(branch)
+            row = summarize(path, stages, branch, mtime, now)
         except Exception:
             continue
-        if not result:
+        if not row:
             continue
-        row, branch = result
-        if branch in seen:  # only the newest attempt per branch
-            continue
-        seen.add(branch)
         rows.append(row)
         if len(rows) >= MAX_RUNS:
             break
