@@ -122,7 +122,8 @@ test('gated push publishes the reviewed object even if the local branch advances
       '  maybe_push_changed_submodule_branches "$start_ref" "$SOURCE_BRANCH"'
     );
     assert.ok(start >= 0);
-    const end = script.indexOf('\n  pr_title=', start);
+    const end = script.indexOf('\n  pr_body=', start);
+    assert.ok(end > start, 'finish needs the PR body after the title');
     const result = cp.spawnSync(
       'bash',
       [
@@ -132,7 +133,8 @@ test('gated push publishes the reviewed object even if the local branch advances
           'maybe_push_changed_submodule_branches() { :; }',
           // Inject concurrent local work immediately after the successful revision check.
           'assert_reviewed_revision() { git -C "$source_worktree" commit -qm unreviewed --allow-empty; }',
-          script.slice(start, end)
+          script.slice(start, end),
+          'echo "TITLE=$pr_title"'
         ].join('\n')
       ],
       {
@@ -142,6 +144,7 @@ test('gated push publishes the reviewed object even if the local branch advances
           source_worktree: source,
           SOURCE_BRANCH: 'agent/test',
           start_ref: head,
+          repo_root: source,
           FINISH_GATE_DONE: '1',
           GUARDEX_FINISH_REVIEWED_HEAD: head
         }
@@ -150,6 +153,8 @@ test('gated push publishes the reviewed object even if the local branch advances
     assert.equal(result.status, 0, result.stderr);
     assert.notEqual(git('-C', source, 'rev-parse', 'HEAD'), head);
     assert.equal(git('--git-dir', remote, 'rev-parse', 'refs/heads/agent/test'), head);
+    // The PR is titled after the pushed (reviewed) commit, not the moved local branch.
+    assert.match(result.stdout, /^TITLE=reviewed$/m);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
