@@ -1322,6 +1322,20 @@ test('agent-branch-finish does not reopen a squash-merged lane whose commits aut
   assert.doesNotMatch(calls(), /^pr (create|merge)/m);
   const remote = runCmd('git', ['ls-remote', '--heads', 'origin', branch], repoDir);
   assert.equal(remote.stdout.trim(), '', 'landed lane should be deleted on origin');
+  const local = runCmd('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], repoDir);
+  assert.equal(local.status, 1, 'landed lane should be deleted locally');
+});
+
+test('agent-branch-finish recognizes a landed lane whose remote branch was deleted on merge', () => {
+  const branch = 'agent/test-landed-remote-gone';
+  const { repoDir, finish, calls } = setupStaleRemoteLane(branch, { landed: true });
+  const originUrl = runCmd('git', ['remote', 'get-url', 'origin'], repoDir).stdout.trim();
+  const deleted = runCmd('git', ['update-ref', '-d', `refs/heads/${branch}`], originUrl);
+  assert.equal(deleted.status, 0, deleted.stderr);
+  const result = finish({ GX_TEST_LANDED: '1' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stderr, /remote head already landed in a merged PR/);
+  assert.doesNotMatch(calls(), /^pr (create|merge)/m);
 });
 
 test('agent-branch-finish refuses an empty lane without a matching merged PR and keeps its branches', () => {
@@ -1357,6 +1371,13 @@ for (const [name, slug, changeLane] of [
   ['an amended local commit', 'amend', (repoDir) => {
     fs.writeFileSync(path.join(repoDir, 'stale-lane.txt'), 'amended lane\n');
     const result = runCmd('git', ['commit', '-a', '--amend', '--no-edit'], repoDir);
+    assert.equal(result.status, 0, result.stderr);
+  }],
+  ['the local removal of a pushed commit', 'dropped', (repoDir) => {
+    commitFile(repoDir, 'dropped.txt', 'dropped\n', 'dropped lane work');
+    let result = runCmd('git', ['push'], repoDir);
+    assert.equal(result.status, 0, result.stderr);
+    result = runCmd('git', ['reset', '--hard', 'HEAD~1'], repoDir);
     assert.equal(result.status, 0, result.stderr);
   }],
 ]) {

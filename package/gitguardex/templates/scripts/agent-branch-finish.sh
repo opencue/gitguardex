@@ -2877,6 +2877,10 @@ run_pr_flow() {
     if [[ "$ahead_count" -eq 0 ]]; then
       remote_head_sha="$(git -C "$repo_root" ls-remote origin "refs/heads/${SOURCE_BRANCH}")" || return 1
       remote_head_sha="${remote_head_sha%%[[:space:]]*}"
+      if [[ -z "$remote_head_sha" ]]; then
+        # GitHub may delete the branch on merge; use its last known head.
+        remote_head_sha="$(git -C "$repo_root" rev-parse --verify --quiet "refs/remotes/origin/${SOURCE_BRANCH}" || true)"
+      fi
       if read_merged_pr_for_head "$remote_head_sha"; then
         empty_lane_landed=1
         finish_progress complete pr "existing merged PR"
@@ -2905,11 +2909,12 @@ run_pr_flow() {
         echo "[agent-branch-finish] Push of '${SOURCE_BRANCH}' was rejected and it has no open PR; refusing to open a PR from the stale remote head." >&2
         return 1
       fi
-      # Reuse the PR only when its remote head already carries every local patch.
+      # Reuse the PR only when both heads carry the same patches: neither unsent
+      # local work nor a commit dropped locally may be merged past unnoticed.
       if ! git -C "$repo_root" fetch origin "+refs/heads/${SOURCE_BRANCH}:refs/remotes/origin/${SOURCE_BRANCH}" >/dev/null 2>&1 \
-        || [[ "$(git -C "$repo_root" rev-list --count --cherry-pick --right-only "refs/remotes/origin/${SOURCE_BRANCH}...refs/heads/${SOURCE_BRANCH}" "^${start_ref}")" != "0" ]]; then
+        || [[ "$(git -C "$repo_root" rev-list --count --cherry-pick "refs/remotes/origin/${SOURCE_BRANCH}...refs/heads/${SOURCE_BRANCH}" "^${start_ref}")" != "0" ]]; then
         finish_progress failed pr "push rejected"
-        echo "[agent-branch-finish] Push of '${SOURCE_BRANCH}' was rejected and its open PR could not be confirmed to contain every local commit; refusing to merge the stale remote head." >&2
+        echo "[agent-branch-finish] Push of '${SOURCE_BRANCH}' was rejected and its open PR could not be confirmed to match the local commits; refusing to merge the stale remote head." >&2
         return 1
       fi
     fi
