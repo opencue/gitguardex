@@ -182,7 +182,7 @@ finish_progress() {
   fi
   finish_event "$stage" "$state" "$number" "$label" "$detail"
   # A closed progress reader must not kill the script with SIGPIPE; the subshell takes EPIPE instead.
-  ( trap '' PIPE; echo "[gx:finish] ${connector} ${symbol} ${number}/8  ${label}${detail:+ · ${detail}}" >&2 ) 2>/dev/null || true
+  ( trap '' PIPE; echo "[gx:finish] ${connector} ${symbol} ${number}/8  ${label}${detail:+ · ${detail}}" >&2 ) || true
 }
 
 finish_on_exit() {
