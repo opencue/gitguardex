@@ -908,7 +908,7 @@ function doctorPrSkipReason(repoRoot, ghBin, branch, base) {
     for (const pr of prs) {
       if (typeof pr?.isCrossRepository !== 'boolean') return unknown;
       if (pr.isCrossRepository) continue;
-      if (!Number.isInteger(pr.number) || !['OPEN', 'MERGED', 'CLOSED'].includes(pr.state)) return unknown;
+      if (!Number.isInteger(pr.number) || pr.number <= 0 || !['OPEN', 'MERGED', 'CLOSED'].includes(pr.state)) return unknown;
       if (pr.state === 'OPEN') return '';
       retired ??= pr;
     }
