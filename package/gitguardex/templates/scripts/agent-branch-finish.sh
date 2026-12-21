@@ -39,6 +39,10 @@ FINISH_EVENT_FILE="${GUARDEX_FINISH_EVENT_FILE:-}"
 FINISH_RUN_ID="${GUARDEX_FINISH_RUN_ID:-}"
 FINISH_EVENT_BRANCH="${GUARDEX_FINISH_EVENT_BRANCH:-}"
 FINISH_EVENT_BASE="${GUARDEX_FINISH_EVENT_BASE:-}"
+FINISH_STAGE=preflight
+FINISH_TERMINAL=0
+FINISH_EXIT_REASON=""
+FINISH_EXIT_ACTION=""
 WRITE_CONTEXT=1
 # Only an explicit --auto-promote FLAG lifts a persisted merge hold; the env
 # default (or GUARDEX_FINISH_AUTO_PROMOTE=1) must not, or any unflagged
@@ -121,6 +125,7 @@ finish_event() {
     if [[ "$state" == "failed" ]]; then
       outcome="failed"
       reason="${detail:-Stage failed}"
+      next_action="${FINISH_EXIT_ACTION:-$next_action}"
     else
       outcome="unconfirmed"
       reason="No completed outcome recorded yet"
@@ -166,11 +171,33 @@ finish_progress() {
     failed) symbol="❌" ;;
     finished) symbol="🏁" ;;
   esac
+  case "$state:$stage" in
+    failed:*|finished:*|skipped:merge) FINISH_TERMINAL=1 ;;
+    running:*) FINISH_STAGE="$stage" ;;
+    complete:pr|skipped:pr) FINISH_STAGE=merge ;;
+    complete:merge) FINISH_STAGE=cleanup ;;
+  esac
   if [[ "$stage" == "cleanup" && "$state" != "running" ]]; then
     connector="╰─"
   fi
-  echo "[gx:finish] ${connector} ${symbol} ${number}/8  ${label}${detail:+ · ${detail}}" >&2
   finish_event "$stage" "$state" "$number" "$label" "$detail"
+  # A closed progress reader must not kill the script with SIGPIPE; the subshell takes EPIPE instead.
+  ( trap '' PIPE; echo "[gx:finish] ${connector} ${symbol} ${number}/8  ${label}${detail:+ · ${detail}}" >&2 ) || true
+}
+
+finish_on_exit() {
+  local status="$1"
+  # The review gate reports failures from its preflight-only invocation.
+  [[ "$PREFLIGHT_ONLY" != 1 ]] || return 0
+  [[ "$status" -ne 0 && "$FINISH_CHECKLIST" -eq 1 && "$FINISH_TERMINAL" -eq 0 ]] || return 0
+  [[ -n "$FINISH_EVENT_FILE" && -n "$FINISH_RUN_ID" ]] || return 0
+  # A disconnected progress reader must not interrupt the EXIT trap or cleanup.
+  trap '' PIPE
+  # Preflight and its key probes run in subshells. Only the run journal sees their failures.
+  if [[ -f "$FINISH_EVENT_FILE" ]] && grep -Fq -- '"state":"failed"' "$FINISH_EVENT_FILE"; then
+    return 0
+  fi
+  finish_progress failed "$FINISH_STAGE" "${FINISH_EXIT_REASON:-exited with status $status}" || true
 }
 
 # Resolve the pre-flight script path. Required relative scripts run from a
@@ -990,7 +1017,17 @@ close_preflight_lock() {
 # any push happens. Returns 0 on success or when no gate is
 # configured; returns non-zero (and prints a hint) on failure, which
 # the caller propagates so the push is refused.
-run_preflight() (
+run_preflight() {
+  run_preflight_checks "$@" || return 1
+  [[ "$PREFLIGHT_ONLY" != 1 ]] || return 0
+  # Mirror the subshell's completion. The review gate already handled the PR.
+  FINISH_STAGE=pr
+  if [[ "${FINISH_GATE_DONE:-0}" -eq 1 ]]; then
+    FINISH_STAGE=merge
+  fi
+}
+
+run_preflight_checks() (
   local worktree="$1"
   if [[ "$PREFLIGHT_ENABLED" -ne 1 ]]; then
     if [[ "$PREFLIGHT_REQUIRED" -eq 1 ]]; then
@@ -1408,6 +1445,7 @@ FINISH_CHECKLIST="$(normalize_bool "$FINISH_CHECKLIST_RAW" "0")"
 FINISH_GATE_DONE="$(normalize_bool "$FINISH_GATE_DONE_RAW" "0")"
 PREFLIGHT_REQUIRED="$(normalize_bool "$PREFLIGHT_REQUIRED_RAW" "0")"
 RECONCILE_OPENSPEC_TASKS="$(normalize_bool "$RECONCILE_OPENSPEC_TASKS_RAW" "1")"
+trap 'finish_on_exit "$?"' EXIT
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -1963,6 +2001,8 @@ cleanup_missing_merged_source_branch() {
   fi
 
   echo "[agent-branch-finish] Merged '${SOURCE_BRANCH}' into '${BASE_BRANCH}' via pr flow and found source branch/worktree already cleaned."
+  # In preflight-only mode the review gate still owns the outcome.
+  [[ "$PREFLIGHT_ONLY" == 1 ]] || finish_progress finished cleanup "source branch/worktree already cleaned"
   exit 0
 }
 
@@ -2056,7 +2096,7 @@ cleanup() {
     git -C "$repo_root" worktree remove "$source_probe_path" --force >/dev/null 2>&1 || true
   fi
 }
-trap cleanup EXIT
+trap 'finish_on_exit "$?"; cleanup' EXIT
 
 if [[ -z "$source_worktree" ]]; then
   source_probe_path="${temp_worktree_root}/__source-probe-${SOURCE_BRANCH//\//__}-$(date +%Y%m%d-%H%M%S)"
@@ -2196,11 +2236,16 @@ if [[ "$should_require_sync" -eq 1 ]] && git -C "$repo_root" show-ref --verify -
         fi
 
         echo "[agent-sync-guard] Auto-sync failed while rebasing '${SOURCE_BRANCH}' onto origin/${BASE_BRANCH}." >&2
+        FINISH_EXIT_REASON="rebase onto origin/${BASE_BRANCH} failed"
+        FINISH_EXIT_ACTION="Inspect the rebase output for $source_worktree before retrying finish."
         if [[ "$rebase_active" -eq 1 ]]; then
+          FINISH_EXIT_REASON="rebase conflict with origin/${BASE_BRANCH}"
           if [[ "$created_source_probe" -eq 1 ]]; then
+            FINISH_EXIT_ACTION="Reattach ${SOURCE_BRANCH} and rebase onto origin/${BASE_BRANCH}. Temporary worktree $source_worktree will be removed."
             echo "[agent-sync-guard] Temporary source-probe worktree will be cleaned up on exit." >&2
             echo "[agent-sync-guard] Reattach '${SOURCE_BRANCH}' in a regular worktree, then rebase it onto origin/${BASE_BRANCH} manually." >&2
           else
+            FINISH_EXIT_ACTION="Resolve conflicts in $source_worktree, then continue or abort the rebase."
             echo "[agent-sync-guard] Resolve conflicts, then run: git -C \"$source_worktree\" rebase --continue" >&2
             echo "[agent-sync-guard] Or abort: git -C \"$source_worktree\" rebase --abort" >&2
           fi
@@ -2926,7 +2971,6 @@ run_pr_flow() {
     "$GH_BIN" pr merge "$pr_url" --disable-auto >/dev/null 2>&1 || true
     "$GH_BIN" pr ready --undo "$pr_url" >/dev/null 2>&1 || true
     place_hold_marker "$pr_url" || true
-    finish_progress skipped merge "merge hold active"
     echo "[agent-branch-finish] Merge held (--no-auto-promote): PR left unmerged for review/e2e." >&2
     return 2
   fi
@@ -3024,6 +3068,7 @@ if [[ "$PUSH_ENABLED" -eq 1 ]]; then
           echo "[agent-branch-finish] PR: ${pr_url}" >&2
         fi
         if [[ "$MERGE_HELD" -eq 1 ]]; then
+          finish_progress skipped merge "merge hold active"
           echo "[agent-branch-finish] Merge hold active; worktree retained. When your gate (review/e2e) passes, lift the hold with: gx branch finish --branch ${SOURCE_BRANCH} --auto-promote" >&2
           echo "MERGE_HELD=1"
           write_finish_context no
