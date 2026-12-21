@@ -1350,6 +1350,32 @@ test('agent-branch-finish still reuses an open PR when the push after auto-sync 
   assert.match(calls(), /^pr merge/m);
 });
 
+for (const [name, slug, changeLane] of [
+  ['a new local commit', 'new-commit', (repoDir) => {
+    commitFile(repoDir, 'unpushed.txt', 'unpushed\n', 'unpushed lane work');
+  }],
+  ['an amended local commit', 'amend', (repoDir) => {
+    fs.writeFileSync(path.join(repoDir, 'stale-lane.txt'), 'amended lane\n');
+    const result = runCmd('git', ['commit', '-a', '--amend', '--no-edit'], repoDir);
+    assert.equal(result.status, 0, result.stderr);
+  }],
+]) {
+  test(`agent-branch-finish refuses to merge an open PR missing ${name} after a rejected push`, () => {
+    const branch = `agent/test-rejected-${slug}`;
+    const { repoDir, finish, calls } = setupStaleRemoteLane(branch, { landed: false });
+    let result = runCmd('git', ['checkout', branch], repoDir);
+    assert.equal(result.status, 0, result.stderr);
+    changeLane(repoDir);
+    result = runCmd('git', ['checkout', 'dev'], repoDir);
+    assert.equal(result.status, 0, result.stderr);
+
+    result = finish({ GX_TEST_OPEN_PRS: '1' });
+    assert.equal(result.status, 1, result.stderr || result.stdout);
+    assert.match(result.stderr, /refusing to merge the stale remote head/);
+    assert.doesNotMatch(calls(), /^pr (create|merge)/m);
+  });
+}
+
 test('agent-branch-finish reports why a merged branch still checked out in another worktree is kept', () => {
   const { repoDir } = createBootstrappedRepo({ committed: true });
   attachOriginRemote(repoDir);

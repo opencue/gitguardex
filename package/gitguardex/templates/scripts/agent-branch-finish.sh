@@ -2905,6 +2905,13 @@ run_pr_flow() {
         echo "[agent-branch-finish] Push of '${SOURCE_BRANCH}' was rejected and it has no open PR; refusing to open a PR from the stale remote head." >&2
         return 1
       fi
+      # Reuse the PR only when its remote head already carries every local patch.
+      if ! git -C "$repo_root" fetch origin "+refs/heads/${SOURCE_BRANCH}:refs/remotes/origin/${SOURCE_BRANCH}" >/dev/null 2>&1 \
+        || [[ "$(git -C "$repo_root" rev-list --count --cherry-pick --right-only "refs/remotes/origin/${SOURCE_BRANCH}...refs/heads/${SOURCE_BRANCH}" "^${start_ref}")" != "0" ]]; then
+        finish_progress failed pr "push rejected"
+        echo "[agent-branch-finish] Push of '${SOURCE_BRANCH}' was rejected and its open PR could not be confirmed to contain every local commit; refusing to merge the stale remote head." >&2
+        return 1
+      fi
     fi
   fi
 
