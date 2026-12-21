@@ -916,8 +916,8 @@ function doctorPrSkipReason(repoRoot, ghBin, branch, base, repo) {
       if (pr.state === 'OPEN') open = true;
       else retired ??= pr;
     }
-    if (prs.length >= limit) continue;
     if (open) return '';
+    if (prs.length >= limit) continue;
     return retired ? `PR #${retired.number} is ${retired.state}; finish manually to reuse this branch.` : '';
   }
   return unknown;

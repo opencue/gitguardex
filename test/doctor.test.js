@@ -703,7 +703,10 @@ test('doctor auto-finish preserves each lane recorded base instead of forcing th
   const { fakePath: fakeGhPath } = createFakeGhScript(`
 echo "$*" >> "${ghLogPath}"
 if [[ "$1 $2" == "pr list" && "$*" == *"--base dev"* ]]; then
-  echo '[{"number":43,"state":"CLOSED","isCrossRepository":false},{"number":42,"state":"OPEN","isCrossRepository":false}]'
+  [[ "$*" == *"--limit 100 "* ]] || exit 1
+  echo '${JSON.stringify(Array.from({ length: 100 }, (_, i) => ({
+    number: 100 - i, state: i === 99 ? 'OPEN' : 'CLOSED', isCrossRepository: false,
+  })))}'
   exit 0
 fi
 if [[ "$1" == "--version" ]]; then
