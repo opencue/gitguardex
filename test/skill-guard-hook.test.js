@@ -436,6 +436,14 @@ test('heavy-only --rewrite queues Claude Bash work instead of rejecting it', { s
   // A plain vite build stays a queued build.
   const viteBuild = hook({ ...bashPayload('vite build', repoRoot), tool_input: { command: 'vite build', run_in_background: true } });
   assert.equal(viteBuild.status, 0, viteBuild.stderr);
+  // A long command whose builds are mostly queued: the message names the one step that is not.
+  const mixed = 'gx run-heavy -- pnpm test > a.log; node scripts/build-vercel.mjs > b.log 2>&1; echo done=$?';
+  const partial = hook({ ...bashPayload(mixed, repoRoot), tool_name: 'exec_command', tool_input: { cmd: mixed } });
+  assert.equal(partial.status, 2);
+  assert.ok(partial.stderr.includes('Not queued: node scripts/build-vercel.mjs > b.log 2>&1'), partial.stderr);
+  assert.match(partial.stderr, /put `gx run-heavy --` in front of that step where it stands/);
+  // The Run line still queues the whole command, so cd, variables and pipes keep their meaning.
+  assert.ok(partial.stderr.includes("run-heavy -- bash -c 'gx run-heavy -- pnpm test > a.log;"), partial.stderr);
   const codex = hook({ ...bashPayload('pnpm test', repoRoot), tool_name: 'exec_command', tool_input: { cmd: 'pnpm test' } });
   assert.equal(codex.status, 2);
   const noGx = hook(bashPayload('pnpm test', repoRoot), { PATH: '/nonexistent' });

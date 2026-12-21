@@ -2349,9 +2349,67 @@ def queued_heavy_tool_input(tool_input: dict, shell_command: str) -> "dict | Non
     return {**tool_input, "command": f"{wait}{shlex.quote(gx)} run-heavy -- bash -c {shlex.quote(shell_command)}"}
 
 
+def top_level_shell_parts(command: str) -> list[str]:
+    """Split a command at top-level ; && || | & and newlines, outside quotes, groups and substitutions."""
+    parts: list[str] = []
+    start = depth = 0
+    quote = ""
+    i = 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c == "\\":
+            i += 2
+            continue
+        elif c in "'\"":
+            quote = c
+        elif c in "({":
+            depth += 1
+        elif c in ")}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and (c in ";\n|" or (c == "&" and command[i - 1:i] not in {">", "<"} and command[i + 1:i + 2] != ">")):
+            parts.append(command[start:i])
+            while i + 1 < len(command) and command[i + 1] in "&|":
+                i += 1
+            start = i + 1
+        i += 1
+    parts.append(command[start:])
+    return [part.strip() for part in parts if part.strip()]
+
+
+def unqueued_heavy_parts(shell_command: str) -> list[str]:
+    """The standalone parts of a compound command that are heavy and not queued, e.g. one unwrapped build."""
+    try:
+        parts = top_level_shell_parts(shell_command)
+    except (ValueError, IndexError):
+        return []
+    if len(parts) < 2:
+        return []
+    # Only simple commands can take a `gx run-heavy --` prefix where they stand: not loop/if bodies or groups.
+    keywords = {"if", "then", "else", "elif", "do", "while", "until", "for", "case", "select", "!", "time", "fi", "done", "esac"}
+    simple = [part for part in parts if part.split(None, 1)[0] not in keywords and not part.startswith(("(", "{"))]
+    return [part for part in simple if unqueued_heavy_command(part)]
+
+
 def heavy_block_message(tool_input: dict, shell_command: str, rewrite: bool) -> str:
     """Why a heavy command was not queued automatically, with the exact command to run instead."""
     gx = shutil.which("gx")
+    # In a long command where most heavy steps are already queued, name the step that is not:
+    # "wrap the whole thing" hides which part the guard objected to.
+    culprits = unqueued_heavy_parts(shell_command)
+    named = ""
+    if culprits:
+        culprit = culprits[0] if len(culprits[0]) <= 300 else culprits[0][:297] + "..."
+        named = f"\n[gx] Not queued: {culprit}"
+        if len(culprits) > 1:
+            named += f" (and {len(culprits) - 1} more)"
+        # Prefixing the step where it stands keeps its cd, variables and pipes; the line below queues everything.
+        named += "\n[gx] Either put `gx run-heavy --` in front of that step where it stands, or queue the whole command"
     wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- bash -c {shlex.quote(shell_command)}"
     if len(wrapped) > 600:
         wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- <command>"
@@ -2364,7 +2422,7 @@ def heavy_block_message(tool_input: dict, shell_command: str, rewrite: bool) -> 
         return f"[gx] {reason}."
     else:
         reason = "this build, test, or dev server must run in the heavy queue"
-    return f"[gx] {reason}.\n[gx] Run: {wrapped}"
+    return f"[gx] {reason}.{named}\n[gx] Run: {wrapped}"
 
 
 def main() -> None:
