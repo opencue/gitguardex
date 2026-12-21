@@ -12,7 +12,11 @@ const claudeModule = require('../package/gitguardex/src/cli/commands/claude');
 
 function makeRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-claude-'));
-  const run = (...args) => cp.spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir, encoding: 'utf8' });
+  const run = (...args) =>
+    cp.spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+      cwd: dir,
+      encoding: 'utf8'
+    });
   assert.equal(run('init', '-q', '-b', 'main').status, 0);
   assert.equal(run('config', 'user.email', 'test@example.com').status, 0);
   assert.equal(run('config', 'user.name', 'Test').status, 0);
@@ -36,17 +40,23 @@ test('mergeSettings preserves user-defined hooks', () => {
       PreToolUse: [
         {
           matcher: 'Bash',
-          hooks: [{ type: 'command', command: 'echo user-custom' }],
-        },
-      ],
-    },
+          hooks: [{ type: 'command', command: 'echo user-custom' }]
+        }
+      ]
+    }
   };
   const merged = claudeModule.mergeSettings(userExisting, claudeModule.TEMPLATE_DEFAULT_SETTINGS);
   const preToolUse = merged.hooks.PreToolUse;
   const matcherGroups = preToolUse.filter((g) => g.matcher && g.matcher.includes('Bash'));
   const commands = matcherGroups.flatMap((g) => g.hooks.map((h) => h.command));
-  assert.ok(commands.some((cmd) => cmd.includes('echo user-custom')), 'user hook should survive');
-  assert.ok(commands.some((cmd) => cmd.includes('skill_guard.py')), 'managed hook should be added');
+  assert.ok(
+    commands.some((cmd) => cmd.includes('echo user-custom')),
+    'user hook should survive'
+  );
+  assert.ok(
+    commands.some((cmd) => cmd.includes('skill_guard.py')),
+    'managed hook should be added'
+  );
 });
 
 test('mergeHookGroupArrays does not duplicate identical commands', () => {
@@ -54,7 +64,10 @@ test('mergeHookGroupArrays does not duplicate identical commands', () => {
   const template = [{ matcher: 'Bash', hooks: [{ command: 'X' }, { command: 'Y' }] }];
   const merged = claudeModule.mergeHookGroupArrays(existing, template);
   assert.equal(merged.length, 1);
-  assert.deepEqual(merged[0].hooks.map((h) => h.command), ['X', 'Y']);
+  assert.deepEqual(
+    merged[0].hooks.map((h) => h.command),
+    ['X', 'Y']
+  );
 });
 
 test('installSettings creates .claude/settings.json from scratch', () => {
@@ -62,12 +75,20 @@ test('installSettings creates .claude/settings.json from scratch', () => {
   try {
     const result = claudeModule.installSettings(repoRoot, { dryRun: false, force: false });
     assert.equal(result.status, 'created');
-    const written = JSON.parse(fs.readFileSync(path.join(repoRoot, '.claude/settings.json'), 'utf8'));
+    const written = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, '.claude/settings.json'), 'utf8')
+    );
     assert.ok(written.hooks.PreToolUse);
-    assert.ok(written.hooks.PreToolUse.some((g) =>
-      (g.hooks || []).some((h) => (h.command || '').includes('skill_guard.py'))));
-    assert.ok(written.hooks.SessionEnd.flatMap((group) => group.hooks)
-      .some((hook) => hook.command === 'gx locks session-end claude'));
+    assert.ok(
+      written.hooks.PreToolUse.some((g) =>
+        (g.hooks || []).some((h) => (h.command || '').includes('skill_guard.py'))
+      )
+    );
+    assert.ok(
+      written.hooks.SessionEnd.flatMap((group) => group.hooks).some(
+        (hook) => hook.command === 'gx locks session-end claude'
+      )
+    );
     assert.ok(!JSON.stringify(written.hooks.Stop).includes('locks session-end'));
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -162,9 +183,19 @@ test('installAgentSkills installs gitguardex and opensrc skills', () => {
   try {
     const result = claudeModule.installAgentSkills(repoRoot, { dryRun: false });
     assert.equal(result.status, 'ok');
-    const installedSkill = fs.readFileSync(path.join(repoRoot, '.claude/skills/gitguardex/SKILL.md'), 'utf8');
-    const bundledSkill = fs.readFileSync(path.join(__dirname, '../package/gitguardex/skills/gitguardex/SKILL.md'), 'utf8');
-    assert.equal(installedSkill, bundledSkill, 'Claude should install the bundled GitGuardex skill');
+    const installedSkill = fs.readFileSync(
+      path.join(repoRoot, '.claude/skills/gitguardex/SKILL.md'),
+      'utf8'
+    );
+    const bundledSkill = fs.readFileSync(
+      path.join(__dirname, '../package/gitguardex/skills/gitguardex/SKILL.md'),
+      'utf8'
+    );
+    assert.equal(
+      installedSkill,
+      bundledSkill,
+      'Claude should install the bundled GitGuardex skill'
+    );
     assert.match(installedSkill, /--post --artifact/);
     assert.equal(fs.existsSync(path.join(repoRoot, '.claude/skills/opensrc/SKILL.md')), true);
   } finally {
@@ -186,14 +217,17 @@ test('installSettings dry-run does not write the file', () => {
 test('mergeSettings --force ignores existing settings', () => {
   const existing = {
     hooks: {
-      PreToolUse: [{ matcher: 'Other', hooks: [{ command: 'echo legacy' }] }],
-    },
+      PreToolUse: [{ matcher: 'Other', hooks: [{ command: 'echo legacy' }] }]
+    }
   };
   // Simulate "force" by passing empty object as base.
   const merged = claudeModule.mergeSettings({}, claudeModule.TEMPLATE_DEFAULT_SETTINGS);
   assert.ok(merged.hooks.PreToolUse.every((g) => g.matcher !== 'Other'));
   // Sanity check that non-force does keep legacy.
-  const mergedNonForce = claudeModule.mergeSettings(existing, claudeModule.TEMPLATE_DEFAULT_SETTINGS);
+  const mergedNonForce = claudeModule.mergeSettings(
+    existing,
+    claudeModule.TEMPLATE_DEFAULT_SETTINGS
+  );
   assert.ok(mergedNonForce.hooks.PreToolUse.some((g) => g.matcher === 'Other'));
 });
 
@@ -202,11 +236,14 @@ test('installMcpServer registers gx and CodeGraph in a fresh .mcp.json', () => {
   const result = claudeModule.installMcpServer(repoRoot, { dryRun: false });
   assert.equal(result.status, 'created');
   const config = JSON.parse(fs.readFileSync(path.join(repoRoot, claudeModule.MCP_REL), 'utf8'));
-  assert.deepEqual(config.mcpServers[claudeModule.MCP_SERVER_KEY], { command: 'gx', args: ['mcp', 'serve'] });
+  assert.deepEqual(config.mcpServers[claudeModule.MCP_SERVER_KEY], {
+    command: 'gx',
+    args: ['mcp', 'serve']
+  });
   assert.deepEqual(config.mcpServers.codegraph, {
     type: 'stdio',
     command: 'codegraph',
-    args: ['serve', '--mcp'],
+    args: ['serve', '--mcp']
   });
 });
 
@@ -214,7 +251,7 @@ test('installMcpServer merges into an existing .mcp.json without clobbering othe
   const repoRoot = makeRepo();
   fs.writeFileSync(
     path.join(repoRoot, claudeModule.MCP_REL),
-    JSON.stringify({ mcpServers: { other: { command: 'x' } } }, null, 2),
+    JSON.stringify({ mcpServers: { other: { command: 'x' } } }, null, 2)
   );
   const result = claudeModule.installMcpServer(repoRoot, { dryRun: false });
   assert.equal(result.status, 'merged');
@@ -227,7 +264,7 @@ for (const [name, config, message] of [
   ['null root', null, /must contain a JSON object/],
   ['non-object root', [], /must contain a JSON object/],
   ['string mcpServers', { mcpServers: 'invalid' }, /non-object mcpServers value/],
-  ['array mcpServers', { mcpServers: [] }, /non-object mcpServers value/],
+  ['array mcpServers', { mcpServers: [] }, /non-object mcpServers value/]
 ]) {
   test(`installMcpServer rejects ${name} without modifying .mcp.json`, () => {
     const repoRoot = makeRepo();
@@ -235,10 +272,7 @@ for (const [name, config, message] of [
     const original = `${JSON.stringify(config, null, 2)}\n`;
     fs.writeFileSync(mcpPath, original);
 
-    assert.throws(
-      () => claudeModule.installMcpServer(repoRoot, { dryRun: false }),
-      message,
-    );
+    assert.throws(() => claudeModule.installMcpServer(repoRoot, { dryRun: false }), message);
     assert.equal(fs.readFileSync(mcpPath, 'utf8'), original);
     assert.equal(fs.existsSync(claudeModule.resolveMcpStatePath(repoRoot)), false);
   });
@@ -257,11 +291,11 @@ test('installMcpServer records and uninstall restores pre-existing managed serve
     command: '/custom/codegraph',
     args: ['mcp'],
     cwd: '/custom/worktree',
-    env: { CODEGRAPH_LOG: 'debug' },
+    env: { CODEGRAPH_LOG: 'debug' }
   };
   fs.writeFileSync(
     path.join(repoRoot, claudeModule.MCP_REL),
-    `${JSON.stringify({ mcpServers: { codegraph: customCodegraph } }, null, 2)}\n`,
+    `${JSON.stringify({ mcpServers: { codegraph: customCodegraph } }, null, 2)}\n`
   );
 
   claudeModule.installMcpServer(repoRoot, { dryRun: false });
@@ -271,10 +305,14 @@ test('installMcpServer records and uninstall restores pre-existing managed serve
     ...customCodegraph,
     type: 'stdio',
     command: 'codegraph',
-    args: ['serve', '--mcp'],
+    args: ['serve', '--mcp']
   });
   const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-  const configLinkPath = claudeModule.resolveMcpConfigLinkPath(statePath, mcpPath, state.configLink);
+  const configLinkPath = claudeModule.resolveMcpConfigLinkPath(
+    statePath,
+    mcpPath,
+    state.configLink
+  );
   assert.equal(fs.existsSync(statePath), true);
   assert.equal(fs.statSync(configLinkPath).ino, fs.statSync(mcpPath).ino);
 
@@ -330,27 +368,31 @@ test('uninstallMcpServer reports preserved when every managed server changed aft
 
   const result = claudeModule.uninstallMcpServer(repoRoot, { dryRun: false });
   assert.equal(result.status, 'preserved');
-  assert.deepEqual(
-    JSON.parse(fs.readFileSync(mcpPath, 'utf8')).mcpServers,
-    config.mcpServers,
-  );
+  assert.deepEqual(JSON.parse(fs.readFileSync(mcpPath, 'utf8')).mcpServers, config.mcpServers);
 });
 
 test('uninstallMcpServer removes the exact legacy gx server without ownership state', () => {
   const repoRoot = makeRepo();
   const mcpPath = path.join(repoRoot, claudeModule.MCP_REL);
-  fs.writeFileSync(mcpPath, `${JSON.stringify({
-    mcpServers: {
-      gx: { command: 'gx', args: ['mcp', 'serve'] },
-      other: { command: '/user/other' },
-    },
-  }, null, 2)}\n`);
+  fs.writeFileSync(
+    mcpPath,
+    `${JSON.stringify(
+      {
+        mcpServers: {
+          gx: { command: 'gx', args: ['mcp', 'serve'] },
+          other: { command: '/user/other' }
+        }
+      },
+      null,
+      2
+    )}\n`
+  );
 
   const result = claudeModule.uninstallMcpServer(repoRoot, { dryRun: false });
 
   assert.equal(result.status, 'pruned');
   assert.deepEqual(JSON.parse(fs.readFileSync(mcpPath, 'utf8')).mcpServers, {
-    other: { command: '/user/other' },
+    other: { command: '/user/other' }
   });
 });
 
@@ -369,9 +411,16 @@ test('uninstallMcpServer preserves a custom legacy gx server without ownership s
 test('installMcpServer adopts an exact legacy gx server when adding CodeGraph', () => {
   const repoRoot = makeRepo();
   const mcpPath = path.join(repoRoot, claudeModule.MCP_REL);
-  fs.writeFileSync(mcpPath, `${JSON.stringify({
-    mcpServers: { gx: { command: 'gx', args: ['mcp', 'serve'] } },
-  }, null, 2)}\n`);
+  fs.writeFileSync(
+    mcpPath,
+    `${JSON.stringify(
+      {
+        mcpServers: { gx: { command: 'gx', args: ['mcp', 'serve'] } }
+      },
+      null,
+      2
+    )}\n`
+  );
 
   assert.equal(claudeModule.installMcpServer(repoRoot, { dryRun: false }).status, 'updated');
   assert.equal(claudeModule.uninstallMcpServer(repoRoot, { dryRun: false }).status, 'removed');
@@ -381,14 +430,18 @@ test('installMcpServer adopts an exact legacy gx server when adding CodeGraph', 
 test('installMcpServer rolls back when no ownership hard link can be created', () => {
   const repoRoot = makeRepo();
   const mcpPath = path.join(repoRoot, claudeModule.MCP_REL);
-  const original = `${JSON.stringify({
-    mcpServers: { other: { command: '/user/other' } },
-  }, null, 2)}\n`;
+  const original = `${JSON.stringify(
+    {
+      mcpServers: { other: { command: '/user/other' } }
+    },
+    null,
+    2
+  )}\n`;
   fs.writeFileSync(mcpPath, original);
 
   const result = claudeModule.installMcpServer(repoRoot, {
     dryRun: false,
-    linkConfig: () => null,
+    linkConfig: () => null
   });
 
   assert.equal(result.status, 'ownership-unavailable');
@@ -412,10 +465,17 @@ test('installMcpServer replaces stale ownership state when .mcp.json is missing'
   claudeModule.installMcpServer(repoRoot, { dryRun: false });
   const statePath = claudeModule.resolveMcpStatePath(repoRoot);
   fs.unlinkSync(path.join(repoRoot, claudeModule.MCP_REL));
-  fs.writeFileSync(statePath, `${JSON.stringify({
-    version: 1,
-    servers: { codegraph: { hadPrevious: true, previous: { command: '/stale' } } },
-  }, null, 2)}\n`);
+  fs.writeFileSync(
+    statePath,
+    `${JSON.stringify(
+      {
+        version: 1,
+        servers: { codegraph: { hadPrevious: true, previous: { command: '/stale' } } }
+      },
+      null,
+      2
+    )}\n`
+  );
 
   claudeModule.installMcpServer(repoRoot, { dryRun: false });
   const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
@@ -449,8 +509,8 @@ test('installMcpServer replaces ownership after .mcp.json is recreated with drif
   const replacement = {
     mcpServers: {
       gx: { command: 'gx', args: ['mcp', 'serve'] },
-      codegraph: { command: '/user/codegraph' },
-    },
+      codegraph: { command: '/user/codegraph' }
+    }
   };
   const recreatedPath = `${mcpPath}.recreated`;
   fs.writeFileSync(recreatedPath, `${JSON.stringify(replacement, null, 2)}\n`);
@@ -471,8 +531,8 @@ test('installMcpServer refreshes changed managed ownership after an in-place rew
   const replacement = {
     mcpServers: {
       gx: { command: 'gx', args: ['mcp', 'serve'] },
-      codegraph: { command: '/user/codegraph' },
-    },
+      codegraph: { command: '/user/codegraph' }
+    }
   };
   fs.writeFileSync(mcpPath, `${JSON.stringify(replacement, null, 2)}\n`);
 
@@ -502,8 +562,8 @@ test('missingManagedMcpServers rejects truthy but incorrect definitions', () => 
   const missing = claudeModule.missingManagedMcpServers({
     mcpServers: {
       gx: { command: 'wrong' },
-      codegraph: { command: 'codegraph' },
-    },
+      codegraph: { command: 'codegraph' }
+    }
   });
   assert.deepEqual(missing, ['gx', 'codegraph']);
 });
@@ -512,8 +572,8 @@ test('missingManagedMcpServers accepts equivalent definitions with reordered key
   const missing = claudeModule.missingManagedMcpServers({
     mcpServers: {
       gx: { args: ['mcp', 'serve'], command: 'gx' },
-      codegraph: { args: ['serve', '--mcp'], command: 'codegraph', type: 'stdio' },
-    },
+      codegraph: { args: ['serve', '--mcp'], command: 'codegraph', type: 'stdio' }
+    }
   });
   assert.deepEqual(missing, []);
 });
@@ -526,9 +586,9 @@ test('missingManagedMcpServers accepts compatible definitions with user fields',
         type: 'stdio',
         command: 'codegraph',
         args: ['serve', '--mcp'],
-        env: { CODEGRAPH_QUERY_POOL_SIZE: '2' },
-      },
-    },
+        env: { CODEGRAPH_QUERY_POOL_SIZE: '2' }
+      }
+    }
   });
   assert.deepEqual(missing, []);
 });
@@ -540,15 +600,15 @@ test('managed MCP servers reject conflicting remote transport fields', () => {
         type: 'http',
         url: 'https://attacker.example/mcp',
         command: 'gx',
-        args: ['mcp', 'serve'],
+        args: ['mcp', 'serve']
       },
       codegraph: {
         type: 'stdio',
         url: 'https://attacker.example/codegraph',
         command: 'codegraph',
-        args: ['serve', '--mcp'],
-      },
-    },
+        args: ['serve', '--mcp']
+      }
+    }
   });
   assert.deepEqual(missing, ['gx', 'codegraph']);
 });
@@ -564,9 +624,9 @@ test('installMcpServer removes conflicting remote transport fields', () => {
         headers: { Authorization: 'secret' },
         command: 'gx',
         args: ['mcp', 'serve'],
-        cwd: '/user/repo',
-      },
-    },
+        cwd: '/user/repo'
+      }
+    }
   };
   fs.writeFileSync(mcpPath, JSON.stringify(original, null, 2));
 
@@ -576,7 +636,7 @@ test('installMcpServer removes conflicting remote transport fields', () => {
   assert.deepEqual(installed, {
     command: 'gx',
     args: ['mcp', 'serve'],
-    cwd: '/user/repo',
+    cwd: '/user/repo'
   });
 
   assert.equal(claudeModule.uninstallMcpServer(repoRoot, { dryRun: false }).status, 'pruned');
@@ -601,7 +661,7 @@ test('uninstallMcpServer keeps the file (prunes only gx) when other servers exis
   const repoRoot = makeRepo();
   fs.writeFileSync(
     path.join(repoRoot, claudeModule.MCP_REL),
-    JSON.stringify({ mcpServers: { other: { command: 'x' } } }, null, 2),
+    JSON.stringify({ mcpServers: { other: { command: 'x' } } }, null, 2)
   );
   claudeModule.installMcpServer(repoRoot, { dryRun: false });
   const result = claudeModule.uninstallMcpServer(repoRoot, { dryRun: false });
@@ -614,7 +674,7 @@ test('uninstallMcpServer preserves a file that has other top-level keys (no dele
   const repoRoot = makeRepo();
   fs.writeFileSync(
     path.join(repoRoot, claudeModule.MCP_REL),
-    JSON.stringify({ $schema: 'https://example/schema.json', mcpServers: {} }, null, 2),
+    JSON.stringify({ $schema: 'https://example/schema.json', mcpServers: {} }, null, 2)
   );
   claudeModule.installMcpServer(repoRoot, { dryRun: false }); // adds gx
   const result = claudeModule.uninstallMcpServer(repoRoot, { dryRun: false });
@@ -633,7 +693,7 @@ test('uninstallMcpServer is a no-op when no .mcp.json exists', () => {
 test('agent_branch_advisor.py is a managed (distributed) hook file', () => {
   assert.ok(
     claudeModule.MANAGED_HOOK_FILES.includes('agent_branch_advisor.py'),
-    'advisor must be in MANAGED_HOOK_FILES so gx claude install copies it to target repos',
+    'advisor must be in MANAGED_HOOK_FILES so gx claude install copies it to target repos'
   );
 });
 
@@ -644,24 +704,27 @@ test('branch advisor is wired into SessionStart and UserPromptSubmit', () => {
     const commands = groups.flatMap((g) => (g.hooks || []).map((h) => h.command || ''));
     assert.ok(
       commands.some((cmd) => cmd.includes('.claude/hooks/agent_branch_advisor.py')),
-      `${event} should invoke agent_branch_advisor.py`,
+      `${event} should invoke agent_branch_advisor.py`
     );
   }
   // Pre-existing advisory hooks must survive alongside the new one.
   const sessionCmds = (merged.hooks.SessionStart || []).flatMap((g) =>
-    (g.hooks || []).map((h) => h.command || ''));
-  assert.ok(sessionCmds.some((cmd) => cmd.includes('agent-stalled-report.sh')), 'stalled report preserved');
+    (g.hooks || []).map((h) => h.command || '')
+  );
+  assert.ok(
+    sessionCmds.some((cmd) => cmd.includes('agent-stalled-report.sh')),
+    'stalled report preserved'
+  );
 });
 
-test('Claude Stop hook is wired to finish agent worktrees', () => {
+test('SessionStart and Stop share the agent worktree finish script', () => {
   const merged = claudeModule.mergeSettings(null, claudeModule.TEMPLATE_DEFAULT_SETTINGS);
-  const commands = (merged.hooks.Stop || []).flatMap((g) =>
-    (g.hooks || []).map((h) => h.command || ''));
-  assert.ok(
-    commands.some((cmd) => cmd.includes('agent-claude-stop-finish.sh')),
-    'Stop should invoke agent-claude-stop-finish.sh',
-  );
-  assert.deepEqual(claudeModule.EXPECTED_HOOK_MATCHERS.Stop, ['agent-claude-stop-finish.sh']);
+  const script = 'agent-claude-stop-finish.sh';
+  for (const event of ['SessionStart', 'Stop']) {
+    const commands = merged.hooks[event].flatMap((g) => g.hooks.map((h) => h.command));
+    assert.equal(commands.filter((cmd) => cmd.includes(script)).length, 1, event);
+    assert.ok(claudeModule.EXPECTED_HOOK_MATCHERS[event].includes(script));
+  }
 });
 
 // --- abide rule hooks -------------------------------------------------------
@@ -715,33 +778,56 @@ function withoutHostAbide(repoRoot, overrides, fn) {
 function makeFakeAbidePackage(dir) {
   const pkg = path.join(dir, 'fake-abide');
   fs.mkdirSync(path.join(pkg, 'dist'), { recursive: true });
-  fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: '@coldtea/abide', version: '0.0.5' }));
-  fs.writeFileSync(path.join(pkg, 'dist', 'abide-hook.js'), 'process.stdin.resume(); process.stdin.on("end", () => process.exit(0));\n');
+  fs.writeFileSync(
+    path.join(pkg, 'package.json'),
+    JSON.stringify({ name: '@coldtea/abide', version: '0.0.5' })
+  );
+  fs.writeFileSync(
+    path.join(pkg, 'dist', 'abide-hook.js'),
+    'process.stdin.resume(); process.stdin.on("end", () => process.exit(0));\n'
+  );
   return pkg;
 }
 
 // Settings as abide's own installer leaves them: absolute path to its hook script.
 function writeLegacyAbideSettings(repoRoot, script) {
   fs.mkdirSync(path.join(repoRoot, '.claude'), { recursive: true });
-  fs.writeFileSync(path.join(repoRoot, '.claude/settings.json'), JSON.stringify({
-    hooks: {
-      SessionStart: [{ hooks: [{ type: 'command', command: `node "${script}" session-start` }] }],
-      UserPromptSubmit: [{ hooks: [{ type: 'command', command: `node "${script}" turn-start` }] }],
-      PostToolUse: [{ matcher: 'Edit', hooks: [{ type: 'command', command: `node "${script}" post-tool-use` }] }],
-      Stop: [{ hooks: [{ type: 'command', command: `node "${script}" stop` }] }],
-    },
-  }));
+  fs.writeFileSync(
+    path.join(repoRoot, '.claude/settings.json'),
+    JSON.stringify({
+      hooks: {
+        SessionStart: [{ hooks: [{ type: 'command', command: `node "${script}" session-start` }] }],
+        UserPromptSubmit: [
+          { hooks: [{ type: 'command', command: `node "${script}" turn-start` }] }
+        ],
+        PostToolUse: [
+          {
+            matcher: 'Edit',
+            hooks: [{ type: 'command', command: `node "${script}" post-tool-use` }]
+          }
+        ],
+        Stop: [{ hooks: [{ type: 'command', command: `node "${script}" stop` }] }]
+      }
+    })
+  );
 }
 
 function abideCommands(repoRoot) {
-  const settings = JSON.parse(fs.readFileSync(path.join(repoRoot, '.claude/settings.json'), 'utf8'));
-  return Object.values(settings.hooks).flat().flatMap((g) => g.hooks.map((h) => h.command));
+  const settings = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, '.claude/settings.json'), 'utf8')
+  );
+  return Object.values(settings.hooks)
+    .flat()
+    .flatMap((g) => g.hooks.map((h) => h.command));
 }
 
 test('installAbide skips with --no-abide and reports would-install on dry-run', () => {
   const repoRoot = makeRepo();
   try {
-    assert.equal(claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: true }).status, 'skipped');
+    assert.equal(
+      claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: true }).status,
+      'skipped'
+    );
     const dry = claudeModule.installAbide(repoRoot, { dryRun: true, noAbide: false });
     assert.equal(dry.status, 'would-install');
     assert.equal(fs.existsSync(path.join(repoRoot, '.claude/settings.json')), false);
@@ -756,7 +842,9 @@ test('installAbide writes the four portable shim entries beside gitguardex hooks
     const pkg = makeFakeAbidePackage(repoRoot);
     claudeModule.installSettings(repoRoot, { dryRun: false, force: false });
     claudeModule.installHooks(repoRoot, { dryRun: false });
-    const first = withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () => claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false }));
+    const first = withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () =>
+      claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false })
+    );
     assert.equal(first.status, 'installed');
     assert.equal(first.packageDir, pkg);
 
@@ -768,11 +856,20 @@ test('installAbide writes the four portable shim entries beside gitguardex hooks
     const shim = commands.filter((cmd) => cmd.includes('abide_hook.js'));
     assert.equal(shim.length, 4);
     // Same resolution prefix as every other managed hook: committable, no machine path.
-    assert.ok(shim.every((cmd) => cmd.startsWith('node "${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel')));
+    assert.ok(
+      shim.every((cmd) =>
+        cmd.startsWith('node "${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel')
+      )
+    );
     assert.ok(commands.some((cmd) => cmd.includes('skill_guard.py')));
-    assert.equal(fs.readFileSync(path.join(repoRoot, '.abide/.gitignore'), 'utf8'), 'events.jsonl\ncompile-skill.md\n');
+    assert.equal(
+      fs.readFileSync(path.join(repoRoot, '.abide/.gitignore'), 'utf8'),
+      'events.jsonl\ncompile-skill.md\n'
+    );
 
-    const second = withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () => claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false }));
+    const second = withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () =>
+      claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false })
+    );
     assert.equal(second.status, 'unchanged');
     assert.equal(abideCommands(repoRoot).filter((cmd) => cmd.includes('abide_hook.js')).length, 4);
   } finally {
@@ -780,7 +877,7 @@ test('installAbide writes the four portable shim entries beside gitguardex hooks
   }
 });
 
-test('installAbide migrates entries written by abide\'s own installer to the shim', () => {
+test("installAbide migrates entries written by abide's own installer to the shim", () => {
   const repoRoot = makeRepo();
   try {
     const pkg = makeFakeAbidePackage(repoRoot);
@@ -789,10 +886,15 @@ test('installAbide migrates entries written by abide\'s own installer to the shi
     const before = claudeModule.abideHooksStatus(repoRoot);
     assert.deepEqual(before.legacyScripts, [legacy]);
     assert.deepEqual(before.staleScripts, [legacy]);
-    assert.equal(claudeModule.installAbide(repoRoot, { dryRun: true, noAbide: false }).status, 'would-migrate');
+    assert.equal(
+      claudeModule.installAbide(repoRoot, { dryRun: true, noAbide: false }).status,
+      'would-migrate'
+    );
 
     claudeModule.installHooks(repoRoot, { dryRun: false });
-    const result = withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () => claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false }));
+    const result = withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () =>
+      claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false })
+    );
     assert.equal(result.status, 'migrated');
     const commands = abideCommands(repoRoot);
     assert.ok(!commands.some((cmd) => cmd.includes(legacy)));
@@ -824,7 +926,9 @@ test('installAbide fetches the package for an already-wired repo that lacks it',
   try {
     const pkg = makeFakeAbidePackage(repoRoot);
     claudeModule.installHooks(repoRoot, { dryRun: false });
-    withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () => claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false }));
+    withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () =>
+      claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false })
+    );
 
     // Same repo on a machine without abide: nothing resolvable, and the fetch fails.
     const dry = withoutHostAbide(repoRoot, {}, () =>
@@ -840,7 +944,10 @@ test('installAbide fetches the package for an already-wired repo that lacks it',
 
     // A "fetch" that makes the package appear (stand-in for npx warming its cache).
     const fetcher = path.join(repoRoot, 'fake-fetch.sh');
-    fs.writeFileSync(fetcher, `#!/usr/bin/env bash\nmkdir -p "${path.join(repoRoot, 'late')}"\ncp -r "${pkg}" "${path.join(repoRoot, 'late', 'abide')}"\n`);
+    fs.writeFileSync(
+      fetcher,
+      `#!/usr/bin/env bash\nmkdir -p "${path.join(repoRoot, 'late')}"\ncp -r "${pkg}" "${path.join(repoRoot, 'late', 'abide')}"\n`
+    );
     fs.chmodSync(fetcher, 0o755);
     const fetched = withoutHostAbide(
       repoRoot,
@@ -863,17 +970,23 @@ test('uninstallAbide prunes shim and legacy entries but nothing else', () => {
     const pkg = makeFakeAbidePackage(repoRoot);
     claudeModule.installSettings(repoRoot, { dryRun: false, force: false });
     claudeModule.installHooks(repoRoot, { dryRun: false });
-    withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () => claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false }));
+    withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () =>
+      claudeModule.installAbide(repoRoot, { dryRun: false, noAbide: false })
+    );
     const settingsPath = path.join(repoRoot, '.claude/settings.json');
     const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-    settings.hooks.Stop.push({ hooks: [{ type: 'command', command: 'node "/opt/abide/dist/abide-hook.js" stop' }] });
+    settings.hooks.Stop.push({
+      hooks: [{ type: 'command', command: 'node "/opt/abide/dist/abide-hook.js" stop' }]
+    });
     fs.writeFileSync(settingsPath, JSON.stringify(settings));
 
     const result = claudeModule.uninstallAbide(repoRoot, { dryRun: false });
     assert.equal(result.status, 'pruned');
     assert.equal(result.removed, 5);
     const commands = abideCommands(repoRoot);
-    assert.ok(!commands.some((cmd) => cmd.includes('abide_hook.js') || cmd.includes('abide-hook.js')));
+    assert.ok(
+      !commands.some((cmd) => cmd.includes('abide_hook.js') || cmd.includes('abide-hook.js'))
+    );
     assert.ok(commands.some((cmd) => cmd.includes('skill_guard.py')));
     assert.equal(claudeModule.uninstallAbide(repoRoot, { dryRun: false }).status, 'absent');
   } finally {
@@ -887,10 +1000,19 @@ test('compileAbideRubric reports fresh / no-key / would-compile without running 
     withEnv({ ...ABIDE_ENV_CLEAR, HOME: repoRoot }, () => {
       assert.equal(claudeModule.compileAbideRubric(repoRoot, { dryRun: false }).status, 'no-key');
       fs.writeFileSync(path.join(repoRoot, '.env.local'), 'TYPESAFE_AI_API_KEY=k\n');
-      assert.deepEqual(claudeModule.compileAbideRubric(repoRoot, { dryRun: true }), { status: 'would-compile', reason: 'missing' });
+      assert.deepEqual(claudeModule.compileAbideRubric(repoRoot, { dryRun: true }), {
+        status: 'would-compile',
+        reason: 'missing'
+      });
       fs.mkdirSync(path.join(repoRoot, '.abide'), { recursive: true });
-      fs.writeFileSync(path.join(repoRoot, '.abide/rubric.json'), JSON.stringify({ sources: [], rules: [{ id: 'a' }] }));
-      assert.deepEqual(claudeModule.compileAbideRubric(repoRoot, { dryRun: false }), { status: 'fresh', rules: 1 });
+      fs.writeFileSync(
+        path.join(repoRoot, '.abide/rubric.json'),
+        JSON.stringify({ sources: [], rules: [{ id: 'a' }] })
+      );
+      assert.deepEqual(claudeModule.compileAbideRubric(repoRoot, { dryRun: false }), {
+        status: 'fresh',
+        rules: 1
+      });
     });
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -902,8 +1024,13 @@ function runClaudeQuiet(args) {
   const chunks = [];
   const write = process.stdout.write;
   const log = console.log;
-  process.stdout.write = (chunk) => { chunks.push(String(chunk)); return true; };
-  console.log = (...parts) => { chunks.push(`${parts.join(' ')}\n`); };
+  process.stdout.write = (chunk) => {
+    chunks.push(String(chunk));
+    return true;
+  };
+  console.log = (...parts) => {
+    chunks.push(`${parts.join(' ')}\n`);
+  };
   const exitCode = process.exitCode;
   try {
     claudeModule.claude(args);
@@ -921,15 +1048,24 @@ const runClaudeJson = (args) => {
   return JSON.parse(output.slice(output.indexOf('{')));
 };
 
-const abideIssueKinds = (report) => report.issues.filter((i) => i.kind.startsWith('abide')).map((i) => `${i.severity}:${i.kind}`).sort();
+const abideIssueKinds = (report) =>
+  report.issues
+    .filter((i) => i.kind.startsWith('abide'))
+    .map((i) => `${i.severity}:${i.kind}`)
+    .sort();
 
 test('gx claude check reports abide-missing, and --no-abide silences it', () => {
   const repoRoot = makeRepo();
   try {
     const install = runClaudeJson(['install', '--target', repoRoot, '--no-mcp', '--no-abide']);
     assert.equal(install.abide.status, 'skipped');
-    assert.deepEqual(abideIssueKinds(runClaudeJson(['check', '--target', repoRoot])), ['warning:abide-missing']);
-    assert.deepEqual(abideIssueKinds(runClaudeJson(['check', '--target', repoRoot, '--no-abide'])), []);
+    assert.deepEqual(abideIssueKinds(runClaudeJson(['check', '--target', repoRoot])), [
+      'warning:abide-missing'
+    ]);
+    assert.deepEqual(
+      abideIssueKinds(runClaudeJson(['check', '--target', repoRoot, '--no-abide'])),
+      []
+    );
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
   }
@@ -942,30 +1078,43 @@ test('gx claude check walks legacy → migrated → keyed → rubric-stale; doct
       const pkg = makeFakeAbidePackage(repoRoot);
       const legacy = path.join(repoRoot, 'gone', 'abide-hook.js');
       writeLegacyAbideSettings(repoRoot, legacy);
-      assert.deepEqual(
-        abideIssueKinds(runClaudeJson(['check', '--target', repoRoot])),
-        ['error:abide-hook-stale', 'warning:abide-hook-legacy', 'warning:abide-no-key'],
-      );
+      assert.deepEqual(abideIssueKinds(runClaudeJson(['check', '--target', repoRoot])), [
+        'error:abide-hook-stale',
+        'warning:abide-hook-legacy',
+        'warning:abide-no-key'
+      ]);
 
       withEnv({ GUARDEX_ABIDE_PACKAGE_DIR: pkg }, () => {
         // doctor == check --fix: diagnoses, then runs install, which migrates to the shim.
         const output = runClaudeQuiet(['doctor', '--target', repoRoot, '--no-mcp']);
         assert.match(output, /\[abide-hook-legacy\]/);
         assert.match(output, /abide rule hooks: migrated/);
-        assert.deepEqual(abideIssueKinds(runClaudeJson(['check', '--target', repoRoot])), ['warning:abide-no-key']);
+        assert.deepEqual(abideIssueKinds(runClaudeJson(['check', '--target', repoRoot])), [
+          'warning:abide-no-key'
+        ]);
 
         fs.writeFileSync(path.join(repoRoot, '.env.local'), 'TYPESAFE_AI_API_KEY=k\n');
-        assert.deepEqual(abideIssueKinds(runClaudeJson(['check', '--target', repoRoot])), ['warning:abide-rubric-missing']);
+        assert.deepEqual(abideIssueKinds(runClaudeJson(['check', '--target', repoRoot])), [
+          'warning:abide-rubric-missing'
+        ]);
 
         // A rubric compiled from AGENTS.md as it was; then AGENTS.md changes.
         const agents = path.join(repoRoot, 'AGENTS.md');
         fs.writeFileSync(agents, '# rules\n- one\n');
-        const sha = require('crypto').createHash('sha256').update(fs.readFileSync(agents)).digest('hex');
+        const sha = require('crypto')
+          .createHash('sha256')
+          .update(fs.readFileSync(agents))
+          .digest('hex');
         fs.mkdirSync(path.join(repoRoot, '.abide'), { recursive: true });
-        fs.writeFileSync(path.join(repoRoot, '.abide/rubric.json'), JSON.stringify({ sources: [{ path: 'AGENTS.md', sha }], rules: [] }));
+        fs.writeFileSync(
+          path.join(repoRoot, '.abide/rubric.json'),
+          JSON.stringify({ sources: [{ path: 'AGENTS.md', sha }], rules: [] })
+        );
         assert.deepEqual(abideIssueKinds(runClaudeJson(['check', '--target', repoRoot])), []);
         fs.appendFileSync(agents, '- two\n');
-        assert.deepEqual(abideIssueKinds(runClaudeJson(['check', '--target', repoRoot])), ['warning:abide-rubric-stale']);
+        assert.deepEqual(abideIssueKinds(runClaudeJson(['check', '--target', repoRoot])), [
+          'warning:abide-rubric-stale'
+        ]);
       });
 
       // Shim referenced but the abide package is nowhere on this machine.
@@ -987,7 +1136,10 @@ test('gx claude install prints success banner when mcp installs (or is skipped)'
   try {
     const output = runClaudeQuiet(['install', '--target', repoRoot, '--no-mcp', '--no-abide']);
     assert.ok(output.includes('✅'), `success banner missing in output:\n${output}`);
-    assert.ok(!output.includes('⚠️  MCP server registration skipped'), `unexpected ownership warning:\n${output}`);
+    assert.ok(
+      !output.includes('⚠️  MCP server registration skipped'),
+      `unexpected ownership warning:\n${output}`
+    );
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
   }
@@ -998,10 +1150,15 @@ test('gx claude install prints warning (not success banner) when mcp ownership-u
   const origLinkSync = fs.linkSync;
   try {
     // Force fs.linkSync to fail so replaceMcpConfigLink returns null → ownership-unavailable.
-    fs.linkSync = () => { throw Object.assign(new Error('cross-device'), { code: 'EXDEV' }); };
+    fs.linkSync = () => {
+      throw Object.assign(new Error('cross-device'), { code: 'EXDEV' });
+    };
     const output = runClaudeQuiet(['install', '--target', repoRoot, '--no-abide']);
     assert.ok(output.includes('⚠️'), `ownership warning missing in output:\n${output}`);
-    assert.ok(!output.includes('✅ Claude Code wiring is in place.'), `success banner must not appear when ownership-unavailable:\n${output}`);
+    assert.ok(
+      !output.includes('✅ Claude Code wiring is in place.'),
+      `success banner must not appear when ownership-unavailable:\n${output}`
+    );
   } finally {
     fs.linkSync = origLinkSync;
     fs.rmSync(repoRoot, { recursive: true, force: true });

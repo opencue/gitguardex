@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Claude Stop hook: when a Claude session ends inside an agent/* worktree,
+# Claude/Codex hooks: when a session changes an agent/* worktree,
 # hand the lane to the canonical GitGuardex finish flow so commits, PR merge wait,
 # and sandbox cleanup stay coupled.
 #
@@ -82,9 +82,49 @@ base_ref_for_count() {
   return 1
 }
 
-dirty_count() {
-  local wt="$1"
-  git -C "$wt" status --porcelain -- . ":(exclude).omx/state/agent-file-locks.json" 2>/dev/null | grep -c . || true
+# Only a matching snapshot can suppress finish. Older installs, missing or
+# unreadable state, and sessions that switched worktrees keep the legacy flow.
+session_baseline() {
+  python3 -c '
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+event, session, worktree = sys.argv[1:]
+os.chdir(worktree)
+common, head = subprocess.check_output(
+    ["git", "rev-parse", "--git-common-dir", "HEAD"], text=True
+).splitlines()
+directory = Path(common) / "guardex-stop-finish"
+path = directory / (hashlib.sha256(session.encode()).hexdigest() + ".json")
+dirty = hashlib.sha256(sys.stdin.buffer.read()).hexdigest()
+snapshot = {"worktree": worktree, "head": head, "dirty": dirty}
+if directory.is_symlink():
+    sys.exit(0)
+if event == "SessionStart":
+    directory.mkdir(mode=0o700, exist_ok=True)
+    # Resume and compaction fire SessionStart again; keep the first snapshot of
+    # this worktree so work done earlier in the session still counts as a change.
+    try:
+        keep = json.loads(path.read_text()).get("worktree") == worktree
+    except (OSError, ValueError, AttributeError):
+        keep = False
+    if not keep:
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False, mode="w") as tmp:
+            json.dump(snapshot, tmp)
+        os.replace(tmp.name, path)
+    cutoff = time.time() - 7 * 86400
+    for old in directory.glob("*.json"):
+        if old.stat().st_mtime < cutoff:
+            old.unlink()
+elif json.loads(path.read_text()) == snapshot:
+    print("unchanged")
+' "$event" "$session_id" "$worktree_path" 2>/dev/null
 }
 
 payload="$(cat || true)"
@@ -92,7 +132,7 @@ event="$(printf '%s' "$payload" | json_field hook_event_name)"
 stop_hook_active="$(printf '%s' "$payload" | json_field stop_hook_active)"
 session_cwd="$(printf '%s' "$payload" | json_field cwd)"
 
-if [[ -n "$event" && "$event" != "Stop" ]]; then
+if [[ -n "$event" && "$event" != "Stop" && "$event" != "SessionStart" ]]; then
   exit 0
 fi
 if [[ "$stop_hook_active" == "true" ]]; then
@@ -111,10 +151,23 @@ fi
 if ! worktree_path="$(git -C "$session_cwd" rev-parse --show-toplevel 2>/dev/null)"; then
   exit 0
 fi
-if ! branch="$(git -C "$worktree_path" rev-parse --abbrev-ref HEAD 2>/dev/null)"; then
+if [[ "$event" != "SessionStart" ]]; then
+  if ! branch="$(git -C "$worktree_path" rev-parse --abbrev-ref HEAD 2>/dev/null)" || [[ "$branch" != agent/* ]]; then
+    exit 0
+  fi
+fi
+
+session_id="$(printf '%s' "$payload" | json_field session_id)"
+baseline=""
+if status="$(git -C "$worktree_path" status --porcelain -- . ":(exclude).omx/state/agent-file-locks.json" 2>/dev/null)" &&
+   [[ -n "$session_id" ]]; then
+  baseline="$(printf '%s' "$status" | session_baseline)" || baseline=""
+fi
+if [[ "$event" == "SessionStart" ]]; then
   exit 0
 fi
-if [[ "$branch" != agent/* ]]; then
+if [[ "$baseline" == "unchanged" ]]; then
+  echo "[agent-claude-stop-finish] ${branch}: this session made no changes; not finishing" >&2
   exit 0
 fi
 
@@ -124,7 +177,7 @@ ahead="0"
 if base_ref="$(base_ref_for_count "$worktree_path" "$base_branch")"; then
   ahead="$(git -C "$worktree_path" rev-list --count "${base_ref}..${branch}" 2>/dev/null || printf '0')"
 fi
-dirty="$(dirty_count "$worktree_path")"
+dirty="$(grep -c . <<<"$status" || true)"
 
 if [[ "$dirty" -eq 0 && "$ahead" -eq 0 ]]; then
   exit 0
