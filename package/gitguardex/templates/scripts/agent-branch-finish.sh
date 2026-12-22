@@ -2982,7 +2982,6 @@ ${pr_commits}
     --base "$BASE_BRANCH"
     --head "$SOURCE_BRANCH"
     --title "$pr_title"
-    --body "$pr_body"
   )
   # Merge hold: open the PR as a draft so nothing — required checks going
   # green, a human clicking merge, repo auto-merge — can land it before the
@@ -2990,6 +2989,7 @@ ${pr_commits}
   if [[ "$AUTO_PROMOTE_DRAFT" -ne 1 ]]; then
     pr_create_args+=(--draft)
   fi
+  pr_create_args+=(--body "$pr_body")
   pr_create_output=""
   if pr_create_output="$("$GH_BIN" pr create "${pr_create_args[@]}" 2>&1)"; then
     :
