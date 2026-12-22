@@ -834,6 +834,9 @@ function finish(rawArgs, defaults = {}) {
         if (finishResult.stdout) process.stdout.write(finishResult.stdout);
         if (finishResult.stderr) process.stderr.write(finishResult.stderr);
       }
+      if (finishResult.status === 3) {
+        throw Object.assign(new Error(`every commit of '${branch}' is already in '${baseBranch}'`), { code: 'already-landed' });
+      }
       if (finishResult.status !== 0) {
         throw new Error(`agent-branch-finish exited with status (${finishResult.status}); re-run: gx branch finish --branch "${branch}"`);
       }

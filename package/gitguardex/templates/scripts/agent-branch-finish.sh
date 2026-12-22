@@ -2931,7 +2931,7 @@ run_pr_flow() {
     if [[ ! "$open_pr_count" =~ ^[1-9][0-9]*$ ]]; then
       [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "already in ${BASE_BRANCH}"
       echo "[agent-branch-finish] Every commit of '${SOURCE_BRANCH}' is already in ${start_ref}; refusing to push or open a new PR. The branch and worktree are kept." >&2
-      return 1
+      return 3
     fi
   fi
 
@@ -2971,7 +2971,12 @@ run_pr_flow() {
   if [[ -z "$pr_title" ]]; then
     pr_title="Merge ${SOURCE_BRANCH} into ${BASE_BRANCH}"
   fi
-  pr_body="Automated by gx branch finish (PR flow)."
+  # List the commits: one title cannot say what a branch with several of them holds.
+  pr_commits="$(git -C "$repo_root" log --no-merges --max-count=30 --pretty='- %s (%h)' "${start_ref}..${pr_title_rev}" 2>/dev/null || true)"
+  pr_body="${pr_commits:+Commits:
+${pr_commits}
+
+}Automated by gx branch finish (PR flow)."
 
   pr_create_args=(
     --base "$BASE_BRANCH"
@@ -3186,6 +3191,10 @@ if [[ "$PUSH_ENABLED" -eq 1 ]]; then
         echo "[agent-branch-finish] PR pending review/check policy. Worktree retained for now; the autofinish watcher (or 'gx worktree prune --include-pr-merged --delete-branches') will prune it after merge. Verify with 'git worktree list' before claiming the worktree is still on disk." >&2
         write_finish_context no
         exit 0
+      fi
+      if [[ "$pr_exit" -eq 3 ]]; then
+        # Its own status lets a sweep tell "nothing left to submit" from a failure.
+        exit 3
       fi
       echo "[agent-branch-finish] PR flow failed." >&2
       if [[ -n "$direct_push_error" ]]; then

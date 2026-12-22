@@ -115,6 +115,8 @@ test('gated push publishes the reviewed object even if the local branch advances
     git('init', '-q', '-b', 'agent/test', source);
     git('-C', source, 'config', 'user.name', 'Test');
     git('-C', source, 'config', 'user.email', 'test@example.test');
+    git('-C', source, 'commit', '-qm', 'base', '--allow-empty');
+    const base = git('-C', source, 'rev-parse', 'HEAD');
     git('-C', source, 'commit', '-qm', 'reviewed', '--allow-empty');
     const head = git('-C', source, 'rev-parse', 'HEAD');
     git('-C', source, 'remote', 'add', 'origin', remote);
@@ -134,7 +136,9 @@ test('gated push publishes the reviewed object even if the local branch advances
           // Inject concurrent local work immediately after the successful revision check.
           'assert_reviewed_revision() { git -C "$source_worktree" commit -qm unreviewed --allow-empty; }',
           script.slice(start, end),
-          'echo "TITLE=$pr_title"'
+          'echo "TITLE=$pr_title"',
+          script.slice(end, script.indexOf('\n  pr_create_args=(', end)),
+          'echo "$pr_body"'
         ].join('\n')
       ],
       {
@@ -143,7 +147,7 @@ test('gated push publishes the reviewed object even if the local branch advances
           ...env,
           source_worktree: source,
           SOURCE_BRANCH: 'agent/test',
-          start_ref: head,
+          start_ref: base,
           repo_root: source,
           FINISH_GATE_DONE: '1',
           GUARDEX_FINISH_REVIEWED_HEAD: head
@@ -155,6 +159,8 @@ test('gated push publishes the reviewed object even if the local branch advances
     assert.equal(git('--git-dir', remote, 'rev-parse', 'refs/heads/agent/test'), head);
     // The PR is titled after the pushed (reviewed) commit, not the moved local branch.
     assert.match(result.stdout, /^TITLE=reviewed$/m);
+    assert.match(result.stdout, /^Commits:\n- reviewed \([0-9a-f]+\)\n\nAutomated by gx branch finish/m);
+    assert.doesNotMatch(result.stdout, /unreviewed/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -215,7 +221,7 @@ test('gated finish refuses a reviewed head that a merged PR already landed', () 
         env: { ...env, repo_root: root, start_ref: 'main', SOURCE_BRANCH: 'agent/test', BASE_BRANCH: 'main',
           GH_BIN: gh, FINISH_GATE_DONE: '1', GUARDEX_FINISH_REVIEWED_HEAD: head, ...extra }
       });
-    assert.equal(run(landed).status, 1);
+    assert.equal(run(landed).status, 3);
     assert.match(run(landed).stderr, /already in main; refusing to push or open a new PR/);
     assert.match(run(landed, { OPEN: '1' }).stdout, /SUBMIT/, 'an open PR is still finished');
     assert.match(run(followUp).stdout, /SUBMIT/, 'work after the merge is submitted');
