@@ -95,6 +95,10 @@ returns the command's exit status, or 96 when there is no result. gx sets
 gx asks again after 15 seconds, and after 5 minutes when there was no result. On SIGTERM the
 launcher must stop the check on the server as well.
 
+Before a queued job, `gx run-heavy` names other open branches that change the same files (`gx overlap`), once per
+commit in half an hour, on stderr. It takes a few seconds, at most 20, and never changes the job's result;
+`GUARDEX_OVERLAP_HINT=0` turns it off. It sees commits, not edits that are not committed yet.
+
 To have `gx queue` show that server too, name a status script, separate from the launcher:
 
 ```bash

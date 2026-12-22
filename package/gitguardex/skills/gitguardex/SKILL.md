@@ -16,6 +16,10 @@ Use when a GitGuardex-managed repository needs safe edits or multi-agent coordin
 3. Run focused checks, then use the repo's gated finish workflow. Use
    `gx branch start --help` or `gx ship --help` to see the available options.
 
+Before starting a feature, run `gx overlap <word...>`: it lists open branches of other
+sessions about it. Plain `gx overlap` lists the ones that change the same files as yours;
+`gx run-heavy` prints that by itself. Read a listed branch before you go on.
+
 On Linux, use `gx run-heavy -- <command> [args...]` for foreground builds,
 typechecks and full test suites. Codex and Claude share the same local RAM-based
 queue; `gx queue` shows what each job waits for. Leave lightweight reads

@@ -13,6 +13,7 @@ const readline = require('node:readline');
 const collect = require('./collect');
 const { packageJson } = require('../context');
 const agentMessage = require('../agents/message');
+const { overlapJson } = require('../overlap');
 
 const PROTOCOL_VERSION = '2024-11-05';
 
@@ -61,6 +62,18 @@ const TOOLS = [
         repo: { type: 'string', description: 'Repo path; default cwd.' },
       },
       required: ['file'],
+    },
+  },
+  {
+    name: 'find_overlap',
+    description:
+      'Open branches of other sessions on the same work. Call with words before starting; without words: same files as this branch.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        words: { type: 'array', items: { type: 'string' }, description: 'All must match.' },
+        repo: { type: 'string', description: 'Repo path; default cwd.' },
+      },
     },
   },
   {
@@ -139,6 +152,8 @@ function callTool(name, args = {}) {
       return collect.repoState(args.repo || process.cwd(), { includePrs: args.include_prs === true });
     case 'who_owns':
       return collect.whoOwns(args.file, { repoPath: args.repo });
+    case 'find_overlap':
+      return overlapJson(args.repo, args.words);
     case 'my_context': {
       const includePrs = args.include_prs === true;
       if (args.max_bytes !== undefined) {

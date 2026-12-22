@@ -34,6 +34,7 @@ test('tools/list returns radar and authenticated messaging tools, each with a sc
   const names = r.result.tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
     'ack_agent_message',
+    'find_overlap',
     'list_agents',
     'my_context',
     'read_agent_messages',
@@ -164,7 +165,7 @@ test('serve() reads newline-delimited JSON from stdin and writes responses to st
   const first = out.trim().split('\n')[0];
   const msg = JSON.parse(first);
   assert.equal(msg.id, 1);
-  assert.equal(msg.result.tools.length, 7);
+  assert.equal(msg.result.tools.length, 8);
 });
 
 test('serve() reports a malformed line as a JSON-RPC parse error (-32700, id null)', async () => {
