@@ -175,5 +175,18 @@ jobs:
             [[ "$tag_sha" == "$GITHUB_SHA" ]]
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
           else
-            gh release create "$RELEASE_TAG" "${assets[@]}" --target "$GITHUB_SHA" --generate-notes
+            # npm already has the package here, so a passing GitHub API error must not lose the release.
+            for attempt in 1 2 3 4; do
+              gh release create "$RELEASE_TAG" "${assets[@]}" --target "$GITHUB_SHA" --generate-notes && exit 0
+              [[ $attempt -lt 4 ]] || exit 1
+              echo "::warning::gh release create failed (attempt $attempt/4); retrying in $((attempt * 15))s"
+              sleep $((attempt * 15))
+              # No release existed before this loop: one that exists now is what the failed attempt left.
+              draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null || true)"
+              if [[ "$draft" == true ]]; then
+                gh release delete "$RELEASE_TAG" --yes || true
+              elif [[ "$draft" == false ]]; then
+                gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber && exit 0
+              fi
+            done
           fi
