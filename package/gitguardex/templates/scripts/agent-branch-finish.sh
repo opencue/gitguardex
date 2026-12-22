@@ -2865,7 +2865,7 @@ head_already_landed() {
     exclude+=("^${merged_head}")
   done <<< "$merged_heads"
   unlanded="$(git -C "$repo_root" rev-list --count --no-merges --cherry-pick --right-only \
-    "${start_ref}...${head_sha}" "${exclude[@]}" 2>/dev/null)" || return 1
+    "${start_ref}...${head_sha}" ${exclude[@]+"${exclude[@]}"} 2>/dev/null)" || return 1
   [[ "$unlanded" == "0" ]]
 }
 

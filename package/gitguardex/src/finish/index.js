@@ -844,6 +844,12 @@ function finish(rawArgs, defaults = {}) {
 
       succeeded += 1;
     } catch (error) {
+      // In a sweep a landed lane is nothing to do, not a failure that stops the orphan cleanup.
+      if (options.all && error.code === 'already-landed') {
+        if (!options.agentQuiet) console.log(`[${TOOL_NAME}] Skipped '${branch}': ${error.message}`);
+        succeeded += 1;
+        continue;
+      }
       failed += 1;
       console.error(`[${TOOL_NAME}] Finish failed for '${branch}': ${error.message}`);
       if (options.failFast) {
