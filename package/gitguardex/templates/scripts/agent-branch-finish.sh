@@ -2848,9 +2848,30 @@ wait_for_pr_merge() {
   done
 }
 
+# True when every commit of $1 is already in base: reachable from a merged PR of
+# this branch, or present there as the same patch. A moved base, a squash merge
+# and a changed local ref all leave such a head looking like new work.
+# Returns 2 when GitHub cannot answer: that must not end in a duplicate PR.
+head_already_landed() {
+  local head_sha="$1" merged_heads="" merged_head="" unlanded=""
+  local -a exclude=()
+
+  merged_heads="$("$GH_BIN" pr list --state merged --head "$SOURCE_BRANCH" --base "$BASE_BRANCH" --limit 100 \
+    --json headRefOid,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .headRefOid' 2>/dev/null)" || return 2
+  while IFS= read -r merged_head; do
+    [[ "$merged_head" =~ ^[0-9a-f]{40,64}$ ]] || continue
+    git -C "$repo_root" cat-file -e "${merged_head}^{commit}" 2>/dev/null \
+      || git -C "$repo_root" fetch --quiet origin "$merged_head" >/dev/null 2>&1 || continue
+    exclude+=("^${merged_head}")
+  done <<< "$merged_heads"
+  unlanded="$(git -C "$repo_root" rev-list --count --no-merges --cherry-pick --right-only \
+    "${start_ref}...${head_sha}" "${exclude[@]}" 2>/dev/null)" || return 1
+  [[ "$unlanded" == "0" ]]
+}
+
 empty_lane_landed=0
 run_pr_flow() {
-  local source_head_sha="" ahead_count="" remote_head_sha="" open_pr_count=""
+  local source_head_sha="" ahead_count="" remote_head_sha="" open_pr_count="" submit_head="" landed_status=0
 
   if ! command -v "$GH_BIN" >/dev/null 2>&1; then
     [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "GitHub CLI unavailable"
@@ -2890,6 +2911,26 @@ run_pr_flow() {
       fi
       finish_progress failed pr "no commits to submit"
       echo "[agent-branch-finish] '${SOURCE_BRANCH}' has no commits beyond ${start_ref}; refusing to push or open a PR." >&2
+      return 1
+    fi
+  fi
+
+  # Never open a second PR for work that is already in base.
+  submit_head="$source_head_sha"
+  if [[ "$FINISH_GATE_DONE" -eq 1 && -n "${GUARDEX_FINISH_REVIEWED_HEAD:-}" ]]; then
+    submit_head="$GUARDEX_FINISH_REVIEWED_HEAD"
+  fi
+  head_already_landed "$submit_head" || landed_status=$?
+  if [[ "$landed_status" -eq 2 ]]; then
+    [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "merged PR lookup failed"
+    echo "[agent-branch-finish] Could not check GitHub for merged PRs of '${SOURCE_BRANCH}'; not opening a PR. Run finish again." >&2
+    return 1
+  fi
+  if [[ "$landed_status" -eq 0 ]]; then
+    open_pr_count="$("$GH_BIN" pr list --state open --head "$SOURCE_BRANCH" --base "$BASE_BRANCH" --json number --jq 'length' 2>/dev/null || true)"
+    if [[ ! "$open_pr_count" =~ ^[1-9][0-9]*$ ]]; then
+      [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "already in ${BASE_BRANCH}"
+      echo "[agent-branch-finish] Every commit of '${SOURCE_BRANCH}' is already in ${start_ref}; refusing to push or open a new PR. The branch and worktree are kept." >&2
       return 1
     fi
   fi

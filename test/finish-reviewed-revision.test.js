@@ -160,6 +160,71 @@ test('gated push publishes the reviewed object even if the local branch advances
   }
 });
 
+test('gated finish refuses a reviewed head that a merged PR already landed', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-landed-head-'));
+  const env = {
+    ...process.env,
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'core.hooksPath',
+    GIT_CONFIG_VALUE_0: '/dev/null'
+  };
+  const git = (...args) =>
+    cp.execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', env, stdio: 'pipe' }).trim();
+  const commit = (text) => {
+    fs.writeFileSync(path.join(root, 'file.txt'), text);
+    git('add', 'file.txt');
+    git('commit', '-qm', text);
+    return git('rev-parse', 'HEAD');
+  };
+  try {
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.name', 'Test');
+    git('config', 'user.email', 'test@example.test');
+    commit('seed');
+    git('checkout', '-qb', 'agent/test');
+    commit('lane 1');
+    const landed = commit('lane 2');
+    const followUp = commit('follow-up');
+    git('checkout', '-q', 'main');
+    git('checkout', '-q', landed, '--', 'file.txt');
+    git('commit', '-qm', 'squash');
+    commit('rewritten later');
+    // The local lane was synced to the base tip, as in haszno-labs/haszno#2898.
+    git('branch', '-f', 'agent/test', 'main');
+    const gh = path.join(root, 'gh');
+    fs.writeFileSync(gh, [
+      '#!/usr/bin/env bash',
+      '[[ "$*" == *"--state merged"* ]] || { echo "${OPEN:-0}"; exit 0; }',
+      `[[ -z "\${GH_FAILS:-}" ]] && echo ${landed}`
+    ].join('\n'), { mode: 0o755 });
+    const block = (from, to) => {
+      const start = script.indexOf(from);
+      const end = script.indexOf(to, start);
+      assert.ok(start >= 0 && end > start, `missing: ${from}`);
+      return script.slice(start, end);
+    };
+    const run = (head, extra = {}) =>
+      cp.spawnSync('bash', ['-uo', 'pipefail', '-c', [
+        block('head_already_landed() {', '\nempty_lane_landed=0'),
+        'guard() { local source_head_sha="$1" submit_head="" open_pr_count="" landed_status=0',
+        block('  # Never open a second PR for work', '\n  maybe_push_changed_submodule_branches'),
+        'echo SUBMIT; }',
+        'guard "$(git -C "$repo_root" rev-parse agent/test)"'
+      ].join('\n')], {
+        encoding: 'utf8',
+        env: { ...env, repo_root: root, start_ref: 'main', SOURCE_BRANCH: 'agent/test', BASE_BRANCH: 'main',
+          GH_BIN: gh, FINISH_GATE_DONE: '1', GUARDEX_FINISH_REVIEWED_HEAD: head, ...extra }
+      });
+    assert.equal(run(landed).status, 1);
+    assert.match(run(landed).stderr, /already in main; refusing to push or open a new PR/);
+    assert.match(run(landed, { OPEN: '1' }).stdout, /SUBMIT/, 'an open PR is still finished');
+    assert.match(run(followUp).stdout, /SUBMIT/, 'work after the merge is submitted');
+    assert.equal(run(followUp, { GH_FAILS: '1' }).status, 1, 'an unanswered lookup opens nothing');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('every gated merge attempt uses the reviewed head, never asynchronous auto-merge', () => {
   const attempts = script.split('\n').filter((line) => line.includes('pr merge "$SOURCE_BRANCH"'));
   assert.equal(attempts.length, 3);
