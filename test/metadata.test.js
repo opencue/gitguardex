@@ -82,6 +82,30 @@ test('release workflow uploads signed GitHub release assets for the package tarb
   assert.match(workflow, /gh release create "\$RELEASE_TAG".*--target "\$GITHUB_SHA" --generate-notes/);
 });
 
+test('release retries a failed GitHub release and never drops the assets', () => {
+  const workflow = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'release.yml'), 'utf8');
+  const loop = workflow.match(/^ +for attempt in 1 2 3 4; do\n[\s\S]*?^ {12}done\n/m)[0];
+  const release = (creates, draft) => {
+    const result = cp.spawnSync('bash', ['-eo', 'pipefail', '-c', `
+      n=0; assets=(a.tgz); RELEASE_TAG=v1; GITHUB_SHA=abc
+      sleep() { :; }
+      gh() {
+        echo "$2" >&2
+        case "$2" in
+          create) n=$((n + 1)); [[ $n -gt ${creates} ]] ;;
+          view) [[ -n "${draft}" ]] && echo "${draft}" ;;
+        esac
+      }
+      ${loop}`], { encoding: 'utf8' });
+    return [result.status, result.stderr.trim().split('\n').join(' ')];
+  };
+  assert.deepEqual(release(0, ''), [0, 'create']);
+  assert.deepEqual(release(1, ''), [0, 'create create']);
+  assert.deepEqual(release(1, 'true'), [0, 'create delete create']);
+  assert.deepEqual(release(1, 'false'), [0, 'create upload']);
+  assert.deepEqual(release(9, ''), [1, 'create create create create']);
+});
+
 test('release publishes with a job-scoped OIDC grant and no competing release bot', () => {
   const workflowPath = path.join(repoRoot, '.github', 'workflows', 'release.yml');
   const workflow = fs.readFileSync(workflowPath, 'utf8');
