@@ -12,7 +12,7 @@ function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-overlap-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const env = {
-    ...process.env, TMPDIR: dir, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
+    ...process.env, GUARDEX_HEAVY_ACTIVE: '', GUARDEX_OVERLAP_HINT: '', TMPDIR: dir, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
     GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t',
   };
   const repo = path.join(dir, 'repo');
@@ -65,6 +65,10 @@ test('names open work on the same files, not landed or included branches', (t) =
   git('switch', '-q', 'main');
   commit('c', 'one\ntwo\n', 'same result');
   git('update-ref', 'refs/remotes/origin/main', 'main');
+  // No history in common (as gh-pages): must not break the comparison with the others.
+  git('switch', '-q', '--orphan', 'pages');
+  commit('a é', 'site', 'pages');
+  git('switch', '-q', 'main');
   git('switch', '-qc', 'feat/base');
   commit('a é', text(`ONE ${SHARED_BY}`, 'mine', 'seven'), 'my first part');
   git('switch', '-qc', 'feat/mine');
@@ -94,6 +98,27 @@ test('the run-heavy hint: once per commit, on stderr, can be turned off', { skip
   assert.equal(first.stdout, '');
   assert.equal(first.status, 0);
   assert.equal(hint().stderr, '');
+});
+
+test('run-heavy asks for the hint before it hands over to the queue', { skip: process.platform !== 'linux' }, () => {
+  const src = path.resolve(__dirname, '../package/gitguardex/src');
+  const code = `
+    require(${JSON.stringify(path.join(src, 'overlap'))}).overlapHint = () => console.log('hint');
+    process.execve = () => { console.log('queue'); process.exit(0); };
+    require(${JSON.stringify(path.join(src, 'heavy'))}).runHeavy(['--', 'true']);`;
+  assert.equal(spawnSync(process.execPath, ['-e', code], { encoding: 'utf8' }).stdout, 'hint\nqueue\n');
+});
+
+test('the MCP tool answers with a bounded list', (t) => {
+  const { repo, git, commit } = fixture(t);
+  git('init', '-qb', 'main');
+  commit('a', 'one\n', 'start');
+  git('switch', '-qc', 'feat/many');
+  for (let i = 0; i < 40; i += 1) fs.writeFileSync(path.join(repo, `f${i}`), 'x');
+  commit('a', 'two\n', 'Many files');
+  git('switch', '-q', 'main');
+  const [found, ...rest] = require('../package/gitguardex/src/mcp/server').callTool('find_overlap', { repo, words: ['many', '--json'] });
+  assert.deepEqual([found.branch, found.fileCount, found.files.length, rest.length], ['feat/many', 41, 20, 0]);
 });
 
 test('arguments', () => {

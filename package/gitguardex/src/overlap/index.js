@@ -15,9 +15,11 @@ const execFileAsync = promisify(execFile);
 /** A file this many other open branches change too (routes, translations, changelogs) says nothing about the work. */
 const SHARED_BY = 6;
 const MAX_LINES = 8;
+/** Paths on one git command line: Windows allows 32K characters in all. */
+const MAX_PATHS = 200;
 const PARALLEL = 4;
 const HINT_EVERY_MS = 30 * 60_000;
-const HINT_TIMEOUT_MS = 10_000;
+const HINT_TIMEOUT_MS = 20_000;
 const USAGE = 'Usage: gx overlap [word...] [--days <n>] [--base <branch>] [--json]';
 
 /** The branches that share files with mine, most first, without the files everybody changes. */
@@ -123,6 +125,7 @@ async function findOverlap(repoRoot, { words = [], days = 2, base } = {}) {
 
   const mine = words.length ? [] : await lines('diff', '--no-renames', '--name-only', `${baseRef}...HEAD`);
   if (!refs.length || (!words.length && !mine.length)) return [];
+  mine.splice(MAX_PATHS);
   const wanted = new Set(mine);
   // One git process for all branches: every commit that is not on the base, with its parents and files.
   const commits = parseLog(await git('log', '--no-renames', '--name-only', '--format=%x00%H%x09%P%x09%s', ...refs.map((ref) => ref.sha), `^${baseRef}`));
@@ -140,10 +143,12 @@ async function findOverlap(repoRoot, { words = [], days = 2, base } = {}) {
   const open = await filterAsync(candidates, async ({ sha, files }) => {
     if (await passes('merge-base', '--is-ancestor', sha, 'HEAD')) return false;
     if ((await git('merge-tree', '--write-tree', baseRef, sha).catch(() => '')).split('\n')[0] === baseTree) return false;
-    const looked = words.length ? files.slice(0, 20) : files.filter((file) => wanted.has(file));
+    // No shared history (gh-pages) or cut off by a shallow clone: there is nothing to compare.
+    if (!(await passes('merge-base', baseRef, sha))) return false;
+    const looked = words.length ? files.slice(0, 20) : files.filter((file) => wanted.has(file)).slice(0, MAX_PATHS);
     const [theirs, known] = await Promise.all([changes('diff', `${baseRef}...${sha}`, '--', ...looked), landed ?? onBase(looked)]);
     left.set(sha, [...theirs].filter(([change]) => !known.has(change)).map(([, file]) => file));
-    return left.get(sha).length > 0;
+    return left.get(sha).length > 0 || (words.length > 0 && files.length > looked.length);
   }, words.length ? MAX_LINES : Infinity);
   if (!words.length) for (const ref of open) ref.files = left.get(ref.sha);
   return (words.length ? open : sharedFiles(mine, open)).map(({ branch, ago, files, titles }) => ({ branch, ago, files, titles }));
@@ -184,7 +189,9 @@ async function overlap(args) {
   const top = spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' });
   if (top.status !== 0) throw new Error('gx overlap needs a git repository.');
   const found = await findOverlap(top.stdout.trim(), options);
-  if (options.json) console.log(JSON.stringify(found));
+  // Bounded: agents read this, and one branch can change thousands of files.
+  const brief = ({ branch, ago, files, titles }) => ({ branch, ago, fileCount: files.length, files: files.slice(0, 20), titles: titles.slice(0, 10) });
+  if (options.json) console.log(JSON.stringify(found.slice(0, 30).map(brief)));
   else if (found.length) (options.hint ? console.error : console.log)(overlapLines(found, options.words.length > 0).join('\n'));
   else if (!options.hint) console.log(options.words.length ? '[gx] No open branch about this.' : '[gx] No other open branch changes the same files.');
 }
@@ -199,7 +206,8 @@ function overlapJson(repoPath, words = [], timeout = 30_000) {
 
 /** Before a heavy job: once per commit in half an hour, on stderr, and never a reason for the job to fail. */
 function overlapHint() {
-  if (process.env.GUARDEX_OVERLAP_HINT === '0') return;
+  // Inside another heavy job the outer one has said it already.
+  if (process.env.GUARDEX_OVERLAP_HINT === '0' || process.env.GUARDEX_HEAVY_ACTIVE === '1') return;
   try {
     const head = spawnSync('git', ['rev-parse', '--show-toplevel', 'HEAD'], { encoding: 'utf8', timeout: 2_000 });
     if (head.status !== 0) return;

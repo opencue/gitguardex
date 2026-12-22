@@ -96,7 +96,7 @@ gx asks again after 15 seconds, and after 5 minutes when there was no result. On
 launcher must stop the check on the server as well.
 
 Before a queued job, `gx run-heavy` names other open branches that change the same files (`gx overlap`), once per
-commit in half an hour, on stderr. It takes at most 10 seconds and never changes the job's result;
+commit in half an hour, on stderr. It takes a few seconds, at most 20, and never changes the job's result;
 `GUARDEX_OVERLAP_HINT=0` turns it off. It sees commits, not edits that are not committed yet.
 
 To have `gx queue` show that server too, name a status script, separate from the launcher:
