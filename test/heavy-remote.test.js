@@ -57,7 +57,10 @@ def ask_again():
     (root / "slots/remote").unlink(missing_ok=True)
 check = ["pnpm", "test"]
 `;
-  const result = spawnSync('python3', ['-c', prelude + body, runner, cwd], { encoding: 'utf8', timeout: 30000 });
+  const result = spawnSync('python3', ['-c', prelude + body, runner, cwd], {
+    encoding: 'utf8',
+    timeout: 30000
+  });
   assert.equal(result.status, 0, result.stderr);
 }
 
@@ -81,10 +84,13 @@ assert ns["remote_check"](["python3", "x.py"]) is None
   );
 });
 
-test('a job without room here runs on the free check server and keeps its exit status', { skip: !linux }, (t) => {
-  python(
-    t,
-    `
+test(
+  'a job without room here runs on the free check server and keeps its exit status',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
 answer("exit 3")
 os.chdir(repo / "web")
 assert ns["run"](check) == 3
@@ -102,13 +108,17 @@ del os.environ["GUARDEX_HEAVY_REMOTE"]
 room = 1
 assert ns["run"](check) == 0 and local == [check] and not calls(), "with room here it stays here"
 `
-  );
-});
+    );
+  }
+);
 
-test('a taken or unreachable server leaves the job in the local line and is not asked again at once', { skip: !linux }, (t) => {
-  python(
-    t,
-    `
+test(
+  'a taken or unreachable server leaves the job in the local line and is not asked again at once',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
 for status, pause in ((75, 15), (96, 300)):
     ask_again()
     answer(f"exit {status}")
@@ -124,13 +134,17 @@ os.close(fd)
 answer("exit 0")
 assert ns["run"](check) == 0 and len(calls()) == 1
 `
-  );
-});
+    );
+  }
+);
 
-test('stopping the waiter stops the launcher, so the check ends on the server too', { skip: !linux }, (t) => {
-  python(
-    t,
-    `
+test(
+  'stopping the waiter stops the launcher, so the check ends on the server too',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
 answer(f"trap 'echo stopped > {root}/stopped; exit 143' TERM; echo > {root}/started; while :; do sleep 0.05; done")
 pid = os.fork()
 if pid == 0:
@@ -143,13 +157,17 @@ os.kill(pid, signal.SIGTERM)
 os.waitpid(pid, 0)
 assert (root / "stopped").exists()
 `
-  );
-});
+    );
+  }
+);
 
-test('a check stopped by the memory guard starts once more, elsewhere if there is no room', { skip: !linux }, (t) => {
-  python(
-    t,
-    `
+test(
+  'a check stopped by the memory guard starts once more, elsewhere if there is no room',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
 room = 1
 def killed(command, seconds, scope, high, fd, **k):
     global room
@@ -166,5 +184,6 @@ assert ns["run"](check) == 137 and len(local) == 2, "only once more"
 room, local[:] = 1, []
 assert ns["run"](["pnpm", "run", "deploy"]) == 137 and len(local) == 1, "never a command with effects"
 `
-  );
-});
+    );
+  }
+);
