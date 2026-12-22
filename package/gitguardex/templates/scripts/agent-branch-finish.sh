@@ -2929,7 +2929,7 @@ run_pr_flow() {
   if [[ "$landed_status" -eq 0 ]]; then
     open_pr_count="$("$GH_BIN" pr list --state open --head "$SOURCE_BRANCH" --base "$BASE_BRANCH" --json number --jq 'length' 2>/dev/null || true)"
     if [[ ! "$open_pr_count" =~ ^[1-9][0-9]*$ ]]; then
-      [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "already in ${BASE_BRANCH}"
+      [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress skipped pr "already in ${BASE_BRANCH}"
       echo "[agent-branch-finish] Every commit of '${SOURCE_BRANCH}' is already in ${start_ref}; refusing to push or open a new PR. The branch and worktree are kept." >&2
       return 3
     fi
@@ -2971,9 +2971,11 @@ run_pr_flow() {
   if [[ -z "$pr_title" ]]; then
     pr_title="Merge ${SOURCE_BRANCH} into ${BASE_BRANCH}"
   fi
-  # List the commits: one title cannot say what a branch with several of them holds.
-  pr_commits="$(git -C "$repo_root" log --no-merges --max-count=30 --pretty='- %s (%h)' "${start_ref}..${pr_title_rev}" 2>/dev/null || true)"
+  # List the commits: one title cannot say what a branch with several of them holds. As an indented
+  # code block, so a subject cannot notify an @name or close an issue; and never as a hold marker.
+  pr_commits="$(git -C "$repo_root" log --no-merges --max-count=30 --pretty='    %s (%h)' "${start_ref}..${pr_title_rev}" 2>/dev/null | sed 's/<!--/<! --/g' || true)"
   pr_body="${pr_commits:+Commits:
+
 ${pr_commits}
 
 }Automated by gx branch finish (PR flow)."
@@ -3194,6 +3196,7 @@ if [[ "$PUSH_ENABLED" -eq 1 ]]; then
       fi
       if [[ "$pr_exit" -eq 3 ]]; then
         # Its own status lets a sweep tell "nothing left to submit" from a failure.
+        FINISH_TERMINAL=1 # the skipped stage is the outcome; the exit trap must not add a failed one
         exit 3
       fi
       echo "[agent-branch-finish] PR flow failed." >&2
