@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
@@ -154,4 +154,28 @@ test('nothing configured or switched off shows nothing and runs nothing', { skip
   const off = project(t, `: > called\n${prints(busy)}`);
   assert.ok(!off.run([], { GUARDEX_HEAVY_REMOTE: '0' }).includes('Check server'));
   assert.ok(!require('node:fs').existsSync(path.join(off.repo, 'called')));
+});
+
+test('a failing local report does not wait for the script', { skip: !linux }, (t) => {
+  const { repo } = project(t, 'exec sleep 25');
+  const bin = path.join(repo, 'bin');
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, 'python3'), '#!/bin/sh\necho boom >&2\nexit 1\n', { mode: 0o755 });
+  const started = Date.now();
+  const result = spawnSync(process.execPath, [cli, 'queue'], {
+    cwd: repo,
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GUARDEX_HEAVY_REMOTE: '1' },
+    encoding: 'utf8',
+    timeout: 30000
+  });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /boom/);
+  assert.ok(Date.now() - started < 15000);
+});
+
+test('a link that leads out of the repository is not run', { skip: !linux }, (t) => {
+  const { repo, run } = project(t, null);
+  writeFileSync(path.join(repo, '../outside.sh'), `#!/bin/sh\n${prints(busy)}\n`, { mode: 0o755 });
+  symlinkSync('../outside.sh', path.join(repo, 'status.sh'));
+  assert.match(run(), noAnswer);
 });

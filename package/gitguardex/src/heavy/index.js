@@ -487,8 +487,12 @@ function statusScript() {
   const [script, ...args] = shellWords(git('config', '--local', '--get', 'guardex.heavyRemoteStatus'));
   const top = script ? git('rev-parse', '--show-toplevel') : '';
   if (!top) return null;
-  const program = path.resolve(top, script);
-  const inside = path.relative(top, program);
+  let program = path.resolve(top, script);
+  let inside = path.relative(top, program);
+  if (fs.existsSync(program)) {
+    program = fs.realpathSync(program); // a link may lead out of the repository
+    inside = path.relative(fs.realpathSync(top), program);
+  }
   const outside = inside === '..' || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside);
   if (!outside && !fs.existsSync(program)) return null;
   return { program: outside ? null : program, args, top };
@@ -584,13 +588,15 @@ function askServer() {
   });
   child.on('close', end);
   // A process left behind may hold the output open: do not wait for it.
-  child.on('exit', (code) => timers.push(setTimeout(() => end(code), 500)));
+  child.on('exit', (code) => timers.push(setTimeout(() => end(code), 100)));
   // The local report blocks this process, so the clock is set when the caller asks for the answer:
   // one that came meanwhile is read before the time is up.
-  return () => {
+  const wait = () => {
     if (!done) timers.push(setTimeout(giveUp, Math.max(200, limit - (Date.now() - started))));
     return answer;
   };
+  wait.cancel = giveUp;
+  return wait;
 }
 
 /** The check server's section of the queue report. */
@@ -611,7 +617,13 @@ function queue(args = []) {
   if (args.length > 1 || (flag && !['--json', '--watch'].includes(flag))) throw new Error('Usage: gx queue [--json | --watch]');
   let asked = Date.now();
   let pending = askServer();
-  const report = inspect('queue');
+  let report;
+  try {
+    report = inspect('queue');
+  } catch (error) {
+    pending?.cancel?.(); // nobody will ask for the answer: do not let the script keep gx open
+    throw error;
+  }
   const text = (current, server) => [
     ...(current.supported ? queueLines(current) : [current.reason]),
     ...(server ? serverLines(server, current.waiting?.length) : [])
