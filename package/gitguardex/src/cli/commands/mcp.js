@@ -88,7 +88,7 @@ function register() {
       '  }',
       '',
       'Codex / other MCP clients: run `gx mcp serve` as a stdio MCP server.',
-      'Read-only tools: list_agents, repo_state, who_owns, my_context.',
+      'Read-only tools: list_agents, repo_state, who_owns, find_overlap, my_context.',
       'Authenticated messaging: send_agent_message, read_agent_messages, ack_agent_message.',
       '',
     ].join('\n') + '\n',

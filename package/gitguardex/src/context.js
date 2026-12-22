@@ -372,6 +372,7 @@ const SUGGESTIBLE_COMMANDS = [
   'update',
   'ship',
   'locks',
+  'overlap',
   'worktree',
   'hook',
   'migrate',
@@ -445,6 +446,7 @@ const CLI_COMMAND_GROUPS = [
     description: 'File locks, worktrees, hooks, and protected-branch policy.',
     commands: [
       ['context', 'Compact repo context, peer agents, and batched file ownership (JSON, read-only)'],
+      ['overlap', 'Open branches that change the same files as this one, or that are about the given words'],
       ['locks', 'CLI-owned file lock surface (claim/allow-delete/release/status/validate)'],
       ['worktree', 'CLI-owned worktree cleanup surface (prune)'],
       ['hook', 'Hook dispatch/install surface used by managed shims'],
@@ -521,6 +523,16 @@ const CLI_COMMAND_HELP = {
       ['--json', 'Machine-readable report'],
     ],
     examples: ['gx queue', 'gx queue --watch'],
+  },
+  overlap: {
+    usage: 'gx overlap [word...] [--days <n>] [--base <branch>] [--json]',
+    summary: 'List open branches in this clone that change the same files as the current one. With words: open branches about them (name, commit titles, paths). Read-only.',
+    flags: [
+      ['--days <n>', 'Only branches with a commit in the last n days (default 2)'],
+      ['--base <branch>', 'Compare with this branch instead of the repo base'],
+      ['--json', 'Machine-readable list'],
+    ],
+    examples: ['gx overlap', 'gx overlap google rank'],
   },
   'run-heavy': {
     usage: 'gx run-heavy -- <command> [args...]',

@@ -711,6 +711,7 @@ async function runHeavy(args) {
   if (args[0] !== '--' || !args[1]) throw new Error('Usage: gx run-heavy -- <command> [args...]');
   const [, command, ...commandArgs] = args;
   const invocation = heavyInvocation(command, commandArgs);
+  if (invocation.queued) require('../overlap').overlapHint();
   // Become the Python waiter instead of keeping an idle Node process next to it: dozens of
   // agents can wait at once, and their launchers take memory away from the jobs they wait for.
   const python = invocation.queued && typeof process.execve === 'function' ? onPath('python3') : null;

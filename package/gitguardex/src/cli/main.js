@@ -334,6 +334,7 @@ async function main() {
   if (command === 'update') return require('../toolchain').update(rest);
   if (command === 'pivot') return require('./commands/branch').pivot(rest);
   if (command === 'ship') return require('./commands/branch').ship(rest);
+  if (command === 'overlap') return require('../overlap').overlap(rest);
   if (command === 'locks') return require('./commands/branch').locks(rest);
   if (command === 'worktree') return require('./commands/branch').worktree(rest);
   if (command === 'hook') return require('./commands/misc').hook(rest);

@@ -34,6 +34,7 @@ test('tools/list returns radar and authenticated messaging tools, each with a sc
   const names = r.result.tools.map((t) => t.name).sort();
   assert.deepEqual(names, [
     'ack_agent_message',
+    'find_overlap',
     'list_agents',
     'my_context',
     'read_agent_messages',
