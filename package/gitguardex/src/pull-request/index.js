@@ -287,6 +287,33 @@ function defaultPrBodyFromCommits(repoRoot, branch, baseBranch) {
 }
 
 /**
+ * True when every commit of `branch` is already in `base`: reachable from a
+ * merged PR of this branch, or present there as the same patch. After a squash
+ * merge the commits themselves never reach base, so "ahead of base" alone makes
+ * a landed branch look like new work.
+ */
+function branchAlreadyLanded(repoRoot, branch, base) {
+  const git = (...args) => run('git', args, { cwd: repoRoot, allowFailure: true });
+  const merged = ghJson(repoRoot, [
+    'pr', 'list', '--state', 'merged', '--head', branch, '--base', base,
+    '--json', 'headRefOid,isCrossRepository', '--limit', '100',
+  ]);
+  // An unanswered lookup must not end in a duplicate PR.
+  if (!merged.ok) throw new PrError(`gh pr list failed: ${merged.error}`, { code: 'gh-list-failed' });
+  const landedHeads = (Array.isArray(merged.data) ? merged.data : [])
+    .filter((pr) => pr.isCrossRepository === false && /^[0-9a-f]{40,64}$/.test(pr.headRefOid || ''))
+    .map((pr) => pr.headRefOid)
+    .filter((oid) => git('cat-file', '-e', `${oid}^{commit}`).status === 0
+      || git('fetch', '--quiet', 'origin', oid).status === 0);
+  git('fetch', '--quiet', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`);
+  const unlanded = git(
+    'rev-list', '--count', '--no-merges', '--cherry-pick', '--right-only',
+    `refs/remotes/origin/${base}...refs/heads/${branch}`, ...landedHeads.map((oid) => `^${oid}`),
+  );
+  return unlanded.status === 0 && (unlanded.stdout || '').trim() === '0';
+}
+
+/**
  * Create (or fetch existing) PR for the current worktree branch. Idempotent:
  * if an open PR is already associated with the branch, returns it without
  * creating a duplicate.
@@ -324,6 +351,15 @@ function openPullRequest(options) {
     });
   }
 
+  const base = options.base || resolveFinishBaseBranch(repoRoot, branch);
+  // Checked before the push: it would recreate a remote branch deleted on merge.
+  if (branchAlreadyLanded(repoRoot, branch, base) && !findOpenPrForBranch(repoRoot, branch)) {
+    throw new PrError(
+      `Every commit of '${branch}' is already in '${base}'; not opening another PR. The branch is kept.`,
+      { code: 'already-landed' },
+    );
+  }
+
   // Push BEFORE looking for an existing PR, not only on the create path. The
   // merge gate calls this on every run and then reviews the PR's REMOTE head,
   // so skipping the push once a PR exists made a rerun re-review the old head:
@@ -343,7 +379,6 @@ function openPullRequest(options) {
     return { created: false, pr: existing };
   }
 
-  const base = options.base || resolveFinishBaseBranch(repoRoot, branch);
   const title = options.title || defaultPrTitleFromCommit(repoRoot, branch);
   const body = options.body || defaultPrBodyFromCommits(repoRoot, branch, base);
 

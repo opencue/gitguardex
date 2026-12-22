@@ -2848,9 +2848,30 @@ wait_for_pr_merge() {
   done
 }
 
+# True when every commit of $1 is already in base: reachable from a merged PR of
+# this branch, or present there as the same patch. A moved base, a squash merge
+# and a changed local ref all leave such a head looking like new work.
+# Returns 2 when GitHub cannot answer: that must not end in a duplicate PR.
+head_already_landed() {
+  local head_sha="$1" merged_heads="" merged_head="" unlanded=""
+  local -a exclude=()
+
+  merged_heads="$("$GH_BIN" pr list --state merged --head "$SOURCE_BRANCH" --base "$BASE_BRANCH" --limit 100 \
+    --json headRefOid,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .headRefOid' 2>/dev/null)" || return 2
+  while IFS= read -r merged_head; do
+    [[ "$merged_head" =~ ^[0-9a-f]{40,64}$ ]] || continue
+    git -C "$repo_root" cat-file -e "${merged_head}^{commit}" 2>/dev/null \
+      || git -C "$repo_root" fetch --quiet origin "$merged_head" >/dev/null 2>&1 || continue
+    exclude+=("^${merged_head}")
+  done <<< "$merged_heads"
+  unlanded="$(git -C "$repo_root" rev-list --count --no-merges --cherry-pick --right-only \
+    "${start_ref}...${head_sha}" ${exclude[@]+"${exclude[@]}"} 2>/dev/null)" || return 1
+  [[ "$unlanded" == "0" ]]
+}
+
 empty_lane_landed=0
 run_pr_flow() {
-  local source_head_sha="" ahead_count="" remote_head_sha="" open_pr_count=""
+  local source_head_sha="" ahead_count="" remote_head_sha="" open_pr_count="" submit_head="" landed_status=0
 
   if ! command -v "$GH_BIN" >/dev/null 2>&1; then
     [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "GitHub CLI unavailable"
@@ -2894,6 +2915,26 @@ run_pr_flow() {
     fi
   fi
 
+  # Never open a second PR for work that is already in base.
+  submit_head="$source_head_sha"
+  if [[ "$FINISH_GATE_DONE" -eq 1 && -n "${GUARDEX_FINISH_REVIEWED_HEAD:-}" ]]; then
+    submit_head="$GUARDEX_FINISH_REVIEWED_HEAD"
+  fi
+  head_already_landed "$submit_head" || landed_status=$?
+  if [[ "$landed_status" -eq 2 ]]; then
+    [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "merged PR lookup failed"
+    echo "[agent-branch-finish] Could not check GitHub for merged PRs of '${SOURCE_BRANCH}'; not opening a PR. Run finish again." >&2
+    return 1
+  fi
+  if [[ "$landed_status" -eq 0 ]]; then
+    open_pr_count="$("$GH_BIN" pr list --state open --head "$SOURCE_BRANCH" --base "$BASE_BRANCH" --json number --jq 'length' 2>/dev/null || true)"
+    if [[ ! "$open_pr_count" =~ ^[1-9][0-9]*$ ]]; then
+      [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "already in ${BASE_BRANCH}"
+      echo "[agent-branch-finish] Every commit of '${SOURCE_BRANCH}' is already in ${start_ref}; refusing to push or open a new PR. The branch and worktree are kept." >&2
+      return 3
+    fi
+  fi
+
   maybe_push_changed_submodule_branches "$start_ref" "$SOURCE_BRANCH"
   assert_reviewed_revision || return 1
   if [[ "$FINISH_GATE_DONE" -eq 1 ]]; then
@@ -2930,13 +2971,17 @@ run_pr_flow() {
   if [[ -z "$pr_title" ]]; then
     pr_title="Merge ${SOURCE_BRANCH} into ${BASE_BRANCH}"
   fi
-  pr_body="Automated by gx branch finish (PR flow)."
+  # List the commits: one title cannot say what a branch with several of them holds.
+  pr_commits="$(git -C "$repo_root" log --no-merges --max-count=30 --pretty='- %s (%h)' "${start_ref}..${pr_title_rev}" 2>/dev/null || true)"
+  pr_body="${pr_commits:+Commits:
+${pr_commits}
+
+}Automated by gx branch finish (PR flow)."
 
   pr_create_args=(
     --base "$BASE_BRANCH"
     --head "$SOURCE_BRANCH"
     --title "$pr_title"
-    --body "$pr_body"
   )
   # Merge hold: open the PR as a draft so nothing — required checks going
   # green, a human clicking merge, repo auto-merge — can land it before the
@@ -2944,6 +2989,7 @@ run_pr_flow() {
   if [[ "$AUTO_PROMOTE_DRAFT" -ne 1 ]]; then
     pr_create_args+=(--draft)
   fi
+  pr_create_args+=(--body "$pr_body")
   pr_create_output=""
   if pr_create_output="$("$GH_BIN" pr create "${pr_create_args[@]}" 2>&1)"; then
     :
@@ -3145,6 +3191,10 @@ if [[ "$PUSH_ENABLED" -eq 1 ]]; then
         echo "[agent-branch-finish] PR pending review/check policy. Worktree retained for now; the autofinish watcher (or 'gx worktree prune --include-pr-merged --delete-branches') will prune it after merge. Verify with 'git worktree list' before claiming the worktree is still on disk." >&2
         write_finish_context no
         exit 0
+      fi
+      if [[ "$pr_exit" -eq 3 ]]; then
+        # Its own status lets a sweep tell "nothing left to submit" from a failure.
+        exit 3
       fi
       echo "[agent-branch-finish] PR flow failed." >&2
       if [[ -n "$direct_push_error" ]]; then

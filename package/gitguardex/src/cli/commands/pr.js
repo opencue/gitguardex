@@ -212,15 +212,17 @@ function cmdOpen(opts) {
 
 function cmdSync(opts) {
   const { repoRoot, branch } = withRepoAndBranch(opts);
-  const push = prModule.pushBranch(repoRoot, branch);
-  if (!push.ok) {
-    logError(`git push failed:\n${push.output}`);
-    process.exitCode = 1;
-    return;
-  }
-  logOk(`Pushed ${branch} -> origin/${branch}`);
-
   let pr = prModule.findOpenPrForBranch(repoRoot, branch);
+  // Without a PR, openPullRequest pushes: it first makes sure the work has not landed.
+  if (pr) {
+    const push = prModule.pushBranch(repoRoot, branch);
+    if (!push.ok) {
+      logError(`git push failed:\n${push.output}`);
+      process.exitCode = 1;
+      return;
+    }
+    logOk(`Pushed ${branch} -> origin/${branch}`);
+  }
   if (!pr) {
     logInfo('No open PR yet; opening one.');
     const opened = prModule.openPullRequest({
@@ -230,7 +232,6 @@ function cmdSync(opts) {
       title: opts.title,
       body: opts.body,
       draft: opts.draft,
-      push: false, // already pushed
     });
     pr = opened.pr;
     if (opened.created) {

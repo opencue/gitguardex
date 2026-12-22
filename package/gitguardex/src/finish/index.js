@@ -834,6 +834,9 @@ function finish(rawArgs, defaults = {}) {
         if (finishResult.stdout) process.stdout.write(finishResult.stdout);
         if (finishResult.stderr) process.stderr.write(finishResult.stderr);
       }
+      if (finishResult.status === 3) {
+        throw Object.assign(new Error(`every commit of '${branch}' is already in '${baseBranch}'`), { code: 'already-landed' });
+      }
       if (finishResult.status !== 0) {
         throw new Error(`agent-branch-finish exited with status (${finishResult.status}); re-run: gx branch finish --branch "${branch}"`);
       }
@@ -844,6 +847,12 @@ function finish(rawArgs, defaults = {}) {
 
       succeeded += 1;
     } catch (error) {
+      // In a sweep a landed lane is nothing to do, not a failure that stops the orphan cleanup.
+      if (options.all && error.code === 'already-landed') {
+        if (!options.agentQuiet) console.log(`[${TOOL_NAME}] Skipped '${branch}': ${error.message}`);
+        succeeded += 1;
+        continue;
+      }
       failed += 1;
       console.error(`[${TOOL_NAME}] Finish failed for '${branch}': ${error.message}`);
       if (options.failFast) {
