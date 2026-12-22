@@ -155,8 +155,8 @@ names="$(ps -u "$uid" -o pid=,comm= 2>/dev/null || true)"
 # only, so logs never carry arguments, prompts or credentials.
 classified() {
   # The pattern goes through ENVIRON: awk -v would rewrite its backslash escapes.
-  GX_GUARD_PROTECTED="$protected" awk -v self="$$" '
-  BEGIN { protected = ENVIRON["GX_GUARD_PROTECTED"] }
+  GX_GUARD_PROTECTED="$protected" GX_GUARD_SPARE_UNITS="${GX_GUARD_SPARE_UNITS:-}" awk -v self="$$" '
+  BEGIN { protected = ENVIRON["GX_GUARD_PROTECTED"]; spare = ENVIRON["GX_GUARD_SPARE_UNITS"] }
   function base(x) { sub(/.*\//, "", x); return x }
   function codex_tier(w, n, i) {
     for (; i <= n && w[i] ~ /^-/; i++)
@@ -226,6 +226,8 @@ classified() {
     a = $0; for (j = 1; j <= 9; j++) sub(/^ *[^ ]+ +/, "", a)
     # A process without a name (it exited between the two reads) is left alone.
     script = ""; comm = ($1 in name) ? name[$1] : ""; t = (comm == "") ? -1 : tier(comm, a)
+    # GX_GUARD_SPARE_UNITS: systemd units (a regex for the whole name) that are never frozen or stopped.
+    if (spare != "" && $4 ~ ("/(" spare ")[.](scope|service)$")) t = -1
     split(a, v, " ")
     label = base(v[1]) (script != "" ? " " script : "")
     queued = ($4 ~ /-gxheavy\.slice\/run-[^\/]+\.scope/) # stage 1 owns queued jobs

@@ -152,6 +152,9 @@ processes, skips jobs queued by `gx run-heavy` in that stage, never signals
 protected processes (agent CLIs, desktop, browsers, editors, databases, Codex
 servers) inside a stopped tree, and checks each process's start time
 before escalating to SIGKILL. On hosts under 32 GiB the default thresholds shrink with RAM.
+To exempt a small job that must finish, run it in a systemd unit with its own memory limit
+and name that unit in the guard's environment, as a regex for the whole name without the suffix:
+`systemd-run --user --scope --unit=my-job -p MemoryMax=1G …` and `GX_GUARD_SPARE_UNITS=my-job`.
 Under pressure the guard logs the three largest processes by name and script
 only, never their arguments. Stops and snapshots go to the journal and to
 `~/.local/state/gitguardex/memory-guard.log` (`GX_GUARD_LOG`; rotated at 5 MiB).
