@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const { totalmem, freemem, constants, homedir } = require('node:os');
 const path = require('node:path');
 const { CHECKOUT_ROOT } = require('../context');
+const { compressedSwap, compressedSwapLine } = require('./zram');
 
 const runner = path.join(__dirname, 'run.py');
 const GiB = 1024 ** 3;
@@ -362,6 +363,7 @@ function memDoctor(args) {
     throw new Error('Usage: gx mem-doctor [--json | --install-hooks [--quiet] | --install-guard | --remove-hooks-timer]');
   }
   const report = { ...inspect(), memoryGuard: memoryGuardStatus(), heavyHookCoverage: heavyHookCoverage() };
+  report.compressedSwap = report.supported ? compressedSwap(report.hostTotalBytes) : null;
   if (args[0] === '--json') {
     console.log(JSON.stringify(report, null, 2));
     return;
@@ -380,6 +382,7 @@ function memDoctor(args) {
     return;
   }
   console.log(`Swap: ${gib(report.swapFreeBytes)} free / ${gib(report.swapTotalBytes)} total`);
+  if (report.compressedSwap) console.log(compressedSwapLine(report.compressedSwap));
   console.log(
     report.enabled
       ? `Heavy jobs: ${report.activeJobs}/${report.maxJobs} busy, ${report.admissibleJobs} can start now; ${gib(report.reserveBytes)} RAM reserved`

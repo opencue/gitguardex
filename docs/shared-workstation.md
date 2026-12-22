@@ -133,3 +133,20 @@ Under pressure the guard logs the three largest processes by name and script
 only, never their arguments. Stops and snapshots go to the journal and to
 `~/.local/state/gitguardex/memory-guard.log` (`GX_GUARD_LOG`; rotated at 5 MiB).
 `gx mem-doctor` reports whether the timer is active and prints the latest entries.
+
+### More room with compressed swap
+
+Idle agents, their MCP servers and browser tabs hold gigabytes that nobody reads. Compressed swap (zram) keeps
+such pages in RAM at a fraction of their size (about a quarter on a workstation full of agents) instead of
+writing them to disk. `gx mem-doctor` shows how full it is, and prints the setup command when a Linux host has
+none, or when it is full and compresses well:
+
+```bash
+bash zram-setup.sh --print      # the systemd unit it would install; changes nothing
+sudo bash zram-setup.sh         # adds half of the RAM's size, now and at every boot
+sudo bash zram-setup.sh --remove
+```
+
+Existing swap stays as it is, and all zram together never gets larger than the RAM. The script needs no
+gitguardex install, so it can be copied to a check server. It makes room for idle programs only: when the work
+that runs at the same time needs more than the RAM, only fewer jobs or more memory modules help.

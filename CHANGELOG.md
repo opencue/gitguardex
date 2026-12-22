@@ -4,6 +4,7 @@
 
 ### Features
 
+* **mem-doctor:** shows how full compressed swap (zram) is, and when more of it would help; `zram-setup.sh` adds it with one `sudo` command and takes it away again
 * **heavy queue:** jobs keep running one after another when RAM is short: with nothing running, a job that has waited a minute starts with 1 GiB above the reserve, and every job's `MemoryHigh` follows the free RAM while it runs (`GUARDEX_HEAVY_ADAPTIVE=0` turns this off)
 * **heavy queue:** `~/.config/gitguardex/heavy.env` holds the queue settings of a machine for every gx on it, so one started without the environment no longer holds the line back
 * **heavy queue:** no second job starts while the processor is overloaded, whatever causes it (`GUARDEX_HEAVY_CPU_PRESSURE`, default 40% of the last minute, 0 = off); `gx queue` shows it as the reason
