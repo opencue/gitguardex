@@ -95,6 +95,25 @@ returns the command's exit status, or 96 when there is no result. gx sets
 gx asks again after 15 seconds, and after 5 minutes when there was no result. On SIGTERM the
 launcher must stop the check on the server as well.
 
+To have `gx queue` show that server too, name a status script, separate from the launcher:
+
+```bash
+git config guardex.heavyRemoteStatus 'scripts/gx-remote-status.sh'
+```
+
+gx runs it from the repository's top directory, without a shell, only from the local git config and
+only for a path inside the repository. It prints one line of JSON and exits 0:
+
+```json
+{"name":"homeserver","places":2,"running":[{"command":"pnpm test","head":"abc1234","seconds":123}],"waiting":[]}
+```
+
+`gx queue` then adds the server's running checks and how many wait there (`checkServer` in
+`--json`), and says when it has a free place while jobs wait here. A failing script, no answer within
+8 seconds, more than 64 KiB or other output shows `Check server: no answer`; the local list is not
+affected. On a branch without the script nothing is shown. `gx queue --watch` asks at most every 10 seconds. `GUARDEX_HEAVY_REMOTE=0` in
+the environment turns this off as well.
+
 The queue admits one job per 4 CPU cores (and per 8 GiB RAM), and each scope
 gets an equal share of the CPU (`CPUQuota`), because test runners such as
 `node --test`, Jest, and Vitest start a worker per core. Override the share with
