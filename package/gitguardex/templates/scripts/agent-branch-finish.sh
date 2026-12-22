@@ -3196,6 +3196,7 @@ if [[ "$PUSH_ENABLED" -eq 1 ]]; then
       fi
       if [[ "$pr_exit" -eq 3 ]]; then
         # Its own status lets a sweep tell "nothing left to submit" from a failure.
+        FINISH_TERMINAL=1 # the skipped stage is the outcome; the exit trap must not add a failed one
         exit 3
       fi
       echo "[agent-branch-finish] PR flow failed." >&2

@@ -1104,6 +1104,12 @@ function autoFinishReadyAgentBranches(repoRoot, options = {}) {
       continue;
     }
 
+    if (finishResult.status === 3) {
+      summary.skipped += 1;
+      summary.details.push(`[skip] ${branch}: every commit is already in ${branchBase}.`);
+      continue;
+    }
+
     const recoverableConflict = detectRecoverableAutoFinishConflict(combinedOutput);
     if (recoverableConflict) {
       summary.skipped += 1;
