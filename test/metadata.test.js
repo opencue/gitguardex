@@ -260,18 +260,15 @@ test('security metadata points at the live repo and dependabot covers npm plus a
 
 test('package manifest pins runtime and dev dependency versions exactly', () => {
   const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
-  const lockfile = fs.readFileSync(path.join(repoRoot, 'package-lock.json'), 'utf8');
+  const lockfile = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package-lock.json'), 'utf8'));
 
   for (const sectionName of ['dependencies', 'devDependencies']) {
     const section = sectionName === 'devDependencies' ? require('../package.json').devDependencies : pkg.dependencies;
     for (const [name, version] of Object.entries(section)) {
       assert.doesNotMatch(version, /^[~^]/, `${sectionName}.${name} must stay pinned exactly`);
+      assert.equal(lockfile.packages[`node_modules/${name}`]?.version, version, `package-lock.json must install ${name} ${version}`);
     }
   }
-
-  assert.match(lockfile, /"jsonc-parser": "3\.3\.1"/);
-  assert.match(lockfile, /"semver": "7\.7\.4"/);
-  assert.match(lockfile, /"fast-check": "3\.23\.2"/);
 });
 
 test('package publish lifecycle bumps already-published direct npm publish versions', () => {
