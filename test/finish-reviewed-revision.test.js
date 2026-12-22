@@ -117,7 +117,7 @@ test('gated push publishes the reviewed object even if the local branch advances
     git('-C', source, 'config', 'user.email', 'test@example.test');
     git('-C', source, 'commit', '-qm', 'base', '--allow-empty');
     const base = git('-C', source, 'rev-parse', 'HEAD');
-    git('-C', source, 'commit', '-qm', 'reviewed', '--allow-empty');
+    git('-C', source, 'commit', '-qm', 'reviewed closes #1 @octocat <!-- guardex:merge-hold -->', '--allow-empty');
     const head = git('-C', source, 'rev-parse', 'HEAD');
     git('-C', source, 'remote', 'add', 'origin', remote);
     const start = script.indexOf(
@@ -158,8 +158,8 @@ test('gated push publishes the reviewed object even if the local branch advances
     assert.notEqual(git('-C', source, 'rev-parse', 'HEAD'), head);
     assert.equal(git('--git-dir', remote, 'rev-parse', 'refs/heads/agent/test'), head);
     // The PR is titled after the pushed (reviewed) commit, not the moved local branch.
-    assert.match(result.stdout, /^TITLE=reviewed$/m);
-    assert.match(result.stdout, /^Commits:\n- reviewed \([0-9a-f]+\)\n\nAutomated by gx branch finish/m);
+    assert.match(result.stdout, /^TITLE=reviewed closes #1/m);
+    assert.match(result.stdout, /^Commits:\n\n    reviewed closes #1 @octocat <! -- guardex:merge-hold --> \([0-9a-f]+\)\n\nAutomated by gx branch finish/m);
     assert.doesNotMatch(result.stdout, /unreviewed/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

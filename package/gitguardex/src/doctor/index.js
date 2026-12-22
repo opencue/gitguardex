@@ -489,6 +489,9 @@ function finishDoctorSandboxBranch(blocked, metadata, options = {}) {
       stderr: finishResult.stderr || '',
     };
   }
+  if (finishResult.status === 3) {
+    return { status: 'skipped', note: `every commit of '${metadata.branch}' is already in '${blocked.branch}'` };
+  }
   if (finishResult.status !== 0) {
     return {
       status: 'failed',

@@ -301,7 +301,7 @@ function createFinishProgress({
             ...recoveryFields(lastPrimaryStage, 'failed', reason),
           });
         } else {
-          settle(lastPrimaryStage, 'failed', reason);
+          settle(lastPrimaryStage, error?.code === 'already-landed' ? 'skipped' : 'failed', reason);
         }
       }
       throw error;
