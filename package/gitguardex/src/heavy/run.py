@@ -842,6 +842,8 @@ def remote_check(command):
         words = shlex.split(text)
     except ValueError:
         return None
+    if any("&" in word and word != "&&" for word in words):  # `a&&b` is two commands for the shell, one word here
+        return None
     if any(re.search(r"(?:^|=)/|(?:^|[/=])\.\.(?:/|$)", word) for word in words):
         return None
     steps = [[]]
@@ -897,6 +899,9 @@ def committed(top):
     return result.returncode == 0 and not result.stdout.strip()
 
 
+remote_told = []  # said once per run
+
+
 def run_remote(directory, remote, before=lambda: None):
     """Run the job on the check server if it is free now; its exit status, or None when it has to wait here.
 
@@ -911,6 +916,10 @@ def run_remote(directory, remote, before=lambda: None):
         if again.isdecimal() and 0 < int(again) - time.time() <= max(REMOTE_PAUSE.values()):
             return None
         if not committed(top):
+            if not remote_told:
+                print("[gx] The check server is not used: it gets the committed head, and there are uncommitted or untracked files.",
+                      file=sys.stderr)
+                remote_told.append(True)
             return None
         before()
         print(f"[gx] No room on this machine: trying the check server ({os.path.basename(launcher[0])}, committed head)…",

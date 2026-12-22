@@ -72,7 +72,7 @@ for text in ("pnpm test", "cd web && pnpm exec vitest run src/a.test.ts", "pnpm 
     assert sent(text) == text, text
 assert ns["remote_check"](["pnpm", "exec", "vitest", "run", "-t", "two words"]) == "pnpm exec vitest run -t 'two words'"
 for text in ("pnpm build", "pnpm exec tsc", "vitest", "pnpm test > log", "pnpm test; rm x", "pnpm test | tail", "pnpm test &",
-             "A=1 pnpm test", "pnpm test $FILE", "cd /tmp && pnpm test", "cd ../other && pnpm test", "cd web", "cd && pnpm test",
+             "A=1 pnpm test", "pnpm test $FILE", "cd /tmp && pnpm test", "cd ../other && pnpm test", "cd web", "cd && pnpm test", "pnpm test --prefix&&env",
              "pnpm lint --fix", "pnpm lint:fix", "pnpm exec vitest run -u", "pnpm test:watch", "pnpm test --config=/etc/x",
              "pnpm exec vitest run --outputFile=x", "pnpm test && vercel deploy", "pnpm test\\nrm x", "&& pnpm test", "pnpm test 'open"):
     assert sent(text) is None, text
