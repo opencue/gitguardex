@@ -456,23 +456,217 @@ function queueLines(report) {
   return lines;
 }
 
+const STATUS_TIMEOUT_MS = 8000;
+const STATUS_MAX_BYTES = 64 * 1024;
+const STATUS_EVERY_MS = 10000;
+
+/** A config value as words, like Python's shlex.split in run.py; [] when a quote is left open. */
+function shellWords(text) {
+  const word = /\s*((?:[^\s'"\\]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S])+)/y;
+  const words = [];
+  let end = 0;
+  for (let match = word.exec(text); match; match = word.exec(text)) {
+    words.push(
+      match[1].replace(
+        /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])/g,
+        (_, single, double, bare) => single ?? double?.replace(/\\(["\\])/g, '$1') ?? bare
+      )
+    );
+    end = word.lastIndex;
+  }
+  return text.slice(end).trim() ? [] : words;
+}
+
+/**
+ * The check server's status script, or null when none is configured or this branch does not have the file.
+ * `git config guardex.heavyRemoteStatus "<script> [args]"`: local config only, a script inside the repository.
+ */
+function statusScript() {
+  if (process.env.GUARDEX_HEAVY_REMOTE === '0') return null;
+  const git = (...args) => {
+    const result = spawnSync('git', args, { encoding: 'utf8', timeout: 5000 });
+    return result.status === 0 ? result.stdout.trim() : '';
+  };
+  const [script, ...args] = shellWords(git('config', '--local', '--get', 'guardex.heavyRemoteStatus'));
+  const top = script ? git('rev-parse', '--show-toplevel') : '';
+  if (!top) return null;
+  let program = path.resolve(top, script);
+  let inside = path.relative(top, program);
+  if (fs.existsSync(program)) {
+    program = fs.realpathSync(program); // a link may lead out of the repository
+    inside = path.relative(fs.realpathSync(top), program);
+  }
+  const outside = inside === '..' || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside);
+  if (!outside && !fs.existsSync(program)) return null;
+  return { program: outside ? null : program, args, top };
+}
+
+/** The script's answer with only the known fields, all printable; null when it is not the agreed JSON. */
+function serverStatus(output) {
+  const line = output.trim();
+  if (line.includes('\n')) return null;
+  let data;
+  try {
+    data = JSON.parse(line);
+  } catch (_error) {
+    return null;
+  }
+  const clean = (text) => printable(text, 200);
+  const jobs = (list) =>
+    Array.isArray(list) &&
+    list.every((job) => typeof job?.command === 'string' && Number.isFinite(job.seconds) && job.seconds >= 0)
+      ? list.map((job) => ({
+          command: clean(job.command),
+          head: typeof job.head === 'string' ? clean(job.head) : '',
+          seconds: Math.floor(job.seconds)
+        }))
+      : null;
+  if (typeof data?.name !== 'string' || !Number.isInteger(data.places) || data.places < 0) return null;
+  const running = jobs(data.running);
+  const waiting = jobs(data.waiting);
+  return running && waiting ? { name: clean(data.name), places: data.places, running, waiting } : null;
+}
+
+/**
+ * Ask the check server: null when not configured. The script starts at once, so it runs beside the
+ * local report; the returned function gives a promise of its status or { error }, which never rejects.
+ */
+function askServer() {
+  const script = statusScript();
+  if (!script) return null;
+  const failed = { error: 'no answer' };
+  const limit = Number(process.env.GUARDEX_HEAVY_REMOTE_STATUS_TIMEOUT_MS) || STATUS_TIMEOUT_MS;
+  const started = Date.now();
+  const none = () => Promise.resolve(failed);
+  if (!script.program) return none;
+  let child;
+  try {
+    // Its own process group, so that a timeout also stops what the script started (ssh).
+    child = spawn(script.program, script.args, { cwd: script.top, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch (_error) {
+    return none;
+  }
+  const chunks = [];
+  let size = 0;
+  let settle;
+  const answer = new Promise((resolve) => {
+    settle = resolve;
+  });
+  const stop = () => {
+    try {
+      if (child.pid) process.kill(-child.pid, 'SIGKILL');
+    } catch (_error) {
+      // Already gone.
+    }
+  };
+  // Ctrl+C does not reach another process group by itself.
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  const interrupted = (signal) => {
+    stop();
+    for (const name of signals) process.off(name, interrupted);
+    process.kill(process.pid, signal);
+  };
+  for (const name of signals) process.on(name, interrupted);
+  const timers = [];
+  let done = false;
+  const finish = (value) => {
+    if (done) return;
+    done = true;
+    for (const timer of timers) clearTimeout(timer);
+    for (const name of signals) process.off(name, interrupted);
+    child.stdout?.destroy();
+    child.unref();
+    settle(value);
+  };
+  const end = (code) => finish((code === 0 && serverStatus(Buffer.concat(chunks).toString('utf8'))) || failed);
+  const giveUp = () => {
+    stop();
+    finish(failed);
+  };
+  child.on('error', giveUp);
+  child.stdout?.on('data', (chunk) => {
+    size += chunk.length;
+    if (size > STATUS_MAX_BYTES) giveUp();
+    else chunks.push(chunk);
+  });
+  child.on('close', end);
+  // A process left behind may hold the output open: do not wait for it.
+  child.on('exit', (code) => timers.push(setTimeout(() => end(code), 100)));
+  // The local report blocks this process, so the clock is set when the caller asks for the answer:
+  // one that came meanwhile is read before the time is up.
+  const wait = () => {
+    if (!done) timers.push(setTimeout(giveUp, Math.max(200, limit - (Date.now() - started))));
+    return answer;
+  };
+  wait.cancel = giveUp;
+  return wait;
+}
+
+/** The check server's section of the queue report. */
+function serverLines(server, localWaiting) {
+  if (server.error) return ['', `Check server: ${server.error}`];
+  const { name, places, running, waiting } = server;
+  const lines = ['', `Check server ${name}: ${running.length}/${places} running, ${waiting.length} waiting`];
+  for (const job of running) {
+    lines.push(`  ▶ ${printable(job.command, 90)}`);
+    lines.push(`      ${[job.head.slice(0, 12), `for ${duration(job.seconds)}`].filter(Boolean).join(' · ')}`);
+  }
+  if (localWaiting && running.length < places) lines.push('  It has a free place while jobs wait here.');
+  return lines;
+}
+
 function queue(args = []) {
   const flag = args[0];
   if (args.length > 1 || (flag && !['--json', '--watch'].includes(flag))) throw new Error('Usage: gx queue [--json | --watch]');
-  const report = inspect('queue');
-  if (flag === '--json') return console.log(JSON.stringify(report, null, 2));
-  if (!report.supported) return console.log(report.reason);
-  if (flag !== '--watch') return console.log(queueLines(report).join('\n'));
+  let asked = Date.now();
+  let pending = askServer();
+  let report;
+  try {
+    report = inspect('queue');
+  } catch (error) {
+    pending?.cancel?.(); // nobody will ask for the answer: do not let the script keep gx open
+    throw error;
+  }
+  const text = (current, server) => [
+    ...(current.supported ? queueLines(current) : [current.reason]),
+    ...(server ? serverLines(server, current.waiting?.length) : [])
+  ];
+  if (flag !== '--watch' || !report.supported) {
+    const print = (server) => {
+      if (flag === '--json') console.log(JSON.stringify(server ? { ...report, checkServer: server } : report, null, 2));
+      else console.log(text(report, server).join('\n'));
+    };
+    return pending ? pending().then(print) : print();
+  }
+  let server = null;
+  const listen = () => {
+    const request = pending;
+    if (!request) {
+      server = null;
+      return;
+    }
+    request().then((answer) => {
+      server = answer;
+      pending = null;
+    });
+  };
   const draw = (current) => {
-    const rows = queueLines(current);
+    const rows = text(current, server);
     const room = (process.stdout.rows || Infinity) - 2;
     const shown = rows.length > room ? [...rows.slice(0, room - 1), `… ${rows.length - room + 1} more lines`] : rows;
     if (process.stdout.isTTY) process.stdout.write('\x1b[H\x1b[2J');
     console.log(`${shown.join('\n')}\n${new Date().toLocaleTimeString()} · Ctrl+C to leave`);
   };
   draw(report);
+  listen();
   setInterval(() => {
     try {
+      // The server is asked far less often than the local line is read.
+      if (!pending && Date.now() - asked >= STATUS_EVERY_MS) {
+        asked = Date.now();
+        pending = askServer();
+        listen();
+      }
       draw(inspect('queue'));
     } catch (error) {
       console.error(`[gx] ${error.message}`); // a busy machine can miss one refresh
@@ -563,6 +757,7 @@ module.exports = {
   memDoctor,
   queue,
   queueLines,
+  serverLines,
   runHeavy,
   heavyInvocation,
   needsPythonFallback,
