@@ -7,14 +7,14 @@ const { spawnSync } = require('node:child_process');
 const { compressedSwap, compressedSwapLine, setupScript } = require('../package/gitguardex/src/heavy/zram');
 
 const GiB = 1024 ** 3;
-const KIB = 1024 ** 2; // one GiB in KiB, the unit of /proc/swaps
+const GIB_IN_KIB = 1024 ** 2; // /proc/swaps and /proc/meminfo count in KiB
 const HEADER = 'Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n';
 
 function host(t, rows, stats = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-zram-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const swaps = path.join(dir, 'swaps');
-  fs.writeFileSync(swaps, HEADER + rows.map(([name, size, used]) => `${name} partition ${size * KIB} ${used * KIB} 100\n`).join(''));
+  fs.writeFileSync(swaps, HEADER + rows.map(([name, size, used]) => `${name} partition ${size * GIB_IN_KIB} ${used * GIB_IN_KIB} 100\n`).join(''));
   for (const [device, ram] of Object.entries(stats)) {
     fs.mkdirSync(path.join(dir, device));
     fs.writeFileSync(path.join(dir, device, 'mm_stat'), `1 1 ${ram * GiB} 0 1 0 0 0 0\n`);
@@ -25,7 +25,7 @@ function host(t, rows, stats = {}) {
 function printed(t, ramGiB, rows) {
   const { swaps } = host(t, rows);
   const meminfo = `${swaps}-meminfo`;
-  fs.writeFileSync(meminfo, `MemTotal: ${ramGiB * KIB} kB\n`);
+  fs.writeFileSync(meminfo, `MemTotal: ${ramGiB * GIB_IN_KIB} kB\n`);
   return spawnSync('bash', [setupScript, '--print'], {
     encoding: 'utf8',
     env: { ...process.env, GX_ZRAM_MEMINFO: meminfo, GX_ZRAM_SWAPS: swaps }
@@ -67,6 +67,8 @@ test('the unit runs no file from a home directory and escapes its shell variable
   const start = printed(t, 16, []).stdout.split('\n').find((line) => line.startsWith('ExecStart='));
   assert.match(start, /^ExecStart=\/bin\/sh -c '/);
   assert.doesNotMatch(start, /home|(^|[^$])\$[^$]/);
+  // A device in use as swap cannot be reset, so swapon is the last step that can fail.
+  assert.match(start, /> \/run\/gx-zram && swapon -p 100 "\$\$d" \|\| \{ : > \/run\/gx-zram; zramctl --reset "\$\$d"; exit 1; \}/);
 });
 
 test('installing without root changes nothing', { skip: process.getuid?.() === 0 }, () => {

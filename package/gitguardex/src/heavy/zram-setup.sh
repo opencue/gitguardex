@@ -26,6 +26,7 @@ size_mib() {
 }
 
 # The commands are in the unit itself: root must not run a file from someone's home directory at boot.
+# swapon comes last: a device already in use as swap cannot be reset.
 print_unit() {
   cat <<EOF
 [Unit]
@@ -36,7 +37,7 @@ ConditionVirtualization=!container
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'modprobe zram; d=\$\$(zramctl --find --size $1M --algorithm zstd) && { mkswap "\$\$d" && swapon -p 100 "\$\$d" && echo "\$\$d" > $state || { zramctl --reset "\$\$d"; exit 1; }; }'
+ExecStart=/bin/sh -c 'modprobe zram; d=\$\$(zramctl --find --size $1M --algorithm zstd) && { mkswap "\$\$d" && echo "\$\$d" > $state && swapon -p 100 "\$\$d" || { : > $state; zramctl --reset "\$\$d"; exit 1; }; }'
 
 [Install]
 WantedBy=multi-user.target
