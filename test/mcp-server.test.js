@@ -165,7 +165,7 @@ test('serve() reads newline-delimited JSON from stdin and writes responses to st
   const first = out.trim().split('\n')[0];
   const msg = JSON.parse(first);
   assert.equal(msg.id, 1);
-  assert.equal(msg.result.tools.length, 7);
+  assert.equal(msg.result.tools.length, 8);
 });
 
 test('serve() reports a malformed line as a JSON-RPC parse error (-32700, id null)', async () => {
