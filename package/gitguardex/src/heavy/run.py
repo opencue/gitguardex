@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -790,6 +791,153 @@ def load_holds(cwd=None):
     return holds
 
 
+REMOTE_BUSY = 75  # the launcher's answers: another check runs there; no result at all (server off, connection lost)
+REMOTE_NO_RESULT = 96
+REMOTE_PAUSE = {REMOTE_BUSY: 15, REMOTE_NO_RESULT: 300}  # seconds before any job of this machine asks again
+CHECK_SCRIPT = re.compile(r"(?:test|tests|typecheck|type-check|lint|check-types)(?::[\w-]+)*")
+CHANGES_FILES = re.compile(r"watch|fix|update|write|e2e|(?:^|:)ui(?:$|:)")
+
+
+def is_check(words):
+    """Whether one command only reads the code and reports: its exit status and output are the whole result."""
+    program, *args = words
+    if program == "node":
+        return args[:1] == ["--test"] and not any(CHANGES_FILES.search(arg) for arg in args if arg.startswith("-"))
+    if program in PACKAGE_MANAGERS:
+        while args:
+            if args[0].startswith("-"):
+                value = ("=" not in args[0] and args[0] in VALUE_OPTIONS
+                         and not (program in ("pnpm", "pnpx") and args[0] in PNPM_FLAGS))
+                args = args[2 if value else 1:]
+            elif args[0] in RUNNER_WORDS:
+                args = args[1:]
+            else:
+                break
+        if not args:
+            return False
+        program, *args = args
+    if any(arg == "-u" or arg == "-w" or (arg.startswith("--") and (CHANGES_FILES.search(arg) or arg.startswith("--output")))
+           for arg in args):
+        return False
+    if program == "tsc":
+        return "--noEmit" in args
+    if program == "vitest":
+        return args[:1] == ["run"]
+    return bool(CHECK_SCRIPT.fullmatch(program)) and not CHANGES_FILES.search(program)
+
+
+def remote_check(command):
+    """The command as shell text if another machine can run it on a copy of the repository, or None.
+
+    Only plain checks inside the repository: no redirection, variables, substitution or outside paths,
+    whose meaning or result would stay on the other machine.
+    """
+    if len(command) == 3 and os.path.basename(command[0]) in ("bash", "sh") and command[1] in ("-c", "-lc"):
+        text = command[2].strip()
+    else:
+        text = shlex.join(command)
+    if re.search(r"[$`;|<>()~\\\n]", text) or "&" in text.replace("&&", ""):
+        return None
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        return None
+    if any(re.search(r"(?:^|=)/|(?:^|[/=])\.\.(?:/|$)", word) for word in words):
+        return None
+    steps = [[]]
+    for word in words:
+        if word == "&&":
+            steps.append([])
+        else:
+            steps[-1].append(word)
+    checks = [step for step in steps if step[:1] != ["cd"]]
+    if not checks or not all(steps) or any(step[0] == "cd" and len(step) != 2 for step in steps):
+        return None
+    return text if all(is_check(step) for step in checks) else None
+
+
+def load_remote(command):
+    """(launcher, repository, shell text) when this job may run on the repository's check server, or None.
+
+    `git config guardex.heavyRemote "<launcher> [args]"` names a program that runs one shell command on
+    another machine, on a copy of the committed head, from the repository's top directory. Its exit status is
+    the command's; 96 means no result. With GUARDEX_HEAVY_REMOTE_NOWAIT=1 it must not queue there, but
+    leave with 75 when the server is taken.
+    """
+    if os.environ.get("GUARDEX_HEAVY_REMOTE") == "0":
+        return None
+    text = remote_check(command)
+    if not text:
+        return None
+
+    def git(*args):
+        result = subprocess.run(["git", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    try:
+        launcher = shlex.split(git("config", "--local", "--get", "guardex.heavyRemote"))
+        top, inside = (git("rev-parse", "--show-toplevel"), git("rev-parse", "--show-prefix")) if launcher else ("", "")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if not launcher or not top:
+        return None
+    program = os.path.join(top, launcher[0])  # an absolute launcher stays as it is
+    if not os.access(program, os.X_OK):  # for example a branch from before the launcher existed
+        return None
+    return [program, *launcher[1:]], top, f"cd {shlex.quote(inside)} && {text}" if inside else text
+
+
+def committed(top):
+    """The server gets the committed head, so any other state of the files must be checked here."""
+    try:
+        result = subprocess.run(["git", "status", "--porcelain"], cwd=top, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and not result.stdout.strip()
+
+
+def run_remote(directory, remote, before=lambda: None):
+    """Run the job on the check server if it is free now; its exit status, or None when it has to wait here.
+
+    One job of this machine at a time asks or runs there; the lock file also says when to ask again.
+    """
+    launcher, top, text = remote
+    fd, _ = try_lock(directory / "remote", create=True)
+    if fd is None:
+        return None
+    try:
+        again = os.pread(fd, 32, 0).decode(errors="replace").strip()
+        if again.isdecimal() and 0 < int(again) - time.time() <= max(REMOTE_PAUSE.values()):
+            return None
+        if not committed(top):
+            return None
+        before()
+        print(f"[gx] No room on this machine: trying the check server ({os.path.basename(launcher[0])}, committed head)…",
+              file=sys.stderr)
+        environment = {**os.environ, "GUARDEX_HEAVY_REMOTE_NOWAIT": "1"}
+        with subprocess.Popen([*launcher, text], cwd=top, env=environment, stdin=subprocess.DEVNULL) as child:
+            try:
+                status = child.wait()
+            except BaseException:  # we are being stopped: let the launcher stop the check on the server too
+                child.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    child.wait(timeout=5)
+                child.kill()
+                raise
+        if status not in REMOTE_PAUSE:
+            print(f"[gx] Ran on the check server, not on this machine: exit {exit_status(status)}. "
+                  "GUARDEX_HEAVY_REMOTE=0 keeps a job here.", file=sys.stderr)
+            return exit_status(status)
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, str(int(time.time()) + REMOTE_PAUSE[status]).encode(), 0)
+        print(f"[gx] The check server {'is taken' if status == REMOTE_BUSY else 'gave no result'}; waiting here.",
+              file=sys.stderr)
+        return None
+    finally:
+        os.close(fd)
+
+
 def ancestors(pid=None):
     """The pid (default: ours) and every parent's, so work inside a priority task never waits for that task."""
     pids, pid = set(), pid or os.getpid()
@@ -1174,7 +1322,7 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
     os.execvp(command[0], command)
 
 
-def run(command, seconds=None):
+def run(command, seconds=None, retried=False):
     strict = require_scope()
     if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
         return execute(command, seconds)
@@ -1204,6 +1352,7 @@ def run(command, seconds=None):
     previous = {signum: signal.signal(signum, lambda number, _frame: sys.exit(128 + number)) for signum in leaving}
     hold_shown = None
     holds = load_holds()
+    remote = None if seconds is not None else load_remote(command)
     own = ancestors() if holds else set()
     # A retry keeps its first arrival time, so giving up does not cost the place in line.
     joined = time.monotonic_ns()
@@ -1267,6 +1416,19 @@ def run(command, seconds=None):
                                                              seconds_in_line, ticket[0])
             if admission is not None:
                 break
+            if remote:
+                def leave_line():
+                    nonlocal ticket
+                    if ticket:
+                        leaving_ticket, ticket = ticket, None
+                        drop_ticket(directory, leaving_ticket)
+
+                status = run_remote(directory, remote, leave_line)
+                if status is not None:
+                    waited = 0
+                    with contextlib.suppress(OSError):
+                        note.unlink()
+                    return status
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if hold:
@@ -1305,6 +1467,15 @@ def run(command, seconds=None):
         # another attempt of the same job may have started on it meanwhile.
         report_wait(save_wait(), skip_after)
         return 75
+    if remote and not retried and status in (128 + signal.SIGTERM, 128 + signal.SIGKILL):
+        # Stopped from outside, usually by the memory guard: that says nothing about the code. A plain check is
+        # safe to repeat, and the line sends it to the check server if that is free.
+        os.environ.pop("GUARDEX_HEAVY_ACTIVE")
+        release_slot(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        print("[gx] The check was stopped before it finished (usually: out of memory). Starting it once more…", file=sys.stderr)
+        return run(command, seconds, retried=True)
     return status
 
 

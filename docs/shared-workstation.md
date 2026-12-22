@@ -75,6 +75,26 @@ run beside the task: jobs whose measured peak is at most 1.5 GiB, while 1 GiB st
 available on top of the reserve. Leave `:shared` out for a performance measurement,
 where nothing else should start.
 
+If the project can run checks on another machine, such as a home server, name the launcher:
+
+```bash
+git config guardex.heavyRemote 'scripts/remote-check.sh --db'
+```
+
+A job that would have to wait here then goes to that server when it is free. It must be a plain
+check (`test`, `lint`, `typecheck`, `tsc --noEmit`, `vitest run`, `node --test`, optionally after
+`cd <folder> &&`) with no uncommitted or untracked files, because the server gets the committed head.
+Builds, redirections, variables and paths outside the repository stay on this machine. To send
+only the check and keep the log here, put the prefix on that step:
+`gx run-heavy -- pnpm test > test.log 2>&1`. Such a check is also started once more when it is
+stopped from outside, for example by the memory guard. `GUARDEX_HEAVY_REMOTE=0` turns this off.
+
+gx calls `<launcher> [args] '<shell command>'` in the repository's top directory. The launcher
+returns the command's exit status, or 96 when there is no result. gx sets
+`GUARDEX_HEAVY_REMOTE_NOWAIT=1`: the launcher must then return 75 at once when the server is busy.
+gx asks again after 15 seconds, and after 5 minutes when there was no result. On SIGTERM the
+launcher must stop the check on the server as well.
+
 The queue admits one job per 4 CPU cores (and per 8 GiB RAM), and each scope
 gets an equal share of the CPU (`CPUQuota`), because test runners such as
 `node --test`, Jest, and Vitest start a worker per core. Override the share with
