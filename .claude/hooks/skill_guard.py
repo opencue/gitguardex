@@ -2311,15 +2311,118 @@ def ensure_main_rs_lock(file_path: str, session_id: str) -> str | None:
     )
 
 
+# Long-running processes that never finish on their own: queueing one would hold a heavy slot until it is killed.
+LONG_RUNNING_RE = re.compile(
+    r"(?:^|[\s;&|(\"'`])(?:"
+    r"(?:pnpm|npm|yarn|bun)(?:\s+(?:-C|-F|--filter|--prefix|--dir|--cwd|workspace)(?:=\S+|\s+\S+)|\s+--?\S+)*"
+    r"(?:\s+run)?\s+(?:dev|start|serve|preview|watch|[\w-]+:(?:dev|watch|serve))\b"
+    r"|(?:npx\s+|pnpm\s+exec\s+|bunx\s+)?vite(?=\s|$|[;&|)\"'])(?!\s+(?:build|optimize)\b)"
+    r"|turbo(?:\s+run)?\s+(?:dev|watch|start)\b|nx\s+(?:serve|dev|watch)\b|webpack(?:-dev-server\b|\s+serve\b)"
+    r"|next\s+(?:dev|start)\b|tsx\s+watch\b|nodemon\b|--watch\w*\b(?!=(?:false|0)\b)|\btsc\s+(?:-w|--watch)\b|\bwatch\s+-n\b"
+    r")"
+)
+
+# A queued background job may wait longer for a slot than a foreground one: nobody is blocked while it waits.
+BACKGROUND_HEAVY_WAIT_SECONDS = 1800
+
+
+def long_running_command(shell_command: str) -> bool:
+    """True for dev servers and watch processes, which must not take a heavy slot."""
+    return bool(LONG_RUNNING_RE.search(shell_command))
+
+
 def queued_heavy_tool_input(tool_input: dict, shell_command: str) -> "dict | None":
-    """Claude Code Bash input rewritten to run the whole command in the heavy queue."""
-    if not isinstance(tool_input.get("command"), str) or tool_input.get("run_in_background"):
-        # A background shell would hold a slot for its whole lifetime; make the agent decide.
+    """Claude Code Bash input rewritten to run the whole command in the heavy queue.
+
+    A background build or test is queued too (it waits up to BACKGROUND_HEAVY_WAIT_SECONDS for a slot); only a
+    dev server or watch process is left to the agent, because it would hold the slot until it is killed.
+    """
+    if not isinstance(tool_input.get("command"), str):
+        return None
+    background = bool(tool_input.get("run_in_background"))
+    if background and long_running_command(shell_command):
         return None
     gx = shutil.which("gx")
     if not gx:
         return None
-    return {**tool_input, "command": f"{shlex.quote(gx)} run-heavy -- bash -c {shlex.quote(shell_command)}"}
+    wait = f"GUARDEX_HEAVY_WAIT_SECONDS={BACKGROUND_HEAVY_WAIT_SECONDS} " if background else ""
+    return {**tool_input, "command": f"{wait}{shlex.quote(gx)} run-heavy -- bash -c {shlex.quote(shell_command)}"}
+
+
+def top_level_shell_parts(command: str) -> list[str]:
+    """Split a command at top-level ; && || | & and newlines, outside quotes, groups and substitutions."""
+    parts: list[str] = []
+    start = depth = 0
+    quote = ""
+    i = 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c == "\\":
+            i += 2
+            continue
+        elif c in "'\"":
+            quote = c
+        elif c in "({":
+            depth += 1
+        elif c in ")}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and (c in ";\n|" or (c == "&" and command[i - 1:i] not in {">", "<"} and command[i + 1:i + 2] != ">")):
+            parts.append(command[start:i])
+            while i + 1 < len(command) and command[i + 1] in "&|":
+                i += 1
+            start = i + 1
+        i += 1
+    parts.append(command[start:])
+    return [part.strip() for part in parts if part.strip()]
+
+
+def unqueued_heavy_parts(shell_command: str) -> list[str]:
+    """The standalone parts of a compound command that are heavy and not queued, e.g. one unwrapped build."""
+    try:
+        parts = top_level_shell_parts(shell_command)
+    except (ValueError, IndexError):
+        return []
+    if len(parts) < 2:
+        return []
+    # Only simple commands can take a `gx run-heavy --` prefix where they stand: not loop/if bodies or groups.
+    keywords = {"if", "then", "else", "elif", "do", "while", "until", "for", "case", "select", "!", "time", "fi", "done", "esac"}
+    simple = [part for part in parts if part.split(None, 1)[0] not in keywords and not part.startswith(("(", "{"))]
+    return [part for part in simple if unqueued_heavy_command(part)]
+
+
+def heavy_block_message(tool_input: dict, shell_command: str, rewrite: bool) -> str:
+    """Why a heavy command was not queued automatically, with the exact command to run instead."""
+    gx = shutil.which("gx")
+    # In a long command where most heavy steps are already queued, name the step that is not:
+    # "wrap the whole thing" hides which part the guard objected to.
+    culprits = unqueued_heavy_parts(shell_command)
+    named = ""
+    if culprits:
+        culprit = culprits[0] if len(culprits[0]) <= 300 else culprits[0][:297] + "..."
+        named = f"\n[gx] Not queued: {culprit}"
+        if len(culprits) > 1:
+            named += f" (and {len(culprits) - 1} more)"
+        # Prefixing the step where it stands keeps its cd, variables and pipes; the line below queues everything.
+        named += "\n[gx] Either put `gx run-heavy --` in front of that step where it stands, or queue the whole command"
+    wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- bash -c {shlex.quote(shell_command)}"
+    if len(wrapped) > 600:
+        wrapped = f"{shlex.quote(gx or 'gx')} run-heavy -- <command>"
+    if not gx:
+        reason = "gx is not on PATH, so it could not be queued automatically. Install gitguardex or add it to PATH"
+    elif rewrite and tool_input.get("run_in_background"):
+        reason = ("this background command looks like a dev server or watch process, which never finishes, so it is not "
+                  "queued (it would hold a heavy slot until killed). Start the server without the build/test steps, "
+                  "and run those separately — they are queued for you, in the background too")
+        return f"[gx] {reason}."
+    else:
+        reason = "this build, test, or dev server must run in the heavy queue"
+    return f"[gx] {reason}.{named}\n[gx] Run: {wrapped}"
 
 
 def main() -> None:
@@ -2346,7 +2449,8 @@ def main() -> None:
             sys.exit(0)
         # Codex checks rewritten argv. Rules on disk cannot prove the running
         # session allows the original command, so require explicit queueing.
-        print("[gx] Run this build, test, or dev server with gx run-heavy -- <command>.", file=sys.stderr)
+        print(heavy_block_message(tool_input, shell_command, heavy_rewrite and input_data.get("tool_name") == "Bash"),
+              file=sys.stderr)
         sys.exit(2)
     if heavy_only:
         sys.exit(0)

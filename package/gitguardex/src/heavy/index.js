@@ -8,9 +8,10 @@ const runner = path.join(__dirname, 'run.py');
 const GiB = 1024 ** 3;
 const gib = (bytes) => `${(bytes / GiB).toFixed(1)} GiB`;
 
-function inspect(profileOnly = false) {
+function inspect(mode = 'diagnose') {
+  const profileOnly = mode === 'profile';
   if (process.platform === 'linux') {
-    const result = spawnSync('python3', [runner, profileOnly ? 'profile' : 'diagnose'], {
+    const result = spawnSync('python3', [runner, mode], {
       encoding: 'utf8',
       timeout: profileOnly ? 1500 : 3500
     });
@@ -30,7 +31,7 @@ function inspect(profileOnly = false) {
 }
 
 function installReport() {
-  const report = inspect(true);
+  const report = inspect('profile');
   const ram = gib(report.hostTotalBytes);
   console.log(
     report.supported
@@ -57,9 +58,19 @@ function agentConfigFiles(home, env) {
     claude.push(path.join(runtime, profile, 'claude', 'settings.json'));
     codex.push(path.join(runtime, profile, 'codex', 'hooks.json'));
   }
+  // cue rebuilds runtime settings from these account files, so they need the hook too.
+  try {
+    const accounts = path.join(home, '.claude-accounts');
+    for (const account of fs.readdirSync(accounts)) claude.push(path.join(accounts, account, 'settings.json'));
+  } catch (_error) {
+    // No cue accounts on this machine.
+  }
   const unique = (files) => [...new Set(files.map((file) => path.resolve(file)))];
   return { claude: unique(claude), codex: unique(codex) };
 }
+
+const HEAVY_HOOK_PATTERN = /skill_guard\.py['"]?\s+--heavy-only/;
+const isHeavyHook = (hook) => HEAVY_HOOK_PATTERN.test(String((hook && hook.command) || ''));
 
 function withHeavyHook(config, command) {
   const hooks = config.hooks && typeof config.hooks === 'object' ? config.hooks : {};
@@ -69,12 +80,36 @@ function withHeavyHook(config, command) {
     .map((group) => ({
       ...group,
       hooks: (group.hooks || []).filter(
-        (hook) => !/skill_guard\.py['"]?\s+--heavy-only/.test(String(hook.command || ''))
+        (hook) => !isHeavyHook(hook)
       ),
     }))
     .filter((group) => group.hooks.length);
   const entry = { matcher: SHELL_TOOLS, hooks: [{ type: 'command', command, timeout: 5 }] };
   return { ...config, hooks: { ...hooks, PreToolUse: [entry, ...kept] } };
+}
+
+/** How many existing agent configs carry the heavy-job hook, and which ones do not. */
+function heavyHookCoverage({ home = homedir(), env = process.env } = {}) {
+  const files = agentConfigFiles(home, env);
+  const coverage = {};
+  for (const kind of ['claude', 'codex']) {
+    const missing = [];
+    let total = 0;
+    for (const file of files[kind]) {
+      if (!fs.existsSync(file)) continue;
+      total += 1;
+      let covered = false;
+      try {
+        const groups = JSON.parse(fs.readFileSync(file, 'utf8'))?.hooks?.PreToolUse;
+        covered = Array.isArray(groups) && groups.some((group) => (group?.hooks || []).some(isHeavyHook));
+      } catch (_error) {
+        // Unreadable or invalid JSON counts as not covered.
+      }
+      if (!covered) missing.push(file);
+    }
+    coverage[kind] = { covered: total - missing.length, total, missing };
+  }
+  return coverage;
 }
 
 function writeJsonAtomic(file, value) {
@@ -156,6 +191,48 @@ function guardUnits(script, logFile = guardLogFile()) {
   };
 }
 
+const HOOKS_UNIT = 'gx-heavy-hooks';
+const gxBin = path.join(__dirname, '..', '..', 'bin', 'multiagent-safety.js');
+// Escape systemd specifiers (%) and environment references ($) in a quoted word.
+const unitWord = (value) => JSON.stringify(value).replace(/%/g, '%%').replace(/\$/g, '$$$$');
+
+// The user manager does not see the shell's config dirs: carry them into the hooks service,
+// or configs under a custom CLAUDE_CONFIG_DIR/CODEX_HOME would never get the hook.
+const HOOK_ENV = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'XDG_CONFIG_HOME'];
+
+function hooksUnits(bin = gxBin, env = {}) {
+  // Environment= expands specifiers (%) but not $: escape only %.
+  const environment = HOOK_ENV.filter((name) => env[name]).map(
+    (name) => `Environment=${JSON.stringify(`${name}=${env[name]}`).replace(/%/g, '%%')}`
+  );
+  return {
+    service: [
+      '[Unit]',
+      'Description=GitGuardex: keep the heavy-job hook in every Claude Code and Codex config',
+      '',
+      '[Service]',
+      'Type=oneshot',
+      'TimeoutStartSec=60s',
+      ...environment,
+      `ExecStart=${unitWord(process.execPath)} ${unitWord(bin)} mem-doctor --install-hooks --quiet`,
+      '',
+    ].join('\n'),
+    timer: [
+      '[Unit]',
+      'Description=Re-install the GitGuardex heavy-job hook into new agent configs',
+      '',
+      '[Timer]',
+      'OnBootSec=2min',
+      'OnUnitActiveSec=15min',
+      `Unit=${HOOKS_UNIT}.service`,
+      '',
+      '[Install]',
+      'WantedBy=timers.target',
+      '',
+    ].join('\n'),
+  };
+}
+
 function writeIfChanged(file, content, mode) {
   let before = null;
   try {
@@ -175,7 +252,7 @@ const systemctlUser = (...args) =>
   spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8', timeout: 10000 });
 
 /** Install the host memory guard as a systemd user timer (replaces an older gx-build-memory-guard). */
-function installMemoryGuard({ home = homedir(), env = process.env, systemctl = systemctlUser, source = guardScript } = {}) {
+function installMemoryGuard({ home = homedir(), env = process.env, systemctl = systemctlUser, source = guardScript, hooksTimer = false } = {}) {
   const script = path.join(home, '.local', 'share', 'gitguardex', 'memory-guard.sh');
   const unitDir = path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'systemd', 'user');
   const units = guardUnits(script, guardLogFile(env, home));
@@ -185,7 +262,17 @@ function installMemoryGuard({ home = homedir(), env = process.env, systemctl = s
     [path.join(unitDir, `${GUARD_UNIT}.timer`), writeIfChanged(path.join(unitDir, `${GUARD_UNIT}.timer`), units.timer, 0o644)],
   ].map(([file, status]) => ({ file, status }));
   fs.chmodSync(script, 0o755);
-  for (const args of [['daemon-reload'], ['enable', '--now', `${GUARD_UNIT}.timer`]]) {
+  const enable = [['daemon-reload'], ['enable', '--now', `${GUARD_UNIT}.timer`]];
+  if (hooksTimer) {
+    // A second user timer re-installs the heavy-job hook into agent configs created later.
+    const hooks = hooksUnits(gxBin, env);
+    for (const kind of ['service', 'timer']) {
+      const file = path.join(unitDir, `${HOOKS_UNIT}.${kind}`);
+      results.push({ file, status: writeIfChanged(file, hooks[kind], 0o644) });
+    }
+    enable.push(['enable', '--now', `${HOOKS_UNIT}.timer`]);
+  }
+  for (const args of enable) {
     const result = systemctl(...args);
     if (result.status !== 0) {
       const detail = (result.stderr || result.error?.message || '').trim();
@@ -193,6 +280,24 @@ function installMemoryGuard({ home = homedir(), env = process.env, systemctl = s
     }
   }
   return { script, results };
+}
+
+/** Self-heal timer for the heavy-job hook; installed by an explicit `gx mem-doctor --install-hooks`. */
+function installHooksTimer({ home = homedir(), env = process.env, systemctl = systemctlUser } = {}) {
+  const unitDir = path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'systemd', 'user');
+  const hooks = hooksUnits(gxBin, env);
+  const results = ['service', 'timer'].map((kind) => {
+    const file = path.join(unitDir, `${HOOKS_UNIT}.${kind}`);
+    return { file, status: writeIfChanged(file, hooks[kind], 0o644) };
+  });
+  for (const args of [['daemon-reload'], ['enable', '--now', `${HOOKS_UNIT}.timer`]]) {
+    const result = systemctl(...args);
+    if (result.status !== 0) {
+      const detail = (result.stderr || result.error?.message || '').trim();
+      return { results, error: `systemctl --user ${args.join(' ')} failed${detail ? `: ${detail}` : ''}` };
+    }
+  }
+  return { results };
 }
 
 function guardLogFile(env = process.env, home = homedir()) {
@@ -227,26 +332,48 @@ function memDoctor(args) {
     console.log(`[gx] and raises a desktop alarm. Tune with GX_GUARD_CRITICAL_MIB / GX_GUARD_NOTIFY_MIB (systemctl --user edit ${GUARD_UNIT}.service, Environment=).`);
     return;
   }
-  if (args[0] === '--install-hooks' && args.length === 1) {
+  if (args[0] === '--remove-hooks-timer' && args.length === 1) {
+    // Opt-out: stop re-adding the hook (e.g. after removing it from a config on purpose).
+    for (const cmd of [['disable', '--now', `${HOOKS_UNIT}.timer`]]) systemctlUser(...cmd);
+    const unitDir = path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'systemd', 'user');
+    for (const kind of ['service', 'timer']) fs.rmSync(path.join(unitDir, `${HOOKS_UNIT}.${kind}`), { force: true });
+    systemctlUser('daemon-reload');
+    console.log(`[gx] ${HOOKS_UNIT}.timer removed; configs keep the hook until you edit them.`);
+    return;
+  }
+  const quiet = args.length === 2 && args.includes('--quiet');
+  if (args[0] === '--install-hooks' && (args.length === 1 || (quiet && args[1] === '--quiet'))) {
     const { hook, results } = installHeavyHooks();
+    // Only an explicit, interactive --install-hooks (consent to config edits) sets up the self-heal timer.
+    const timer = !quiet && process.platform === 'linux' ? installHooksTimer() : null;
+    // Quiet (the timer): stay silent only when nothing changed; skipped/failed configs reach the journal.
+    if (quiet && results.every(({ status }) => status === 'unchanged')) return;
     console.log(`[gx] Heavy-job guard: ${hook}`);
     for (const { file, status, reason } of results) {
       console.log(`  ${status.padEnd(9)} ${file}${reason ? ` (${reason})` : ''}`);
     }
     console.log('[gx] Claude Code queues supported foreground builds and tests automatically. In Codex, use gx run-heavy -- <command>.');
     console.log('[gx] Running sessions pick this up on their next start (Codex: accept the hook once via /hooks).');
+    if (timer?.error) console.log(`[gx] ${HOOKS_UNIT}.timer not installed: ${timer.error}`);
+    else if (timer) console.log(`[gx] ${HOOKS_UNIT}.timer re-runs 'gx mem-doctor --install-hooks --quiet' 2 min after boot and every 15 min, so new agent configs get the hook too (opt out: gx mem-doctor --remove-hooks-timer).`);
     return;
   }
   if (args.length && (args.length !== 1 || args[0] !== '--json')) {
-    throw new Error('Usage: gx mem-doctor [--json | --install-hooks | --install-guard]');
+    throw new Error('Usage: gx mem-doctor [--json | --install-hooks [--quiet] | --install-guard | --remove-hooks-timer]');
   }
-  const report = { ...inspect(), memoryGuard: memoryGuardStatus() };
+  const report = { ...inspect(), memoryGuard: memoryGuardStatus(), heavyHookCoverage: heavyHookCoverage() };
   if (args[0] === '--json') {
     console.log(JSON.stringify(report, null, 2));
     return;
   }
   console.log(
     `RAM: ${gib(report.availableBytes)} ${report.supported ? 'available' : 'free'} / ${gib(report.totalBytes ?? report.hostTotalBytes)} total`
+  );
+  const { claude, codex } = report.heavyHookCoverage;
+  const hooked = claude.covered + codex.covered;
+  const configs = claude.total + codex.total;
+  console.log(
+    `Heavy-job hook: ${hooked}/${configs} agent configs${hooked < configs ? ' (run gx mem-doctor --install-hooks)' : ''}`
   );
   if (!report.supported) {
     console.log(report.reason);
@@ -274,6 +401,82 @@ function memDoctor(args) {
   );
 }
 
+const duration = (seconds) =>
+  seconds == null ? '?' : seconds < 60 ? `${seconds} s` : seconds < 3600 ? `${Math.floor(seconds / 60)} min` : `${Math.floor(seconds / 3600)} h ${Math.floor((seconds % 3600) / 60)} min`;
+
+/** One printable line from process data: other sessions' arguments must not control this terminal. */
+function printable(text, width) {
+  const line = [...text.replace(/[\p{C}\s]+/gu, ' ').trim()];
+  return line.length > width ? `${line.slice(0, width - 1).join('')}…` : line.join('');
+}
+
+/** The end of a path names the worktree or app, so cut the start. */
+function shortDirectory(directory, width = 60) {
+  if (!directory) return '?';
+  const home = homedir();
+  const short = directory === home || directory.startsWith(`${home}/`) ? `~${directory.slice(home.length)}` : directory;
+  const text = [...printable(short, Infinity)];
+  return text.length > width ? `…${text.slice(1 - width).join('')}` : text.join('');
+}
+
+function waitReason(job) {
+  if (job.reason === 'turn') return `#${job.behind} to go first`;
+  if (job.reason === 'slot') return 'a free slot';
+  if (job.reason === 'new') return 'its first check';
+  if (job.reason === 'cpu') return 'the processor to be less busy';
+  if (job.reason === 'memory') return `${gib(job.missingBytes)} more free RAM`;
+  if (job.reason === 'priority') return `its project's priority task${job.mark ? ` (${printable(path.basename(job.mark), 40)})` : ''}`;
+  return 'nothing, starts now';
+}
+
+/** The queue report as text lines. */
+function queueLines(report) {
+  const lines = [
+    `Heavy jobs: ${report.running.length}/${report.maxJobs} running, ${report.waiting.length + report.held.length} waiting`,
+    `RAM: ${gib(report.availableBytes)} available, ${gib(report.reserveBytes)} of it always kept free`
+  ];
+  const add = (mark, job, facts) => {
+    lines.push(`  ${mark} ${job.command ? printable(job.command.join(' '), 90) : '(just starting, no details yet)'}`);
+    if (!job.command) return; // its memory scope is still being set up
+    lines.push(`      ${shortDirectory(job.directory)}`);
+    lines.push(`      ${facts.filter(Boolean).join(' · ')}${job.pid ? ` · pid ${job.pid}` : ''}`);
+  };
+  if (report.running.length) lines.push('', 'Running');
+  for (const job of report.running) {
+    add('▶', job, [`for ${duration(job.seconds)}`, job.usedBytes != null && `uses ${gib(job.usedBytes)}`]);
+  }
+  if (report.waiting.length || report.held.length) lines.push('', 'Waiting');
+  for (const job of report.waiting) {
+    add(`#${job.position}`, job, [`waits for ${waitReason(job)}`, `in line ${duration(job.seconds)}`, `needs ${gib(job.estimatedBytes)}`]);
+  }
+  for (const job of report.held) add('-', job, [`waits for ${waitReason(job)}`, `for ${duration(job.seconds)}`]);
+  return lines;
+}
+
+function queue(args = []) {
+  const flag = args[0];
+  if (args.length > 1 || (flag && !['--json', '--watch'].includes(flag))) throw new Error('Usage: gx queue [--json | --watch]');
+  const report = inspect('queue');
+  if (flag === '--json') return console.log(JSON.stringify(report, null, 2));
+  if (!report.supported) return console.log(report.reason);
+  if (flag !== '--watch') return console.log(queueLines(report).join('\n'));
+  const draw = (current) => {
+    const rows = queueLines(current);
+    const room = (process.stdout.rows || Infinity) - 2;
+    const shown = rows.length > room ? [...rows.slice(0, room - 1), `… ${rows.length - room + 1} more lines`] : rows;
+    if (process.stdout.isTTY) process.stdout.write('\x1b[H\x1b[2J');
+    console.log(`${shown.join('\n')}\n${new Date().toLocaleTimeString()} · Ctrl+C to leave`);
+  };
+  draw(report);
+  setInterval(() => {
+    try {
+      draw(inspect('queue'));
+    } catch (error) {
+      console.error(`[gx] ${error.message}`); // a busy machine can miss one refresh
+    }
+  }, 2000);
+}
+
 function heavyInvocation(command, args, executionSeconds) {
   const strict = process.env.GUARDEX_HEAVY_REQUIRE_SCOPE === '1';
   if (process.platform === 'linux' && (strict || process.env.GUARDEX_HEAVY_QUEUE !== '0')) {
@@ -293,10 +496,35 @@ function needsPythonFallback(result, invocation) {
   );
 }
 
+/** Full path of an executable on PATH, or null. */
+function onPath(name) {
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    const file = path.join(dir || '.', name);
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      if (fs.statSync(file).isFile()) return file;
+    } catch {
+      // not here
+    }
+  }
+  return null;
+}
+
 async function runHeavy(args) {
   if (args[0] !== '--' || !args[1]) throw new Error('Usage: gx run-heavy -- <command> [args...]');
   const [, command, ...commandArgs] = args;
   const invocation = heavyInvocation(command, commandArgs);
+  // Become the Python waiter instead of keeping an idle Node process next to it: dozens of
+  // agents can wait at once, and their launchers take memory away from the jobs they wait for.
+  const python = invocation.queued && typeof process.execve === 'function' ? onPath('python3') : null;
+  if (python) {
+    process.removeAllListeners('warning'); // execve is still marked experimental
+    try {
+      process.execve(python, ['python3', ...invocation.args], process.env);
+    } catch {
+      // Could not switch: wait for a child process instead, as older Node versions do.
+    }
+  }
   function launch({ command, args }) {
     return new Promise((resolve, reject) => {
       const child = spawn(command, args, { stdio: 'inherit' });
@@ -322,11 +550,16 @@ async function runHeavy(args) {
 module.exports = {
   installReport,
   installHeavyHooks,
+  heavyHookCoverage,
   installMemoryGuard,
+  installHooksTimer,
+  hooksUnits,
   memoryGuardStatus,
   writeIfChanged,
   guardLogTail,
   memDoctor,
+  queue,
+  queueLines,
   runHeavy,
   heavyInvocation,
   needsPythonFallback,

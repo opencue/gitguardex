@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Claude Stop hook: when a Claude session ends inside an agent/* worktree,
+# Claude/Codex hooks: when a session changes an agent/* worktree,
 # hand the lane to the canonical GitGuardex finish flow so commits, PR merge wait,
 # and sandbox cleanup stay coupled.
 #
@@ -51,22 +51,75 @@ normalize_mode() {
 }
 
 json_field() {
-  local key="$1"
-  python3 -c '
-import json
-import sys
-
-key = sys.argv[1]
+  local key="$1" pattern
+  if python3 -c '
+import json, sys
 try:
-    data = json.loads(sys.stdin.read() or "{}")
-except Exception:
+    data = json.load(sys.stdin)
+except ValueError:
     data = {}
-value = data.get(key, "")
-if isinstance(value, bool):
-    print("true" if value else "false")
-elif value is not None:
+value = data.get(sys.argv[1]) if isinstance(data, dict) else None
+if isinstance(value, str):
     print(value)
-' "$key" 2>/dev/null || true
+' "$key" <<<"$payload" 2>/dev/null; then
+    return 0
+  fi
+  if "$NODE_BIN" -e '
+let data = {};
+try { data = JSON.parse(require("node:fs").readFileSync(0, "utf8")); } catch {}
+const value = data && typeof data === "object" ? data[process.argv[1]] : undefined;
+if (typeof value === "string") process.stdout.write(value + "\n");
+' "$key" <<<"$payload" 2>/dev/null; then
+    return 0
+  fi
+  # Neither python3 nor node: match the string and decode its JSON escapes, so a
+  # cwd with quotes, backslashes or \uXXXX is not truncated or left escaped.
+  pattern="\"$key\""'[[:space:]]*:[[:space:]]*"(([^"\\]|\\.)*)"'
+  [[ "$payload" =~ $pattern ]] || return 0
+  local raw="${BASH_REMATCH[1]}" out="" ch hex esc cp lo
+  while [[ -n "$raw" ]]; do
+    if [[ "${raw:0:1}" != '\' ]]; then
+      out+="${raw:0:1}"; raw="${raw:1}"; continue
+    fi
+    ch="${raw:1:1}"; raw="${raw:2}"
+    case "$ch" in
+      '"'|'\'|/) out+="$ch" ;;
+      b) out+=$'\b' ;; f) out+=$'\f' ;; n) out+=$'\n' ;; r) out+=$'\r' ;; t) out+=$'\t' ;;
+      u)
+        hex="${raw:0:4}"
+        [[ "$hex" =~ ^[0-9a-fA-F]{4}$ ]] || return 0
+        raw="${raw:4}"
+        cp=$((16#$hex))
+        if (( cp >= 0xD800 && cp <= 0xDBFF )); then
+          # A surrogate pair is one code point outside the BMP.
+          hex="${raw:2:4}"
+          [[ "${raw:0:2}" == '\u' && "$hex" =~ ^[0-9a-fA-F]{4}$ ]] || return 0
+          lo=$((16#$hex))
+          (( lo >= 0xDC00 && lo <= 0xDFFF )) || return 0
+          raw="${raw:6}"
+          cp=$(( 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00) ))
+        elif (( cp == 0 || (cp >= 0xDC00 && cp <= 0xDFFF) )); then
+          return 0
+        fi
+        # Encode UTF-8 by hand: printf's \u depends on the locale, and command
+        # substitution would drop a trailing newline.
+        if (( cp < 0x80 )); then
+          printf -v esc '\\%03o' "$cp"
+        elif (( cp < 0x800 )); then
+          printf -v esc '\\%03o\\%03o' $((0xC0 | cp >> 6)) $((0x80 | (cp & 0x3F)))
+        elif (( cp < 0x10000 )); then
+          printf -v esc '\\%03o\\%03o\\%03o' $((0xE0 | cp >> 12)) $((0x80 | (cp >> 6 & 0x3F))) $((0x80 | (cp & 0x3F)))
+        else
+          printf -v esc '\\%03o\\%03o\\%03o\\%03o' $((0xF0 | cp >> 18)) $((0x80 | (cp >> 12 & 0x3F))) \
+            $((0x80 | (cp >> 6 & 0x3F))) $((0x80 | (cp & 0x3F)))
+        fi
+        printf -v ch "$esc"
+        out+="$ch"
+        ;;
+      *) return 0 ;;
+    esac
+  done
+  printf '%s' "$out"
 }
 
 base_ref_for_count() {
@@ -82,22 +135,143 @@ base_ref_for_count() {
   return 1
 }
 
-dirty_count() {
-  local wt="$1"
-  git -C "$wt" status --porcelain -- . ":(exclude).omx/state/agent-file-locks.json" 2>/dev/null | grep -c . || true
+# Only a matching snapshot can suppress finish. Older installs, missing or
+# unreadable state, and sessions that switched worktrees keep the legacy flow.
+session_baseline() {
+  python3 -c '
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+event, session, worktree = sys.argv[1:]
+os.chdir(worktree)
+common, head = subprocess.check_output(
+    ["git", "rev-parse", "--git-common-dir", "HEAD"], text=True
+).splitlines()
+directory = Path(common) / "guardex-stop-finish"
+path = Path(hashlib.sha256(session.encode()).hexdigest() + ".json")
+if event == "SessionStart":
+    directory.mkdir(mode=0o700, exist_ok=True)
+dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+info = os.fstat(dir_fd)
+if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+    sys.exit(0)
+keep = False
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        sys.exit(0)
+    with os.fdopen(fd) as stored:
+        previous = json.load(stored)
+        keep = isinstance(previous, dict) and previous.get("worktree") == worktree
+        if event == "SessionStart" and keep:
+            # Refresh the original snapshot so another session will not prune it.
+            os.utime(fd, None)
+except (FileNotFoundError, ValueError):
+    previous = None
+
+# Status alone misses repeated edits to a dirty path. Stream tracked patches and
+# use index IDs as well, since staging can change without changing the worktree.
+def fingerprint():
+    digest = hashlib.sha256(sys.stdin.buffer.read())
+    paths = ["--", ".", ":(exclude).omx/state/agent-file-locks.json"]
+    diff = ["git", "diff", "--no-ext-diff", "--no-textconv"]
+    for flags in [["--binary"], ["--cached", "--raw", "--no-abbrev"]]:
+        with subprocess.Popen(diff + flags + [head] + paths, stdout=subprocess.PIPE) as proc:
+            for chunk in iter(lambda: proc.stdout.read(65536), b""):
+                digest.update(chunk)
+            if proc.wait():
+                sys.exit(1)
+    names = subprocess.check_output(["git", "ls-files", "-z", "--others", "--exclude-standard"] + paths)
+    limit = 4 * 1024 * 1024
+    for name in names.split(b"\0"):
+        if not name:
+            continue
+        digest.update(name + b"\0")
+        info = os.lstat(name)
+        if stat.S_ISLNK(info.st_mode):
+            content = os.readlink(name)
+        elif stat.S_ISREG(info.st_mode) and info.st_size <= limit:
+            with open(name, "rb") as f:
+                content = f.read(limit)
+        else:
+            content = f"{info.st_size}:{info.st_mtime_ns}".encode()
+        digest.update(hashlib.sha256(content).digest())
+    return digest.hexdigest()
+
+if event == "Stop" or not keep:
+    snapshot = {"worktree": worktree, "head": head, "dirty": fingerprint()}
+if event == "SessionStart":
+    os.fchdir(dir_fd)
+    if not keep:
+        with tempfile.NamedTemporaryFile(dir=".", delete=False, mode="w") as tmp:
+            json.dump(snapshot, tmp)
+        os.replace(tmp.name, path)
+    cutoff = time.time() - 7 * 86400
+    for old in Path(".").glob("*.json"):
+        if old != path and old.lstat().st_mtime < cutoff:
+            old.unlink()
+elif previous == snapshot:
+    print("unchanged")
+' "$event" "$session_id" "$worktree_path" 2>/dev/null
+}
+
+# These Stop guards must work even when neither Python nor Node is on PATH.
+restricted_stop() (
+  local active='"stop_hook_active"[[:space:]]*:[[:space:]]*true'
+  local plan='"permission_mode"[[:space:]]*:[[:space:]]*"plan"'
+  local sandbox='"(sandbox_policy|sandboxPolicy|sandbox_mode|sandbox|permission_mode)"[[:space:]]*:[[:space:]]*'
+  local nested='(\{[^{}]*"(type|mode)"[[:space:]]*:[[:space:]]*)?'
+  local readonly='"read[-_ ]?only"'
+  shopt -s nocasematch
+  [[ "$payload" =~ $active || "$payload" =~ $plan || "$payload" =~ $sandbox$nested$readonly ]]
+)
+
+# Codex identifies the launcher in the first rollout record. Ignore unreadable
+# files and oversized records, and never wait for a writer on a FIFO.
+codex_delegated() {
+  [[ "$payload" == *'"transcript_path"'* ]] || return 1
+  "$NODE_BIN" - 3<<<"$payload" <<'JS'
+const fs = require("node:fs");
+const hook = JSON.parse(fs.readFileSync(3, "utf8"));
+if (typeof hook.transcript_path !== "string") process.exit(1);
+const fd = fs.openSync(hook.transcript_path, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+if (!fs.fstatSync(fd).isFile()) process.exit(1);
+const line = Buffer.alloc(256 * 1024 + 1);
+let length = 0;
+while (length < line.length) {
+  const count = fs.readSync(fd, line, length, Math.min(4096, line.length - length));
+  if (!count) break;
+  const end = line.subarray(length, length + count).indexOf(10);
+  length += end < 0 ? count : end;
+  if (end >= 0) break;
+}
+fs.closeSync(fd);
+if (length === line.length) process.exit(1);
+const row = JSON.parse(line.toString("utf8", 0, length));
+const source = row?.payload?.source;
+const delegated = source === "exec" || (source && typeof source === "object" && "subagent" in source);
+process.exit(row?.type === "session_meta" && delegated ? 0 : 1);
+JS
 }
 
 payload="$(cat || true)"
-event="$(printf '%s' "$payload" | json_field hook_event_name)"
-stop_hook_active="$(printf '%s' "$payload" | json_field stop_hook_active)"
-session_cwd="$(printf '%s' "$payload" | json_field cwd)"
-
-if [[ -n "$event" && "$event" != "Stop" ]]; then
-  exit 0
+event="Stop"
+if [[ -n "$payload" ]]; then
+  event="$(json_field hook_event_name)"
+  [[ "$event" == "Stop" || "$event" == "SessionStart" ]] || exit 0
+  if [[ "$event" == "Stop" ]] && restricted_stop; then
+    exit 0
+  fi
 fi
-if [[ "$stop_hook_active" == "true" ]]; then
-  exit 0
-fi
+session_cwd="$(json_field cwd)"
 
 mode="$(normalize_mode "${GUARDEX_CLAUDE_STOP_FINISH:-commit}")"
 if [[ "$mode" == "off" ]]; then
@@ -111,10 +285,28 @@ fi
 if ! worktree_path="$(git -C "$session_cwd" rev-parse --show-toplevel 2>/dev/null)"; then
   exit 0
 fi
-if ! branch="$(git -C "$worktree_path" rev-parse --abbrev-ref HEAD 2>/dev/null)"; then
+if [[ "$event" != "SessionStart" ]]; then
+  if ! branch="$(git -C "$worktree_path" rev-parse --abbrev-ref HEAD 2>/dev/null)" || [[ "$branch" != agent/* ]]; then
+    exit 0
+  fi
+  # `claude -p` and the Agent SDK report sdk-*; the CLI and IDE extensions are interactive.
+  if [[ "${CLAUDE_CODE_ENTRYPOINT-}" == sdk-* ]] || codex_delegated 2>/dev/null; then
+    echo "[agent-claude-stop-finish] ${branch}: headless or delegated session; leaving the finish to its launcher" >&2
+    exit 0
+  fi
+fi
+
+session_id="$(json_field session_id)"
+baseline=""
+if status="$(git -C "$worktree_path" status --porcelain -- . ":(exclude).omx/state/agent-file-locks.json" 2>/dev/null)" &&
+   [[ -n "$session_id" ]]; then
+  baseline="$(printf '%s' "$status" | session_baseline)" || baseline=""
+fi
+if [[ "$event" == "SessionStart" ]]; then
   exit 0
 fi
-if [[ "$branch" != agent/* ]]; then
+if [[ "$baseline" == "unchanged" ]]; then
+  echo "[agent-claude-stop-finish] ${branch}: this session made no changes; not finishing" >&2
   exit 0
 fi
 
@@ -124,7 +316,7 @@ ahead="0"
 if base_ref="$(base_ref_for_count "$worktree_path" "$base_branch")"; then
   ahead="$(git -C "$worktree_path" rev-list --count "${base_ref}..${branch}" 2>/dev/null || printf '0')"
 fi
-dirty="$(dirty_count "$worktree_path")"
+dirty="$(grep -c . <<<"$status" || true)"
 
 if [[ "$dirty" -eq 0 && "$ahead" -eq 0 ]]; then
   exit 0

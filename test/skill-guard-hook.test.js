@@ -405,12 +405,51 @@ test('heavy-only --rewrite queues Claude Bash work instead of rejecting it', { s
   assert.equal(again.stdout, '');
 
   assert.equal(hook(bashPayload('git status', repoRoot)).stdout, '');
+  // A background build/test is queued as well, with a longer wait for its slot.
   const background = hook({ ...bashPayload('pnpm test', repoRoot), tool_input: { command: 'pnpm test', run_in_background: true } });
-  assert.equal(background.status, 2);
+  assert.equal(background.status, 0, background.stderr);
+  const bgInput = JSON.parse(background.stdout).hookSpecificOutput.updatedInput;
+  assert.equal(bgInput.run_in_background, true);
+  assert.equal(bgInput.command, `GUARDEX_HEAVY_WAIT_SECONDS=1800 ${path.join(bin, 'gx')} run-heavy -- bash -c 'pnpm test'`);
+  const bgChain = 'pnpm -r typecheck && node scripts/build-vercel.mjs';
+  const chained = hook({ ...bashPayload(bgChain, repoRoot), tool_input: { command: bgChain, run_in_background: true } });
+  assert.equal(chained.status, 0, chained.stderr);
+  assert.match(JSON.parse(chained.stdout).hookSpecificOutput.updatedInput.command, /run-heavy -- bash -c /);
+  // A dev server or watch process would hold the slot until killed: still refused, with the reason.
+  for (const server of [
+    'pnpm build && pnpm dev', 'vite build && vite', 'pnpm --filter web build && pnpm --filter web exec vite preview',
+    'tsc --watch', 'pnpm build && pnpm --filter web dev', 'npm run build && npm --prefix web run dev',
+    'pnpm build && yarn workspace web dev', 'vite build && vite --port 3000', 'pnpm build && npx vite --host',
+    'pnpm build && vite preview --port 4173', 'pnpm build && pnpm test:watch', 'pnpm build && tsc -w',
+    'pnpm test -- --watchAll', 'bash -c "pnpm build && pnpm dev"', 'pnpm build && turbo run dev',
+    'pnpm build && pnpm turbo dev', 'pnpm build && nx serve web', 'pnpm build && webpack serve',
+  ]) {
+    const blocked = hook({ ...bashPayload(server, repoRoot), tool_input: { command: server, run_in_background: true } });
+    assert.equal(blocked.status, 2, server);
+    assert.match(blocked.stderr, /looks like a dev server or watch process/, server);
+    assert.doesNotMatch(blocked.stderr, /Run: /, server);
+  }
+  // An explicit watch opt-out is a one-shot test run, so it is queued.
+  const once = 'pnpm test -- --watchAll=false'
+  const onceRun = hook({ ...bashPayload(once, repoRoot), tool_input: { command: once, run_in_background: true } });
+  assert.equal(onceRun.status, 0, onceRun.stderr);
+  // A plain vite build stays a queued build.
+  const viteBuild = hook({ ...bashPayload('vite build', repoRoot), tool_input: { command: 'vite build', run_in_background: true } });
+  assert.equal(viteBuild.status, 0, viteBuild.stderr);
+  // A long command whose builds are mostly queued: the message names the one step that is not.
+  const mixed = 'gx run-heavy -- pnpm test > a.log; node scripts/build-vercel.mjs > b.log 2>&1; echo done=$?';
+  const partial = hook({ ...bashPayload(mixed, repoRoot), tool_name: 'exec_command', tool_input: { cmd: mixed } });
+  assert.equal(partial.status, 2);
+  assert.ok(partial.stderr.includes('Not queued: node scripts/build-vercel.mjs > b.log 2>&1'), partial.stderr);
+  assert.match(partial.stderr, /put `gx run-heavy --` in front of that step where it stands/);
+  // The Run line still queues the whole command, so cd, variables and pipes keep their meaning.
+  assert.ok(partial.stderr.includes("run-heavy -- bash -c 'gx run-heavy -- pnpm test > a.log;"), partial.stderr);
   const codex = hook({ ...bashPayload('pnpm test', repoRoot), tool_name: 'exec_command', tool_input: { cmd: 'pnpm test' } });
   assert.equal(codex.status, 2);
   const noGx = hook(bashPayload('pnpm test', repoRoot), { PATH: '/nonexistent' });
   assert.equal(noGx.status, 2);
+  assert.match(noGx.stderr, /gx is not on PATH/);
+  assert.ok(noGx.stderr.includes("Run: gx run-heavy -- bash -c 'pnpm test'"), noGx.stderr);
 });
 
 function writePayload(filePath, cwd, sessionId = 'skill-guard-test') {

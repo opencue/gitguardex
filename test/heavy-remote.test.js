@@ -1,0 +1,189 @@
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { mkdtempSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+
+process.env.XDG_CONFIG_HOME = '/nonexistent';
+process.env.GUARDEX_HEAVY_CPU_PRESSURE = '0';
+
+const runner = path.join(__dirname, '../package/gitguardex/src/heavy/run.py');
+const linux = process.platform === 'linux' && spawnSync('python3', ['--version']).status === 0;
+
+function python(t, body) {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'gx-remote-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const prelude = `
+import json, os, runpy, signal, subprocess, sys, time
+from pathlib import Path
+ns = runpy.run_path(sys.argv[1])
+impl = ns["run"].__globals__
+root = Path(sys.argv[2])
+gib = impl["GIB"]
+for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE", "GUARDEX_HEAVY_REMOTE"):
+    os.environ.pop(name, None)
+os.environ.update(GUARDEX_HEAVY_QUEUE="1", GUARDEX_HEAVY_WAIT_SECONDS="0")
+impl["queue_dir"] = lambda: root / "slots"
+impl["worker_slice"] = lambda: None
+room = 0
+impl["snapshot"] = lambda active: {"availableBytes": 8 * gib if room else gib, "reserveBytes": gib, "maxJobs": 2,
+    "activeJobs": active, "estimatedJobBytes": gib, "defaultJobBytes": gib, "memoryHighBytes": gib, "admissibleJobs": room}
+local = []
+impl["execute"] = lambda command, seconds, scope, high, fd, **k: local.append(command) or 0
+repo = root / "repo"
+(repo / "web").mkdir(parents=True)
+os.chdir(repo)
+git = lambda *args: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *args], check=True)
+git("init", "-q")
+launcher = repo / "remote.sh"
+launcher.write_text(f'''#!/bin/sh
+echo "$PWD|$GUARDEX_HEAVY_REMOTE_NOWAIT|$1|$2" >> {root}/calls
+exec sh {root}/answer
+''')
+launcher.chmod(0o755)
+(repo / "web/file").write_text("x")
+git("add", "-A")
+git("commit", "-qm", "x")
+git("config", "guardex.heavyRemote", "remote.sh --db")
+def answer(script):
+    (root / "answer").write_text(script)
+def calls():
+    path = root / "calls"
+    lines = path.read_text().splitlines() if path.exists() else []
+    path.unlink(missing_ok=True)
+    return lines
+def ask_again():
+    (root / "slots/remote").unlink(missing_ok=True)
+check = ["pnpm", "test"]
+`;
+  const result = spawnSync('python3', ['-c', prelude + body, runner, cwd], {
+    encoding: 'utf8',
+    timeout: 30000
+  });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+test('only plain checks of the repository may leave this machine', { skip: !linux }, (t) => {
+  python(
+    t,
+    `
+def sent(text):
+    return ns["remote_check"](["bash", "-c", text])
+for text in ("pnpm test", "cd web && pnpm exec vitest run src/a.test.ts", "pnpm -r typecheck", "pnpm --filter api run lint",
+             "npx tsc --noEmit -p .", "npm run test:unit && npm run lint", "node --test test/a.test.js"):
+    assert sent(text) == text, text
+assert ns["remote_check"](["pnpm", "exec", "vitest", "run", "-t", "two words"]) == "pnpm exec vitest run -t 'two words'"
+for text in ("pnpm build", "pnpm exec tsc", "vitest", "pnpm test > log", "pnpm test; rm x", "pnpm test | tail", "pnpm test &",
+             "A=1 pnpm test", "pnpm test $FILE", "cd /tmp && pnpm test", "cd ../other && pnpm test", "cd web", "cd && pnpm test", "pnpm test --prefix&&env",
+             "pnpm lint --fix", "pnpm lint:fix", "pnpm exec vitest run -u", "pnpm test:watch", "pnpm test --config=/etc/x",
+             "pnpm exec vitest run --outputFile=x", "pnpm test && vercel deploy", "pnpm test\\nrm x", "&& pnpm test", "pnpm test 'open"):
+    assert sent(text) is None, text
+assert ns["remote_check"](["python3", "x.py"]) is None
+`
+  );
+});
+
+test(
+  'a job without room here runs on the free check server and keeps its exit status',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
+answer("exit 3")
+os.chdir(repo / "web")
+assert ns["run"](check) == 3
+assert calls() == [f"{repo}|1|--db|cd web/ && pnpm test"]
+assert not [n for n in os.listdir(root / "slots") if "ticket" in n or n.startswith("wait")], "nothing stays in line"
+os.chdir(repo)
+
+(repo / "new").write_text("x")
+assert ns["run"](check) == 75 and not calls(), "an uncommitted file is only here"
+(repo / "new").unlink()
+assert ns["run"](["pnpm", "build"]) == 75 and not calls(), "a build has results the server would keep"
+os.environ["GUARDEX_HEAVY_REMOTE"] = "0"
+assert ns["run"](check) == 75 and not calls()
+del os.environ["GUARDEX_HEAVY_REMOTE"]
+room = 1
+assert ns["run"](check) == 0 and local == [check] and not calls(), "with room here it stays here"
+`
+    );
+  }
+);
+
+test(
+  'a taken or unreachable server leaves the job in the local line and is not asked again at once',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
+for status, pause in ((75, 15), (96, 300)):
+    ask_again()
+    answer(f"exit {status}")
+    assert ns["run"](check) == 75
+    assert len(calls()) == 1
+    assert pause - 5 < int((root / "slots/remote").read_text()) - time.time() <= pause
+    assert ns["run"](check) == 75
+    assert not calls(), "asked only once"
+(root / "slots/remote").write_text(str(int(time.time()) - 1))
+fd, _ = ns["try_lock"](root / "slots/remote")
+assert ns["run"](check) == 75 and not calls(), "one job of this machine at a time"
+os.close(fd)
+answer("exit 0")
+assert ns["run"](check) == 0 and len(calls()) == 1
+`
+    );
+  }
+);
+
+test(
+  'stopping the waiter stops the launcher, so the check ends on the server too',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
+answer(f"trap 'echo stopped > {root}/stopped; exit 143' TERM; echo > {root}/started; while :; do sleep 0.05; done")
+pid = os.fork()
+if pid == 0:
+    ns["run"](check)
+    os._exit(1)
+deadline = time.monotonic() + 10
+while not (root / "started").exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+os.kill(pid, signal.SIGTERM)
+os.waitpid(pid, 0)
+assert (root / "stopped").exists()
+`
+    );
+  }
+);
+
+test(
+  'a check stopped by the memory guard starts once more, elsewhere if there is no room',
+  { skip: !linux },
+  (t) => {
+    python(
+      t,
+      `
+room = 1
+def killed(command, seconds, scope, high, fd, **k):
+    global room
+    local.append(command)
+    room = 0
+    return 143
+impl["execute"] = killed
+answer("exit 0")
+assert ns["run"](check) == 0
+assert len(local) == 1 and len(calls()) == 1
+impl["execute"] = lambda command, *a, **k: local.append(command) or 137
+room, local[:] = 1, []
+assert ns["run"](check) == 137 and len(local) == 2, "only once more"
+room, local[:] = 1, []
+assert ns["run"](["pnpm", "run", "deploy"]) == 137 and len(local) == 1, "never a command with effects"
+`
+    );
+  }
+);

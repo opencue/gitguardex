@@ -165,6 +165,7 @@ function installFakeGhForCreate(dir, expectedBase = 'main') {
       '#!/usr/bin/env bash',
       'if [[ "$1" == "--version" ]]; then echo "gh version 2.0.0 (fake)"; exit 0; fi',
       'if [[ "$1" == "auth" ]]; then echo "Logged in"; exit 0; fi',
+      'if [[ "$*" == "pr list --state merged"* ]]; then echo "[]"; exit 0; fi',
       // Initial pr list (no open PR yet) → empty array
       `if [[ "$1" == "pr" && "$2" == "list" && "$3" == "--head" ]]; then echo '[]'; exit 0; fi`,
       // pr create → output the URL
@@ -184,8 +185,9 @@ function installFakeGhForCreate(dir, expectedBase = 'main') {
 }
 
 test('openPullRequest uses gh pr view URL from stdout, skips second pr list on create', (t) => {
-  const { dir, repo } = makeRepoWithOrigin();
+  const { dir, repo, git } = makeRepoWithOrigin();
   const { binDir, PR_URL } = installFakeGhForCreate(dir);
+  assert.equal(git(repo, 'commit', '-q', '--allow-empty', '-m', 'feat: work').status, 0);
   const previousPath = process.env.PATH;
   process.env.PATH = `${binDir}${path.delimiter}${previousPath}`;
   t.after(() => {
@@ -271,6 +273,7 @@ function installFakeGhForCreateNoUrl(dir) {
       `COUNTER_FILE='${counterFile}'`,
       'if [[ "$1" == "--version" ]]; then echo "gh version 2.0.0 (fake)"; exit 0; fi',
       'if [[ "$1" == "auth" ]]; then echo "Logged in"; exit 0; fi',
+      'if [[ "$*" == "pr list --state merged"* ]]; then echo "[]"; exit 0; fi',
       'if [[ "$1" == "pr" && "$2" == "list" ]]; then',
       '  COUNT=$(cat "$COUNTER_FILE" 2>/dev/null || echo 0)',
       '  echo $((COUNT + 1)) > "$COUNTER_FILE"',
@@ -289,8 +292,9 @@ function installFakeGhForCreateNoUrl(dir) {
 }
 
 test('openPullRequest falls back to pr list when gh pr create stdout has no URL', (t) => {
-  const { dir, repo } = makeRepoWithOrigin();
+  const { dir, repo, git } = makeRepoWithOrigin();
   const { binDir, PR_URL } = installFakeGhForCreateNoUrl(dir);
+  assert.equal(git(repo, 'commit', '-q', '--allow-empty', '-m', 'feat: work').status, 0);
   const previousPath = process.env.PATH;
   process.env.PATH = `${binDir}${path.delimiter}${previousPath}`;
   t.after(() => {
@@ -302,4 +306,94 @@ test('openPullRequest falls back to pr list when gh pr create stdout has no URL'
   assert.equal(result.created, true, 'should report the PR as newly created');
   assert.equal(result.pr.url, PR_URL, 'pr.url should come from the fallback pr list');
   assert.equal(result.pr.number, 77);
+});
+
+/** Fake `gh` with separate answers for merged and open PR lists; logs every call. */
+function installListGh(dir, { merged = '[]', open = '[]', mergedExit = 0 } = {}) {
+  const binDir = path.join(dir, 'bin');
+  const log = path.join(dir, 'gh.log');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, 'gh'), [
+    '#!/usr/bin/env bash',
+    `echo "$*" >> '${log}'`,
+    'case "$*" in',
+    `  *"--state merged"*) echo '${merged}'; exit ${mergedExit} ;;`,
+    `  *"--state open"*) echo '${open}' ;;`,
+    '  "pr create"*) echo "https://github.com/o/r/pull/9" ;;',
+    '  "pr view"*) echo \'{"number":9,"state":"OPEN"}\' ;;',
+    'esac',
+    'exit 0',
+  ].join('\n'), { mode: 0o755 });
+  return { binDir, calls: () => fs.readFileSync(log, 'utf8') };
+}
+
+/** Commits on BRANCH, squash-merges it into main and moves main on over the same lines. */
+function landLane({ repo, git }) {
+  const ok = (...args) => {
+    const result = git(repo, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const commit = (text, message) => {
+    fs.writeFileSync(path.join(repo, 'seed.txt'), text);
+    ok('commit', '-qam', message);
+  };
+  commit('lane 1\n', 'lane 1');
+  commit('lane 2\n', 'lane 2');
+  const head = ok('rev-parse', 'HEAD');
+  ok('checkout', '-q', 'main');
+  ok('merge', '-q', '--squash', BRANCH);
+  ok('commit', '-qm', 'lane (#1)');
+  commit('rewritten later\n', 'newer work');
+  ok('push', '-q', 'origin', 'main');
+  ok('checkout', '-q', BRANCH);
+  return { head, commit };
+}
+
+function withGh(t, fixture, answers) {
+  const gh = installListGh(fixture.dir, answers);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${gh.binDir}${path.delimiter}${previousPath}`;
+  t.after(() => {
+    process.env.PATH = previousPath;
+    fs.rmSync(fixture.dir, { recursive: true, force: true });
+  });
+  return gh;
+}
+
+const mergedList = (head, isCrossRepository = false) => JSON.stringify([{ headRefOid: head, isCrossRepository }]);
+const open = (repo) => prModule.openPullRequest({ repoRoot: repo, branch: BRANCH, base: 'main' });
+
+test('a squash-merged branch is neither pushed nor given a second PR', (t) => {
+  const fixture = makeRepoWithOrigin();
+  const { head } = landLane(fixture);
+  const gh = withGh(t, fixture, { merged: mergedList(head) });
+  assert.throws(() => open(fixture.repo), { code: 'already-landed' });
+  assert.doesNotMatch(gh.calls(), /pr create/);
+  assert.equal(remoteSha(fixture.origin), BRANCH, 'the remote branch must not come back');
+});
+
+test('new work after the merge still gets a PR', (t) => {
+  const fixture = makeRepoWithOrigin();
+  const { head, commit } = landLane(fixture);
+  commit('follow-up\n', 'follow-up');
+  const gh = withGh(t, fixture, { merged: mergedList(head) });
+  assert.equal(open(fixture.repo).created, true);
+  assert.match(gh.calls(), /pr create/);
+});
+
+test("a fork's merged PR with the same branch name does not hide local work", (t) => {
+  const fixture = makeRepoWithOrigin();
+  const { head } = landLane(fixture);
+  withGh(t, fixture, { merged: mergedList(head, true) });
+  assert.equal(open(fixture.repo).created, true);
+});
+
+test('no PR is opened when GitHub cannot say what was merged', (t) => {
+  const fixture = makeRepoWithOrigin();
+  const { commit } = landLane(fixture);
+  commit('follow-up\n', 'follow-up');
+  const gh = withGh(t, fixture, { mergedExit: 1 });
+  assert.throws(() => open(fixture.repo), { code: 'gh-list-failed' });
+  assert.doesNotMatch(gh.calls(), /pr create/);
 });

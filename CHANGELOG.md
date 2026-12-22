@@ -4,6 +4,14 @@
 
 ### Features
 
+* **heavy queue:** jobs keep running one after another when RAM is short: with nothing running, a job that has waited a minute starts with 1 GiB above the reserve, and every job's `MemoryHigh` follows the free RAM while it runs (`GUARDEX_HEAVY_ADAPTIVE=0` turns this off)
+* **heavy queue:** `~/.config/gitguardex/heavy.env` holds the queue settings of a machine for every gx on it, so one started without the environment no longer holds the line back
+* **heavy queue:** no second job starts while the processor is overloaded, whatever causes it (`GUARDEX_HEAVY_CPU_PRESSURE`, default 40% of the last minute, 0 = off); `gx queue` shows it as the reason
+* **heavy queue:** `gx queue` shows which heavy jobs run, which wait, and what each one waits for (its turn, a slot, RAM or a priority task); `--watch` refreshes every 2 seconds, `--json` is for scripts
+* **heavy queue:** `gx run-heavy` is now fair: after 60 seconds a waiting job goes ahead of every younger one (a first-in-line job that still cannot start stops blocking after 10 minutes)
+* **heavy queue:** `git config --add guardex.heavyHold "<glob> <minutes>"` makes a repository's jobs wait for its own priority tasks (a release, a browser check) before they take a slot, instead of idling inside one
+* **heavy queue:** a background process that outlives its job (such as a dev server) no longer keeps the job's slot
+* **heavy queue:** a running job reserves only the memory it has not taken yet, instead of being counted twice; a waiting `gx run-heavy` no longer keeps an idle Node process (Node 22.15+)
 * **cleanup:** `gx cleanup --install-timer [--root <dir>]` installs the `gx-worktree-cleanup` systemd user timer, which runs `gx cleanup --discover --apply` every hour so worktrees of merged PRs go away without a manual cleanup; `--uninstall-timer` removes it
 * **cleanup:** `gx cleanup --discover` finds every repository and submodule with linked worktrees under `--root` (default `$HOME`) and prunes merged lanes idle for 60+ minutes in each; dry run unless `--apply`, dirty/active/open-PR worktrees kept, remote branches never deleted in this mode
 * **cleanup:** delete remote branches of merged PRs for any branch name, not just agent/*/work/* (`gx cleanup` / `--delete-remote-branches`); agents instructed to run `gx cleanup` after out-of-band merges

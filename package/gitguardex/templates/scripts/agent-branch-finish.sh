@@ -39,6 +39,10 @@ FINISH_EVENT_FILE="${GUARDEX_FINISH_EVENT_FILE:-}"
 FINISH_RUN_ID="${GUARDEX_FINISH_RUN_ID:-}"
 FINISH_EVENT_BRANCH="${GUARDEX_FINISH_EVENT_BRANCH:-}"
 FINISH_EVENT_BASE="${GUARDEX_FINISH_EVENT_BASE:-}"
+FINISH_STAGE=preflight
+FINISH_TERMINAL=0
+FINISH_EXIT_REASON=""
+FINISH_EXIT_ACTION=""
 WRITE_CONTEXT=1
 # Only an explicit --auto-promote FLAG lifts a persisted merge hold; the env
 # default (or GUARDEX_FINISH_AUTO_PROMOTE=1) must not, or any unflagged
@@ -121,6 +125,7 @@ finish_event() {
     if [[ "$state" == "failed" ]]; then
       outcome="failed"
       reason="${detail:-Stage failed}"
+      next_action="${FINISH_EXIT_ACTION:-$next_action}"
     else
       outcome="unconfirmed"
       reason="No completed outcome recorded yet"
@@ -166,11 +171,33 @@ finish_progress() {
     failed) symbol="❌" ;;
     finished) symbol="🏁" ;;
   esac
+  case "$state:$stage" in
+    failed:*|finished:*|skipped:merge) FINISH_TERMINAL=1 ;;
+    running:*) FINISH_STAGE="$stage" ;;
+    complete:pr|skipped:pr) FINISH_STAGE=merge ;;
+    complete:merge) FINISH_STAGE=cleanup ;;
+  esac
   if [[ "$stage" == "cleanup" && "$state" != "running" ]]; then
     connector="╰─"
   fi
-  echo "[gx:finish] ${connector} ${symbol} ${number}/8  ${label}${detail:+ · ${detail}}" >&2
   finish_event "$stage" "$state" "$number" "$label" "$detail"
+  # A closed progress reader must not kill the script with SIGPIPE; the subshell takes EPIPE instead.
+  ( trap '' PIPE; echo "[gx:finish] ${connector} ${symbol} ${number}/8  ${label}${detail:+ · ${detail}}" >&2 ) || true
+}
+
+finish_on_exit() {
+  local status="$1"
+  # The review gate reports failures from its preflight-only invocation.
+  [[ "$PREFLIGHT_ONLY" != 1 ]] || return 0
+  [[ "$status" -ne 0 && "$FINISH_CHECKLIST" -eq 1 && "$FINISH_TERMINAL" -eq 0 ]] || return 0
+  [[ -n "$FINISH_EVENT_FILE" && -n "$FINISH_RUN_ID" ]] || return 0
+  # A disconnected progress reader must not interrupt the EXIT trap or cleanup.
+  trap '' PIPE
+  # Preflight and its key probes run in subshells. Only the run journal sees their failures.
+  if [[ -f "$FINISH_EVENT_FILE" ]] && grep -Fq -- '"state":"failed"' "$FINISH_EVENT_FILE"; then
+    return 0
+  fi
+  finish_progress failed "$FINISH_STAGE" "${FINISH_EXIT_REASON:-exited with status $status}" || true
 }
 
 # Resolve the pre-flight script path. Required relative scripts run from a
@@ -990,7 +1017,17 @@ close_preflight_lock() {
 # any push happens. Returns 0 on success or when no gate is
 # configured; returns non-zero (and prints a hint) on failure, which
 # the caller propagates so the push is refused.
-run_preflight() (
+run_preflight() {
+  run_preflight_checks "$@" || return 1
+  [[ "$PREFLIGHT_ONLY" != 1 ]] || return 0
+  # Mirror the subshell's completion. The review gate already handled the PR.
+  FINISH_STAGE=pr
+  if [[ "${FINISH_GATE_DONE:-0}" -eq 1 ]]; then
+    FINISH_STAGE=merge
+  fi
+}
+
+run_preflight_checks() (
   local worktree="$1"
   if [[ "$PREFLIGHT_ENABLED" -ne 1 ]]; then
     if [[ "$PREFLIGHT_REQUIRED" -eq 1 ]]; then
@@ -1408,6 +1445,7 @@ FINISH_CHECKLIST="$(normalize_bool "$FINISH_CHECKLIST_RAW" "0")"
 FINISH_GATE_DONE="$(normalize_bool "$FINISH_GATE_DONE_RAW" "0")"
 PREFLIGHT_REQUIRED="$(normalize_bool "$PREFLIGHT_REQUIRED_RAW" "0")"
 RECONCILE_OPENSPEC_TASKS="$(normalize_bool "$RECONCILE_OPENSPEC_TASKS_RAW" "1")"
+trap 'finish_on_exit "$?"' EXIT
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -1963,6 +2001,8 @@ cleanup_missing_merged_source_branch() {
   fi
 
   echo "[agent-branch-finish] Merged '${SOURCE_BRANCH}' into '${BASE_BRANCH}' via pr flow and found source branch/worktree already cleaned."
+  # In preflight-only mode the review gate still owns the outcome.
+  [[ "$PREFLIGHT_ONLY" == 1 ]] || finish_progress finished cleanup "source branch/worktree already cleaned"
   exit 0
 }
 
@@ -2056,7 +2096,7 @@ cleanup() {
     git -C "$repo_root" worktree remove "$source_probe_path" --force >/dev/null 2>&1 || true
   fi
 }
-trap cleanup EXIT
+trap 'finish_on_exit "$?"; cleanup' EXIT
 
 if [[ -z "$source_worktree" ]]; then
   source_probe_path="${temp_worktree_root}/__source-probe-${SOURCE_BRANCH//\//__}-$(date +%Y%m%d-%H%M%S)"
@@ -2196,11 +2236,16 @@ if [[ "$should_require_sync" -eq 1 ]] && git -C "$repo_root" show-ref --verify -
         fi
 
         echo "[agent-sync-guard] Auto-sync failed while rebasing '${SOURCE_BRANCH}' onto origin/${BASE_BRANCH}." >&2
+        FINISH_EXIT_REASON="rebase onto origin/${BASE_BRANCH} failed"
+        FINISH_EXIT_ACTION="Inspect the rebase output for $source_worktree before retrying finish."
         if [[ "$rebase_active" -eq 1 ]]; then
+          FINISH_EXIT_REASON="rebase conflict with origin/${BASE_BRANCH}"
           if [[ "$created_source_probe" -eq 1 ]]; then
+            FINISH_EXIT_ACTION="Reattach ${SOURCE_BRANCH} and rebase onto origin/${BASE_BRANCH}. Temporary worktree $source_worktree will be removed."
             echo "[agent-sync-guard] Temporary source-probe worktree will be cleaned up on exit." >&2
             echo "[agent-sync-guard] Reattach '${SOURCE_BRANCH}' in a regular worktree, then rebase it onto origin/${BASE_BRANCH} manually." >&2
           else
+            FINISH_EXIT_ACTION="Resolve conflicts in $source_worktree, then continue or abort the rebase."
             echo "[agent-sync-guard] Resolve conflicts, then run: git -C \"$source_worktree\" rebase --continue" >&2
             echo "[agent-sync-guard] Or abort: git -C \"$source_worktree\" rebase --abort" >&2
           fi
@@ -2508,6 +2553,19 @@ delete_local_branch_for_cleanup() {
     fi
   fi
 
+  # `branch -d` compares with the upstream, which still has the pre-sync head.
+  # That head landed; delete only while the local ref adds nothing to base.
+  if [[ "$empty_lane_landed" -eq 1 ]] \
+    && git -C "$repo_root" merge-base --is-ancestor "$branch" "$start_ref"; then
+    # Our own temporary probe may be what still has the branch checked out.
+    if [[ "$created_source_probe" -eq 1 ]]; then
+      git -C "$source_worktree" checkout --detach >/dev/null 2>&1 || true
+    fi
+    if git -C "$repo_root" branch -D "$branch" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+
   echo "$delete_output" >&2
   return 1
 }
@@ -2790,8 +2848,30 @@ wait_for_pr_merge() {
   done
 }
 
+# True when every commit of $1 is already in base: reachable from a merged PR of
+# this branch, or present there as the same patch. A moved base, a squash merge
+# and a changed local ref all leave such a head looking like new work.
+# Returns 2 when GitHub cannot answer: that must not end in a duplicate PR.
+head_already_landed() {
+  local head_sha="$1" merged_heads="" merged_head="" unlanded=""
+  local -a exclude=()
+
+  merged_heads="$("$GH_BIN" pr list --state merged --head "$SOURCE_BRANCH" --base "$BASE_BRANCH" --limit 100 \
+    --json headRefOid,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .headRefOid' 2>/dev/null)" || return 2
+  while IFS= read -r merged_head; do
+    [[ "$merged_head" =~ ^[0-9a-f]{40,64}$ ]] || continue
+    git -C "$repo_root" cat-file -e "${merged_head}^{commit}" 2>/dev/null \
+      || git -C "$repo_root" fetch --quiet origin "$merged_head" >/dev/null 2>&1 || continue
+    exclude+=("^${merged_head}")
+  done <<< "$merged_heads"
+  unlanded="$(git -C "$repo_root" rev-list --count --no-merges --cherry-pick --right-only \
+    "${start_ref}...${head_sha}" ${exclude[@]+"${exclude[@]}"} 2>/dev/null)" || return 1
+  [[ "$unlanded" == "0" ]]
+}
+
+empty_lane_landed=0
 run_pr_flow() {
-  local source_head_sha=""
+  local source_head_sha="" ahead_count="" remote_head_sha="" open_pr_count="" submit_head="" landed_status=0
 
   if ! command -v "$GH_BIN" >/dev/null 2>&1; then
     [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "GitHub CLI unavailable"
@@ -2810,26 +2890,98 @@ run_pr_flow() {
     return 0
   fi
 
+  # Auto-sync drops commits the base already holds, which moves the local head
+  # off the merged PR's head. An empty lane has nothing to submit; publishing it
+  # would reopen the stale remote head as a new PR.
+  if [[ "$FINISH_GATE_DONE" -ne 1 ]]; then
+    ahead_count="$(git -C "$repo_root" rev-list --count "${start_ref}..${SOURCE_BRANCH}")" || return 1
+    if [[ "$ahead_count" -eq 0 ]]; then
+      remote_head_sha="$(git -C "$repo_root" ls-remote origin "refs/heads/${SOURCE_BRANCH}")" || return 1
+      remote_head_sha="${remote_head_sha%%[[:space:]]*}"
+      if [[ -z "$remote_head_sha" ]]; then
+        # GitHub may delete the branch on merge; use its last known head.
+        remote_head_sha="$(git -C "$repo_root" rev-parse --verify --quiet "refs/remotes/origin/${SOURCE_BRANCH}" || true)"
+      fi
+      if read_merged_pr_for_head "$remote_head_sha"; then
+        empty_lane_landed=1
+        finish_progress complete pr "existing merged PR"
+        echo "[agent-branch-finish] '${SOURCE_BRANCH}' has no commits beyond ${start_ref} and its remote head already landed in a merged PR; skipping new PR creation and continuing cleanup." >&2
+        echo "[agent-branch-finish] Merged PR: ${pr_url}" >&2
+        return 0
+      fi
+      finish_progress failed pr "no commits to submit"
+      echo "[agent-branch-finish] '${SOURCE_BRANCH}' has no commits beyond ${start_ref}; refusing to push or open a PR." >&2
+      return 1
+    fi
+  fi
+
+  # Never open a second PR for work that is already in base.
+  submit_head="$source_head_sha"
+  if [[ "$FINISH_GATE_DONE" -eq 1 && -n "${GUARDEX_FINISH_REVIEWED_HEAD:-}" ]]; then
+    submit_head="$GUARDEX_FINISH_REVIEWED_HEAD"
+  fi
+  head_already_landed "$submit_head" || landed_status=$?
+  if [[ "$landed_status" -eq 2 ]]; then
+    [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "merged PR lookup failed"
+    echo "[agent-branch-finish] Could not check GitHub for merged PRs of '${SOURCE_BRANCH}'; not opening a PR. Run finish again." >&2
+    return 1
+  fi
+  if [[ "$landed_status" -eq 0 ]]; then
+    open_pr_count="$("$GH_BIN" pr list --state open --head "$SOURCE_BRANCH" --base "$BASE_BRANCH" --json number --jq 'length' 2>/dev/null || true)"
+    if [[ ! "$open_pr_count" =~ ^[1-9][0-9]*$ ]]; then
+      [[ "$FINISH_GATE_DONE" -eq 1 ]] || finish_progress failed pr "already in ${BASE_BRANCH}"
+      echo "[agent-branch-finish] Every commit of '${SOURCE_BRANCH}' is already in ${start_ref}; refusing to push or open a new PR. The branch and worktree are kept." >&2
+      return 3
+    fi
+  fi
+
   maybe_push_changed_submodule_branches "$start_ref" "$SOURCE_BRANCH"
   assert_reviewed_revision || return 1
   if [[ "$FINISH_GATE_DONE" -eq 1 ]]; then
     # Do not resolve a mutable local branch again after the revision check.
     git -C "$source_worktree" push origin "${GUARDEX_FINISH_REVIEWED_HEAD}:refs/heads/${SOURCE_BRANCH}" || return 1
   else
-    git -C "$source_worktree" push -u origin "$SOURCE_BRANCH"
+    # errexit is off inside `if run_pr_flow`. After a rejected push the remote
+    # still has the old head: reuse an open PR, but never create one from it.
+    if ! git -C "$source_worktree" push -u origin "$SOURCE_BRANCH"; then
+      open_pr_count="$("$GH_BIN" pr list --state open --head "$SOURCE_BRANCH" --base "$BASE_BRANCH" --json number --jq 'length' 2>/dev/null || true)"
+      if [[ ! "$open_pr_count" =~ ^[1-9][0-9]*$ ]]; then
+        finish_progress failed pr "push rejected"
+        echo "[agent-branch-finish] Push of '${SOURCE_BRANCH}' was rejected and it has no open PR; refusing to open a PR from the stale remote head." >&2
+        return 1
+      fi
+      # Reuse the PR only when both heads carry the same patches: neither unsent
+      # local work nor a commit dropped locally may be merged past unnoticed.
+      if ! git -C "$repo_root" fetch origin "+refs/heads/${SOURCE_BRANCH}:refs/remotes/origin/${SOURCE_BRANCH}" >/dev/null 2>&1 \
+        || [[ "$(git -C "$repo_root" rev-list --count --cherry-pick "refs/remotes/origin/${SOURCE_BRANCH}...refs/heads/${SOURCE_BRANCH}" "^${start_ref}")" != "0" ]]; then
+        finish_progress failed pr "push rejected"
+        echo "[agent-branch-finish] Push of '${SOURCE_BRANCH}' was rejected and its open PR could not be confirmed to match the local commits; refusing to merge the stale remote head." >&2
+        return 1
+      fi
+    fi
   fi
 
-  pr_title="$(git -C "$repo_root" log -1 --pretty=%s "$SOURCE_BRANCH" 2>/dev/null || true)"
+  # Title the PR after the commit that was pushed. A gated finish pushes the reviewed head, while the
+  # local branch can point elsewhere (e.g. synced to the base tip): its subject would mislabel the PR.
+  pr_title_rev="$SOURCE_BRANCH"
+  if [[ "$FINISH_GATE_DONE" -eq 1 && -n "${GUARDEX_FINISH_REVIEWED_HEAD:-}" ]]; then
+    pr_title_rev="$GUARDEX_FINISH_REVIEWED_HEAD"
+  fi
+  pr_title="$(git -C "$repo_root" log -1 --pretty=%s "$pr_title_rev" 2>/dev/null || true)"
   if [[ -z "$pr_title" ]]; then
     pr_title="Merge ${SOURCE_BRANCH} into ${BASE_BRANCH}"
   fi
-  pr_body="Automated by gx branch finish (PR flow)."
+  # List the commits: one title cannot say what a branch with several of them holds.
+  pr_commits="$(git -C "$repo_root" log --no-merges --max-count=30 --pretty='- %s (%h)' "${start_ref}..${pr_title_rev}" 2>/dev/null || true)"
+  pr_body="${pr_commits:+Commits:
+${pr_commits}
+
+}Automated by gx branch finish (PR flow)."
 
   pr_create_args=(
     --base "$BASE_BRANCH"
     --head "$SOURCE_BRANCH"
     --title "$pr_title"
-    --body "$pr_body"
   )
   # Merge hold: open the PR as a draft so nothing — required checks going
   # green, a human clicking merge, repo auto-merge — can land it before the
@@ -2837,6 +2989,7 @@ run_pr_flow() {
   if [[ "$AUTO_PROMOTE_DRAFT" -ne 1 ]]; then
     pr_create_args+=(--draft)
   fi
+  pr_create_args+=(--body "$pr_body")
   pr_create_output=""
   if pr_create_output="$("$GH_BIN" pr create "${pr_create_args[@]}" 2>&1)"; then
     :
@@ -2926,7 +3079,6 @@ run_pr_flow() {
     "$GH_BIN" pr merge "$pr_url" --disable-auto >/dev/null 2>&1 || true
     "$GH_BIN" pr ready --undo "$pr_url" >/dev/null 2>&1 || true
     place_hold_marker "$pr_url" || true
-    finish_progress skipped merge "merge hold active"
     echo "[agent-branch-finish] Merge held (--no-auto-promote): PR left unmerged for review/e2e." >&2
     return 2
   fi
@@ -3024,6 +3176,7 @@ if [[ "$PUSH_ENABLED" -eq 1 ]]; then
           echo "[agent-branch-finish] PR: ${pr_url}" >&2
         fi
         if [[ "$MERGE_HELD" -eq 1 ]]; then
+          finish_progress skipped merge "merge hold active"
           echo "[agent-branch-finish] Merge hold active; worktree retained. When your gate (review/e2e) passes, lift the hold with: gx branch finish --branch ${SOURCE_BRANCH} --auto-promote" >&2
           echo "MERGE_HELD=1"
           write_finish_context no
@@ -3038,6 +3191,10 @@ if [[ "$PUSH_ENABLED" -eq 1 ]]; then
         echo "[agent-branch-finish] PR pending review/check policy. Worktree retained for now; the autofinish watcher (or 'gx worktree prune --include-pr-merged --delete-branches') will prune it after merge. Verify with 'git worktree list' before claiming the worktree is still on disk." >&2
         write_finish_context no
         exit 0
+      fi
+      if [[ "$pr_exit" -eq 3 ]]; then
+        # Its own status lets a sweep tell "nothing left to submit" from a failure.
+        exit 3
       fi
       echo "[agent-branch-finish] PR flow failed." >&2
       if [[ -n "$direct_push_error" ]]; then

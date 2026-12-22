@@ -220,7 +220,12 @@ function createFakeCodexAuthScript(scriptBody) {
 }
 
 function createFakeGhScript(scriptBody) {
-  return createFakeBin('gh', scriptBody);
+  // Finish asks which heads of the branch were merged before it opens a PR; by default none were.
+  return createFakeBin('gh', `
+if [[ "$*" == *"--json headRefOid,isCrossRepository"* ]]; then
+  exit 0
+fi
+${scriptBody}`);
 }
 
 function createFakeDockerScript(scriptBody) {

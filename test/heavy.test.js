@@ -6,6 +6,11 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 
+// Not the queue settings or the processor load of the machine the tests run on.
+process.env.XDG_CONFIG_HOME = '/nonexistent';
+process.env.GUARDEX_HEAVY_CPU_PRESSURE = '0';
+delete process.env.GX_BUILD_GUARD_AVAILABLE_MIB;
+
 const root = path.join(__dirname, '..');
 const cli = path.join(root, 'package/gitguardex/bin/multiagent-safety.js');
 const runner = path.join(root, 'package/gitguardex/src/heavy/run.py');
@@ -90,6 +95,12 @@ if sys.argv[3] == "policy":
     (root / "limited" / "memory.max").write_text(str(8*gib))
     (root / "limited" / "memory.current").write_text(str(6*gib))
     assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, 2*gib)
+    # Page cache and reclaimable slab are available, as in the host's MemAvailable.
+    (root / "limited" / "memory.stat").write_text(
+        f"anon {4*gib}\\ninactive_file {gib}\\nactive_file {gib // 2}\\nslab_reclaimable {gib // 2}\\nslab_unreclaimable {gib}\\n")
+    assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, 7*gib // 2)
+    # The host's MemAvailable still caps it.
+    assert ns["cgroup_headroom"](32*gib, 3*gib) == (8*gib, 3*gib)
 elif sys.argv[3] == "cgroup-v1":
     mount = root / "memory controller"
     (mount / "project" / "child").mkdir(parents=True)
@@ -105,6 +116,12 @@ elif sys.argv[3] == "cgroup-v1":
     assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, gib)
     (mount / "project" / "memory.use_hierarchy").write_text("0")
     assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, 4*gib)
+    (mount / "project" / "child" / "memory.stat").write_text(f"total_inactive_file {gib}\\ntotal_active_file {gib}\\n")
+    assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, 11*gib // 2)
+    # With use_hierarchy the parent's own reclaimable cache counts at its level, too.
+    (mount / "project" / "memory.use_hierarchy").write_text("1")
+    (mount / "project" / "memory.stat").write_text(f"total_inactive_file {2*gib}\\n")
+    assert ns["cgroup_headroom"](32*gib, 12*gib) == (8*gib, 3*gib)
 elif sys.argv[3] == "queue-path":
     impl["check_directory"] = lambda path: False
     login_home = root / "login-home"
@@ -255,6 +272,7 @@ exec "$@"
 `,
     { mode: 0o700 }
   );
+  env.GUARDEX_HEAVY_ADAPTIVE = '0'; // fixed limits; heavy-queue-progress.test.js covers the moving one
   env.NODE_OPTIONS = '--enable-source-maps';
   const command = ['sh', '-c', 'echo "${IN_TEST_SCOPE:-unscoped}:$NODE_OPTIONS"'];
   const runScoped = () => {
@@ -402,7 +420,8 @@ test(
 );
 
 test('strict scope does not launch a job if containment is unavailable', { skip: !linux }, (t) => {
-  const { cwd, execute } = sandbox(t);
+  const { cwd, env, execute } = sandbox(t);
+  env.GUARDEX_HEAVY_ADAPTIVE = '0';
   for (const kind of ['strict', 'strict-disabled', 'strict-nested']) {
     const result = execute(kind, 'sh', '-c', 'echo launched');
     assert.equal(result.status, 75, result.stderr);
@@ -709,6 +728,13 @@ test('memory guard stops the largest build/test tree first and never an agent CL
   const stallOnly = guard(rows.filter(([pid]) => pid === 9000100), 20000).stdout;
   assert.match(stallOnly, /^Memory stalls \(20000 MiB free\); no build\/test\/Codex tree to stop\.$/m);
   assert.doesNotMatch(stallOnly, /CRITICAL/);
+  // Stalls with RAM free never stop an interactive Codex session (someone's terminal); a
+  // headless Codex worker still goes, and a real shortfall still reaches the session.
+  const interactive = rows.filter(([pid]) => pid === 9000100 || pid === 9000300)
+  assert.match(guard(interactive, 20000).stdout, /^Memory stalls \(20000 MiB free\); no build\/test\/Codex tree to stop\.$/m);
+  const worker = [...interactive, [9000600, 1, 300, 'node', 'node /usr/bin/codex exec do-a-task']]
+  assert.match(guard(worker, 20000).stdout, /^Memory stalls \(20000 MiB free\); stopping Codex worker tree pid 9000600/m);
+  assert.match(guard(interactive, 1000).stdout, /stopping interactive Codex tree pid 9000300/);
   mkdirSync(path.join(dir, 'gx-memory-guard'), { recursive: true });
   writeFileSync(path.join(dir, 'gx-memory-guard/last-stop'), `${Math.floor(Date.now() / 1000)}\n`);
   assert.equal(guard(rows, 20000).stdout, '');
