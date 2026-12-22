@@ -135,6 +135,32 @@ const rowsFor = (...jobs) => [
   ...jobs.map(({ pid, mib }) => [pid, 1, mib, 'node', 'node --test'])
 ];
 
+test('GX_GUARD_SPARE_UNITS: a named unit is neither frozen nor stopped', { skip: !linux }, async (t) => {
+  const h = harness(t);
+  const spared = h.job();
+  const other = h.job();
+  const env = { GX_GUARD_SPARE_UNITS: 'my-finish-[0-9]+' };
+  const row = (pid, mib, unit) => [
+    pid,
+    1,
+    mib,
+    'node',
+    'node scripts/build-x.mjs',
+    `0::/user.slice/app.slice/${unit}`
+  ];
+  const only = [row(spared.pid, 2000, 'my-finish-12.scope')];
+  for (const free of [FREEZE_ZONE, 1000]) {
+    assert.doesNotMatch(h.guard(only, free, env).stdout, /froze|stopping/);
+  }
+  assert.equal(h.state(spared.pid), 'S');
+
+  // The whole name counts, and without the setting nothing is exempt.
+  const rows = [...only, row(other.pid, 500, 'not-my-finish-12.scope')];
+  const froze = (pid) => new RegExp(`froze build/test tree pid ${pid} `);
+  assert.match(h.guard(rows, FREEZE_ZONE, env).stdout, froze(other.pid));
+  assert.match(h.guard(only, FREEZE_ZONE).stdout, froze(spared.pid));
+});
+
 test(
   'freezes the largest build/test tree between the freeze and critical levels, kills nothing',
   { skip: !linux },
