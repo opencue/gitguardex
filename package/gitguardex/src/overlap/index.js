@@ -4,7 +4,7 @@
 // branch there, so the clone already knows. File locks only cover lanes that claim their files; this needs no claim.
 // Read-only: it never fetches and looks at commits only, not at uncommitted edits.
 
-const { execFile, execFileSync, spawn, spawnSync } = require('node:child_process');
+const { execFile, execFileSync, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -66,6 +66,20 @@ function workOf(tip, commits) {
   return { files: [...files], titles };
 }
 
+/** `git diff|log -p` as a map: a hash of what changed in one file, without line numbers → that file. */
+function fileChanges(text) {
+  const changes = new Map();
+  for (const section of text.split(/^diff --git /m).slice(1)) {
+    const [names, ...rest] = section.split('\n');
+    const binary = rest.some((line) => line.startsWith('Binary files '));
+    const body = rest.filter((line) => /^[-+ ]/.test(line) || (binary && line.startsWith('index ')));
+    // Without renames both names are the same: "a/<file> b/<file>".
+    const file = names.slice(2, 2 + (names.length - 5) / 2);
+    changes.set(crypto.createHash('sha1').update([names, ...body].join('\n')).digest('hex'), file);
+  }
+  return changes;
+}
+
 /** Filters in order with a few git processes at a time; stops once `enough` passed. */
 async function filterAsync(items, keep, enough = Infinity) {
   const kept = new Set();
@@ -82,22 +96,11 @@ async function filterAsync(items, keep, enough = Infinity) {
 
 async function findOverlap(repoRoot, { words = [], days = 2, base } = {}) {
   const git = async (...args) =>
-    (await execFileAsync('git', ['-c', 'core.quotePath=false', ...args], { cwd: repoRoot, maxBuffer: 1 << 28 })).stdout.trim();
+    (await execFileAsync('git', ['-c', 'core.quotePath=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', ...args], { cwd: repoRoot, maxBuffer: 1 << 28 })).stdout.trim();
   const lines = async (...args) => (await git(...args)).split('\n').filter(Boolean);
   const passes = (...args) => git(...args).then(() => true, () => false);
 
-  // `git <args> | git patch-id`: the content of each change, whatever its commit is called.
-  const patchIds = (...args) => new Promise((resolve, reject) => {
-    const from = spawn('git', args, { cwd: repoRoot, stdio: ['ignore', 'pipe', 'ignore'] });
-    const to = spawn('git', ['patch-id', '--stable'], { cwd: repoRoot, stdio: ['pipe', 'pipe', 'ignore'] });
-    from.stdout.pipe(to.stdin);
-    to.stdin.on('error', () => {});
-    let out = '';
-    to.stdout.on('data', (chunk) => { out += chunk; });
-    from.on('error', reject);
-    to.on('error', reject);
-    to.on('close', () => resolve(out.split('\n').filter(Boolean).map((line) => line.split(' ')[0])));
-  });
+  const changes = async (...args) => fileChanges(await git(...args.slice(0, 1), '-p', '--no-renames', '--no-color', '--no-ext-diff', ...args.slice(1)));
 
   const baseBranch = base || require('../git').resolveBaseBranch(repoRoot);
   const baseRef = (await passes('rev-parse', '--verify', '--quiet', `refs/remotes/origin/${baseBranch}`)) ? `origin/${baseBranch}` : baseBranch;
@@ -129,16 +132,20 @@ async function findOverlap(repoRoot, { words = [], days = 2, base } = {}) {
   if (!candidates.length) return [];
 
   // Squash-merged branches stay behind. One is done when merging it would leave the base as it is or, if the base has
-  // moved on in the same files, when a commit there is the same change. A branch inside this one is no other work.
-  // They go first: leftovers must not make a file look like one that everybody changes.
-  // All files of the candidates, not only mine: a change is recognised by the whole of it.
-  const landed = new Set(await patchIds('log', '-p', '--no-renames', `--since=${days + 1} days ago`, baseRef, '--',
-    ...new Set(candidates.flatMap((ref) => ref.files))));
-  const open = await filterAsync(candidates, async ({ sha }) => {
+  // moved on in the same files, when commits there made the same change to each file. A branch inside this one is no
+  // other work. This goes before sharedFiles: leftovers must not make a file look like one that everybody changes.
+  const onBase = (files) => changes('log', '--format=', `--since=${days + 1} days ago`, baseRef, '--', ...files);
+  const landed = words.length ? null : await onBase(mine);
+  const left = new Map();
+  const open = await filterAsync(candidates, async ({ sha, files }) => {
     if (await passes('merge-base', '--is-ancestor', sha, 'HEAD')) return false;
     if ((await git('merge-tree', '--write-tree', baseRef, sha).catch(() => '')).split('\n')[0] === baseTree) return false;
-    return !(await patchIds('diff', '--no-renames', `${baseRef}...${sha}`)).some((id) => landed.has(id));
+    const looked = words.length ? files.slice(0, 20) : files.filter((file) => wanted.has(file));
+    const [theirs, known] = await Promise.all([changes('diff', `${baseRef}...${sha}`, '--', ...looked), landed ?? onBase(looked)]);
+    left.set(sha, [...theirs].filter(([change]) => !known.has(change)).map(([, file]) => file));
+    return left.get(sha).length > 0;
   }, words.length ? MAX_LINES : Infinity);
+  if (!words.length) for (const ref of open) ref.files = left.get(ref.sha);
   return (words.length ? open : sharedFiles(mine, open)).map(({ branch, ago, files, titles }) => ({ branch, ago, files, titles }));
 }
 
