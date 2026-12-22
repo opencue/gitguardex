@@ -24,7 +24,10 @@ function compressedSwap(totalBytes, { swaps = '/proc/swaps', sys = '/sys/block' 
     result.usedBytes += Number(used) * 1024;
     try {
       // Third field of mm_stat: all RAM the device takes, its own bookkeeping included.
-      const stat = fs.readFileSync(path.join(sys, device[1], 'mm_stat'), 'utf8').trim().split(/\s+/);
+      const stat = fs
+        .readFileSync(path.join(sys, device[1], 'mm_stat'), 'utf8')
+        .trim()
+        .split(/\s+/);
       result.ramBytes += Number(stat[2]) || 0;
     } catch {
       // Not readable: the size and use are still worth showing.
@@ -33,7 +36,11 @@ function compressedSwap(totalBytes, { swaps = '/proc/swaps', sys = '/sys/block' 
   const compressesWell = result.ramBytes > 0 && result.ramBytes * 2 <= result.usedBytes;
   if (!result.sizeBytes) result.advice = 'missing';
   // The setup script never goes past the size of the RAM, so do not send anyone there for less than 1 GiB.
-  else if (result.usedBytes >= result.sizeBytes * 0.9 && compressesWell && totalBytes - result.sizeBytes >= GiB) {
+  else if (
+    result.usedBytes >= result.sizeBytes * 0.9 &&
+    compressesWell &&
+    totalBytes - result.sizeBytes >= GiB
+  ) {
     result.advice = 'full';
   }
   return result;
@@ -42,7 +49,8 @@ function compressedSwap(totalBytes, { swaps = '/proc/swaps', sys = '/sys/block' 
 function compressedSwapLine(report) {
   const gib = (bytes) => `${(bytes / GiB).toFixed(1)} GiB`;
   const setup = `sudo bash '${setupScript.replaceAll("'", "'\\''")}'`;
-  if (!report.sizeBytes) return `Compressed swap (zram): none; idle programs keep their full size in RAM or go to disk (${setup})`;
+  if (!report.sizeBytes)
+    return `Compressed swap (zram): none; idle programs keep their full size in RAM or go to disk (${setup})`;
   const line = `Compressed swap (zram): ${gib(report.usedBytes)} of ${gib(report.sizeBytes)} used, takes ${gib(report.ramBytes)} RAM`;
   return report.advice === 'full' ? `${line}; full, more of it would help (${setup})` : line;
 }

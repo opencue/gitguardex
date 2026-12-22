@@ -4,7 +4,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { compressedSwap, compressedSwapLine, setupScript } = require('../package/gitguardex/src/heavy/zram');
+const {
+  compressedSwap,
+  compressedSwapLine,
+  setupScript
+} = require('../package/gitguardex/src/heavy/zram');
 
 const GiB = 1024 ** 3;
 const GIB_IN_KIB = 1024 ** 2; // /proc/swaps and /proc/meminfo count in KiB
@@ -14,7 +18,16 @@ function host(t, rows, stats = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-zram-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const swaps = path.join(dir, 'swaps');
-  fs.writeFileSync(swaps, HEADER + rows.map(([name, size, used]) => `${name} partition ${size * GIB_IN_KIB} ${used * GIB_IN_KIB} 100\n`).join(''));
+  fs.writeFileSync(
+    swaps,
+    HEADER +
+      rows
+        .map(
+          ([name, size, used]) =>
+            `${name} partition ${size * GIB_IN_KIB} ${used * GIB_IN_KIB} 100\n`
+        )
+        .join('')
+  );
   for (const [device, ram] of Object.entries(stats)) {
     fs.mkdirSync(path.join(dir, device));
     fs.writeFileSync(path.join(dir, device, 'mm_stat'), `1 1 ${ram * GiB} 0 1 0 0 0 0\n`);
@@ -39,7 +52,14 @@ test('a host with swap on disk only is told that compressed swap is missing', (t
 });
 
 test('full compressed swap that compresses well asks for more, up to the size of the RAM', (t) => {
-  const full = host(t, [['/dev/zram0', 16, 15.9], ['/swapfile', 16, 1]], { zram0: 3.9 });
+  const full = host(
+    t,
+    [
+      ['/dev/zram0', 16, 15.9],
+      ['/swapfile', 16, 1]
+    ],
+    { zram0: 3.9 }
+  );
   const report = compressedSwap(31 * GiB, full);
   assert.equal(report.advice, 'full');
   assert.match(compressedSwapLine(report), /15\.9 GiB of 16\.0 GiB used, takes 3\.9 GiB RAM; full/);
@@ -47,8 +67,14 @@ test('full compressed swap that compresses well asks for more, up to the size of
 });
 
 test('no advice while there is room, or when the content does not compress', (t) => {
-  assert.equal(compressedSwap(31 * GiB, host(t, [['/dev/zram0', 16, 8]], { zram0: 2 })).advice, null);
-  assert.equal(compressedSwap(31 * GiB, host(t, [['/dev/zram0', 16, 16]], { zram0: 12 })).advice, null);
+  assert.equal(
+    compressedSwap(31 * GiB, host(t, [['/dev/zram0', 16, 8]], { zram0: 2 })).advice,
+    null
+  );
+  assert.equal(
+    compressedSwap(31 * GiB, host(t, [['/dev/zram0', 16, 16]], { zram0: 12 })).advice,
+    null
+  );
 });
 
 test('unreadable swap information gives no report', () => {
@@ -64,11 +90,16 @@ test('the setup adds half of the RAM, and never more zram than RAM in total', (t
 });
 
 test('the unit runs no file from a home directory and escapes its shell variables for systemd', (t) => {
-  const start = printed(t, 16, []).stdout.split('\n').find((line) => line.startsWith('ExecStart='));
+  const start = printed(t, 16, [])
+    .stdout.split('\n')
+    .find((line) => line.startsWith('ExecStart='));
   assert.match(start, /^ExecStart=\/bin\/sh -c '/);
   assert.doesNotMatch(start, /home|(^|[^$])\$[^$]/);
   // A device in use as swap cannot be reset, so swapon is the last step that can fail.
-  assert.match(start, /> \/run\/gx-zram && swapon -p 100 "\$\$d" \|\| \{ : > \/run\/gx-zram; zramctl --reset "\$\$d"; exit 1; \}/);
+  assert.match(
+    start,
+    /> \/run\/gx-zram && swapon -p 100 "\$\$d" \|\| \{ : > \/run\/gx-zram; zramctl --reset "\$\$d"; exit 1; \}/
+  );
 });
 
 test('installing without root changes nothing', { skip: process.getuid?.() === 0 }, () => {
