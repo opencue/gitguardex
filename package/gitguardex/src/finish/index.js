@@ -173,7 +173,12 @@ function autoCommitWorktreeForFinish(repoRoot, worktreePath, branch, options) {
   // Hooks may generate files; claim through GX before staging.
   claimLocksForAutoCommit(repoRoot, worktreePath, branch);
 
-  const addResult = run('git', ['-C', worktreePath, 'add', '-A'], { stdio: 'pipe' });
+  // The lock registry is this machine's state: committed, every checkout would inherit its claims.
+  const addResult = run(
+    'git',
+    ['-C', worktreePath, 'add', '-A', '--', '.', ':(exclude).omx/state/agent-file-locks.json'],
+    { stdio: 'pipe' },
+  );
   if (addResult.status !== 0) {
     throw new Error(`git add failed in ${worktreePath}: ${(addResult.stderr || addResult.stdout || '').trim()}`);
   }

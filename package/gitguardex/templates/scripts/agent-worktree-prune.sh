@@ -1231,6 +1231,19 @@ try:
             )
             raise SystemExit(10)
 
+        # Claims that are part of the checked-out commit are nobody's: every
+        # checkout of a repository that once committed this file starts with them.
+        committed = subprocess.run(
+            ['git', '-C', worktree, 'show', 'HEAD:.omx/state/agent-file-locks.json'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+        if committed.returncode == 0:
+            try:
+                inherited = json.loads(committed.stdout).get('locks', {})
+                locks = {name: entry for name, entry in locks.items() if inherited.get(name) != entry}
+            except (AttributeError, UnicodeError, json.JSONDecodeError):
+                pass  # unreadable: every claim counts
+
         for entry in locks.values():
             if not isinstance(entry, dict):
                 print(

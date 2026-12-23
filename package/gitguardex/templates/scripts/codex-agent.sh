@@ -810,7 +810,7 @@ auto_commit_worktree_changes() {
   fi
 
   claim_changed_files "$wt" "$branch"
-  git -C "$wt" add -A
+  git -C "$wt" add -A -- . ":(exclude).omx/state/agent-file-locks.json"
 
   if git -C "$wt" diff --cached --quiet -- . ":(exclude).omx/state/agent-file-locks.json"; then
     return 0
@@ -827,7 +827,7 @@ auto_commit_worktree_changes() {
 
   if auto_sync_for_commit_retry "$wt" "$branch"; then
     claim_changed_files "$wt" "$branch"
-    git -C "$wt" add -A
+    git -C "$wt" add -A -- . ":(exclude).omx/state/agent-file-locks.json"
     if commit_output="$(git -C "$wt" commit -m "$commit_message" 2>&1)"; then
       echo "[codex-agent] Auto-committed sandbox changes on '${branch}' after sync retry."
       return 0
