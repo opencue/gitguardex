@@ -54,6 +54,14 @@ test('secrets are masked and nothing is suggested without a clear winner', () =>
   assert.match(spaced.stderr, /Unknown option: --token=\*\*\*/);
   assert.doesNotMatch(spaced.stderr, /hunter2/);
 
+  for (const arg of [
+    '--auth=hunter2',
+    '--cookie=hunter2',
+    '--remote=https://me:hunter2@example.com'
+  ]) {
+    assert.doesNotMatch(gx(['cleanup', arg], repo).stderr, /hunter2/, arg);
+  }
+
   for (const args of [['zzz'], ['cleanup', '--forse']]) {
     assert.doesNotMatch(gx(args, repo).stderr, /Run: gx/, args.join(' '));
   }

@@ -394,11 +394,12 @@ async function runFromBin() {
     if (printHelpForRejectedHelpFlag(normalizeHelpArgv(process.argv.slice(2)), error)) {
       return;
     }
-    // A rejected `--token=...` must not be echoed back with its value.
-    const message = String(error.message).replace(
-      /^(Unknown [^\n]*?(?:token|secret|passw|api[-_]?key|authorization|credential)[\w-]*=)[\s\S]+/i,
-      '$1***'
-    );
+    // A rejected argument that carries a secret must not be echoed back.
+    const { redact } = require('./suggest');
+    const message = process.argv.slice(2).reduce((text, arg) => {
+      const [masked] = redact([arg]);
+      return masked === arg ? text : text.split(arg).join(masked);
+    }, String(error.message));
     console.error(`[${TOOL_NAME}] ${message}`);
     printSuggestedFix(error);
     process.exitCode = 1;
