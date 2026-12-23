@@ -801,6 +801,16 @@ claim_changed_files() {
   fi
 }
 
+# Everything but the lock registry: committed, every checkout would inherit its claims.
+# Excluding it from `git add` fails when .omx is ignored. A staged removal stays staged.
+stage_worktree_changes() {
+  local registry=".omx/state/agent-file-locks.json"
+  git -C "$1" add -A
+  if ! git -C "$1" diff --cached --quiet --diff-filter=d -- "$registry"; then
+    git -C "$1" reset -q -- "$registry"
+  fi
+}
+
 auto_commit_worktree_changes() {
   local wt="$1"
   local branch="$2"
@@ -810,7 +820,7 @@ auto_commit_worktree_changes() {
   fi
 
   claim_changed_files "$wt" "$branch"
-  git -C "$wt" add -A -- . ":(exclude).omx/state/agent-file-locks.json"
+  stage_worktree_changes "$wt"
 
   if git -C "$wt" diff --cached --quiet -- . ":(exclude).omx/state/agent-file-locks.json"; then
     return 0
@@ -827,7 +837,7 @@ auto_commit_worktree_changes() {
 
   if auto_sync_for_commit_retry "$wt" "$branch"; then
     claim_changed_files "$wt" "$branch"
-    git -C "$wt" add -A -- . ":(exclude).omx/state/agent-file-locks.json"
+    stage_worktree_changes "$wt"
     if commit_output="$(git -C "$wt" commit -m "$commit_message" 2>&1)"; then
       echo "[codex-agent] Auto-committed sandbox changes on '${branch}' after sync retry."
       return 0
