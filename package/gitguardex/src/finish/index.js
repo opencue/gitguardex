@@ -142,6 +142,30 @@ function claimLocksForAutoCommit(repoRoot, worktreePath, branch) {
 }
 
 /**
+ * `git add -A` without the lock registry: it is this machine's state, and every checkout of a commit with it
+ * inherits its claims. Excluding it from `git add` fails when `.omx` is ignored. A staged removal stays staged.
+ *
+ * @param {string} worktreePath Worktree to stage in.
+ * @throws {Error} When a git step fails.
+ */
+function stageWithoutLockRegistry(worktreePath) {
+  const git = (...args) => run('git', ['-C', worktreePath, ...args], { stdio: 'pipe' });
+  const staged = (filter) =>
+    git('diff', '--cached', '--quiet', `--diff-filter=${filter}`, '--', LOCK_FILE_RELATIVE).status === 1;
+  const must = (...args) => {
+    const result = git(...args);
+    if (result.status !== 0) {
+      throw new Error(`git ${args[0]} failed in ${worktreePath}: ${(result.stderr || result.stdout || '').trim()}`);
+    }
+  };
+
+  const removed = staged('D');
+  must('add', '-A');
+  if (removed) must('rm', '-q', '-f', '--cached', '--ignore-unmatch', '--', LOCK_FILE_RELATIVE);
+  else if (staged('d')) must('reset', '-q', '--', LOCK_FILE_RELATIVE);
+}
+
+/**
  * Stage and commit pending work in `worktreePath` (if any) before the
  * finish flow takes over. Honors `--no-auto-commit` and `--dry-run`.
  *
@@ -173,10 +197,7 @@ function autoCommitWorktreeForFinish(repoRoot, worktreePath, branch, options) {
   // Hooks may generate files; claim through GX before staging.
   claimLocksForAutoCommit(repoRoot, worktreePath, branch);
 
-  const addResult = run('git', ['-C', worktreePath, 'add', '-A'], { stdio: 'pipe' });
-  if (addResult.status !== 0) {
-    throw new Error(`git add failed in ${worktreePath}: ${(addResult.stderr || addResult.stdout || '').trim()}`);
-  }
+  stageWithoutLockRegistry(worktreePath);
 
   const stagedHasChanges = run('git', [
     '-C',

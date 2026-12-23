@@ -1145,11 +1145,12 @@ remove_worktree_with_lock_guard() {
     return 10
   fi
 
-  python3 - "$shared_lock" "$lock_file" "$repo_root" "$worktree" "$remove_reason" "$branch" "$DRY_RUN" <<'PY'
+  python3 - "$shared_lock" "$lock_file" "$repo_root" "$worktree" "$remove_reason" "$branch" "$DRY_RUN" "$BASE_BRANCH" <<'PY'
 import json
 import os
 import subprocess
 import sys
+from datetime import datetime
 
 try:
     import fcntl
@@ -1193,7 +1194,16 @@ def proc_has_live_process(wt_path):
     return False
 
 
-shared_lock, lock_file, repo_root, worktree, remove_reason, branch, dry_run = sys.argv[1:]
+def claimed_before_worktree(entry, wt_path):
+    """git writes <worktree>/.git once, when it creates the worktree."""
+    try:
+        claimed_at = datetime.fromisoformat(entry['claimed_at'].replace('Z', '+00:00'))
+        return claimed_at.timestamp() < os.stat(os.path.join(wt_path, '.git')).st_mtime
+    except (KeyError, AttributeError, ValueError, OverflowError, OSError):
+        return False
+
+
+shared_lock, lock_file, repo_root, worktree, remove_reason, branch, dry_run, base_branch = sys.argv[1:]
 try:
     with open(shared_lock, 'a+', encoding='utf-8') as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
@@ -1230,6 +1240,33 @@ try:
                 file=sys.stderr,
             )
             raise SystemExit(10)
+
+        # Claims the base branch has, made before this worktree existed, came with
+        # the checkout: every checkout of a repository that once committed this file
+        # has them. A claim made since then counts, also when it was committed here
+        # and merged, and so does every claim whose origin cannot be read.
+        for base_ref in (f'refs/heads/{base_branch}', f'refs/remotes/origin/{base_branch}'):
+            fork = subprocess.run(
+                ['git', '-C', worktree, 'merge-base', 'HEAD', base_ref],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, text=True,
+            )
+            if fork.returncode != 0:
+                continue
+            committed = subprocess.run(
+                ['git', '-C', worktree, 'show', f'{fork.stdout.strip()}:.omx/state/agent-file-locks.json'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            )
+            if committed.returncode != 0:
+                continue
+            try:
+                inherited = json.loads(committed.stdout).get('locks', {})
+                locks = {
+                    name: entry for name, entry in locks.items()
+                    if not isinstance(entry, dict) or inherited.get(name) != entry
+                    or not claimed_before_worktree(entry, worktree)
+                }
+            except (AttributeError, UnicodeError, json.JSONDecodeError):
+                continue
 
         for entry in locks.values():
             if not isinstance(entry, dict):

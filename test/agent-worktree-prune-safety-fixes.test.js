@@ -328,6 +328,100 @@ defineSpawnSuite('prune safety — Finding 5: non-agent/work branch with self-ow
     assert.match(res.stdout, /[Ss]kip/, 'prune must report the worktree as skipped');
   });
 
+  // One repository whose base commit contains the lock registry of a long-gone lane.
+  function repoWithCommittedLocks() {
+    const repoDir = initRepo({ branch: 'main' });
+    seedCommit(repoDir);
+    writeLockEntry(repoDir, 'agent/long-gone');
+    for (const args of [
+      ['add', '-f', '.omx/state/agent-file-locks.json'],
+      ['commit', '--no-verify', '-m', 'registry committed by mistake']
+    ]) {
+      const res = cp.spawnSync('git', ['-C', repoDir, ...args], { encoding: 'utf8' });
+      assert.equal(res.status, 0, res.stderr);
+    }
+    return repoDir;
+  }
+
+  test('claims that came with the checked-out commit do not keep a worktree', () => {
+    const repoDir = repoWithCommittedLocks();
+    const wt = makeLinkedWorktree(repoDir, 'feat/inherited-locks');
+    assert.ok(fs.existsSync(path.join(wt, '.omx', 'state', 'agent-file-locks.json')));
+    const { fakeBin } = fakeGhNoProjects();
+    const res = runWorktreePrune(['--base', 'main', '--include-clean-linked-worktrees'], repoDir, {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    });
+    assert.equal(res.status, 0, `prune must succeed: ${res.stderr}\n${res.stdout}`);
+    assert.ok(!fs.existsSync(wt), `inherited claims must not strand the worktree, stdout: ${res.stdout}`);
+  });
+
+  test('a new foreign claim beside committed ones still keeps the worktree', () => {
+    const repoDir = repoWithCommittedLocks();
+    const wt = makeLinkedWorktree(repoDir, 'feat/live-claim');
+    const registry = path.join(wt, '.omx', 'state', 'agent-file-locks.json');
+    const state = JSON.parse(fs.readFileSync(registry, 'utf8'));
+    state.locks['src/live.js'] = { branch: 'agent/other-active-agent' };
+    fs.writeFileSync(registry, JSON.stringify(state));
+    const { fakeBin } = fakeGhNoProjects();
+    const res = runWorktreePrune(
+      ['--base', 'main', '--include-clean-linked-worktrees', '--force-dirty'],
+      repoDir,
+      { GUARDEX_GH_BIN: path.join(fakeBin, 'gh'), GUARDEX_PRUNE_NOW_EPOCH: '0' }
+    );
+    assert.equal(res.status, 0, `prune must exit 0: ${res.stderr}`);
+    assert.ok(fs.existsSync(wt), 'a live foreign claim must keep the worktree');
+    assert.match(res.stdout, /Skipping actively locked worktree/);
+  });
+
+  // Runs the guard's own removal step on a linked worktree whose registry `change` edited.
+  function pruneWithRegistry(branch, change, { commit = false, merge = false } = {}) {
+    const repoDir = repoWithCommittedLocks();
+    const wt = makeLinkedWorktree(repoDir, branch);
+    const registry = path.join(wt, '.omx', 'state', 'agent-file-locks.json');
+    const state = JSON.parse(fs.readFileSync(registry, 'utf8'));
+    change(state.locks);
+    fs.writeFileSync(registry, JSON.stringify(state));
+    if (commit) {
+      const res = cp.spawnSync('git', ['-C', wt, 'commit', '--no-verify', '-am', 'registry'], { encoding: 'utf8' });
+      assert.equal(res.status, 0, res.stderr);
+    }
+    if (merge) {
+      const res = cp.spawnSync('git', ['-C', repoDir, 'merge', '--ff-only', branch], { encoding: 'utf8' });
+      assert.equal(res.status, 0, res.stderr);
+    }
+    const sha = cp.spawnSync('git', ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+    const { fakeBin } = fakeGhMerged(branch, sha);
+    const res = runWorktreePrune(
+      ['--base', 'main', '--include-clean-linked-worktrees', '--include-pr-merged', '--force-dirty'],
+      repoDir,
+      { GUARDEX_GH_BIN: path.join(fakeBin, 'gh'), GUARDEX_PRUNE_NOW_EPOCH: '0' }
+    );
+    return { wt, res };
+  }
+
+  for (const merge of [false, true]) {
+    test(`a foreign claim first committed on the worktree branch keeps the worktree (merged: ${merge})`, () => {
+      const { wt, res } = pruneWithRegistry(
+        'feat/committed-claim',
+        (locks) => {
+          locks['src/live.js'] = { branch: 'agent/other-active-agent', claimed_at: new Date().toISOString() };
+        },
+        { commit: true, merge }
+      );
+      assert.ok(fs.existsSync(wt), `stdout: ${res.stdout}`);
+      assert.match(res.stdout, /Skipping actively locked worktree/);
+    });
+  }
+
+  test('a malformed claim keeps the worktree', () => {
+    const { wt, res } = pruneWithRegistry('feat/null-claim', (locks) => {
+      locks['src/broken.js'] = null;
+    });
+    assert.ok(fs.existsSync(wt), `stdout: ${res.stdout}`);
+    assert.match(res.stderr, /Cannot safely inspect active locks/);
+  });
+
   test('agent/* managed worktree with self-owned locks is still pruned (sanity check)', () => {
     // Sanity-check: the original agent/* path via --include-pr-merged is
     // unaffected by the fix. Use a managed path + merged PR to trigger removal.
