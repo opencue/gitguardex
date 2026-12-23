@@ -1304,7 +1304,19 @@ try:
             print(f"[agent-worktree-prune] [dry-run] {' '.join(command)}")
             raise SystemExit(0)
 
+        real_worktree = os.path.realpath(worktree)
+        had_git_file = os.path.lexists(os.path.join(real_worktree, '.git'))
         result = subprocess.run(command, check=False)
+        if result.returncode != 0 and had_git_file and os.path.islink(worktree):
+            # The worktree was moved and a link left in its place: git empties the
+            # directory, then fails to rmdir the link. rmdir refuses anything left.
+            # Without .git before, git did not empty it (an unmounted disk, say).
+            try:
+                os.rmdir(real_worktree)
+                os.unlink(worktree)
+                raise SystemExit(0)
+            except OSError:
+                pass
         raise SystemExit(0 if result.returncode == 0 else 1)
 except (OSError, subprocess.CalledProcessError):
     print(
