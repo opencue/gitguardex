@@ -58,11 +58,14 @@ defineSpawnSuite('auto-commit leaves the lock registry out', () => {
       });
     }
 
-    test(`${name}: a staged removal of the registry is committed`, () => {
-      const repo = repoWith({ tracked: true, ignored: true });
-      git(repo, 'rm', '-q', '-f', '--cached', REGISTRY);
-      commit(repo);
-      assert.equal(git(repo, 'ls-files', REGISTRY), '');
-    });
+    for (const ignored of [true, false]) {
+      test(`${name}: a staged removal of the registry is committed (ignored: ${ignored})`, () => {
+        const repo = repoWith({ tracked: true, ignored });
+        git(repo, 'rm', '-q', '-f', '--cached', REGISTRY);
+        commit(repo);
+        assert.equal(git(repo, 'ls-tree', '-r', '--name-only', 'HEAD', REGISTRY), '');
+        assert.ok(fs.existsSync(path.join(repo, REGISTRY)), 'the local file stays');
+      });
+    }
   }
 });

@@ -142,18 +142,27 @@ function claimLocksForAutoCommit(repoRoot, worktreePath, branch) {
 }
 
 /**
- * Keep the lock registry out of a commit: it is this machine's state, and every checkout of a commit with it
+ * `git add -A` without the lock registry: it is this machine's state, and every checkout of a commit with it
  * inherits its claims. Excluding it from `git add` fails when `.omx` is ignored. A staged removal stays staged.
  *
- * @param {string} worktreePath Worktree whose index to correct.
+ * @param {string} worktreePath Worktree to stage in.
+ * @throws {Error} When a git step fails.
  */
-function unstageLockRegistry(worktreePath) {
-  const git = (...args) => run('git', ['-C', worktreePath, ...args, '--', LOCK_FILE_RELATIVE], { stdio: 'pipe' });
-  if (git('diff', '--cached', '--quiet', '--diff-filter=d').status !== 1) return;
-  const result = git('reset', '-q');
-  if (result.status !== 0) {
-    throw new Error(`Could not unstage ${LOCK_FILE_RELATIVE} in ${worktreePath}: ${(result.stderr || '').trim()}`);
-  }
+function stageWithoutLockRegistry(worktreePath) {
+  const git = (...args) => run('git', ['-C', worktreePath, ...args], { stdio: 'pipe' });
+  const staged = (filter) =>
+    git('diff', '--cached', '--quiet', `--diff-filter=${filter}`, '--', LOCK_FILE_RELATIVE).status === 1;
+  const must = (...args) => {
+    const result = git(...args);
+    if (result.status !== 0) {
+      throw new Error(`git ${args[0]} failed in ${worktreePath}: ${(result.stderr || result.stdout || '').trim()}`);
+    }
+  };
+
+  const removed = staged('D');
+  must('add', '-A');
+  if (removed) must('rm', '-q', '-f', '--cached', '--ignore-unmatch', '--', LOCK_FILE_RELATIVE);
+  else if (staged('d')) must('reset', '-q', '--', LOCK_FILE_RELATIVE);
 }
 
 /**
@@ -188,11 +197,7 @@ function autoCommitWorktreeForFinish(repoRoot, worktreePath, branch, options) {
   // Hooks may generate files; claim through GX before staging.
   claimLocksForAutoCommit(repoRoot, worktreePath, branch);
 
-  const addResult = run('git', ['-C', worktreePath, 'add', '-A'], { stdio: 'pipe' });
-  if (addResult.status !== 0) {
-    throw new Error(`git add failed in ${worktreePath}: ${(addResult.stderr || addResult.stdout || '').trim()}`);
-  }
-  unstageLockRegistry(worktreePath);
+  stageWithoutLockRegistry(worktreePath);
 
   const stagedHasChanges = run('git', [
     '-C',

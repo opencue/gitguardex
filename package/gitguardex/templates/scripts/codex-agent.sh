@@ -804,9 +804,12 @@ claim_changed_files() {
 # Everything but the lock registry: committed, every checkout would inherit its claims.
 # Excluding it from `git add` fails when .omx is ignored. A staged removal stays staged.
 stage_worktree_changes() {
-  local registry=".omx/state/agent-file-locks.json"
+  local registry=".omx/state/agent-file-locks.json" removed=0
+  git -C "$1" diff --cached --quiet --diff-filter=D -- "$registry" || removed=1
   git -C "$1" add -A
-  if ! git -C "$1" diff --cached --quiet --diff-filter=d -- "$registry"; then
+  if [[ "$removed" -eq 1 ]]; then
+    git -C "$1" rm -q -f --cached --ignore-unmatch -- "$registry"
+  elif ! git -C "$1" diff --cached --quiet --diff-filter=d -- "$registry"; then
     git -C "$1" reset -q -- "$registry"
   fi
 }

@@ -1145,7 +1145,7 @@ remove_worktree_with_lock_guard() {
     return 10
   fi
 
-  python3 - "$shared_lock" "$lock_file" "$repo_root" "$worktree" "$remove_reason" "$branch" "$DRY_RUN" <<'PY'
+  python3 - "$shared_lock" "$lock_file" "$repo_root" "$worktree" "$remove_reason" "$branch" "$DRY_RUN" "$BASE_BRANCH" <<'PY'
 import json
 import os
 import subprocess
@@ -1193,7 +1193,7 @@ def proc_has_live_process(wt_path):
     return False
 
 
-shared_lock, lock_file, repo_root, worktree, remove_reason, branch, dry_run = sys.argv[1:]
+shared_lock, lock_file, repo_root, worktree, remove_reason, branch, dry_run, base_branch = sys.argv[1:]
 try:
     with open(shared_lock, 'a+', encoding='utf-8') as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
@@ -1231,18 +1231,31 @@ try:
             )
             raise SystemExit(10)
 
-        # Claims that are part of the checked-out commit are nobody's: every
-        # checkout of a repository that once committed this file starts with them.
-        committed = subprocess.run(
-            ['git', '-C', worktree, 'show', 'HEAD:.omx/state/agent-file-locks.json'],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
-        )
-        if committed.returncode == 0:
+        # Claims the base branch already had when this branch left it are nobody's:
+        # every checkout of a repository that once committed this file has them.
+        # A claim first committed on this branch still counts, and so does every
+        # claim when the starting commit or its registry cannot be read.
+        for base_ref in (f'refs/heads/{base_branch}', f'refs/remotes/origin/{base_branch}'):
+            fork = subprocess.run(
+                ['git', '-C', worktree, 'merge-base', 'HEAD', base_ref],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, text=True,
+            )
+            if fork.returncode != 0:
+                continue
+            committed = subprocess.run(
+                ['git', '-C', worktree, 'show', f'{fork.stdout.strip()}:.omx/state/agent-file-locks.json'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+            )
+            if committed.returncode != 0:
+                continue
             try:
                 inherited = json.loads(committed.stdout).get('locks', {})
-                locks = {name: entry for name, entry in locks.items() if inherited.get(name) != entry}
+                locks = {
+                    name: entry for name, entry in locks.items()
+                    if not isinstance(entry, dict) or inherited.get(name) != entry
+                }
             except (AttributeError, UnicodeError, json.JSONDecodeError):
-                pass  # unreadable: every claim counts
+                continue
 
         for entry in locks.values():
             if not isinstance(entry, dict):
