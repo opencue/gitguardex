@@ -23,7 +23,8 @@ const {
   maybeSuggestCommand,
   normalizeCommandOrThrow,
   warnDeprecatedAlias,
-  extractFlag
+  extractFlag,
+  commandNames
 } = require('./dispatch');
 const {
   isInteractiveTerminal,
@@ -361,21 +362,45 @@ async function main() {
   if (command === 'ci-init') return require('../ci-init').runCiInitCommand(rest);
   if (command === 'speckit') return require('../speckit').runSpeckitCommand(rest);
 
-  const suggestion = maybeSuggestCommand(command);
+  const suggestion = maybeSuggestCommand(command, commandNames(main));
   if (suggestion) {
     throw new Error(`Unknown command: ${command}. Did you mean '${suggestion}'?`);
   }
   throw new Error(`Unknown command: ${command}`);
 }
 
+// "Run: gx ..." under a failed call. A hint must never change the outcome, so
+// anything that goes wrong while building it is dropped.
+function printSuggestedFix(error) {
+  try {
+    const hint = require('./suggest').suggestFix({
+      argv: normalizeHelpArgv(process.argv.slice(2)),
+      error,
+      exitCode: process.exitCode,
+      dispatcher: String(main)
+    });
+    if (hint) console.error(`[${TOOL_NAME}] ${hint}`);
+  } catch {
+    // The error above already says what failed.
+  }
+}
+
 async function runFromBin() {
   try {
     await main();
+    // Some commands report a bad call themselves and only set the exit code.
+    if (process.exitCode) printSuggestedFix();
   } catch (error) {
     if (printHelpForRejectedHelpFlag(normalizeHelpArgv(process.argv.slice(2)), error)) {
       return;
     }
-    console.error(`[${TOOL_NAME}] ${error.message}`);
+    // A rejected `--token=...` must not be echoed back with its value.
+    const message = String(error.message).replace(
+      /^(Unknown [^\n]*?(?:token|secret|passw|api[-_]?key|authorization|credential)[\w-]*=)\S+/i,
+      '$1***'
+    );
+    console.error(`[${TOOL_NAME}] ${message}`);
+    printSuggestedFix(error);
     process.exitCode = 1;
   }
 }

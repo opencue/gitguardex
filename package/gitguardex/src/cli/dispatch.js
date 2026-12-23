@@ -5,6 +5,7 @@ const {
   SUGGESTIBLE_COMMANDS,
 } = require('../context');
 
+// Edit distance where swapping two neighbouring letters counts as one edit.
 function levenshteinDistance(a, b) {
   const rows = a.length + 1;
   const cols = b.length + 1;
@@ -21,28 +22,56 @@ function levenshteinDistance(a, b) {
         matrix[i][j - 1] + 1,
         matrix[i - 1][j - 1] + cost,
       );
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        matrix[i][j] = Math.min(matrix[i][j], matrix[i - 2][j - 2] + 1);
+      }
     }
   }
   return matrix[a.length][b.length];
 }
 
-function maybeSuggestCommand(command) {
-  let best = null;
-  let bestDistance = Number.POSITIVE_INFINITY;
+// Names that change or remove something. A typo is only turned into one of these
+// when it cannot mean anything else.
+const RISKY_NAME = /force|delete|remove|apply|prune|clean|uninstall|reset|yes|allow|skip|no-verify|merge|finish|ship|release/;
 
-  for (const candidate of SUGGESTIBLE_COMMANDS) {
-    const dist = levenshteinDistance(command, candidate);
-    if (dist < bestDistance) {
-      bestDistance = dist;
-      best = candidate;
-    }
+// A dropped letter, a doubled letter, two swapped letters, or only `-` differs.
+function isUnmistakable(typed, name) {
+  if (typed.replace(/-/g, '') === name.replace(/-/g, '')) return true;
+  if (levenshteinDistance(typed, name) !== 1) return false;
+  if (typed.length < name.length) return true;
+  if (typed.length === name.length) return [...typed].sort().join('') === [...name].sort().join('');
+  return [...typed].some(
+    (char, i) => char === typed[i + 1] && typed.slice(0, i) + typed.slice(i + 1) === name,
+  );
+}
+
+// The one candidate close enough to `typed`, or null (none, or a tie).
+function closest(typed, candidates) {
+  const bare = (value) => value.replace(/^--/, '');
+  const scored = [];
+  for (const candidate of new Set(candidates)) {
+    const name = bare(candidate);
+    const limit = name.length <= 2 ? 0 : name.length <= 4 ? 1 : 2;
+    const distance = levenshteinDistance(bare(typed), name);
+    if (distance > limit || candidate === typed) continue;
+    // `--no-x` is the opposite of `--x`, never a typo of it.
+    if (name.startsWith('no-') !== bare(typed).startsWith('no-')) continue;
+    if (RISKY_NAME.test(name) && !isUnmistakable(bare(typed), name)) continue;
+    scored.push({ candidate, distance });
   }
+  scored.sort((a, b) => a.distance - b.distance);
+  if (!scored.length || scored[1]?.distance === scored[0].distance) return null;
+  return scored[0].candidate;
+}
 
-  if (best && bestDistance <= 2) {
-    return best;
-  }
+// Every command the dispatcher routes, read from its source.
+function commandNames(dispatcher) {
+  return Array.from(String(dispatcher).matchAll(/command === '([a-z][a-z-]*)'/g), (m) => m[1])
+    .filter((name) => name !== 'internal');
+}
 
-  return null;
+function maybeSuggestCommand(command, candidates = SUGGESTIBLE_COMMANDS) {
+  return closest(command, candidates);
 }
 
 function normalizeCommandOrThrow(command) {
@@ -79,6 +108,8 @@ function extractFlag(args, ...names) {
 
 module.exports = {
   levenshteinDistance,
+  closest,
+  commandNames,
   maybeSuggestCommand,
   normalizeCommandOrThrow,
   warnDeprecatedAlias,
