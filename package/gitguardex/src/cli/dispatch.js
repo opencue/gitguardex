@@ -54,14 +54,14 @@ function closest(typed, candidates) {
     const limit = name.length <= 2 ? 0 : name.length <= 4 ? 1 : 2;
     const distance = levenshteinDistance(bare(typed), name);
     if (distance > limit || candidate === typed) continue;
-    // `--no-x` (also typed `--nox`) is the opposite of `--x`, never a typo of it.
-    if (name.startsWith('no') !== bare(typed).startsWith('no')) continue;
     scored.push({ candidate, name, distance });
   }
   scored.sort((a, b) => a.distance - b.distance);
   if (!scored.length || scored[1]?.distance === scored[0].distance) return null;
-  // Judged last: dropping a risky name earlier would promote a farther one.
+  // Judged last: dropping a name earlier would promote a farther one.
   const [best] = scored;
+  // `--no-x` (also typed `--nox`) is the opposite of `--x`, never a typo of it.
+  if (bare(typed).startsWith('no') && !best.name.startsWith('no')) return null;
   if (RISKY_NAME.test(best.name) && !isUnmistakable(bare(typed), best.name)) return null;
   return best.candidate;
 }

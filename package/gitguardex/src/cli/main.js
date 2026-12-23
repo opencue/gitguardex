@@ -398,10 +398,13 @@ async function runFromBin() {
     const { redact } = require('./suggest');
     const typed = process.argv.slice(2);
     const masked = redact(typed);
-    const message = typed.reduce(
-      (text, arg, index) => (masked[index] === arg ? text : text.split(arg).join(masked[index])),
-      String(error.message)
-    );
+    const message = typed.reduce((text, arg, index) => {
+      if (masked[index] === arg) return text;
+      // An error may name only the value of `--token=value`.
+      const value = /^-[^=\s]+=(.+)$/s.exec(arg)?.[1];
+      const cleaned = text.split(arg).join(masked[index]);
+      return value ? cleaned.split(value).join('***') : cleaned;
+    }, String(error.message));
     console.error(`[${TOOL_NAME}] ${message}`);
     printSuggestedFix(error);
     process.exitCode = 1;
