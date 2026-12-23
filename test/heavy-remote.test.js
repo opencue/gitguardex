@@ -21,7 +21,7 @@ ns = runpy.run_path(sys.argv[1])
 impl = ns["run"].__globals__
 root = Path(sys.argv[2])
 gib = impl["GIB"]
-for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE", "GUARDEX_HEAVY_REMOTE"):
+for name in ("GUARDEX_HEAVY_ACTIVE", "GUARDEX_HEAVY_REQUIRE_SCOPE", "GUARDEX_HEAVY_REMOTE", "GUARDEX_HEAVY_LOCAL"):
     os.environ.pop(name, None)
 os.environ.update(GUARDEX_HEAVY_QUEUE="1", GUARDEX_HEAVY_WAIT_SECONDS="0")
 impl["queue_dir"] = lambda: root / "slots"
@@ -187,3 +187,56 @@ assert ns["run"](["pnpm", "run", "deploy"]) == 137 and len(local) == 1, "never a
     );
   }
 );
+
+test('GUARDEX_HEAVY_LOCAL=0 runs builds and tests on the check server, never here', { skip: !linux }, (t) => {
+  python(
+    t,
+    `
+os.environ["GUARDEX_HEAVY_LOCAL"] = "0"
+room = 1
+answer("exit 3")
+assert ns["run"](check) == 3
+assert calls() == [f"{repo}|0|--db|pnpm test"], "the launcher may wait in the server's line"
+answer("exit 0")
+assert ns["run"](["bash", "-c", "cd web && pnpm run build"]) == 0 and len(calls()) == 1, "a build goes there too"
+
+(repo / "new").write_text("x")
+assert ns["run"](check) == 78 and not calls(), "uncommitted files are only here"
+(repo / "new").unlink()
+for text in ("pnpm test; rm x", "pnpm test | tail", "make all", "pnpm build && vercel deploy"):
+    assert ns["run"](["bash", "-c", text]) == 78 and not calls(), text
+for status, asked in ((75, 1), (96, 1)):
+    answer(f"exit {status}")
+    assert ns["run"](check) == 75 and len(calls()) == asked
+answer("exec sleep 20")
+assert ns["run"](check, 1) == 124
+calls()
+git("config", "--unset", "guardex.heavyRemote")
+assert ns["run"](check) == 78 and not calls()
+os.environ["GUARDEX_HEAVY_QUEUE"] = "0"
+assert ns["run"](check) == 78, "switching the queue off is no way around it"
+assert not local, "nothing ran on this machine"
+os.environ["GUARDEX_HEAVY_LOCAL"] = "1"
+assert ns["run"](check) == 0 and local == [check]
+`
+  );
+});
+
+test('a dev server is no build or test, so it stays on this machine', { skip: !linux }, (t) => {
+  python(
+    t,
+    `
+def dev(text):
+    return ns["is_dev_server"](["bash", "-c", text])
+for text in ("pnpm dev", "cd web && pnpm run dev", "pnpm --filter web dev --port 3000", "npx vite", "vite --port 4000", "npx vite > dev.log 2>&1",
+             "pnpm exec next dev", "npm run dev:web"):
+    assert dev(text), text
+for text in ("pnpm test", "vite build", "pnpm exec vitest run", "pnpm build && pnpm dev", "pnpm gate", "make dev-tools",
+             "npx tsc -b"):
+    assert not dev(text), text
+os.environ["GUARDEX_HEAVY_LOCAL"] = "0"
+room = 1
+assert ns["run"](["pnpm", "dev"]) == 0 and local == [["pnpm", "dev"]] and not calls()
+`
+  );
+});

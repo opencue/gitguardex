@@ -95,6 +95,18 @@ returns the command's exit status, or 96 when there is no result. gx sets
 gx asks again after 15 seconds, and after 5 minutes when there was no result. On SIGTERM the
 launcher must stop the check on the server as well.
 
+### No builds or tests on this machine
+
+`GUARDEX_HEAVY_LOCAL=0` in `~/.config/gitguardex/heavy.env` keeps every `gx run-heavy` job off the machine, for all
+agents and repositories at once: the heavy-command hook sends their builds and tests through `gx run-heavy`. Dev servers
+(`pnpm dev`, `vite`) still start here. Plain checks, and here also `build` scripts, go to the check server above; the
+files a build makes stay there. gx sets `GUARDEX_HEAVY_REMOTE_NOWAIT=0`, so the launcher may wait in the server's own
+line, and the server decides by its free memory how many run at once.
+
+A job that cannot go there is not run: exit 78 when a retry changes nothing (no `guardex.heavyRemote`, not a plain
+check, uncommitted files), 75 when the server is taken or gives no result. gx says which, and that the job must be
+reported as not run. For one job the owner wants here: `GUARDEX_HEAVY_LOCAL=1 gx run-heavy -- <command>`.
+
 Before a queued job, `gx run-heavy` names other open branches that change the same files (`gx overlap`), once per
 commit in half an hour, on stderr. It takes a few seconds, at most 20, and never changes the job's result;
 `GUARDEX_OVERLAP_HINT=0` turns it off. It sees commits, not edits that are not committed yet.
