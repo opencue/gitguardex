@@ -393,7 +393,7 @@ defineSpawnSuite('prune safety — Finding 5: non-agent/work branch with self-ow
     const sha = cp.spawnSync('git', ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
     const { fakeBin } = fakeGhMerged(branch, sha);
     const res = runWorktreePrune(
-      ['--base', 'main', '--include-clean-linked-worktrees', '--include-merged-linked-worktrees', '--force-dirty'],
+      ['--base', 'main', '--include-clean-linked-worktrees', '--include-pr-merged', '--force-dirty'],
       repoDir,
       { GUARDEX_GH_BIN: path.join(fakeBin, 'gh'), GUARDEX_PRUNE_NOW_EPOCH: '0' }
     );
