@@ -795,11 +795,15 @@ REMOTE_BUSY = 75  # the launcher's answers: another check runs there; no result 
 REMOTE_NO_RESULT = 96
 REMOTE_PAUSE = {REMOTE_BUSY: 15, REMOTE_NO_RESULT: 300}  # seconds before any job of this machine asks again
 CHECK_SCRIPT = re.compile(r"(?:test|tests|typecheck|type-check|lint|check-types)(?::[\w-]+)*")
+BUILD_SCRIPT = re.compile(r"build(?::[\w-]+)*")
 CHANGES_FILES = re.compile(r"watch|fix|update|write|e2e|(?:^|:)ui(?:$|:)")
 
 
-def is_check(words):
-    """Whether one command only reads the code and reports: its exit status and output are the whole result."""
+def is_check(words, builds=False):
+    """Whether one command only reads the code and reports: its exit status and output are the whole result.
+
+    With `builds` a package's build script counts too: then only whether it builds matters, not its files.
+    """
     program, *args = words
     if program == "node":
         return args[:1] == ["--test"] and not any(CHANGES_FILES.search(arg) for arg in args if arg.startswith("-"))
@@ -823,19 +827,24 @@ def is_check(words):
         return "--noEmit" in args
     if program == "vitest":
         return args[:1] == ["run"]
+    if builds and BUILD_SCRIPT.fullmatch(program):
+        return not CHANGES_FILES.search(program)
     return bool(CHECK_SCRIPT.fullmatch(program)) and not CHANGES_FILES.search(program)
 
 
-def remote_check(command):
+def shell_text(command):
+    if len(command) == 3 and os.path.basename(command[0]) in ("bash", "sh") and command[1] in ("-c", "-lc"):
+        return command[2].strip()
+    return shlex.join(command)
+
+
+def remote_check(command, builds=False):
     """The command as shell text if another machine can run it on a copy of the repository, or None.
 
     Only plain checks inside the repository: no redirection, variables, substitution or outside paths,
     whose meaning or result would stay on the other machine.
     """
-    if len(command) == 3 and os.path.basename(command[0]) in ("bash", "sh") and command[1] in ("-c", "-lc"):
-        text = command[2].strip()
-    else:
-        text = shlex.join(command)
+    text = shell_text(command)
     if re.search(r"[$`;|<>()~\\\n]", text) or "&" in text.replace("&&", ""):
         return None
     try:
@@ -855,10 +864,10 @@ def remote_check(command):
     checks = [step for step in steps if step[:1] != ["cd"]]
     if not checks or not all(steps) or any(step[0] == "cd" and len(step) != 2 for step in steps):
         return None
-    return text if all(is_check(step) for step in checks) else None
+    return text if all(is_check(step, builds) for step in checks) else None
 
 
-def load_remote(command):
+def load_remote(command, builds=False):
     """(launcher, repository, shell text) when this job may run on the repository's check server, or None.
 
     `git config guardex.heavyRemote "<launcher> [args]"` names a program that runs one shell command on
@@ -868,7 +877,7 @@ def load_remote(command):
     """
     if os.environ.get("GUARDEX_HEAVY_REMOTE") == "0":
         return None
-    text = remote_check(command)
+    text = remote_check(command, builds)
     if not text:
         return None
 
@@ -945,6 +954,72 @@ def run_remote(directory, remote, before=lambda: None):
         return None
     finally:
         os.close(fd)
+
+
+LOCAL_OFF = 78  # this machine does not run the job and a retry changes nothing (EX_CONFIG); 75 means "try again"
+DEV_SERVER = re.compile(r"(?:^|[\s/])(?:(?:vite|next|astro)(?=\s|$)"
+                        r"|(?:pnpm|npm|yarn|bun)\s(?:.*\s)?dev(?:[:.-][\w:.-]+)?(?:\s|$))")
+BUILD_OR_TEST = re.compile(r"\b(?:build|tests?|vitest|jest|playwright|tsc|typecheck|type-check|gate)\b")
+
+
+def is_dev_server(command):
+    """A dev server is development itself, so it stays on this machine; not when a build or test comes with it."""
+    text = re.sub(r"(?:^|(?<=[\s;&]))cd\s+[^\s;&|]+", "", shell_text(command))  # a folder's name says nothing
+    return bool(DEV_SERVER.search(text)) and not BUILD_OR_TEST.search(text)
+
+
+def run_elsewhere(command, seconds=None):
+    """GUARDEX_HEAVY_LOCAL=0: builds and tests run on the repository's check server, never on this machine."""
+    def tell(text):
+        print(f"[gx] {text}", file=sys.stderr)
+
+    tell("Builds and tests are switched off on this machine (GUARDEX_HEAVY_LOCAL=0, set by its owner). "
+         "They run on the check server only. Do not work around this.")
+    remote = load_remote(command, builds=True)
+    if not remote:
+        tell("Not run: this repository has no check server (git config guardex.heavyRemote), or the command is more than a "
+             "plain check. Put the prefix right before the check, without variables or paths outside the repository: "
+             "`gx run-heavy -- pnpm test > test.log 2>&1`. Otherwise go on without it, let the CI of the pull request "
+             "decide, and report it as not run, never as passed. Do not retry the same command.")
+        return LOCAL_OFF
+    launcher, top, text = remote
+    if not committed(top):
+        tell("Not run: the check server gets the committed head, and there are uncommitted or untracked files. "
+             "Commit on your branch first, then run the same command again.")
+        return LOCAL_OFF
+    # The server keeps the line and decides by its own memory how many checks run at once: 0 lets the launcher wait there.
+    # A launcher that cannot wait answers 75 at once; then it is asked again until our own time is up.
+    environment = {**os.environ, "GUARDEX_HEAVY_REMOTE_NOWAIT": "0"}
+    deadline = time.monotonic() + int(os.environ.get("GUARDEX_HEAVY_WAIT_SECONDS", "120"))
+    leaving = (signal.SIGTERM, signal.SIGHUP)
+    previous = {signum: signal.signal(signum, lambda number, _frame: sys.exit(128 + number)) for signum in leaving}
+    try:
+        while True:
+            with subprocess.Popen([*launcher, text], cwd=top, env=environment, stdin=subprocess.DEVNULL) as child:
+                try:
+                    status = child.wait(timeout=seconds)
+                except BaseException as error:  # stopped, or out of time: the launcher stops the check on the server too
+                    child.terminate()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        child.wait(timeout=5)
+                    child.kill()
+                    if isinstance(error, subprocess.TimeoutExpired):
+                        tell(f"Stopped after {seconds} s.")
+                        return 124
+                    raise
+            if status not in REMOTE_PAUSE:
+                tell(f"Ran on the check server: exit {exit_status(status)}.")
+                return exit_status(status)
+            left = deadline - time.monotonic()
+            if status == REMOTE_NO_RESULT or left <= 0:
+                break
+            time.sleep(min(REMOTE_PAUSE[REMOTE_BUSY], left))
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    tell(f"Not run: the check server {'gave no result' if status == REMOTE_NO_RESULT else 'has no free place'}. "
+         "Try again later, or go on and report it as not run, never as passed.")
+    return 75
 
 
 def ancestors(pid=None):
@@ -1335,6 +1410,8 @@ def run(command, seconds=None, retried=False):
     strict = require_scope()
     if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
         return execute(command, seconds)
+    if os.environ.get("GUARDEX_HEAVY_LOCAL") == "0" and not is_dev_server(command):
+        return run_elsewhere(command, seconds)
     if os.environ.get("GUARDEX_HEAVY_QUEUE") == "0":
         return scope_unavailable() if strict else execute(command, seconds)
     if strict and os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1":

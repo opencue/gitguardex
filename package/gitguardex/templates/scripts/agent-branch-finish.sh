@@ -27,6 +27,14 @@ OPENSPEC_TASKS_RECONCILER="${GUARDEX_FINISH_OPENSPEC_TASKS_RECONCILER:-${FINISH_
 PREFLIGHT_ENABLED_RAW="${GUARDEX_FINISH_PREFLIGHT:-true}"
 PREFLIGHT_SCRIPT_RAW="${GUARDEX_FINISH_PREFLIGHT_SCRIPT:-scripts/agent-preflight.sh}"
 PREFLIGHT_REQUIRED_RAW="${GUARDEX_FINISH_REQUIRE_PREFLIGHT:-false}"
+
+# GUARDEX_HEAVY_LOCAL=0, from the environment or this machine's heavy.env (src/heavy/run.py reads the same file).
+heavy_local_off() {
+  local config="${XDG_CONFIG_HOME:-}"
+  [[ "$config" == /* ]] || config="${HOME:-}/.config"
+  if [[ -n "${GUARDEX_HEAVY_LOCAL:-}" ]]; then [[ "$GUARDEX_HEAVY_LOCAL" == 0 ]]; return; fi
+  grep -qE '^[[:space:]]*GUARDEX_HEAVY_LOCAL=0[[:space:]]*$' "$config/gitguardex/heavy.env" 2>/dev/null
+}
 PREFLIGHT_CACHE_ENABLED_RAW="${GUARDEX_FINISH_PREFLIGHT_CACHE:-true}"
 PREFLIGHT_LOCK_TIMEOUT_S="${GUARDEX_FINISH_PREFLIGHT_LOCK_TIMEOUT_S:-1800}"
 # This invocation's mode must not leak into tests or any nested finish command.
@@ -1348,6 +1356,18 @@ run_preflight_checks() (
     finish_progress complete preflight "passed"
     echo "[agent-branch-finish] Pre-flight passed." >&2
     return 0
+  fi
+  # 78 with builds and tests switched off on this machine: nothing ran, so nothing failed. The pull request's CI decides,
+  # so only a finish that goes through a pull request may go on, and not where the preflight stands in for that CI.
+  if [[ "$preflight_status" -eq 78 && ${#runner[@]} -gt 0 && "${PREFLIGHT_REQUIRED:-0}" != "1" ]] && heavy_local_off; then
+    if [[ "${MERGE_MODE:-}" == "pr" ]]; then
+      finish_progress skipped preflight "builds and tests are off on this machine"
+      echo "[agent-branch-finish] Pre-flight NOT RUN: builds and tests are off on this machine (GUARDEX_HEAVY_LOCAL=0). The pull request's CI decides." >&2
+      return 0
+    fi
+    finish_progress failed preflight "builds and tests are off on this machine"
+    echo "[agent-branch-finish] Pre-flight NOT RUN: builds and tests are off on this machine (GUARDEX_HEAVY_LOCAL=0); refusing push without a pull request. Use --via-pr, so its CI checks the change." >&2
+    return 1
   fi
   finish_progress failed preflight "preflight exited with status ${preflight_status}"
   echo "[agent-branch-finish] Pre-flight FAILED; refusing push. Override with --no-preflight if you really mean it." >&2
