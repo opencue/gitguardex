@@ -56,12 +56,14 @@ function closest(typed, candidates) {
     if (distance > limit || candidate === typed) continue;
     // `--no-x` is the opposite of `--x`, never a typo of it.
     if (name.startsWith('no-') !== bare(typed).startsWith('no-')) continue;
-    if (RISKY_NAME.test(name) && !isUnmistakable(bare(typed), name)) continue;
-    scored.push({ candidate, distance });
+    scored.push({ candidate, name, distance });
   }
   scored.sort((a, b) => a.distance - b.distance);
   if (!scored.length || scored[1]?.distance === scored[0].distance) return null;
-  return scored[0].candidate;
+  // Judged last: dropping a risky name earlier would promote a farther one.
+  const [best] = scored;
+  if (RISKY_NAME.test(best.name) && !isUnmistakable(bare(typed), best.name)) return null;
+  return best.candidate;
 }
 
 // Every command the dispatcher routes, read from its source.

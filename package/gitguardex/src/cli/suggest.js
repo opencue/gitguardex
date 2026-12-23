@@ -120,8 +120,10 @@ function candidatesFor(command, error, dispatcher) {
 
 // Outside a repository: name the direct subfolder(s) that are one.
 function repositoryHint(argv, cwd) {
-  const targetAt = argv.findIndex((arg) => arg === '--target' || arg === '-t');
-  const base = targetAt >= 0 && argv[targetAt + 1] ? argv[targetAt + 1] : '.';
+  let targetAt = argv.findIndex((arg) => arg.startsWith('--target='));
+  const prefix = targetAt >= 0 ? '--target=' : '';
+  if (!prefix) targetAt = argv.findIndex((arg) => arg === '--target' || arg === '-t') + 1 || -1;
+  const base = argv[targetAt]?.slice(prefix.length) || '.';
   let entries;
   try {
     entries = fs.readdirSync(path.resolve(cwd, base), { withFileTypes: true });
@@ -142,7 +144,7 @@ function repositoryHint(argv, cwd) {
   const [repo] = repos;
   if (targetAt >= 0) {
     const fixed = argv.slice();
-    fixed[targetAt + 1] = repo;
+    fixed[targetAt] = `${prefix}${repo}`;
     return `The only git repository there is ${quote(repo)}. Run: ${commandLine(fixed)}`;
   }
   const folder = repo.startsWith('-') ? `./${repo}` : repo;

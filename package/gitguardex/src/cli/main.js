@@ -396,7 +396,7 @@ async function runFromBin() {
     }
     // A rejected `--token=...` must not be echoed back with its value.
     const message = String(error.message).replace(
-      /^(Unknown [^\n]*?(?:token|secret|passw|api[-_]?key|authorization|credential)[\w-]*=)\S+/i,
+      /^(Unknown [^\n]*?(?:token|secret|passw|api[-_]?key|authorization|credential)[\w-]*=)[\s\S]+/i,
       '$1***'
     );
     console.error(`[${TOOL_NAME}] ${message}`);

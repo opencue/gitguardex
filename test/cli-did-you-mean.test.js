@@ -50,11 +50,17 @@ test('secrets are masked and nothing is suggested without a clear winner', () =>
   assert.match(secret.stderr, /Run: gx cleanup '--token=\*\*\*' --dry-run/);
   assert.doesNotMatch(secret.stderr, /hunter2/);
 
+  const spaced = gx(['cleanup', '--token=Bearer hunter2'], repo);
+  assert.match(spaced.stderr, /Unknown option: --token=\*\*\*/);
+  assert.doesNotMatch(spaced.stderr, /hunter2/);
+
   for (const args of [['zzz'], ['cleanup', '--forse']]) {
     assert.doesNotMatch(gx(args, repo).stderr, /Run: gx/, args.join(' '));
   }
   assert.equal(closest('--forse', ['--force']), null);
   assert.equal(closest('--forc', ['--force']), '--force');
+  // The nearest name decides, also when it is too risky to offer.
+  assert.equal(closest('--delate', ['--delete', '--delay']), null);
   assert.equal(closest('--wait-for-merge', ['--no-wait-for-merge']), null);
 });
 
@@ -63,4 +69,21 @@ test('outside a repository the only nested one is named', () => {
   const result = gx(['cleanup', '--dry-run'], root);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Run: cd app && gx cleanup --dry-run/);
+});
+
+test('a repository hint rewrites --target and lists several repositories', () => {
+  const { suggestFix } = require('../package/gitguardex/src/cli/suggest');
+  const { root, repo } = tempWorkspace();
+  const error = new Error('Target is not inside a git repository');
+  const hint = (argv) => suggestFix({ argv, error, dispatcher: '', cwd: root });
+  assert.match(
+    hint(['cleanup', '--target', root]),
+    new RegExp(`Run: gx cleanup --target ${repo}$`)
+  );
+  assert.match(
+    hint(['cleanup', `--target=${root}`]),
+    new RegExp(`Run: gx cleanup --target=${repo}$`)
+  );
+  fs.mkdirSync(path.join(root, 'other', '.git'), { recursive: true });
+  assert.equal(hint(['cleanup']), 'Git repositories here: app, other. Run gx from inside one.');
 });
