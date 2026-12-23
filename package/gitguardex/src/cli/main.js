@@ -396,10 +396,12 @@ async function runFromBin() {
     }
     // A rejected argument that carries a secret must not be echoed back.
     const { redact } = require('./suggest');
-    const message = process.argv.slice(2).reduce((text, arg) => {
-      const [masked] = redact([arg]);
-      return masked === arg ? text : text.split(arg).join(masked);
-    }, String(error.message));
+    const typed = process.argv.slice(2);
+    const masked = redact(typed);
+    const message = typed.reduce(
+      (text, arg, index) => (masked[index] === arg ? text : text.split(arg).join(masked[index])),
+      String(error.message)
+    );
     console.error(`[${TOOL_NAME}] ${message}`);
     printSuggestedFix(error);
     process.exitCode = 1;

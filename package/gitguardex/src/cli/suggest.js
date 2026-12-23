@@ -25,7 +25,8 @@ function redact(args) {
     const pair = /^([^=\s]+)=(.*)$/s.exec(arg);
     if (pair && SECRET_NAME.test(pair[1])) return `${pair[1]}=***`;
     const previous = String(args[index - 1] || '');
-    const isValue = previous.startsWith('-') && SECRET_NAME.test(previous) && !arg.startsWith('-');
+    const isValue =
+      /^-[^=]*$/.test(previous) && SECRET_NAME.test(previous) && arg !== '' && !arg.startsWith('-');
     if (isValue || SECRET_VALUE.test(pair ? pair[2] : arg) || SECRET_VALUE.test(arg)) return '***';
     return arg;
   });

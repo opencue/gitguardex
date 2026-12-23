@@ -67,9 +67,20 @@ test('secrets are masked and nothing is suggested without a clear winner', () =>
   }
   assert.equal(closest('--forse', ['--force']), null);
   assert.equal(closest('--forc', ['--force']), '--force');
+  assert.equal(closest('--nostage', ['--stage', '--no-stage']), '--no-stage');
+  assert.equal(closest('--nostage', ['--stage']), null);
   // The nearest name decides, also when it is too risky to offer.
   assert.equal(closest('--delate', ['--delete', '--delay']), null);
   assert.equal(closest('--wait-for-merge', ['--no-wait-for-merge']), null);
+});
+
+test('only the value of a secret flag is masked', () => {
+  const { redact } = require('../package/gitguardex/src/cli/suggest');
+  assert.deepEqual(redact(['--token', 'hunter2', 'a.js']), ['--token', '***', 'a.js']);
+  assert.deepEqual(redact(['--branch=agent/token-fix', 'a.js']), [
+    '--branch=agent/token-fix',
+    'a.js'
+  ]);
 });
 
 test('outside a repository the only nested one is named', () => {

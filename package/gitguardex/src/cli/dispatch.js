@@ -54,8 +54,8 @@ function closest(typed, candidates) {
     const limit = name.length <= 2 ? 0 : name.length <= 4 ? 1 : 2;
     const distance = levenshteinDistance(bare(typed), name);
     if (distance > limit || candidate === typed) continue;
-    // `--no-x` is the opposite of `--x`, never a typo of it.
-    if (name.startsWith('no-') !== bare(typed).startsWith('no-')) continue;
+    // `--no-x` (also typed `--nox`) is the opposite of `--x`, never a typo of it.
+    if (name.startsWith('no') !== bare(typed).startsWith('no')) continue;
     scored.push({ candidate, name, distance });
   }
   scored.sort((a, b) => a.distance - b.distance);
