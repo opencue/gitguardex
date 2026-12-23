@@ -1358,11 +1358,16 @@ run_preflight_checks() (
     return 0
   fi
   # 78 with builds and tests switched off on this machine: nothing ran, so nothing failed. The pull request's CI decides,
-  # except where the preflight stands in for that CI.
+  # so only a finish that goes through a pull request may go on, and not where the preflight stands in for that CI.
   if [[ "$preflight_status" -eq 78 && ${#runner[@]} -gt 0 && "${PREFLIGHT_REQUIRED:-0}" != "1" ]] && heavy_local_off; then
-    finish_progress skipped preflight "builds and tests are off on this machine"
-    echo "[agent-branch-finish] Pre-flight NOT RUN: builds and tests are off on this machine (GUARDEX_HEAVY_LOCAL=0). The pull request's CI decides." >&2
-    return 0
+    if [[ "${MERGE_MODE:-}" == "pr" ]]; then
+      finish_progress skipped preflight "builds and tests are off on this machine"
+      echo "[agent-branch-finish] Pre-flight NOT RUN: builds and tests are off on this machine (GUARDEX_HEAVY_LOCAL=0). The pull request's CI decides." >&2
+      return 0
+    fi
+    finish_progress failed preflight "builds and tests are off on this machine"
+    echo "[agent-branch-finish] Pre-flight NOT RUN: builds and tests are off on this machine (GUARDEX_HEAVY_LOCAL=0); refusing push without a pull request. Use --via-pr, so its CI checks the change." >&2
+    return 1
   fi
   finish_progress failed preflight "preflight exited with status ${preflight_status}"
   echo "[agent-branch-finish] Pre-flight FAILED; refusing push. Override with --no-preflight if you really mean it." >&2

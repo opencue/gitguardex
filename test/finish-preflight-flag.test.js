@@ -1581,6 +1581,43 @@ test('a mandatory relative preflight executes the trusted base script and its re
   }
 });
 
+test('with builds off on the machine only a pull-request finish goes on without its preflight', (t) => {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-preflight-off-'));
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+  cp.execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repoDir });
+  cp.execFileSync('git', ['config', 'user.name', 'Guardex Test'], { cwd: repoDir });
+  cp.execFileSync('git', ['config', 'user.email', 'guardex@example.test'], { cwd: repoDir });
+  fs.mkdirSync(path.join(repoDir, 'scripts'));
+  fs.writeFileSync(path.join(repoDir, 'scripts/agent-preflight.sh'), '#!/usr/bin/env bash\necho ran\n', { mode: 0o755 });
+  commitAll(repoDir, 'preflight');
+  const switchStart = script.indexOf('heavy_local_off() {');
+  const finish = (mode, local) => cp.spawnSync('bash', ['-c', [
+    script.slice(switchStart, script.indexOf('\n}\n', switchStart) + 2),
+    extractPreflightFunctions(),
+    'finish_progress() { :; }',
+    'run_guardex_cli() { return 78; }',
+    'CLI_ENTRY=stub',
+    'PREFLIGHT_ENABLED=1',
+    'PREFLIGHT_REQUIRED=0',
+    'PREFLIGHT_SCRIPT_RAW=scripts/agent-preflight.sh',
+    `MERGE_MODE=${mode}`,
+    'start_ref=main',
+    'run_preflight "$1"',
+  ].join('\n'), 'preflight-off-test', repoDir], {
+    encoding: 'utf8',
+    env: { ...process.env, GUARDEX_HEAVY_LOCAL: local },
+  });
+  const viaPr = finish('pr', '0');
+  assert.equal(viaPr.status, 0, viaPr.stderr);
+  assert.match(viaPr.stderr, /NOT RUN/);
+  for (const mode of ['auto', 'direct']) {
+    const direct = finish(mode, '0');
+    assert.notEqual(direct.status, 0);
+    assert.match(direct.stderr, /--via-pr/);
+  }
+  assert.notEqual(finish('pr', '1').status, 0, 'a 78 without the switch is an ordinary failure');
+});
+
 test('a mandatory preflight rejects a script that only mentions the target variable', () => {
   const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'guardex-preflight-no-protocol-'));
   const preflightPath = path.join(repoDir, 'scripts', 'agent-preflight.sh');
