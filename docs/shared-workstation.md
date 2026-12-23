@@ -105,7 +105,8 @@ line, and the server decides by its free memory how many run at once.
 
 A job that cannot go there is not run: exit 78 when a retry changes nothing (no `guardex.heavyRemote`, not a plain
 check, uncommitted files), 75 when the server is taken or gives no result. gx says which, and that the job must be
-reported as not run. For one job the owner wants here: `GUARDEX_HEAVY_LOCAL=1 gx run-heavy -- <command>`.
+reported as not run. `gx branch finish` then goes on without its preflight, and the pull request's CI decides.
+For one job the owner wants here: `GUARDEX_HEAVY_LOCAL=1 gx run-heavy -- <command>`.
 
 Before a queued job, `gx run-heavy` names other open branches that change the same files (`gx overlap`), once per
 commit in half an hour, on stderr. It takes a few seconds, at most 20, and never changes the job's result;

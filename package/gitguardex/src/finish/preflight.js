@@ -122,6 +122,7 @@ function runPreflight(repoRoot, worktreePath, branch, baseBranch, options = {}) 
   const pm = pickPackageManager(repoRoot);
   const ran = [];
   const failures = [];
+  const notRun = [];
   for (const pkg of touchedPkgs) {
     for (const script of PREFLIGHT_SCRIPTS) {
       if (!pkg.scripts[script]) continue;
@@ -144,6 +145,11 @@ function runPreflight(repoRoot, worktreePath, branch, baseBranch, options = {}) 
       if (needsPythonFallback(result, invocation)) result = spawnSync(cmd, args, directOptions);
       const stdout = (result.stdout || '').toString();
       const stderr = (result.stderr || '').toString();
+      // Builds and tests are off on this machine (GUARDEX_HEAVY_LOCAL=0): not run is no failure, the CI decides.
+      if (invocation.queued && result.status === 78 && stderr.includes('GUARDEX_HEAVY_LOCAL=0')) {
+        notRun.push(label);
+        continue;
+      }
       const ok = !result.error && result.status === 0;
       ran.push({ label, ok, status: result.status, cmd, args });
       if (!ok) {
@@ -162,6 +168,10 @@ function runPreflight(repoRoot, worktreePath, branch, baseBranch, options = {}) 
     }
   }
 
+  if (notRun.length > 0 && ran.length === 0) {
+    return { status: 'skipped', reason: 'builds and tests are off on this machine', failures: [], ran: [], notRun };
+  }
+
   return {
     status: failures.length === 0 ? 'ok' : 'failed',
     reason: failures.length === 0 ? 'all-passed' : 'script-failures',
@@ -169,6 +179,7 @@ function runPreflight(repoRoot, worktreePath, branch, baseBranch, options = {}) 
     touched: touchedPkgs.map((p) => p.name),
     ran,
     failures,
+    notRun,
   };
 }
 
@@ -178,6 +189,7 @@ function summarizePreflight(result) {
   }
   const tail = result.ran
     .map((r) => `${r.ok ? '✓' : '✗'} ${r.label}`)
+    .concat((result.notRun || []).map((label) => `– ${label} (not run)`))
     .join(', ');
   return `[preflight] ${result.status} — ${tail}`;
 }

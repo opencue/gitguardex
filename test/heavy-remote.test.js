@@ -216,7 +216,7 @@ assert ns["run"](check) == 78 and not calls()
 os.environ["GUARDEX_HEAVY_QUEUE"] = "0"
 assert ns["run"](check) == 78, "switching the queue off is no way around it"
 assert not local, "nothing ran on this machine"
-os.environ["GUARDEX_HEAVY_LOCAL"] = "1"
+os.environ.update(GUARDEX_HEAVY_LOCAL="1", GUARDEX_HEAVY_QUEUE="1")
 assert ns["run"](check) == 0 and local == [check]
 `
   );

@@ -964,7 +964,7 @@ BUILD_OR_TEST = re.compile(r"\b(?:build|tests?|vitest|jest|playwright|tsc|typech
 
 def is_dev_server(command):
     """A dev server is development itself, so it stays on this machine; not when a build or test comes with it."""
-    text = shell_text(command)
+    text = re.sub(r"(?:^|(?<=[\s;&]))cd\s+[^\s;&|]+", "", shell_text(command))  # a folder's name says nothing
     return bool(DEV_SERVER.search(text)) and not BUILD_OR_TEST.search(text)
 
 
