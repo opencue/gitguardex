@@ -1150,6 +1150,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime
 
 try:
     import fcntl
@@ -1193,6 +1194,15 @@ def proc_has_live_process(wt_path):
     return False
 
 
+def claimed_before_worktree(entry, wt_path):
+    """git writes <worktree>/.git once, when it creates the worktree."""
+    try:
+        claimed_at = datetime.fromisoformat(entry['claimed_at'].replace('Z', '+00:00'))
+        return claimed_at.timestamp() < os.stat(os.path.join(wt_path, '.git')).st_mtime
+    except (KeyError, AttributeError, ValueError, OverflowError, OSError):
+        return False
+
+
 shared_lock, lock_file, repo_root, worktree, remove_reason, branch, dry_run, base_branch = sys.argv[1:]
 try:
     with open(shared_lock, 'a+', encoding='utf-8') as lock_handle:
@@ -1231,10 +1241,10 @@ try:
             )
             raise SystemExit(10)
 
-        # Claims the base branch already had when this branch left it are nobody's:
-        # every checkout of a repository that once committed this file has them.
-        # A claim first committed on this branch still counts, and so does every
-        # claim when the starting commit or its registry cannot be read.
+        # Claims the base branch has, made before this worktree existed, came with
+        # the checkout: every checkout of a repository that once committed this file
+        # has them. A claim made since then counts, also when it was committed here
+        # and merged, and so does every claim whose origin cannot be read.
         for base_ref in (f'refs/heads/{base_branch}', f'refs/remotes/origin/{base_branch}'):
             fork = subprocess.run(
                 ['git', '-C', worktree, 'merge-base', 'HEAD', base_ref],
@@ -1253,6 +1263,7 @@ try:
                 locks = {
                     name: entry for name, entry in locks.items()
                     if not isinstance(entry, dict) or inherited.get(name) != entry
+                    or not claimed_before_worktree(entry, worktree)
                 }
             except (AttributeError, UnicodeError, json.JSONDecodeError):
                 continue

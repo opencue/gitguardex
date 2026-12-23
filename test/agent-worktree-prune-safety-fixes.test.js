@@ -375,15 +375,19 @@ defineSpawnSuite('prune safety — Finding 5: non-agent/work branch with self-ow
   });
 
   // Runs the guard's own removal step on a linked worktree whose registry `change` edited.
-  function pruneWithRegistry(branch, change, commitIt) {
+  function pruneWithRegistry(branch, change, { commit = false, merge = false } = {}) {
     const repoDir = repoWithCommittedLocks();
     const wt = makeLinkedWorktree(repoDir, branch);
     const registry = path.join(wt, '.omx', 'state', 'agent-file-locks.json');
     const state = JSON.parse(fs.readFileSync(registry, 'utf8'));
     change(state.locks);
     fs.writeFileSync(registry, JSON.stringify(state));
-    if (commitIt) {
+    if (commit) {
       const res = cp.spawnSync('git', ['-C', wt, 'commit', '--no-verify', '-am', 'registry'], { encoding: 'utf8' });
+      assert.equal(res.status, 0, res.stderr);
+    }
+    if (merge) {
+      const res = cp.spawnSync('git', ['-C', repoDir, 'merge', '--ff-only', branch], { encoding: 'utf8' });
       assert.equal(res.status, 0, res.stderr);
     }
     const sha = cp.spawnSync('git', ['-C', wt, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
@@ -396,17 +400,19 @@ defineSpawnSuite('prune safety — Finding 5: non-agent/work branch with self-ow
     return { wt, res };
   }
 
-  test('a foreign claim first committed on the worktree branch keeps the worktree', () => {
-    const { wt, res } = pruneWithRegistry(
-      'feat/committed-claim',
-      (locks) => {
-        locks['src/live.js'] = { branch: 'agent/other-active-agent' };
-      },
-      true
-    );
-    assert.ok(fs.existsSync(wt), `stdout: ${res.stdout}`);
-    assert.match(res.stdout, /Skipping actively locked worktree/);
-  });
+  for (const merge of [false, true]) {
+    test(`a foreign claim first committed on the worktree branch keeps the worktree (merged: ${merge})`, () => {
+      const { wt, res } = pruneWithRegistry(
+        'feat/committed-claim',
+        (locks) => {
+          locks['src/live.js'] = { branch: 'agent/other-active-agent', claimed_at: new Date().toISOString() };
+        },
+        { commit: true, merge }
+      );
+      assert.ok(fs.existsSync(wt), `stdout: ${res.stdout}`);
+      assert.match(res.stdout, /Skipping actively locked worktree/);
+    });
+  }
 
   test('a malformed claim keeps the worktree', () => {
     const { wt, res } = pruneWithRegistry('feat/null-claim', (locks) => {
