@@ -13,7 +13,7 @@ const { closest, commandNames } = require('./dispatch');
 const SECRET_NAME =
   /token|secret|passw|api[-_]?key|authorization|credential|cookie|^-*(key|auth)$/i;
 const SECRET_VALUE =
-  /^(gh[pousr]_|github_pat_|sk-|xox[a-z]-|AKIA|Bearer\s)|authorization:|:\/\/[^/\s@]+@/i;
+  /^(gh[pousr]_|github_pat_|sk-|xox[a-z]-|AKIA|Bearer\s)|authorization:|:\/\/(?!git@)[^/\s@]+@/i;
 
 function quote(value) {
   if (/^[\w@%+=:,./*-]+$/.test(value) && !value.includes('*')) return value;
