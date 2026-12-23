@@ -4,11 +4,22 @@
 // `gx cleanup` takes merged worktrees for in use. Both implementations run against the same real repositories.
 
 const cp = require('node:child_process');
-const { test, assert, fs, path, initRepo, seedCommit, defineSpawnSuite } = require('./helpers/install-test-helpers');
+const {
+  test,
+  assert,
+  fs,
+  path,
+  initRepo,
+  seedCommit,
+  defineSpawnSuite
+} = require('./helpers/install-test-helpers');
 const { autoCommitWorktreeForFinish } = require('../package/gitguardex/src/finish');
 
 const REGISTRY = '.omx/state/agent-file-locks.json';
-const CODEX_AGENT = path.resolve(__dirname, '../package/gitguardex/templates/scripts/codex-agent.sh');
+const CODEX_AGENT = path.resolve(
+  __dirname,
+  '../package/gitguardex/templates/scripts/codex-agent.sh'
+);
 
 function git(repo, ...args) {
   const res = cp.spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
@@ -17,7 +28,8 @@ function git(repo, ...args) {
 }
 
 const COMMIT = {
-  'gx finish': (repo) => autoCommitWorktreeForFinish(repo, repo, git(repo, 'branch', '--show-current'), {}),
+  'gx finish': (repo) =>
+    autoCommitWorktreeForFinish(repo, repo, git(repo, 'branch', '--show-current'), {}),
   'codex-agent': (repo) => {
     const script = `set -euo pipefail\n${
       fs.readFileSync(CODEX_AGENT, 'utf8').match(/^stage_worktree_changes\(\) \{\n[\s\S]*?^\}$/m)[0]
@@ -48,7 +60,13 @@ function repoWith({ ignored = false, tracked = false, staged = false }) {
 
 defineSpawnSuite('auto-commit leaves the lock registry out', () => {
   for (const [name, commit] of Object.entries(COMMIT)) {
-    for (const state of [{}, { ignored: true }, { staged: true }, { ignored: true, staged: true }, { tracked: true }]) {
+    for (const state of [
+      {},
+      { ignored: true },
+      { staged: true },
+      { ignored: true, staged: true },
+      { tracked: true }
+    ]) {
       test(`${name}: ${Object.keys(state).join(' + ') || 'untracked'}`, () => {
         const repo = repoWith(state);
         commit(repo);
