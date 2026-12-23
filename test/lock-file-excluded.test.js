@@ -49,6 +49,21 @@ defineSpawnSuite('a new lock registry is excluded from git', () => {
     git(lane, 'add', '-A');
     assert.equal(git(lane, 'diff', '--cached', '--name-only'), 'work.txt\n');
     assert.equal(fs.readFileSync(exclude, 'utf8'), `*.local\n/${REGISTRY}\n`);
+
+    claim(repo, 'main');
+    git(repo, 'add', '-A');
+    assert.equal(git(repo, 'ls-files', '--', REGISTRY), '');
+    assert.equal(fs.readFileSync(exclude, 'utf8'), `*.local\n/${REGISTRY}\n`);
+  });
+
+  test('a registry from before the exclusion is covered at the next claim', () => {
+    const repo = initRepo({ branch: 'main' });
+    seedCommit(repo);
+    fs.mkdirSync(path.join(repo, '.omx', 'state'), { recursive: true });
+    fs.writeFileSync(path.join(repo, REGISTRY), '{"locks":{}}\n');
+    claim(repo, 'main');
+    git(repo, 'add', '-A');
+    assert.equal(git(repo, 'ls-files', '--', REGISTRY), '');
   });
 
   test('a repository that already ignores it keeps its exclude file as it was', () => {

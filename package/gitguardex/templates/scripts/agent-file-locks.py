@@ -257,7 +257,7 @@ def load_state(repo_root: Path) -> dict[str, Any]:
 
 
 def exclude_lock_file(repo_root: Path) -> None:
-    """Hide a new registry from `git add -A`: once committed, every checkout inherits its claims.
+    """Hide the registry from `git add -A`: once committed, every checkout inherits its claims.
 
     Uses the repository's own exclude file, so no tracked file changes. Best effort: a claim must not fail on it.
     """
@@ -300,8 +300,7 @@ def write_state(repo_root: Path, state: dict[str, Any]) -> None:
         if not source_entry or (source == repo_root and source_entry.get('handoff_id') == request_id):
             record_handoff(receipt, request, existing)
     path = lock_file_path(repo_root)
-    if not path.exists():
-        exclude_lock_file(repo_root)
+    exclude_lock_file(repo_root)
     # Create registry directories without recreating a moved checkout.
     path.parent.parent.mkdir(exist_ok=True)
     path.parent.mkdir(exist_ok=True)
