@@ -256,6 +256,31 @@ def load_state(repo_root: Path) -> dict[str, Any]:
     return {'locks': normalized_locks}
 
 
+def exclude_lock_file(repo_root: Path) -> None:
+    """Hide the registry from `git add -A`: once committed, every checkout inherits its claims.
+
+    Uses the repository's own exclude file, so no tracked file changes. Best effort: a claim must not fail on it.
+    """
+    try:
+        run_git(['check-ignore', '-q', '--', LOCK_FILE_RELATIVE.as_posix()], cwd=repo_root, timeout=5)
+        return
+    except LockError:
+        pass  # not ignored yet
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    try:
+        exclude = common_git_dir(repo_root) / 'info' / 'exclude'
+        exclude.parent.mkdir(exist_ok=True)
+        text = exclude.read_bytes() if exclude.exists() else b''
+        line = f'/{LOCK_FILE_RELATIVE.as_posix()}\n'.encode()
+        if line in text.splitlines(keepends=True):
+            return
+        with exclude.open('ab') as handle:
+            handle.write((b'' if not text or text.endswith(b'\n') else b'\n') + line)
+    except (OSError, LockError):
+        pass
+
+
 def write_state(repo_root: Path, state: dict[str, Any]) -> None:
     # Preserve an interrupted transfer's receipt before the recipient can
     # release, reap, or replace its only durable completion marker.
@@ -275,6 +300,7 @@ def write_state(repo_root: Path, state: dict[str, Any]) -> None:
         if not source_entry or (source == repo_root and source_entry.get('handoff_id') == request_id):
             record_handoff(receipt, request, existing)
     path = lock_file_path(repo_root)
+    exclude_lock_file(repo_root)
     # Create registry directories without recreating a moved checkout.
     path.parent.parent.mkdir(exist_ok=True)
     path.parent.mkdir(exist_ok=True)
