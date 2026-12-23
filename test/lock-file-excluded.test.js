@@ -25,8 +25,8 @@ function git(repo, ...args) {
   return res.stdout;
 }
 
-function claim(checkout, branch) {
-  const res = cp.spawnSync('python3', [LOCK_PY, 'claim', '--branch', branch, 'work.txt'], {
+function claim(checkout, branch, file = 'work.txt') {
+  const res = cp.spawnSync('python3', [LOCK_PY, 'claim', '--branch', branch, file], {
     cwd: checkout,
     encoding: 'utf8'
   });
@@ -50,7 +50,7 @@ defineSpawnSuite('a new lock registry is excluded from git', () => {
     assert.equal(git(lane, 'diff', '--cached', '--name-only'), 'work.txt\n');
     assert.equal(fs.readFileSync(exclude, 'utf8'), `*.local\n/${REGISTRY}\n`);
 
-    claim(repo, 'main');
+    claim(repo, 'main', 'other.txt');
     git(repo, 'add', '-A');
     assert.equal(git(repo, 'ls-files', '--', REGISTRY), '');
     assert.equal(fs.readFileSync(exclude, 'utf8'), `*.local\n/${REGISTRY}\n`);
