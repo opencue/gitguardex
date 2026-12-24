@@ -23,3 +23,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # The CodeQL steps refuse to run on mixed versions, so they move together.
+    # Minor and patch only: dependabot-automerge.yml relies on that.
+    groups:
+      codeql:
+        patterns:
+          - github/codeql-action*
+        update-types:
+          - minor
+          - patch
