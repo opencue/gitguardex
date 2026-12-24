@@ -2,7 +2,8 @@ name: Dependabot auto-merge
 
 # Squash-merge Dependabot patch/minor bumps once CI on the PR head is green.
 # `main` has no required status checks, so `gh pr merge --auto` would merge
-# immediately; this waits for a successful CI run on the exact head SHA instead.
+# immediately; this waits for a successful CI run on the exact head SHA instead,
+# then for every other check of the PR (the PR Lens contract is its own workflow).
 on:
   workflow_run:
     workflows: [CI]
@@ -11,6 +12,8 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  checks: read
+  statuses: read
 
 concurrency:
   group: dependabot-automerge-${{ github.event.workflow_run.head_branch }}
@@ -23,7 +26,7 @@ jobs:
       && github.event.workflow_run.event == 'pull_request'
       && github.event.workflow_run.actor.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
     steps:
       - name: Merge patch/minor bump if CI passed on the current head
         env:
@@ -53,5 +56,15 @@ jobs:
           fi
           if [ "$from" != "$to" ]; then
             echo "PR #$number is a major bump ($from -> $to); leaving for a human"; exit 0
+          fi
+          # Exit code: 0 = all passed or skipped, 8 = some still running, else failed.
+          for attempt in $(seq 1 40); do
+            status=0
+            gh pr checks "$number" --repo "$REPO" || status=$?
+            [ "$status" -eq 8 ] || break
+            sleep 30
+          done
+          if [ "$status" -ne 0 ]; then
+            echo "PR #$number: not every check passed; leaving for a human"; exit 0
           fi
           gh pr merge "$number" --repo "$REPO" --squash --match-head-commit "$HEAD_SHA"
