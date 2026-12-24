@@ -12,8 +12,9 @@ updates:
     versioning-strategy: lockfile-only
   # Everything here but the pinned CLI is a dependency of a dependency, which
   # Dependabot skips unless told otherwise.
+  # Not under .github: GitHub rejects npm updates that Dependabot writes there.
   - package-ecosystem: npm
-    directory: /.github/pr-lens-runtime
+    directory: /test/pr-lens-runtime
     schedule:
       interval: weekly
     versioning-strategy: lockfile-only
