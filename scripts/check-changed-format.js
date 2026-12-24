@@ -58,7 +58,8 @@ function main() {
   }
 
   const biome = path.join(repoRoot, 'node_modules', '.bin', 'biome');
-  const result = cp.spawnSync(biome, ['format', ...files], {
+  // biome.json covers only .js: a change that adds just JSON leaves nothing to check.
+  const result = cp.spawnSync(biome, ['format', '--no-errors-on-unmatched', ...files], {
     cwd: repoRoot,
     encoding: 'utf8',
     stdio: 'inherit'
