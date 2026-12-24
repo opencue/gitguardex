@@ -58,16 +58,20 @@ jobs:
             echo "PR #$number is a major bump ($from -> $to); leaving for a human"; exit 0
           fi
           # The buckets, not the exit code: gh also exits 0 for a cancelled check.
-          state=unknown
+          state=""
           for attempt in $(seq 1 40); do
             state="$(gh pr checks "$number" --repo "$REPO" --json bucket --jq '
               if length == 0 then "unknown"
               elif any(.[]; .bucket == "pending") then "pending"
               elif all(.[]; .bucket == "pass" or .bucket == "skipping") then "passed"
               else "failed" end' || true)"
-            [ "$state" = "pending" ] || break
+            # Empty = the lookup itself failed: try again like a pending check.
+            [ -z "$state" ] || [ "$state" = "pending" ] || break
             sleep 30
           done
+          if [ -z "$state" ]; then
+            echo "PR #$number: its checks could not be read" >&2; exit 1
+          fi
           if [ "$state" != "passed" ]; then
             echo "PR #$number: checks are '$state'; leaving for a human"; exit 0
           fi
