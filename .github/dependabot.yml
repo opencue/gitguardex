@@ -10,6 +10,15 @@ updates:
     schedule:
       interval: weekly
     versioning-strategy: lockfile-only
+  # Everything here but the pinned CLI is a dependency of a dependency, which
+  # Dependabot skips unless told otherwise.
+  - package-ecosystem: npm
+    directory: /.github/pr-lens-runtime
+    schedule:
+      interval: weekly
+    versioning-strategy: lockfile-only
+    allow:
+      - dependency-type: all
   - package-ecosystem: github-actions
     directory: /
     schedule:
