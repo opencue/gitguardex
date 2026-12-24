@@ -299,6 +299,29 @@ function runScanInternal(options) {
   }
   const findings = [];
 
+  // --type=path expands a leading ~ the way git does.
+  const hooksPathResult = gitRun(repoRoot, ['config', '--type=path', '--get', 'core.hooksPath'], { allowFailure: true });
+  const hooksPath = hooksPathResult.status === 0 ? hooksPathResult.stdout.trim() : '';
+
+  if (hooksPath) {
+    // core.hooksPath does not name an existing folder (/dev/null counts too): git runs no hooks
+    // here at all, so nothing blocks commits to protected branches. Report it
+    // first — it outranks every other scaffold finding.
+    let hooksDirExists = false;
+    try {
+      hooksDirExists = fs.statSync(path.resolve(repoRoot, hooksPath)).isDirectory();
+    } catch (_error) {
+      // Missing or unreadable: git cannot run hooks from it either.
+    }
+    if (!hooksDirExists) {
+      findings.push({
+        level: 'error',
+        code: 'git-hooks-off',
+        message: `git core.hooksPath is '${hooksPath}' but that is not an existing folder, so git runs no hooks here and commits to protected branches are not blocked; fix: 'gx setup'`,
+      });
+    }
+  }
+
   const requiredPaths = [
     ...OMX_SCAFFOLD_DIRECTORIES,
     ...Array.from(OMX_SCAFFOLD_FILES.keys()),
@@ -319,8 +342,6 @@ function runScanInternal(options) {
     }
   }
 
-  const hooksPathResult = gitRun(repoRoot, ['config', '--get', 'core.hooksPath'], { allowFailure: true });
-  const hooksPath = hooksPathResult.status === 0 ? hooksPathResult.stdout.trim() : '';
   // An absolute path to this repo's own .githooks is the same setting.
   if (hooksPath !== '.githooks' && path.resolve(repoRoot, hooksPath || '.') !== path.join(repoRoot, '.githooks')) {
     findings.push({
