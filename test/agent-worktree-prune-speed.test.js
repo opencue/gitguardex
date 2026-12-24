@@ -93,7 +93,11 @@ fi
       GUARDEX_MERGED_PR_LOOKUP_LIMIT: '3',
       GH_LOG: log
     },
-    calls: (needle) => fs.readFileSync(log, 'utf8').split('\n').filter((line) => line.includes(needle)).length
+    calls: (needle) =>
+      fs
+        .readFileSync(log, 'utf8')
+        .split('\n')
+        .filter((line) => line.includes(needle)).length
   };
 }
 
@@ -105,18 +109,32 @@ function runManyBranches(ghOptions) {
   commitFile(repoDir, 'ahead.txt');
   const tip = git(['rev-parse', 'HEAD'], repoDir);
   git(['checkout', 'main'], repoDir);
-  const branches = Array.from({ length: 30 }, (_, i) => `agent/test/b${String(i).padStart(2, '0')}`);
+  const branches = Array.from(
+    { length: 30 },
+    (_, i) => `agent/test/b${String(i).padStart(2, '0')}`
+  );
   for (const branch of branches) git(['branch', branch, tip], repoDir);
 
   const gh = fakeGhMergedHistory({ [branches[5]]: tip, [branches[25]]: tip }, ghOptions);
-  const res = runWorktreePrune(['--base', 'main', '--include-pr-merged', '--delete-branches'], repoDir, {
-    ...gh.env,
-    GUARDEX_PRUNE_NOW_EPOCH: '0'
-  });
+  const res = runWorktreePrune(
+    ['--base', 'main', '--include-pr-merged', '--delete-branches'],
+    repoDir,
+    {
+      ...gh.env,
+      GUARDEX_PRUNE_NOW_EPOCH: '0'
+    }
+  );
   assert.equal(res.status, 0, res.stderr || res.stdout);
 
-  const left = git(['for-each-ref', '--format=%(refname:short)', 'refs/heads/agent'], repoDir).split('\n');
-  assert.deepEqual(left, branches.filter((_, i) => i !== 5 && i !== 25), res.stdout);
+  const left = git(
+    ['for-each-ref', '--format=%(refname:short)', 'refs/heads/agent'],
+    repoDir
+  ).split('\n');
+  assert.deepEqual(
+    left,
+    branches.filter((_, i) => i !== 5 && i !== 25),
+    res.stdout
+  );
   return gh;
 }
 

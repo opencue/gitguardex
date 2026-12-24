@@ -304,15 +304,15 @@ function runScanInternal(options) {
   const hooksPath = hooksPathResult.status === 0 ? hooksPathResult.stdout.trim() : '';
 
   if (hooksPath) {
-    // core.hooksPath points at a folder that does not exist: git runs no hooks
+    // core.hooksPath does not name an existing folder (/dev/null counts too): git runs no hooks
     // here at all, so nothing blocks commits to protected branches. Report it
     // first — it outranks every other scaffold finding.
     const hooksDir = path.resolve(repoRoot, hooksPath);
-    if (!fs.existsSync(hooksDir)) {
+    if (!fs.statSync(hooksDir, { throwIfNoEntry: false })?.isDirectory()) {
       findings.push({
         level: 'error',
         code: 'git-hooks-off',
-        message: `git core.hooksPath is '${hooksPath}' but that folder does not exist, so git runs no hooks here and commits to protected branches are not blocked; fix: 'gx setup'`,
+        message: `git core.hooksPath is '${hooksPath}' but that is not an existing folder, so git runs no hooks here and commits to protected branches are not blocked; fix: 'gx setup'`,
       });
     }
   }

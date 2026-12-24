@@ -31,18 +31,17 @@ test('scan reports git-hooks-off first when core.hooksPath folder is missing', (
   assert.doesNotMatch(result.stdout, /git-hooks-off/);
 });
 
-test('scan reports git-hooks-off for an absolute missing core.hooksPath folder', () => {
+test('scan reports git-hooks-off for an absolute core.hooksPath that is no folder', () => {
   const repoDir = initRepo();
   let result = runNode(['setup', '--target', repoDir, '--no-global-install'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
 
-  cp.execFileSync('git', ['config', 'core.hooksPath', '/tmp/guardex-no-such-hooks-dir'], {
-    cwd: repoDir
-  });
-
-  result = runNode(['scan', '--target', repoDir], repoDir);
-  assert.equal(result.status, 2, result.stderr || result.stdout);
-  assert.match(result.stdout, /^\[ERROR\] git-hooks-off:/m);
+  for (const hooksPath of ['/tmp/guardex-no-such-hooks-dir', '/dev/null']) {
+    cp.execFileSync('git', ['config', 'core.hooksPath', hooksPath], { cwd: repoDir });
+    result = runNode(['scan', '--target', repoDir], repoDir);
+    assert.equal(result.status, 2, result.stderr || result.stdout);
+    assert.match(result.stdout, /^\[ERROR\] git-hooks-off:/m);
+  }
 });
 
 test('scan does not report git-hooks-off when core.hooksPath folder exists', () => {

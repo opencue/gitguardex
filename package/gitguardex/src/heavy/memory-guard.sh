@@ -476,6 +476,8 @@ report_idle() { # report_idle <state> <printf-format> <MiB>
     if [[ "$idle_was" == "$1" && "$idle_at" =~ ^[0-9]+$ && "$idle_skipped" =~ ^[0-9]+$ ]]; then
       if (( now - idle_at < 600 )); then
         { printf '%s %s %s\n' "$idle_at" "$1" "$(( idle_skipped + 1 ))" > "$idle_file"; } 2>/dev/null || true
+        # A dropped snapshot counts as taken, or every tick would collect it again.
+        [[ -z "$top" ]] || { printf '%s\n' "$now" > "$state_dir/last-snapshot"; } 2>/dev/null || true
         top=''
         return 0
       fi
