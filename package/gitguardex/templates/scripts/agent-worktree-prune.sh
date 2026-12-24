@@ -37,6 +37,15 @@ MERGED_PR_LOOKUP_LIMIT="${GUARDEX_MERGED_PR_LOOKUP_LIMIT:-500}"
 declare -A MERGED_PR_BRANCHES=()
 # Per-branch merged-PR fallback cache used when the bulk lookup was truncated.
 declare -A MERGED_PR_BRANCH_FALLBACK_CACHE=()
+# A truncated bulk list used to cost one `gh pr list --head` per unlisted branch
+# (268 calls on a repo with 3000+ merged PRs). After a few of those, one listing
+# of the whole merged history answers the rest.
+MERGED_PR_PROBE_LIMIT=20
+MERGED_PR_FULL_LOOKUP_LIMIT=10000
+MERGED_PR_PROBES=0
+MERGED_PR_FULL_LOADED=0
+MERGED_PR_FULL_USABLE=0
+declare -A MERGED_PR_FULL_BRANCHES=()
 # `git worktree list --porcelain` was re-run for EVERY branch (104 times in one
 # traced sweep) even though the answer only changes when this script itself
 # removes a worktree. Same for `rev-parse --verify refs/heads/<b>`: one branch
@@ -259,6 +268,30 @@ load_merged_pr_branches() {
   return 0
 }
 
+# The whole merged history, once per run. Unusable when gh fails or the list is
+# itself truncated; callers then keep probing branch by branch.
+load_full_merged_pr_list() {
+  if [[ "$MERGED_PR_FULL_LOADED" -eq 1 ]]; then
+    [[ "$MERGED_PR_FULL_USABLE" -eq 1 ]]
+    return
+  fi
+  MERGED_PR_FULL_LOADED=1
+  local rows="" full_branch full_oid row_count=0
+  rows="$(
+    "$GH_BIN" pr list --state merged --base "$BASE_BRANCH" \
+      --limit "$MERGED_PR_FULL_LOOKUP_LIMIT" \
+      --json headRefName,headRefOid \
+      --jq '.[] | "\(.headRefName) \(.headRefOid)"' 2>/dev/null
+  )" || return 1
+  while IFS=' ' read -r full_branch full_oid; do
+    [[ -z "$full_branch" || -z "$full_oid" ]] && continue
+    MERGED_PR_FULL_BRANCHES["$full_branch"]+=" ${full_oid}"
+    row_count=$((row_count + 1))
+  done <<< "$rows"
+  (( row_count < MERGED_PR_FULL_LOOKUP_LIMIT )) || return 1
+  MERGED_PR_FULL_USABLE=1
+}
+
 # Per-branch fallback for merged-PR detection, used when the bulk lookup was
 # truncated (PR_MERGED_LOOKUP_TRUNCATED=1).  Caches each result so a branch
 # is never queried twice in one run.
@@ -272,11 +305,21 @@ _load_merged_pr_branch_fallback() {
     return
   fi
   local result=""
-  result="$(
-    "$GH_BIN" pr list --state merged --head "$branch" --base "$BASE_BRANCH" \
-      --limit 5 --json headRefName,headRefOid \
-      --jq '.[] | "\(.headRefName) \(.headRefOid)"' 2>/dev/null || true
-  )"
+  MERGED_PR_PROBES=$((MERGED_PR_PROBES + 1))
+  if (( MERGED_PR_PROBES > MERGED_PR_PROBE_LIMIT )) && load_full_merged_pr_list; then
+    # The same newest five heads the per-branch query would have returned.
+    local full_oids=() full_oid
+    read -ra full_oids <<< "${MERGED_PR_FULL_BRANCHES[$branch]:-}"
+    for full_oid in "${full_oids[@]:0:5}"; do
+      result+="${branch} ${full_oid}"$'\n'
+    done
+  else
+    result="$(
+      "$GH_BIN" pr list --state merged --head "$branch" --base "$BASE_BRANCH" \
+        --limit 5 --json headRefName,headRefOid \
+        --jq '.[] | "\(.headRefName) \(.headRefOid)"' 2>/dev/null || true
+    )"
+  fi
   if [[ -n "$result" ]]; then
     local fb_branch fb_oid
     while IFS=' ' read -r fb_branch fb_oid; do
@@ -986,8 +1029,15 @@ read_branch_activity_epoch() {
 
 skipped_recent=0
 
+# Every live cwd, newline-delimited, from the last /proc scan of this run.
+LIVE_CWDS_SNAPSHOT=""
+
+# With "snapshot" as $2 the /proc scan of an earlier call is reused: one scan per
+# worktree was a large part of a sweep over hundreds of them. A stale answer may
+# only keep a worktree — every removal is preceded by a call without it.
 has_live_process_in_worktree() {
   local wt="$1"
+  local reuse="${2:-}"
   local proc_cwd=""
   # Set to 1 when the process-lease probe explicitly confirmed no live process
   # (exit status 1 = "inactive"). When 0, an empty /proc scan is inconclusive
@@ -1012,35 +1062,43 @@ has_live_process_in_worktree() {
 
   [[ -d "$_proc_dir" ]] || return 1
 
-  # ONE readlink for every process, not one per process. `readlink` takes many
-  # operands and prints a line each, and this check only needs the SET of live
-  # cwds — which pid owns one is never used.
-  #
-  # The old loop spawned a readlink per /proc entry. On a workstation with ~4000
-  # processes that is ~4000 forks, and an `execve` count of a full post-merge
-  # sweep was 6602 processes — 4074 of them this readlink — which is where the
-  # ~30 s a `git pull` spent waiting on post-merge cleanup actually went. It was
-  # never the forge: the same sweep makes 5 HTTPS calls.
-  #
-  # Unreadable entries (other users' processes) print nothing and are skipped,
-  # exactly as the per-entry version's empty result was skipped.
-  #
-  # Not a multi-operand `readlink`: uutils coreutils (Ubuntu 26.04's default)
-  # aborts at the FIRST unreadable operand — /proc/1/cwd for a non-root user —
-  # and prints nothing, so every worktree looked process-free and was pruned
-  # while in use. GNU find's -printf '%l' reads each link in one process and
-  # skips unreadable entries.
-  local live_cwds=""
-  live_cwds="$(find "$_proc_dir" -mindepth 2 -maxdepth 2 -name cwd -printf '%l\n' 2>/dev/null || true)"
-  if [[ -z "$live_cwds" ]]; then
-    # No GNU find (-printf unsupported): one readlink per entry.
-    local proc_entry=""
-    for proc_entry in "${_proc_dir}"/[0-9]*; do
-      proc_cwd="$(readlink "${proc_entry}/cwd" 2>/dev/null || true)"
-      [[ -n "$proc_cwd" ]] && live_cwds+="${proc_cwd}"$'\n'
-    done
+  local nl=$'\n'
+  if [[ "$reuse" != "snapshot" || -z "$LIVE_CWDS_SNAPSHOT" ]]; then
+    # ONE readlink for every process, not one per process. `readlink` takes many
+    # operands and prints a line each, and this check only needs the SET of live
+    # cwds — which pid owns one is never used.
+    #
+    # The old loop spawned a readlink per /proc entry. On a workstation with ~4000
+    # processes that is ~4000 forks, and an `execve` count of a full post-merge
+    # sweep was 6602 processes — 4074 of them this readlink — which is where the
+    # ~30 s a `git pull` spent waiting on post-merge cleanup actually went. It was
+    # never the forge: the same sweep makes 5 HTTPS calls.
+    #
+    # Unreadable entries (other users' processes) print nothing and are skipped,
+    # exactly as the per-entry version's empty result was skipped.
+    #
+    # Not a multi-operand `readlink`: uutils coreutils (Ubuntu 26.04's default)
+    # aborts at the FIRST unreadable operand — /proc/1/cwd for a non-root user —
+    # and prints nothing, so every worktree looked process-free and was pruned
+    # while in use. GNU find's -printf '%l' reads each link in one process and
+    # skips unreadable entries.
+    local live_cwds=""
+    live_cwds="$(find "$_proc_dir" -mindepth 2 -maxdepth 2 -name cwd -printf '%l\n' 2>/dev/null || true)"
+    if [[ -z "$live_cwds" ]]; then
+      # No GNU find (-printf unsupported): one readlink per entry.
+      local proc_entry=""
+      for proc_entry in "${_proc_dir}"/[0-9]*; do
+        proc_cwd="$(readlink "${proc_entry}/cwd" 2>/dev/null || true)"
+        [[ -n "$proc_cwd" ]] && live_cwds+="${proc_cwd}"$'\n'
+      done
+    fi
+    LIVE_CWDS_SNAPSHOT=""
+    if [[ -n "$live_cwds" ]]; then
+      live_cwds="${nl}${live_cwds%"$nl"}${nl}"
+      LIVE_CWDS_SNAPSHOT="${live_cwds//" (deleted)${nl}"/${nl}}"
+    fi
   fi
-  if [[ -z "$live_cwds" ]]; then
+  if [[ -z "$LIVE_CWDS_SNAPSHOT" ]]; then
     # Empty result: either no processes exist or every /proc/*/cwd belongs to
     # another UID and is unreadable by the current user (multi-user / container
     # setups). An empty scan is inconclusive — it cannot prove absence of live
@@ -1048,16 +1106,7 @@ has_live_process_in_worktree() {
     # confirmed inactivity; otherwise fail closed (assume possibly live).
     [[ "$lease_authoritative" -eq 1 ]] && return 1 || return 0
   fi
-  local live_cwd=""
-  while IFS= read -r live_cwd; do
-    [[ -n "$live_cwd" ]] || continue
-    live_cwd="${live_cwd% (deleted)}"
-    if [[ "$live_cwd" == "$wt" || "$live_cwd" == "${wt}"/* ]]; then
-      return 0
-    fi
-  done <<< "$live_cwds"
-
-  return 1
+  [[ "$LIVE_CWDS_SNAPSHOT" == *"${nl}${wt}${nl}"* || "$LIVE_CWDS_SNAPSHOT" == *"${nl}${wt}/"* ]]
 }
 
 # ── Interrupted removals ─────────────────────────────────────────────────────
@@ -1557,7 +1606,7 @@ process_entry() {
     echo "[agent-worktree-prune] Skipping active cwd worktree: ${wt}"
     return
   fi
-  if has_live_process_in_worktree "$wt"; then
+  if has_live_process_in_worktree "$wt" snapshot; then
     skipped_active=$((skipped_active + 1))
     echo "[agent-worktree-prune] Skipping live process worktree: ${wt}"
     return
@@ -1712,6 +1761,13 @@ process_entry() {
   fi
 
   if [[ -z "$remove_reason" ]]; then
+    return
+  fi
+
+  # A removal candidate: look at the processes again, now.
+  if has_live_process_in_worktree "$wt"; then
+    skipped_active=$((skipped_active + 1))
+    echo "[agent-worktree-prune] Skipping live process worktree: ${wt}"
     return
   fi
 

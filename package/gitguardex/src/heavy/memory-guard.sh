@@ -57,8 +57,17 @@ shopt -s nullglob
 protected='^(claude|gnome-.*|gdm.*|Xwayland|Xorg|systemd.*|\(sd-pam\)|dbus.*|pipewire.*|wireplumber|plasmashell|kwin.*|postgres|mysqld|redis-server|containerd.*|dockerd|docker-proxy|tmux.*|screen|bash|sh|dash|fish|zsh|sudo|ps|awk|sleep|earlyoom|kitty|ghostty|alacritty|wezterm.*|chrome|chromium|firefox.*|code|nvim|vim|emacs)$'
 
 log_file="${GX_GUARD_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/gitguardex/memory-guard.log}"
+top='' # "Top RAM" lines of this tick, written with the next line that is (see report_idle)
+flush_top() {
+  local line lines="$top"
+  [[ -n "$lines" ]] || return 0
+  top='' # before say, which calls back here
+  (( dry_run )) || [[ -z "$state_dir" ]] || { date +%s > "$state_dir/last-snapshot"; } 2>/dev/null || true
+  while IFS= read -r line; do say 'Top RAM: pid %s' "$line"; done <<< "$lines"
+}
 say() { # say <printf-format> [args...]: journal line + timestamped log file entry
   local line
+  flush_top
   # shellcheck disable=SC2059
   line="$(printf "$@")"
   printf '%s\n' "$line"
@@ -452,6 +461,32 @@ if (( pressure )) && [[ -n "$state_dir" ]] && read -r last_stop 2>/dev/null < "$
   pressure=0
 fi
 
+# "Nothing to stop" lasts as long as RAM stays short: log it when it starts, then every 10 minutes.
+# The stamp is removed here and rewritten by report_idle, so any other outcome of a tick ends the state.
+idle_file=''; idle_at=''; idle_was=''; idle_skipped=''
+if (( ! dry_run )) && [[ -n "$state_dir" ]]; then
+  idle_file="$state_dir/idle" # "logged-at-epoch state skipped-repeats"
+  read -r idle_at idle_was idle_skipped 2>/dev/null < "$idle_file" || true
+  rm -f -- "$idle_file" 2>/dev/null || true
+fi
+report_idle() { # report_idle <state> <printf-format> <MiB>
+  local now note=''
+  if [[ -n "$idle_file" ]]; then
+    now="$(date +%s)"
+    if [[ "$idle_was" == "$1" && "$idle_at" =~ ^[0-9]+$ && "$idle_skipped" =~ ^[0-9]+$ ]]; then
+      if (( now - idle_at < 600 )); then
+        { printf '%s %s %s\n' "$idle_at" "$1" "$(( idle_skipped + 1 ))" > "$idle_file"; } 2>/dev/null || true
+        top=''
+        return 0
+      fi
+      (( idle_skipped == 0 )) || note=" ($idle_skipped repeats not logged)"
+    fi
+    { printf '%s %s 0\n' "$now" "$1" > "$idle_file"; } 2>/dev/null || true
+  fi
+  [[ -n "$top" ]] || top="$(top_ram)" # the once-a-minute snapshot may not be due on this tick
+  say "$2$note" "$3"
+}
+
 # Frozen jobs: never leave work stopped. Freezing off or an unreadable state file
 # resumes everything; otherwise stop what outstayed GX_GUARD_FREEZE_MAX_S, and
 # once RAM is back above the thaw level resume the oldest frozen job (one per tick).
@@ -521,10 +556,11 @@ if (( host >= critical && ! dry_run )) && [[ -n "$state_dir" ]]; then
   [[ "$last_snapshot" =~ ^[0-9]+$ ]] || last_snapshot=0
   (( $(date +%s) - last_snapshot >= 60 )) || snapshot_due=0
 fi
+top_ram() { # "pid MiB comm label" of the three largest processes, biggest first
+  classified | sort -k3,3nr | awk '{a=$0; for (j=1;j<=7;j++) sub(/^ *[^ ]+ +/, "", a); printf "%s %d %s %s\n", $1, $3/1024, $7, a; if (++k >= 3) exit}' || true
+}
 if (( snapshot_due && (host < notify_below || pressure) )); then
-  (( dry_run )) || [[ -z "$state_dir" ]] || { date +%s > "$state_dir/last-snapshot"; } 2>/dev/null || true
-  while IFS= read -r line; do say 'Top RAM: pid %s' "$line"; done < <(
-    classified | sort -k3,3nr | awk '{a=$0; for (j=1;j<=7;j++) sub(/^ *[^ ]+ +/, "", a); printf "%s %d %s %s\n", $1, $3/1024, $7, a; if (++k >= 3) exit}')
+  top="$(top_ram)"
 fi
 
 # Stage 0: a build/test or Codex process past GX_GUARD_RUNAWAY_MIB (default a
@@ -716,14 +752,16 @@ if (( host < critical || pressure )); then
     exit 0
   fi
   if (( host < critical )); then
-    say 'CRITICAL: %s MiB host headroom; no build/test/Codex tree to stop.' "$host"
+    report_idle critical 'CRITICAL: %s MiB host headroom; no build/test/Codex tree to stop.' "$host"
     alarm critical 30 "Low RAM: ${host} MiB free" 'No build, test or Codex job to stop. Close something now.'
   else # memory stalls with RAM free: report them, but this is not a low-RAM alarm
-    say 'Memory stalls (%s MiB free); no build/test/Codex tree to stop.' "$host"
+    report_idle stalls 'Memory stalls (%s MiB free); no build/test/Codex tree to stop.' "$host"
     alarm normal 300 'Memory stalls' "The system is waiting on memory (${host} MiB free); no build, test or Codex job to stop."
   fi
 elif (( host < threshold )); then
+  flush_top
   printf 'Memory warning: %s MiB host headroom; no eligible GitGuardex build/test to stop.\n' "$host"
   (( host >= notify_below )) ||
     alarm normal 120 "RAM running low: ${host} MiB free" "Below ${critical} MiB, builds, tests and Codex jobs are stopped automatically."
 fi
+flush_top # a tick that said nothing else still leaves its snapshot
