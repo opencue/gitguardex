@@ -28,7 +28,7 @@ jobs:
       - name: Install pinned renderer outside checkout
         run: |
           mkdir -p "$RUNNER_TEMP/pr-lens"
-          cp .github/pr-lens-runtime/package*.json "$RUNNER_TEMP/pr-lens/"
+          cp test/pr-lens-runtime/package*.json "$RUNNER_TEMP/pr-lens/"
           npm ci --prefix "$RUNNER_TEMP/pr-lens" --ignore-scripts --no-audit --no-fund
       - name: Real CLI contract tests (no model calls)
         env:
