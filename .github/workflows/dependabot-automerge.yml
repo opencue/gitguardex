@@ -57,14 +57,18 @@ jobs:
           if [ "$from" != "$to" ]; then
             echo "PR #$number is a major bump ($from -> $to); leaving for a human"; exit 0
           fi
-          # Exit code: 0 = all passed or skipped, 8 = some still running, else failed.
+          # The buckets, not the exit code: gh also exits 0 for a cancelled check.
+          state=unknown
           for attempt in $(seq 1 40); do
-            status=0
-            gh pr checks "$number" --repo "$REPO" || status=$?
-            [ "$status" -eq 8 ] || break
+            state="$(gh pr checks "$number" --repo "$REPO" --json bucket --jq '
+              if length == 0 then "unknown"
+              elif any(.[]; .bucket == "pending") then "pending"
+              elif all(.[]; .bucket == "pass" or .bucket == "skipping") then "passed"
+              else "failed" end' || true)"
+            [ "$state" = "pending" ] || break
             sleep 30
           done
-          if [ "$status" -ne 0 ]; then
-            echo "PR #$number: not every check passed; leaving for a human"; exit 0
+          if [ "$state" != "passed" ]; then
+            echo "PR #$number: checks are '$state'; leaving for a human"; exit 0
           fi
           gh pr merge "$number" --repo "$REPO" --squash --match-head-commit "$HEAD_SHA"
