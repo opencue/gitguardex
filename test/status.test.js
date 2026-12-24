@@ -270,6 +270,8 @@ test('warning-only degraded status avoids zero-error wording and points humans a
   let result = runNode(['setup', '--target', repoDir, '--no-global-install'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
 
+  // An existing folder: a missing one is an error, not a warning.
+  fs.mkdirSync(path.join(repoDir, '.bad-hooks'));
   result = runCmd('git', ['config', 'core.hooksPath', '.bad-hooks'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
 
@@ -290,6 +292,8 @@ test('default invocation on degraded repo stays status-only in non-interactive m
   let result = runNode(['setup', '--target', repoDir, '--no-global-install'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
 
+  // An existing folder: a missing one is an error, not a warning.
+  fs.mkdirSync(path.join(repoDir, '.bad-hooks'));
   result = runCmd('git', ['config', 'core.hooksPath', '.bad-hooks'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
 

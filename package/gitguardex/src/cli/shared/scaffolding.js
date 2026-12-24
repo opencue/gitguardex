@@ -307,8 +307,13 @@ function runScanInternal(options) {
     // core.hooksPath does not name an existing folder (/dev/null counts too): git runs no hooks
     // here at all, so nothing blocks commits to protected branches. Report it
     // first — it outranks every other scaffold finding.
-    const hooksDir = path.resolve(repoRoot, hooksPath);
-    if (!fs.statSync(hooksDir, { throwIfNoEntry: false })?.isDirectory()) {
+    let hooksDirExists = false;
+    try {
+      hooksDirExists = fs.statSync(path.resolve(repoRoot, hooksPath)).isDirectory();
+    } catch (_error) {
+      // Missing or unreadable: git cannot run hooks from it either.
+    }
+    if (!hooksDirExists) {
       findings.push({
         level: 'error',
         code: 'git-hooks-off',

@@ -474,11 +474,9 @@ report_idle() { # report_idle <state> <printf-format> <MiB>
   if [[ -n "$idle_file" ]]; then
     now="$(date +%s)"
     if [[ "$idle_was" == "$1" && "$idle_at" =~ ^[0-9]+$ && "$idle_skipped" =~ ^[0-9]+$ ]]; then
-      if (( now - idle_at < 600 )); then
+      if (( now >= idle_at && now - idle_at < 600 )); then
         { printf '%s %s %s\n' "$idle_at" "$1" "$(( idle_skipped + 1 ))" > "$idle_file"; } 2>/dev/null || true
-        # A dropped snapshot counts as taken, or every tick would collect it again.
-        [[ -z "$top" ]] || { printf '%s\n' "$now" > "$state_dir/last-snapshot"; } 2>/dev/null || true
-        top=''
+        top='' # not stamped as taken: a stop on the next tick still gets its Top RAM lines
         return 0
       fi
       (( idle_skipped == 0 )) || note=" ($idle_skipped repeats not logged)"

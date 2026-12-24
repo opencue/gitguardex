@@ -36,7 +36,7 @@ test('scan reports git-hooks-off for an absolute core.hooksPath that is no folde
   let result = runNode(['setup', '--target', repoDir, '--no-global-install'], repoDir);
   assert.equal(result.status, 0, result.stderr || result.stdout);
 
-  for (const hooksPath of ['/tmp/guardex-no-such-hooks-dir', '/dev/null']) {
+  for (const hooksPath of ['/tmp/guardex-no-such-hooks-dir', '/dev/null', '/dev/null/hooks']) {
     cp.execFileSync('git', ['config', 'core.hooksPath', hooksPath], { cwd: repoDir });
     result = runNode(['scan', '--target', repoDir], repoDir);
     assert.equal(result.status, 2, result.stderr || result.stdout);
