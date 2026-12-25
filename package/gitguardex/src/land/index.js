@@ -32,6 +32,9 @@ const NO_RESULT = 96;
 const NOT_RUN = new Set([75, NO_RESULT]);
 const ROUNDS = 5;
 const CHECK_TRIES = 3;
+/** Files nobody reads in a diff. Anything else that cannot be shown stops gx land. */
+const BINARY_FILE =
+  /\.(png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|psd|woff2?|ttf|otf|eot|pdf|zip|gz|tgz|br|xz|7z|mp[34]|m4a|wav|ogg|webm|mov)$/i;
 
 class Stop extends Error {
   constructor(code, message) {
@@ -155,21 +158,29 @@ async function runCheck(root, command, log) {
 
 /**
  * The diff the reviewer reads. A .gitattributes of the branch can call a text file binary, and git then
- * shows nothing of it; such a file is added as text. Real binary files are named instead.
+ * shows nothing of it; such a file is added as text. Pictures, fonts and archives are named instead, and
+ * whatever else is unreadable (UTF-16, padding with NULs) is never merged without a review.
  */
 function reviewText(root, baseRef, head, skip) {
   const range = `${baseRef}...${head}`;
-  const show = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames'];
+  const show = [
+    ...['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames'],
+    '--ignore-submodules=none'
+  ];
   const paths = ['--', '.', ...skip.map((spec) => `:(top,exclude)${spec}`)];
   const parts = [git(root, [...show, range, ...paths]).out];
   for (const entry of git(root, [...show, '--numstat', '-z', range, ...paths]).out.split('\0')) {
     const [added, , file] = entry.split('\t');
     if (added !== '-' || !file) continue;
     const text = git(root, [...show, '--text', range, '--', `:(top,literal)${file}`]).out;
-    // Pictures and archives are full of such characters; a source file with a hidden one is not.
     const odd = text.match(/[\0\ufffd]/g)?.length ?? 0;
     if (odd * 100 < text.length) parts.push(text.replaceAll('\0', '\\0'));
-    else say(`binary, not reviewed: ${file}`);
+    else if (BINARY_FILE.test(file)) say(`binary, not reviewed: ${file}`);
+    else
+      throw new Stop(
+        NEEDS_WORK,
+        `the review cannot read ${file}. Save it as UTF-8, or name it in guardex.landReviewSkip.`
+      );
   }
   return `${parts.filter(Boolean).join('\n')}\n`;
 }
@@ -269,7 +280,15 @@ async function bringUpToDate(context) {
     assertBranch(root, branch);
     // The preparation may write into the shared paths. What else is new here is the session's own.
     const others = ['--', '.', ...config.serial.map((spec) => `:(top,exclude)${spec}`)];
+    // Staged counts too: against what this commit has to be, HEAD or its merge with the other side.
+    const expected = merging.ok
+      ? lines(
+          git(root, ['merge-tree', '--write-tree', 'HEAD', merging.out], { allowFailure: true }).out
+        )[0]
+      : 'HEAD';
+    if (!expected) throw new Stop(NEEDS_WORK, 'guardex.landPrepare with a merge needs git 2.38');
     const foreign = [
+      ...lines(git(root, ['diff', '--cached', '--name-only', expected, ...others]).out),
       ...lines(git(root, ['diff', '--name-only', ...others]).out),
       ...lines(git(root, ['ls-files', '--others', '--exclude-standard', ...others]).out)
     ];
@@ -313,7 +332,7 @@ function gh(root, slug, args, { allowFailure = false } = {}) {
   const ok = result.status === 0;
   const err = String(result.stderr || result.error?.message || '').trim();
   if (!ok && !allowFailure) throw new Error(`gh ${args.slice(0, 2).join(' ')} failed: ${err}`);
-  return { ok, out: String(result.stdout || '').trim(), err };
+  return { ok, code: result.status, out: String(result.stdout || '').trim(), err };
 }
 
 const pullRequests = (root, slug, branch, state) =>
@@ -360,7 +379,7 @@ async function mergePullRequest(context, checkedBase, head) {
   const number = String(pr.number);
   let merge = { ok: false };
   // GitHub needs a moment before it can merge a new pull request, and another to say that it did.
-  for (let refused = 0, asked = 0; ; ) {
+  for (let refused = 0, asked = 0, pending = 0; ; ) {
     if (!merge.ok) {
       moved = movedUnder(context, checkedBase, head);
       if (moved) return { moved };
@@ -383,6 +402,16 @@ async function mergePullRequest(context, checkedBase, head) {
       return { url: pr.url, commit };
     }
     if (now.state === 'CLOSED') throw new Stop(RED, `${pr.url} was closed, not merged`);
+    // The base can require checks on GitHub; gh ends with 8 while they run.
+    const required = ['pr', 'checks', number, '--required'];
+    if (!merge.ok && gh(root, slug, required, { allowFailure: true }).code === 8) {
+      if (!pending) say(`waiting for the required checks of ${pr.url}`);
+      pending += 1;
+      if (pending === 240)
+        throw new Stop(NO_RESULT, `the required checks of ${pr.url} still run; run gx land again`);
+      await wait(15_000);
+      continue;
+    }
     if (merge.ok) asked += 1;
     else refused += 1;
     if (asked === 24)

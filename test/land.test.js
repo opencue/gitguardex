@@ -22,7 +22,9 @@ if (value('--repo') !== 'acme/shop') { console.error('wrong repository'); proces
 const pr = all.prs.find((p) => String(p.number) === args[2]);
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
 if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
+if (args[1] === 'checks') process.exit(all.pending ? 8 : 0);
 if (args[1] === 'merge') {
+  if (all.pending) { all.pending -= 1; save(); console.error('the base branch policy prohibits the merge'); process.exit(1); }
   if (args.includes('--disable-auto')) { pr.autoMergeRequest = null; save(); process.exit(0); }
   const head = git('rev-parse', pr.branch);
   if (head !== value('--match-head-commit')) { console.error('head moved'); process.exit(1); }
@@ -341,6 +343,48 @@ test('a branch cannot hide a text file from its review', (t) => {
     fs.readFileSync(`${f.at('review.json')}.prompt`, 'utf8'),
     /\+DROP TABLE x;[\s\S]*\+evil\(\);/
   );
+});
+
+test('a file the review cannot read is not merged, a picture is', (t) => {
+  const f = fixture(t);
+  const before = f.main('rev-parse', 'main');
+  for (const [name, text] of [
+    ['utf16.sql', Buffer.from('\ufeffDROP TABLE x;', 'utf16le')],
+    ['padded.js', `evil(); //${'\0'.repeat(200)}\n`]
+  ]) {
+    const result = f.land(f.branch(name, { [name]: text }));
+    assert.equal(result.status, 3, result.stdout + result.stderr);
+    assert.match(result.stderr, /the review cannot read/);
+    assert.equal(f.main('rev-parse', 'main'), before);
+  }
+  const picture = f.land(f.branch('picture', { 'a.png': '\0'.repeat(200) }));
+  assert.equal(picture.status, 0, picture.stderr);
+  assert.match(picture.stdout, /binary, not reviewed: a\.png/);
+});
+
+test('what the session stages during the preparation is not committed, what the merge brings is', (t) => {
+  const f = fixture(t);
+  f.git(f.repo, 'config', 'guardex.landSerial', 'db');
+  const merge = 'git merge -q --no-commit --no-ff origin/main';
+  f.git(f.repo, 'config', 'guardex.landPrepare', `${merge}; echo x > half.js; git add half.js`);
+  const work = f.branch('work', { 'db/1.sql': '1\n' });
+  f.pushMain({ 'c.txt': 'c\n' });
+  const result = f.land(work);
+  assert.equal(result.status, 3);
+  assert.match(result.stderr, /ran: half\.js\n/);
+  f.git(work, 'reset', '-q', '--hard');
+  f.git(f.repo, 'config', 'guardex.landPrepare', merge);
+  const landed = f.land(work);
+  assert.equal(landed.status, 0, landed.stderr);
+  assert.equal(f.main('show', 'main:c.txt'), 'c');
+});
+
+test('checks that the base requires on GitHub are waited for', (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], calls: [], pending: 6 }));
+  const result = f.land(f.branch('work', { 'b.txt': 'b\n' }));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /waiting for the required checks/);
 });
 
 test('the ticket of a dead process does not hold the turn', (t) => {
