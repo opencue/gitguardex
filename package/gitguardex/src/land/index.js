@@ -383,6 +383,8 @@ async function mergePullRequest(context, checkedBase, head) {
     if (!merge.ok) {
       moved = movedUnder(context, checkedBase, head);
       if (moved) return { moved };
+      // Also after an hour of waiting: somebody may have put it on hold or sent it elsewhere.
+      openPullRequest(context);
       await assertGoing();
       const args = ['pr', 'merge', number, '--squash', '--match-head-commit', head];
       merge = gh(root, slug, args, { allowFailure: true });
@@ -402,13 +404,13 @@ async function mergePullRequest(context, checkedBase, head) {
       return { url: pr.url, commit };
     }
     if (now.state === 'CLOSED') throw new Stop(RED, `${pr.url} was closed, not merged`);
-    // The base can require checks on GitHub; gh ends with 8 while they run.
-    const required = ['pr', 'checks', number, '--required'];
-    if (!merge.ok && gh(root, slug, required, { allowFailure: true }).code === 8) {
-      if (!pending) say(`waiting for the required checks of ${pr.url}`);
+    // The base can require checks on GitHub; gh ends with 8 while some run. Not asked with --required: a
+    // required one that waits for the others does not exist yet.
+    if (!merge.ok && gh(root, slug, ['pr', 'checks', number], { allowFailure: true }).code === 8) {
+      if (!pending) say(`waiting for the checks of ${pr.url}`);
       pending += 1;
       if (pending === 240)
-        throw new Stop(NO_RESULT, `the required checks of ${pr.url} still run; run gx land again`);
+        throw new Stop(NO_RESULT, `the checks of ${pr.url} still run; run gx land again`);
       await wait(15_000);
       continue;
     }

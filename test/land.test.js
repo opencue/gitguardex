@@ -22,7 +22,7 @@ if (value('--repo') !== 'acme/shop') { console.error('wrong repository'); proces
 const pr = all.prs.find((p) => String(p.number) === args[2]);
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
 if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
-if (args[1] === 'checks') process.exit(all.pending ? 8 : 0);
+if (args[1] === 'checks') { if (all.hold) { pr.body = 'guardex:merge-hold'; save(); } process.exit(all.pending ? 8 : 0); }
 if (args[1] === 'merge') {
   if (all.pending) { all.pending -= 1; save(); console.error('the base branch policy prohibits the merge'); process.exit(1); }
   if (args.includes('--disable-auto')) { pr.autoMergeRequest = null; save(); process.exit(0); }
@@ -384,7 +384,14 @@ test('checks that the base requires on GitHub are waited for', (t) => {
   fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], calls: [], pending: 6 }));
   const result = f.land(f.branch('work', { 'b.txt': 'b\n' }));
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /waiting for the required checks/);
+  assert.match(result.stdout, /waiting for the checks/);
+  // A hold that comes during the wait is kept.
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], calls: [], pending: 6, hold: true }));
+  const before = f.main('rev-parse', 'main');
+  const held = f.land(f.branch('held', { 'h.txt': 'h\n' }));
+  assert.equal(held.status, 3, held.stdout + held.stderr);
+  assert.match(held.stderr, /on hold/);
+  assert.equal(f.main('rev-parse', 'main'), before);
 });
 
 test('the ticket of a dead process does not hold the turn', (t) => {
