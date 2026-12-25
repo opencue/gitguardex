@@ -16,7 +16,7 @@
   </g>
 
   <g font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="24" fill="#F8FAFC">
-    <text x="28" y="142">[gitguardex] CLI: @imdeadpool/guardex/7.0.17 linux-x64 node-v22.22.0</text>
+    <text x="28" y="142">[gitguardex] CLI: gitguardex/7.0.17 linux-x64 node-v22.22.0</text>
     <text x="28" y="182">[gitguardex] Global services:</text>
 
     <text x="56" y="222">-</text>
