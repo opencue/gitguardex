@@ -533,7 +533,7 @@ const CLI_COMMAND_HELP = {
       ['--title <text>', 'Title of the pull request (default: from the commits)'],
       ['--body-file <file>', 'Text of the pull request'],
       ['--check <command>', 'One more command that has to pass, beside guardex.landCheck; can be repeated'],
-      ['--reviewer <name>', 'codex or claude (default: guardex.landReviewer, then codex)'],
+      ['--reviewer <name>', 'codex or claude (default: guardex.landReviewer, then codex; in a Claude Code cloud session claude)'],
       ['--base <branch>', 'Land on this branch instead of the repo base'],
       ['--dry-run', 'Print what would run'],
       ['--queue', 'Show who has the turn and who waits; with --json for scripts'],

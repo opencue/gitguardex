@@ -14,10 +14,44 @@ const { MAX_BATCH_CHARS, reviewDiff } = require('../package/gitguardex/src/land/
 const GH = `#!/usr/bin/env node
 const fs = require('fs'); const { execFileSync } = require('child_process');
 const args = process.argv.slice(2); const file = process.env.FAKE_GH;
-const all = JSON.parse(fs.readFileSync(file, 'utf8')); const save = () => fs.writeFileSync(file, JSON.stringify(all));
+const all = JSON.parse(fs.readFileSync(file, 'utf8')); all.calls ??= []; const save = () => fs.writeFileSync(file, JSON.stringify(all));
 const value = (name) => args[args.indexOf(name) + 1];
 const git = (...a) => execFileSync('git', ['-C', process.env.FAKE_ORIGIN, ...a], { encoding: 'utf8' }).trim();
 all.calls.push(args.join(' ')); save();
+if (process.env.CLAUDE_CODE_REMOTE === 'true') {
+  if (args[0] !== 'api') { console.error('HTTP 403: GraphQL is not available'); process.exit(1); }
+  const method = args.includes('-X') ? value('-X') : 'GET';
+  const url = new URL('https://x/' + args.find((a) => a.startsWith('repos/')));
+  const route = method + ' ' + url.pathname.replace('/repos/acme/shop/', '');
+  const body = args.includes('--input') ? JSON.parse(fs.readFileSync(0, 'utf8')) : {};
+  const page = Number(url.searchParams.get('page') || 1);
+  const show = (p) => ({
+    number: p.number, state: p.state === 'OPEN' ? 'open' : 'closed', merged: p.state === 'MERGED',
+    merged_at: p.state === 'MERGED' ? 'now' : null, merge_commit_sha: p.mergeCommit?.oid ?? 'trial', body: p.body ?? null,
+    html_url: p.url, draft: false, auto_merge: p.autoMergeRequest ?? null,
+    head: { sha: p.state === 'MERGED' ? p.headRefOid : git('rev-parse', p.branch), repo: { full_name: 'acme/shop' } },
+    base: { ref: p.baseRefName, repo: { full_name: 'acme/shop' } }
+  });
+  const number = /pulls\\/(\\d+)/.exec(route)?.[1];
+  const pr = all.prs.find((p) => String(p.number) === number);
+  let answer;
+  if (route === 'GET pulls') answer = all.prs.filter((p) => url.searchParams.get('head') === 'acme:' + p.branch && (p.state === 'OPEN') === (url.searchParams.get('state') === 'open')).map(show);
+  else if (route === 'POST pulls') { all.prs.push({ number: all.prs.length + 1, branch: body.head, state: 'OPEN', baseRefName: body.base, title: body.title, body: body.body, url: 'u' }); save(); answer = {}; }
+  else if (route === 'GET pulls/' + number) answer = show(pr);
+  else if (route === 'DELETE pulls/' + number + '/ccr/auto_merge') { pr.autoMergeRequest = null; save(); answer = {}; }
+  else if (/^GET commits\\/\\w+\\/status$/.test(route)) answer = { state: 'pending', total_count: 0 };
+  else if (/^GET commits\\/\\w+\\/check-runs$/.test(route)) answer = { check_runs: page === 1 ? [...Array(99).fill({ status: 'completed' }), { status: 'completed' }] : [{ status: all.pending ? 'queued' : 'completed' }] };
+  else if (route === 'PUT pulls/' + number + '/merge') {
+    if (all.pending) { all.pending -= 1; save(); console.error('HTTP 405: required status check'); process.exit(1); }
+    const head = git('rev-parse', pr.branch);
+    if (body.merge_method !== 'squash' || body.sha !== head) { console.error('HTTP 409: head moved'); process.exit(1); }
+    const oid = git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', head + '^{tree}', '-p', 'main', '-m', 'squash');
+    git('update-ref', 'refs/heads/main', oid);
+    Object.assign(pr, { state: 'MERGED', headRefOid: head, mergeCommit: { oid } }); save(); answer = { merged: true };
+  } else { console.error('HTTP 404: ' + route); process.exit(1); }
+  console.log(JSON.stringify(answer));
+  process.exit(0);
+}
 if (value('--repo') !== 'acme/shop') { console.error('wrong repository'); process.exit(1); }
 const pr = all.prs.find((p) => String(p.number) === args[2]);
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
@@ -40,7 +74,7 @@ const fs = require('fs'); fs.writeFileSync(process.env.FAKE_REVIEW + '.prompt', 
 process.stdout.write(fs.readFileSync(process.env.FAKE_REVIEW, 'utf8'));
 `;
 
-function fixture(t) {
+function fixture(t, { cloud = false } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-land-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const at = (...parts) => path.join(dir, ...parts);
@@ -59,6 +93,7 @@ function fixture(t) {
     GUARDEX_GH_BIN: at('bin/gh'),
     GUARDEX_REVIEW_CLAUDE_BIN: at('bin/claude'),
     GUARDEX_LAND_POLL_MS: '50',
+    CLAUDE_CODE_REMOTE: cloud ? 'true' : '',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_SYSTEM: '/dev/null',
     GIT_AUTHOR_NAME: 't',
@@ -392,6 +427,35 @@ test('checks that the base requires on GitHub are waited for', (t) => {
   assert.equal(held.status, 3, held.stdout + held.stderr);
   assert.match(held.stderr, /on hold/);
   assert.equal(f.main('rev-parse', 'main'), before);
+});
+
+test('in a cloud session, where gh pr is refused, the same goes over REST', (t) => {
+  const f = fixture(t, { cloud: true });
+  f.git(f.repo, 'config', '--unset-all', 'guardex.landReviewer');
+  const work = f.branch('feat/work+1', { 'b.txt': 'b\n' });
+  fs.writeFileSync(f.at('body.md'), 'What it does.\n');
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], calls: [], pending: 6 }));
+  const result = f.land(work, '--title', 'Work', '--body-file', f.at('body.md'));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /the review by claude/);
+  assert.match(result.stdout, /waiting for the checks/);
+  assert.equal(f.main('show', 'main:b.txt'), 'b');
+  const [pr] = f.github().prs;
+  assert.deepEqual([pr.title, pr.body, pr.baseRefName], ['Work', 'What it does.\n', 'main']);
+  assert.match(f.land(work).stdout, /merged already/);
+
+  // Without a title the commits give it, and auto-merge is turned off before the push.
+  const one = f.branch('one', { 'c.txt': 'c\n' });
+  assert.equal(f.land(one).status, 0);
+  assert.equal(f.github().prs[1].title, 'work of one');
+  const auto = f.branch('auto', { broken: '1\n' });
+  f.git(auto, 'push', '-q', 'origin', 'auto');
+  const open = { number: 3, branch: 'auto', state: 'OPEN', baseRefName: 'main', url: 'u' };
+  const all = f.github();
+  all.prs.push({ ...open, autoMergeRequest: {} });
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(all));
+  assert.equal(f.land(auto).status, 1);
+  assert.equal(f.github().prs[2].autoMergeRequest, null);
 });
 
 test('the ticket of a dead process does not hold the turn', (t) => {

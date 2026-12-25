@@ -9,7 +9,7 @@
 //   guardex.landCheck       a command that has to pass (more than one: at the same time)
 //   guardex.landSerial      a path only one branch at a time may land changes to (migrations)
 //   guardex.landPrepare     runs in the turn, before the checks, when such a path changed (renumbering)
-//   guardex.landReviewer    codex or claude
+//   guardex.landReviewer    codex or claude (without it codex, in a Claude Code cloud session claude)
 //   guardex.landReviewSkip  generated files the review leaves out
 
 const { spawn, spawnSync } = require('node:child_process');
@@ -17,8 +17,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { setTimeout: sleep } = require('node:timers/promises');
-const { GH_BIN } = require('../context');
 const { currentBranchName, readProtectedBranches, resolveBaseBranch } = require('../git');
+const { github, inCloudSession } = require('./github');
 const { readTickets, takeTicket } = require('./queue');
 
 const USAGE =
@@ -101,7 +101,10 @@ function settings(root, options) {
     serial: configList(root, 'landSerial'),
     prepare: configList(root, 'landPrepare').at(-1),
     skip: configList(root, 'landReviewSkip'),
-    reviewer: options.reviewer || configList(root, 'landReviewer').at(-1) || 'codex'
+    reviewer:
+      options.reviewer ||
+      configList(root, 'landReviewer').at(-1) ||
+      (inCloudSession() ? 'claude' : 'codex')
   };
 }
 
@@ -247,15 +250,15 @@ function assertUntouched(root, branch, head) {
 }
 
 /** An open pull request must not merge by itself, or against a hold, what is pushed now. */
-function openPullRequest({ root, slug, branch, base }) {
+function openPullRequest({ hub, branch, base }) {
   // A fork can have a branch of the same name.
-  const [pr] = pullRequests(root, slug, branch, 'open').filter((one) => !one.isCrossRepository);
+  const [pr] = hub.list(branch, 'open').filter((one) => !one.isCrossRepository);
   if (!pr) return undefined;
   if (pr.baseRefName !== base)
     throw new Stop(NEEDS_WORK, `${pr.url} goes to ${pr.baseRefName}, not to ${base}`);
   if (pr.isDraft || /guardex:merge-hold/.test(pr.body || ''))
     throw new Stop(NEEDS_WORK, `${pr.url} is ${pr.isDraft ? 'a draft' : 'on hold'}`);
-  if (pr.autoMergeRequest) gh(root, slug, ['pr', 'merge', String(pr.number), '--disable-auto']);
+  if (pr.autoMergeRequest) hub.disableAutoMerge(pr.number);
   return pr;
 }
 
@@ -322,29 +325,17 @@ async function bringUpToDate(context) {
   return head;
 }
 
-function gh(root, slug, args, { allowFailure = false } = {}) {
-  const result = spawnSync(GH_BIN, [...args, '--repo', slug], {
-    cwd: root,
-    encoding: 'utf8',
-    timeout: 120_000,
-    stdio: ['ignore', 'pipe', 'pipe']
-  });
-  const ok = result.status === 0;
-  const err = String(result.stderr || result.error?.message || '').trim();
-  if (!ok && !allowFailure) throw new Error(`gh ${args.slice(0, 2).join(' ')} failed: ${err}`);
-  return { ok, code: result.status, out: String(result.stdout || '').trim(), err };
+/** Title and text of a pull request without --title, like `gh pr create --fill`. */
+function textOfCommits(root, baseRef, branch) {
+  const range = ['log', '--reverse', '--no-merges', `${baseRef}..HEAD`];
+  const subjects = lines(git(root, [...range, '--format=%s']).out);
+  if (subjects.length === 1)
+    return { title: subjects[0], body: git(root, [...range, '--format=%b']).out };
+  return {
+    title: branch.replace(/[-_/]+/g, ' '),
+    body: subjects.map((subject) => `- ${subject}`).join('\n')
+  };
 }
-
-const pullRequests = (root, slug, branch, state) =>
-  JSON.parse(
-    gh(root, slug, [
-      ...['pr', 'list', '--head', branch, '--state', state],
-      ...[
-        '--json',
-        'number,headRefOid,baseRefName,url,isDraft,body,autoMergeRequest,isCrossRepository'
-      ]
-    ]).out || '[]'
-  );
 
 /** A signal is heard only between two calls that block; after it nothing is opened or merged. */
 async function assertGoing() {
@@ -364,19 +355,17 @@ function movedUnder({ root, base, baseRef, config, serial }, checkedBase, head) 
 
 /** Merges exactly `head`. Gives {moved} when the base changed under it: then nothing is merged. */
 async function mergePullRequest(context, checkedBase, head) {
-  const { root, slug, branch, base, baseRef, options } = context;
+  const { root, hub, branch, base, baseRef, options } = context;
   let moved = movedUnder(context, checkedBase, head);
   if (moved) return { moved };
   let pr = openPullRequest(context);
   await assertGoing();
   if (!pr) {
-    const body = options.bodyFile ? ['--body-file', options.bodyFile] : ['--body', ''];
-    const text = options.title ? ['--title', options.title, ...body] : ['--fill'];
-    gh(root, slug, ['pr', 'create', '--base', base, '--head', branch, ...text]);
+    const { title, bodyFile } = options;
+    hub.create({ base, branch, title, bodyFile, fill: () => textOfCommits(root, baseRef, branch) });
     pr = openPullRequest(context);
     if (!pr) throw new Error('the new pull request was not found');
   }
-  const number = String(pr.number);
   let merge = { ok: false };
   // GitHub needs a moment before it can merge a new pull request, and another to say that it did.
   for (let refused = 0, asked = 0, pending = 0; ; ) {
@@ -386,17 +375,14 @@ async function mergePullRequest(context, checkedBase, head) {
       // Also after an hour of waiting: somebody may have put it on hold or sent it elsewhere.
       openPullRequest(context);
       await assertGoing();
-      const args = ['pr', 'merge', number, '--squash', '--match-head-commit', head];
-      merge = gh(root, slug, args, { allowFailure: true });
+      merge = hub.merge(pr.number, head);
     }
-    const now = JSON.parse(
-      gh(root, slug, ['pr', 'view', number, '--json', 'state,mergeCommit,headRefOid']).out
-    );
+    const now = hub.view(pr.number);
     if (now.state === 'MERGED') {
       if (now.headRefOid !== head)
         throw new Stop(RED, `${pr.url} was merged by somebody else with other commits`);
       fetchBase(root, base);
-      const commit = now.mergeCommit?.oid;
+      const { commit } = now;
       const onBase =
         commit &&
         git(root, ['merge-base', '--is-ancestor', commit, baseRef], { allowFailure: true }).ok;
@@ -404,9 +390,8 @@ async function mergePullRequest(context, checkedBase, head) {
       return { url: pr.url, commit };
     }
     if (now.state === 'CLOSED') throw new Stop(RED, `${pr.url} was closed, not merged`);
-    // The base can require checks on GitHub; gh ends with 8 while some run. Not asked with --required: a
-    // required one that waits for the others does not exist yet.
-    if (!merge.ok && gh(root, slug, ['pr', 'checks', number], { allowFailure: true }).code === 8) {
+    // The base can require checks on GitHub.
+    if (!merge.ok && hub.checksRun(pr.number)) {
       if (!pending) say(`waiting for the checks of ${pr.url}`);
       pending += 1;
       if (pending === 240)
@@ -519,13 +504,16 @@ async function landBranch(options) {
     say(`review: ${config.reviewer}`);
     return;
   }
+  const hub = github(root, slug);
   // New commits on a branch that was merged before never reach the base by themselves.
-  const landed = pullRequests(root, slug, branch, 'merged').find(
-    ({ headRefOid, baseRefName, isCrossRepository }) =>
-      baseRefName === base &&
-      !isCrossRepository &&
-      git(root, ['merge-base', '--is-ancestor', headRefOid, 'HEAD'], { allowFailure: true }).ok
-  );
+  const landed = hub
+    .list(branch, 'merged')
+    .find(
+      ({ headRefOid, baseRefName, isCrossRepository }) =>
+        baseRefName === base &&
+        !isCrossRepository &&
+        git(root, ['merge-base', '--is-ancestor', headRefOid, 'HEAD'], { allowFailure: true }).ok
+    );
   if (landed && landed.headRefOid === git(root, ['rev-parse', 'HEAD']).out) {
     say(`merged already: ${landed.url}`);
     return;
@@ -570,7 +558,7 @@ async function landBranch(options) {
       turn = takeTicket(turns, branch);
       await waitForTurn(turns, turn);
     }
-    const context = { root, branch, base, baseRef, config, serial, state, slug, options };
+    const context = { root, branch, base, baseRef, config, serial, state, hub, options };
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);
       // Not origin/main as it is now: another session may have fetched a newer one since the merge.
