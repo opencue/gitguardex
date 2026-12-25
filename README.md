@@ -62,6 +62,7 @@ starts by itself, run `gx mem-doctor --install-hooks` from a gitguardex checkout
 | --- | --- |
 | `gx status` | Who owns which lane and file |
 | `gx overlap [word...]` | Open branches that change the same files as yours, or that are about those words |
+| `gx land` | Checks and an independent review at the same time, then a PR and the merge of exactly that commit; branches with migrations take turns |
 | `gx pr-review --pr 123 --post` | AI review of a PR (Codex, falls back to Claude) |
 | `gx cleanup --dry-run` | Preview cleanup candidates. A real `gx cleanup` can also delete eligible merged local **and remote** branches (`--keep-remote` keeps remote ones) |
 | `gx run-heavy -- <cmd>` | Queue builds/tests so the machine doesn't run out of RAM |
