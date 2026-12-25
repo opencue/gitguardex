@@ -20,6 +20,11 @@ Before starting a feature, run `gx overlap <word...>`: it lists open branches of
 sessions about it. Plain `gx overlap` lists the ones that change the same files as yours;
 `gx run-heavy` prints that by itself. Read a listed branch before you go on.
 
+`gx land --title "<title>" --body-file <file>` lands a finished, committed branch in a clone that has
+`guardex.landCheck` set (`gx land --dry-run` shows it): checks and review on the same commit, then the
+pull request and the merge. Do not open the pull request before it. Exit 3: merge the base and fix the
+conflict yourself; 96: no result, run it again.
+
 On Linux, use `gx run-heavy -- <command> [args...]` for foreground builds,
 typechecks and full test suites. Codex and Claude share the same local RAM-based
 queue; `gx queue` shows what each job waits for. Leave lightweight reads

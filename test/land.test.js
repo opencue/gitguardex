@@ -1,0 +1,441 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
+const { parseArgs, repoSlug } = require('../package/gitguardex/src/land');
+const { readTickets, takeTicket } = require('../package/gitguardex/src/land/queue');
+const { MAX_BATCH_CHARS, reviewDiff } = require('../package/gitguardex/src/land/review');
+
+// A GitHub of one JSON file: it squashes the branch onto main like the real one.
+const GH = `#!/usr/bin/env node
+const fs = require('fs'); const { execFileSync } = require('child_process');
+const args = process.argv.slice(2); const file = process.env.FAKE_GH;
+const all = JSON.parse(fs.readFileSync(file, 'utf8')); const save = () => fs.writeFileSync(file, JSON.stringify(all));
+const value = (name) => args[args.indexOf(name) + 1];
+const git = (...a) => execFileSync('git', ['-C', process.env.FAKE_ORIGIN, ...a], { encoding: 'utf8' }).trim();
+all.calls.push(args.join(' ')); save();
+if (value('--repo') !== 'acme/shop') { console.error('wrong repository'); process.exit(1); }
+const pr = all.prs.find((p) => String(p.number) === args[2]);
+if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
+if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
+if (args[1] === 'checks') { if (all.hold) { pr.body = 'guardex:merge-hold'; save(); } process.exit(all.pending ? 8 : 0); }
+if (args[1] === 'merge') {
+  if (all.pending) { all.pending -= 1; save(); console.error('the base branch policy prohibits the merge'); process.exit(1); }
+  if (args.includes('--disable-auto')) { pr.autoMergeRequest = null; save(); process.exit(0); }
+  const head = git('rev-parse', pr.branch);
+  if (head !== value('--match-head-commit')) { console.error('head moved'); process.exit(1); }
+  const oid = git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', head + '^{tree}', '-p', 'main', '-m', 'squash ' + pr.branch);
+  git('update-ref', 'refs/heads/main', oid);
+  Object.assign(pr, { state: 'MERGED', headRefOid: head, mergeCommit: { oid } }); save();
+}
+if (args[1] === 'view') console.log(JSON.stringify(pr));
+`;
+// The reviewer answers with what the test wrote for it.
+const CLAUDE = `#!/usr/bin/env node
+const fs = require('fs'); fs.writeFileSync(process.env.FAKE_REVIEW + '.prompt', fs.readFileSync(0, 'utf8') + process.argv.join(' ')); fs.appendFileSync(process.env.FAKE_REVIEW + '.calls', 'x');
+process.stdout.write(fs.readFileSync(process.env.FAKE_REVIEW, 'utf8'));
+`;
+
+function fixture(t) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-land-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const at = (...parts) => path.join(dir, ...parts);
+  const origin = at('origin.git');
+  fs.mkdirSync(at('bin'));
+  fs.writeFileSync(at('bin/gh'), GH, { mode: 0o755 });
+  fs.writeFileSync(at('bin/claude'), CLAUDE, { mode: 0o755 });
+  fs.writeFileSync(at('gh.json'), JSON.stringify({ prs: [], calls: [] }));
+  fs.writeFileSync(at('review.json'), '{"findings":[]}');
+  fs.writeFileSync(at('review.json.calls'), '');
+  const env = {
+    ...process.env,
+    FAKE_GH: at('gh.json'),
+    FAKE_ORIGIN: origin,
+    FAKE_REVIEW: at('review.json'),
+    GUARDEX_GH_BIN: at('bin/gh'),
+    GUARDEX_REVIEW_CLAUDE_BIN: at('bin/claude'),
+    GUARDEX_LAND_POLL_MS: '50',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_AUTHOR_NAME: 't',
+    GIT_AUTHOR_EMAIL: 't@t',
+    GIT_COMMITTER_NAME: 't',
+    GIT_COMMITTER_EMAIL: 't@t'
+  };
+  const repo = at('repo');
+  const run = (cwd, command, args) => spawnSync(command, args, { cwd, env, encoding: 'utf8' });
+  const git = (cwd, ...args) => {
+    const result = run(cwd, 'git', args);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git(dir, 'init', '-q', '--bare', '-b', 'main', origin);
+  git(dir, 'init', '-q', '-b', 'main', repo);
+  // The address is GitHub's, the way there is a folder.
+  git(repo, 'config', `url.${origin}.insteadOf`, 'https://github.com/acme/shop.git');
+  git(repo, 'remote', 'add', 'origin', 'https://github.com/acme/shop.git');
+  git(repo, 'config', 'guardex.landReviewer', 'claude');
+  git(repo, 'config', 'guardex.landCheck', 'test ! -e broken');
+  const commit = (cwd, files, title) => {
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+      fs.writeFileSync(path.join(cwd, file), text);
+    }
+    git(cwd, 'add', '-A');
+    git(cwd, 'commit', '-qm', title);
+  };
+  commit(repo, { 'a.txt': 'a\n' }, 'first');
+  git(repo, 'push', '-q', 'origin', 'main');
+  const branch = (name, files) => {
+    const worktree = at(name);
+    git(repo, 'worktree', 'add', '-q', '-b', name, worktree, 'origin/main');
+    commit(worktree, files, `work of ${name}`);
+    return worktree;
+  };
+  const pushMain = (files) => {
+    git(repo, 'pull', '-q', 'origin', 'main');
+    commit(repo, files, 'main moves');
+    git(repo, 'push', '-q', 'origin', 'main');
+  };
+  const land = (cwd, ...args) => run(cwd, process.execPath, [cli, 'land', ...args]);
+  const start = (cwd) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [cli, 'land'], { cwd, env });
+      let out = '';
+      child.stdout.on('data', (data) => (out += data));
+      child.stderr.on('data', (data) => (out += data));
+      child.on('close', (status) => resolve({ status, out }));
+    });
+  return {
+    at,
+    repo,
+    git,
+    branch,
+    commit,
+    pushMain,
+    land,
+    start,
+    github: () => JSON.parse(fs.readFileSync(at('gh.json'), 'utf8')),
+    reviews: () => fs.readFileSync(at('review.json.calls'), 'utf8').length,
+    main: (...args) => git(origin, ...args)
+  };
+}
+
+test('a green branch is merged on top of the newest main, and only its own pull request is opened', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b\n' });
+  f.pushMain({ 'c.txt': 'c\n' });
+  const result = f.land(work, '--title', 'Work');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(f.main('ls-tree', '--name-only', 'main').split('\n'), [
+    'a.txt',
+    'b.txt',
+    'c.txt'
+  ]);
+  assert.equal(f.github().prs.length, 1);
+  assert.equal(f.reviews(), 1);
+  // A second time: the branch is done.
+  assert.match(f.land(work).stdout, /merged already/);
+  f.commit(work, { 'd.txt': 'd\n' }, 'late');
+  const again = f.land(work);
+  assert.equal(again.status, 3);
+  assert.match(again.stderr, /merged already/);
+});
+
+test('a red check opens no pull request and merges nothing', (t) => {
+  const f = fixture(t);
+  const before = f.main('rev-parse', 'main');
+  const work = f.branch('work', { broken: '1\n' });
+  const result = f.land(work);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /test ! -e broken \(exit 1/);
+  assert.equal(f.main('rev-parse', 'main'), before);
+  assert.deepEqual(f.github().prs, []);
+});
+
+test('a high finding blocks, a medium one does not, and an unreadable review is no result', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b\n' });
+  const answer = (severity) =>
+    fs.writeFileSync(
+      f.at('review.json'),
+      JSON.stringify({ findings: [{ path: 'b.txt', line: 1, severity, message: 'It is wrong.' }] })
+    );
+  fs.writeFileSync(f.at('review.json'), 'sorry');
+  assert.equal(f.land(work).status, 96);
+  answer('high');
+  const blocked = f.land(work);
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stdout, /high b\.txt:1 It is wrong/);
+  assert.deepEqual(f.github().prs, []);
+  answer('medium');
+  const landed = f.land(work);
+  assert.equal(landed.status, 0, landed.stderr);
+});
+
+test('a check without a result is asked again', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b\n' });
+  const mark = f.at('mark');
+  const result = f.land(work, '--check', `test -e ${mark} || { touch ${mark}; exit 96; }`);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /no result yet \(exit 96\)/);
+});
+
+test('a conflict is left to the session, with a clean worktree', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'mine\n' });
+  f.pushMain({ 'a.txt': 'theirs\n' });
+  const result = f.land(work);
+  assert.equal(result.status, 3);
+  assert.match(result.stderr, /does not merge into work: a\.txt/);
+  assert.equal(f.git(work, 'status', '--porcelain'), '');
+});
+
+test('main changing the same path during the checks means one more round', (t) => {
+  const f = fixture(t);
+  f.pushMain({ 'list.txt': '1\n2\n3\n4\n5\n6\n7\n8\n9\n' });
+  const work = f.branch('work', { 'list.txt': 'one\n2\n3\n4\n5\n6\n7\n8\n9\n' });
+  // The check itself moves main, the first time it runs.
+  const other = f.at('other');
+  f.git(f.repo, 'worktree', 'add', '-q', '--detach', other, 'origin/main');
+  f.commit(other, { 'list.txt': '1\n2\n3\n4\n5\n6\n7\n8\nnine\n' }, 'other end');
+  const check = `test -e ${f.at('moved')} || { touch ${f.at('moved')}; git -C ${other} push -q origin HEAD:main; }`;
+  const result = f.land(work, '--check', check);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /changed the same files meanwhile \(list\.txt\), once more/);
+  assert.equal(f.main('show', 'main:list.txt'), 'one\n2\n3\n4\n5\n6\n7\n8\nnine');
+});
+
+test('two branches with a migration take turns, and the second gets the next number', async (t) => {
+  const f = fixture(t);
+  const renumber = f.at('renumber.sh');
+  fs.writeFileSync(
+    renumber,
+    `new=$(git diff --name-only --diff-filter=A origin/main...HEAD -- db)
+git ls-tree -r --name-only origin/main db | grep -q "^db/1_" || exit 0
+git merge -q --no-commit --no-ff origin/main && git mv "$new" "db/2_\${new#db/1_}"\n`
+  );
+  f.git(f.repo, 'config', 'guardex.landSerial', 'db');
+  f.git(f.repo, 'config', 'guardex.landPrepare', `bash ${renumber}`);
+  f.git(
+    f.repo,
+    'config',
+    'guardex.landCheck',
+    'sleep 0.5; test "$(ls db | cut -c1 | sort | uniq -d)" = ""'
+  );
+  const results = await Promise.all(
+    ['x', 'y'].map((name) => f.start(f.branch(name, { [`db/1_${name}.sql`]: `${name}\n` })))
+  );
+  for (const { status, out } of results) assert.equal(status, 0, out);
+  assert.equal(results.filter(({ out }) => /waiting for the turn/.test(out)).length, 1);
+  // One round each: nothing was checked twice.
+  assert.equal(f.reviews(), 2);
+  assert.match(
+    f.main('ls-tree', '-r', '--name-only', 'main', 'db'),
+    /^db\/1_[xy]\.sql\ndb\/2_[xy]\.sql$/
+  );
+  assert.match(f.land(f.repo, '--queue').stdout, /nobody holds the turn/);
+});
+
+test('wrong use is refused before anything runs', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b\n' });
+  assert.match(f.land(f.repo).stderr, /main is a protected branch/);
+  assert.match(f.land(work, '--what').stderr, /Unknown option: --what/);
+  assert.match(f.land(work, '--dry-run').stdout, /check: test ! -e broken/);
+  fs.writeFileSync(path.join(work, 'new.txt'), '');
+  assert.match(f.land(work).stderr, /commit, remove or ignore these first:\n\?\? new\.txt/);
+  fs.rmSync(path.join(work, 'new.txt'));
+  f.git(f.repo, 'config', '--unset-all', 'guardex.landCheck');
+  const result = f.land(work);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /no check is set/);
+  assert.deepEqual(f.github().prs, []);
+});
+
+test('what the session does in the worktree during the checks is never merged', (t) => {
+  for (const [change, reason] of [
+    ['touch notes.txt', /notes\.txt/],
+    ['git checkout -q -b next', /is on next now/],
+    ['git commit -q --allow-empty -m more', /new commits/]
+  ]) {
+    const f = fixture(t);
+    const before = f.main('rev-parse', 'main');
+    const result = f.land(f.branch('work', { 'b.txt': 'b\n' }), '--check', change);
+    assert.equal(result.status, 3, result.stderr);
+    assert.match(result.stderr, reason);
+    assert.equal(f.main('rev-parse', 'main'), before);
+    assert.deepEqual(f.github().prs, []);
+  }
+});
+
+test('an open pull request cannot merge by itself what is not checked yet, and a hold is kept', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { broken: '1\n' });
+  const open = (extra) =>
+    fs.writeFileSync(
+      f.at('gh.json'),
+      JSON.stringify({
+        calls: [],
+        prs: [{ number: 1, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u', ...extra }]
+      })
+    );
+  open({ autoMergeRequest: { mergeMethod: 'SQUASH' } });
+  assert.equal(f.land(work).status, 1);
+  assert.equal(f.github().prs[0].autoMergeRequest, null);
+  open({ body: '<!-- guardex:merge-hold -->' });
+  const held = f.land(work);
+  assert.equal(held.status, 3);
+  assert.match(held.stderr, /on hold/);
+});
+
+test('a base that another session fetched during the push counts as not checked', (t) => {
+  const f = fixture(t);
+  f.pushMain({ 'list.txt': '1\n2\n3\n4\n5\n6\n7\n8\n9\n' });
+  const work = f.branch('work', { 'list.txt': 'one\n2\n3\n4\n5\n6\n7\n8\n9\n' });
+  const other = f.at('other');
+  f.git(f.repo, 'worktree', 'add', '-q', '--detach', other, 'origin/main');
+  f.commit(other, { 'list.txt': '1\n2\n3\n4\n5\n6\n7\n8\nnine\n' }, 'other end');
+  // Git runs this hook in the middle of the push.
+  const hook = path.join(f.repo, '.git/hooks/pre-push');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(
+    hook,
+    `#!/bin/sh\nrm "$0"; unset GIT_DIR; cd ${other} && git push -q origin HEAD:main && git fetch -q origin\n`,
+    { mode: 0o755 }
+  );
+  const result = f.land(work);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /changed the same files meanwhile \(list\.txt\), once more/);
+  assert.equal(f.main('show', 'main:list.txt'), 'one\n2\n3\n4\n5\n6\n7\n8\nnine');
+});
+
+test('a file the session writes during the preparation is not committed', (t) => {
+  const f = fixture(t);
+  f.git(f.repo, 'config', 'guardex.landSerial', 'db');
+  f.git(f.repo, 'config', 'guardex.landPrepare', 'echo 2 > db/2.sql; echo x > secret.txt');
+  const work = f.branch('work', { 'db/1.sql': '1\n' });
+  const result = f.land(work);
+  assert.equal(result.status, 3);
+  assert.match(result.stderr, /secret\.txt/);
+  assert.equal(f.git(work, 'log', '-1', '--format=%s'), 'work of work');
+  f.git(f.repo, 'config', 'guardex.landPrepare', 'echo 2 > db/2.sql');
+  fs.rmSync(path.join(work, 'secret.txt'));
+  fs.rmSync(path.join(work, 'db/2.sql'));
+  assert.equal(f.land(work).status, 0);
+  assert.equal(f.main('show', 'main:db/2.sql'), '2');
+});
+
+test('a branch cannot hide a text file from its review', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', {
+    '.gitattributes': '*.sql binary\n',
+    'b.sql': 'DROP TABLE x;\n',
+    'c.js': `${'ok();\n'.repeat(50)}evil();//\0\n`
+  });
+  assert.equal(f.land(work).status, 0);
+  assert.match(
+    fs.readFileSync(`${f.at('review.json')}.prompt`, 'utf8'),
+    /\+DROP TABLE x;[\s\S]*\+evil\(\);/
+  );
+});
+
+test('a file the review cannot read is not merged, a picture is', (t) => {
+  const f = fixture(t);
+  const before = f.main('rev-parse', 'main');
+  for (const [name, text] of [
+    ['utf16.sql', Buffer.from('\ufeffDROP TABLE x;', 'utf16le')],
+    ['padded.js', `evil(); //${'\0'.repeat(200)}\n`]
+  ]) {
+    const result = f.land(f.branch(name, { [name]: text }));
+    assert.equal(result.status, 3, result.stdout + result.stderr);
+    assert.match(result.stderr, /the review cannot read/);
+    assert.equal(f.main('rev-parse', 'main'), before);
+  }
+  const picture = f.land(f.branch('picture', { 'a.png': '\0'.repeat(200) }));
+  assert.equal(picture.status, 0, picture.stderr);
+  assert.match(picture.stdout, /binary, not reviewed: a\.png/);
+});
+
+test('what the session stages during the preparation is not committed, what the merge brings is', (t) => {
+  const f = fixture(t);
+  f.git(f.repo, 'config', 'guardex.landSerial', 'db');
+  const merge = 'git merge -q --no-commit --no-ff origin/main';
+  f.git(f.repo, 'config', 'guardex.landPrepare', `${merge}; echo x > half.js; git add half.js`);
+  const work = f.branch('work', { 'db/1.sql': '1\n' });
+  f.pushMain({ 'c.txt': 'c\n' });
+  const result = f.land(work);
+  assert.equal(result.status, 3);
+  assert.match(result.stderr, /ran: half\.js\n/);
+  f.git(work, 'reset', '-q', '--hard');
+  f.git(f.repo, 'config', 'guardex.landPrepare', merge);
+  const landed = f.land(work);
+  assert.equal(landed.status, 0, landed.stderr);
+  assert.equal(f.main('show', 'main:c.txt'), 'c');
+});
+
+test('checks that the base requires on GitHub are waited for', (t) => {
+  const f = fixture(t);
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], calls: [], pending: 6 }));
+  const result = f.land(f.branch('work', { 'b.txt': 'b\n' }));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /waiting for the checks/);
+  // A hold that comes during the wait is kept.
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], calls: [], pending: 6, hold: true }));
+  const before = f.main('rev-parse', 'main');
+  const held = f.land(f.branch('held', { 'h.txt': 'h\n' }));
+  assert.equal(held.status, 3, held.stdout + held.stderr);
+  assert.match(held.stderr, /on hold/);
+  assert.equal(f.main('rev-parse', 'main'), before);
+});
+
+test('the ticket of a dead process does not hold the turn', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-turns-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { pid } = spawnSync(process.execPath, ['-e', '']);
+  fs.writeFileSync(
+    path.join(dir, `000000000000001-${pid}.json`),
+    JSON.stringify({ branch: 'gone', pid, start: 'x' })
+  );
+  const ticket = takeTicket(dir, 'work');
+  assert.deepEqual(
+    readTickets(dir).map(({ branch }) => branch),
+    ['work']
+  );
+  ticket.release();
+  assert.deepEqual(readTickets(dir), []);
+});
+
+test('a large diff is reviewed in whole files, and a file that is too large is refused', () => {
+  const file = (name, size) => `diff --git a/${name} b/${name}\n+${'x'.repeat(size)}\n`;
+  const seen = [];
+  const review = (_provider, diff) => {
+    seen.push(diff);
+    return [];
+  };
+  const half = Math.ceil(MAX_BATCH_CHARS * 0.6);
+  assert.equal(
+    reviewDiff({ provider: 'claude', diff: file('a', half) + file('b', half) }, review).clean,
+    true
+  );
+  assert.equal(seen.length, 2);
+  assert.throws(
+    () => reviewDiff({ provider: 'claude', diff: file('a', MAX_BATCH_CHARS + 1) }, review),
+    /landReviewSkip/
+  );
+});
+
+test('the repository is read from the address of origin', () => {
+  assert.equal(repoSlug('https://github.com/acme/shop.git'), 'acme/shop');
+  assert.equal(repoSlug('git@github.com:acme/shop.js.git'), 'acme/shop.js');
+  assert.equal(repoSlug('/srv/shop.git'), '');
+  assert.deepEqual(parseArgs(['--check', 'a', '--check', 'b', '--title', 'T']), {
+    checks: ['a', 'b'],
+    title: 'T'
+  });
+});
