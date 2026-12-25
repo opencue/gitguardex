@@ -104,11 +104,11 @@ function settings(root, options) {
 
 /** Children get a process group, so a stopped `gx land` leaves no check running. */
 const running = new Set();
-function killAll() {
+function killAll(signal = 'SIGTERM') {
   for (const child of running) {
     try {
-      if (process.platform === 'win32') child.kill();
-      else process.kill(-child.pid, 'SIGTERM');
+      if (process.platform === 'win32') child.kill(signal);
+      else process.kill(-child.pid, signal);
     } catch {
       // It ended by itself.
     }
@@ -152,24 +152,39 @@ async function runCheck(root, command, log) {
   }
 }
 
+/**
+ * The diff the reviewer reads. A .gitattributes of the branch can call a text file binary, and git then
+ * shows nothing of it; such a file is added as text. Only files with a NUL byte stay out.
+ */
+function reviewText(root, baseRef, head, skip) {
+  const range = `${baseRef}...${head}`;
+  const show = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames'];
+  const paths = ['--', '.', ...skip.map((spec) => `:(top,exclude)${spec}`)];
+  const parts = [git(root, [...show, range, ...paths]).out];
+  for (const entry of git(root, [...show, '--numstat', '-z', range, ...paths]).out.split('\0')) {
+    const [added, , file] = entry.split('\t');
+    if (added !== '-' || !file) continue;
+    const text = git(root, [...show, '--text', range, '--', `:(top,literal)${file}`]).out;
+    if (!text.includes('\0')) parts.push(text);
+  }
+  return `${parts.filter(Boolean).join('\n')}\n`;
+}
+
+const reviewSettings = () =>
+  Object.entries(process.env)
+    .filter(([name]) => name.startsWith('GUARDEX_REVIEW_'))
+    .sort();
+
 /** The review of this diff by this reviewer. A clean one is kept, so a new round does not pay again. */
 async function runReview({ root, state, head, baseRef, config }) {
-  const exclude = config.skip.map((spec) => `:(exclude)${spec}`);
-  const diff = `${
-    git(root, [
-      'diff',
-      '--no-ext-diff',
-      '--no-color',
-      `${baseRef}...${head}`,
-      '--',
-      '.',
-      ...exclude
-    ]).out
-  }\n`;
+  const diff = reviewText(root, baseRef, head, config.skip);
   const log = path.join(state, 'review.log');
   fs.rmSync(log, { force: true });
   if (!diff.trim()) return { clean: true, findings: [], log };
-  const key = crypto.createHash('sha256').update(`${config.reviewer}\0${diff}`).digest('hex');
+  const key = crypto
+    .createHash('sha256')
+    .update(JSON.stringify([config.reviewer, reviewSettings(), diff]))
+    .digest('hex');
   const kept = path.join(state, `review-${key.slice(0, 24)}.json`);
   if (fs.existsSync(kept)) {
     say('the review of the same diff was clean already');
@@ -193,9 +208,43 @@ function changedFiles(root, from, to, paths = []) {
   return lines(git(root, ['diff', '--name-only', '--no-renames', from, to, '--', ...paths]).out);
 }
 
+const fetchBase = (root, base) =>
+  git(root, ['fetch', '-q', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`]);
+
+/**
+ * The worktree belongs to the session, and it may have gone on in it: during the wait for the turn or
+ * the checks. Then nothing here is ours to commit, merge, push or call checked.
+ */
+function assertUntouched(root, branch, head) {
+  const now = git(root, ['symbolic-ref', '-q', '--short', 'HEAD'], { allowFailure: true }).out;
+  if (now !== branch)
+    throw new Stop(NEEDS_WORK, `the worktree is on ${now || 'no branch'} now, not on ${branch}`);
+  if (git(root, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], { allowFailure: true }).ok)
+    throw new Stop(NEEDS_WORK, 'a merge is open in the worktree; finish it first');
+  const dirty = git(root, ['status', '--porcelain', '--untracked-files=all']).out;
+  if (dirty) throw new Stop(NEEDS_WORK, `commit, remove or ignore these first:\n${dirty}`);
+  if (head && git(root, ['rev-parse', 'HEAD']).out !== head)
+    throw new Stop(NEEDS_WORK, `${branch} got new commits meanwhile; run gx land again`);
+}
+
+/** An open pull request must not merge by itself, or against a hold, what is pushed now. */
+function openPullRequest({ root, slug, branch, base }) {
+  const [pr] = pullRequests(root, slug, branch, 'open');
+  if (!pr) return undefined;
+  if (pr.baseRefName !== base)
+    throw new Stop(NEEDS_WORK, `${pr.url} goes to ${pr.baseRefName}, not to ${base}`);
+  if (pr.isDraft || /guardex:merge-hold/.test(pr.body || ''))
+    throw new Stop(NEEDS_WORK, `${pr.url} is ${pr.isDraft ? 'a draft' : 'on hold'}`);
+  if (pr.autoMergeRequest) gh(root, slug, ['pr', 'merge', String(pr.number), '--disable-auto']);
+  return pr;
+}
+
 /** Takes in the base (and the preparation of the repository). Gives the commit to land, pushed. */
-async function bringUpToDate({ root, branch, baseRef, base, config, serial, state }) {
-  git(root, ['fetch', '-q', 'origin', base]);
+async function bringUpToDate(context) {
+  const { root, branch, baseRef, base, config, serial, state } = context;
+  assertUntouched(root, branch);
+  openPullRequest(context);
+  fetchBase(root, base);
   if (serial && config.prepare) {
     const log = path.join(state, 'prepare.log');
     fs.rmSync(log, { force: true });
@@ -250,47 +299,61 @@ const pullRequests = (root, slug, branch, state) =>
   JSON.parse(
     gh(root, slug, [
       ...['pr', 'list', '--head', branch, '--state', state],
-      ...['--json', 'number,headRefOid,baseRefName,url']
+      ...['--json', 'number,headRefOid,baseRefName,url,isDraft,body,autoMergeRequest']
     ]).out || '[]'
   );
 
-async function mergePullRequest({ root, slug, branch, base, baseRef, head, options }) {
-  let [pr] = pullRequests(root, slug, branch, 'open');
-  if (pr && pr.baseRefName !== base)
-    throw new Stop(NEEDS_WORK, `#${pr.number} goes to ${pr.baseRefName}, not to ${base}`);
+/** What the base changed since the checks in the files of this branch, or in the ones that take turns. */
+function movedUnder({ root, base, baseRef, config, serial }, checkedBase, head) {
+  fetchBase(root, base);
+  const own = new Set(changedFiles(root, checkedBase, head));
+  return [
+    ...changedFiles(root, checkedBase, baseRef).filter((file) => own.has(file)),
+    ...(serial ? changedFiles(root, checkedBase, baseRef, config.serial) : [])
+  ][0];
+}
+
+/** Merges exactly `head`. Gives {moved} when the base changed under it: then nothing is merged. */
+async function mergePullRequest(context, checkedBase, head) {
+  const { root, slug, branch, base, baseRef, options } = context;
+  let moved = movedUnder(context, checkedBase, head);
+  if (moved) return { moved };
+  let pr = openPullRequest(context);
   if (!pr) {
-    const text = options.title
-      ? [
-          '--title',
-          options.title,
-          ...(options.bodyFile ? ['--body-file', options.bodyFile] : ['--body', ''])
-        ]
-      : ['--fill'];
+    const body = options.bodyFile ? ['--body-file', options.bodyFile] : ['--body', ''];
+    const text = options.title ? ['--title', options.title, ...body] : ['--fill'];
     gh(root, slug, ['pr', 'create', '--base', base, '--head', branch, ...text]);
-    [pr] = pullRequests(root, slug, branch, 'open');
+    pr = openPullRequest(context);
     if (!pr) throw new Error('the new pull request was not found');
   }
   const number = String(pr.number);
-  // GitHub needs a moment before it knows that a new pull request can be merged.
-  for (let attempt = 1; ; attempt += 1) {
-    const merge = gh(root, slug, ['pr', 'merge', number, '--squash', '--match-head-commit', head], {
-      allowFailure: true
-    });
+  let merge = { ok: false };
+  // GitHub needs a moment before it can merge a new pull request, and another to say that it did.
+  for (let refused = 0, asked = 0; ; ) {
+    if (!merge.ok) {
+      moved = movedUnder(context, checkedBase, head);
+      if (moved) return { moved };
+      const args = ['pr', 'merge', number, '--squash', '--match-head-commit', head];
+      merge = gh(root, slug, args, { allowFailure: true });
+    }
     const now = JSON.parse(
       gh(root, slug, ['pr', 'view', number, '--json', 'state,mergeCommit']).out
     );
     if (now.state === 'MERGED') {
-      git(root, ['fetch', '-q', 'origin', base]);
+      fetchBase(root, base);
       const commit = now.mergeCommit?.oid;
-      if (
-        !commit ||
-        !git(root, ['merge-base', '--is-ancestor', commit, baseRef], { allowFailure: true }).ok
-      )
-        throw new Stop(RED, `GitHub says #${number} is merged, but ${commit} is not on ${base}`);
+      const onBase =
+        commit &&
+        git(root, ['merge-base', '--is-ancestor', commit, baseRef], { allowFailure: true }).ok;
+      if (!onBase) throw new Stop(RED, `GitHub says ${pr.url} is merged, but it is not on ${base}`);
       return { url: pr.url, commit };
     }
-    if (attempt === 4 || now.state === 'CLOSED')
-      throw new Stop(RED, `${pr.url} is ${now.state.toLowerCase()}, not merged: ${merge.err}`);
+    if (now.state === 'CLOSED') throw new Stop(RED, `${pr.url} was closed, not merged`);
+    if (merge.ok) asked += 1;
+    else refused += 1;
+    if (asked === 24)
+      throw new Stop(NO_RESULT, `${pr.url} is accepted but not merged yet; look at it on GitHub`);
+    if (refused === 4) throw new Stop(RED, `${pr.url} is open, not merged: ${merge.err}`);
     await wait(5_000);
   }
 }
@@ -315,9 +378,17 @@ function report(checks, review) {
 
 async function waitForTurn(dir, ticket) {
   let before = '';
+  let first = false;
   for (;;) {
     const ahead = readTickets(dir).filter(({ name }) => name < ticket.name);
-    if (!ahead.length) return;
+    if (!ahead.length) {
+      // A second look: an earlier ticket may be written a moment later than this one.
+      if (first) return;
+      first = true;
+      await wait(1_000);
+      continue;
+    }
+    first = false;
     const names = ahead.map(({ branch }) => branch).join(', ');
     if (names !== before) say(`waiting for the turn, ahead: ${names}`);
     before = names;
@@ -365,10 +436,9 @@ async function landBranch(options) {
   if (options.bodyFile) options.bodyFile = path.resolve(options.bodyFile);
   if (options.bodyFile && !(options.title && fs.existsSync(options.bodyFile)))
     throw new Stop(USAGE_ERROR, '--body-file needs an existing file and --title');
-  const dirty = git(root, ['status', '--porcelain']).out;
-  if (dirty) throw new Stop(USAGE_ERROR, `commit first:\n${dirty}`);
+  assertUntouched(root, branch);
 
-  git(root, ['fetch', '-q', 'origin', base]);
+  fetchBase(root, base);
   const fork = () => git(root, ['merge-base', baseRef, 'HEAD']).out;
   if (!changedFiles(root, fork(), 'HEAD').length)
     throw new Stop(USAGE_ERROR, `${branch} changes nothing against ${base}`);
@@ -389,6 +459,10 @@ async function landBranch(options) {
     ({ headRefOid }) =>
       git(root, ['merge-base', '--is-ancestor', headRefOid, 'HEAD'], { allowFailure: true }).ok
   );
+  if (landed && landed.headRefOid === git(root, ['rev-parse', 'HEAD']).out) {
+    say(`merged already: ${landed.url}`);
+    return;
+  }
   if (landed)
     throw new Stop(
       NEEDS_WORK,
@@ -407,8 +481,14 @@ async function landBranch(options) {
     turn?.release();
     mine.release();
   };
-  const stop = (code) => () => {
+  // The turn is given on only when the checks are really gone.
+  const endChildren = async () => {
     killAll();
+    for (let tries = 0; running.size && tries < 50; tries += 1) await sleep(100);
+    killAll('SIGKILL');
+  };
+  const stop = (code) => async () => {
+    await endChildren();
     release();
     process.exit(code);
   };
@@ -438,30 +518,20 @@ async function landBranch(options) {
         })
       ]);
       report(checks, review);
-      // What was checked is what gets merged, also when somebody worked on in the worktree.
-      if (
-        git(root, ['rev-parse', 'HEAD']).out !== head ||
-        git(root, ['status', '--porcelain', '--untracked-files=no']).out
-      )
-        throw new Stop(
-          NEEDS_WORK,
-          'the worktree changed during the checks; commit and run gx land again.'
+      // What was checked is what gets merged, also when somebody went on in the worktree.
+      assertUntouched(root, branch, head);
+      const { moved, url, commit } = await mergePullRequest(context, checkedBase, head);
+      if (!moved) {
+        say(
+          `merged: ${url} as ${commit.slice(0, 12)} on ${base}. gx cleanup removes the worktree.`
         );
-      git(root, ['fetch', '-q', 'origin', base]);
-      const moved = changedFiles(root, checkedBase, baseRef);
-      const own = new Set(changedFiles(root, checkedBase, head));
-      const touched = moved.filter((file) => own.has(file));
-      if (serial) touched.push(...changedFiles(root, checkedBase, baseRef, config.serial));
-      if (touched.length) {
-        say(`${base} changed the same files meanwhile (${touched[0]}), once more`);
-        continue;
+        return;
       }
-      const { url, commit } = await mergePullRequest({ ...context, head });
-      say(`merged: ${url} as ${commit.slice(0, 12)} on ${base}. gx cleanup removes the worktree.`);
-      return;
+      say(`${base} changed the same files meanwhile (${moved}), once more`);
     }
     throw new Stop(NO_RESULT, `${base} kept changing the same files; run gx land again.`);
   } finally {
+    await endChildren();
     release();
   }
 }
@@ -471,7 +541,8 @@ async function land(args) {
     await landBranch(parseArgs(args));
   } catch (error) {
     console.error(`[gx land] ${error.message}`);
-    process.exitCode = error instanceof Stop ? error.code : RED;
+    // Git or GitHub did not answer: that says nothing about the branch.
+    process.exitCode = error instanceof Stop ? error.code : NO_RESULT;
   }
 }
 

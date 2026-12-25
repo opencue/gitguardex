@@ -25,7 +25,9 @@ function alive({ pid, start }) {
   } catch (error) {
     if (error.code !== 'EPERM') return false;
   }
-  return !start || processStart(pid) === start;
+  const now = start && processStart(pid);
+  // No answer from ps says nothing about a process that is there.
+  return !now || now === start;
 }
 
 /** The living tickets, first come first. Those of dead processes are removed. */
@@ -51,15 +53,14 @@ function readTickets(dir) {
   return tickets;
 }
 
-function takeTicket(dir, branch, now = Date.now()) {
+function takeTicket(dir, branch) {
   fs.mkdirSync(dir, { recursive: true });
+  const start = processStart(process.pid); // slow, so before the time is taken
+  const now = Date.now();
   const name = `${String(now).padStart(15, '0')}-${process.pid}.json`;
   const file = path.join(dir, name);
   const temp = `${file}.new`;
-  fs.writeFileSync(
-    temp,
-    JSON.stringify({ branch, pid: process.pid, start: processStart(process.pid), at: now })
-  );
+  fs.writeFileSync(temp, JSON.stringify({ branch, pid: process.pid, start, at: now }));
   fs.renameSync(temp, file);
   return { name, release: () => fs.rmSync(file, { force: true }) };
 }

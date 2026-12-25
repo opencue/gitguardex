@@ -23,6 +23,7 @@ const pr = all.prs.find((p) => String(p.number) === args[2]);
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
 if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
 if (args[1] === 'merge') {
+  if (args.includes('--disable-auto')) { pr.autoMergeRequest = null; save(); process.exit(0); }
   const head = git('rev-parse', pr.branch);
   if (head !== value('--match-head-commit')) { console.error('head moved'); process.exit(1); }
   const oid = git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', head + '^{tree}', '-p', 'main', '-m', 'squash ' + pr.branch);
@@ -33,7 +34,7 @@ if (args[1] === 'view') console.log(JSON.stringify(pr));
 `;
 // The reviewer answers with what the test wrote for it.
 const CLAUDE = `#!/usr/bin/env node
-const fs = require('fs'); fs.readFileSync(0); fs.appendFileSync(process.env.FAKE_REVIEW + '.calls', 'x');
+const fs = require('fs'); fs.writeFileSync(process.env.FAKE_REVIEW + '.prompt', fs.readFileSync(0, 'utf8') + process.argv.join(' ')); fs.appendFileSync(process.env.FAKE_REVIEW + '.calls', 'x');
 process.stdout.write(fs.readFileSync(process.env.FAKE_REVIEW, 'utf8'));
 `;
 
@@ -136,6 +137,7 @@ test('a green branch is merged on top of the newest main, and only its own pull 
   assert.equal(f.github().prs.length, 1);
   assert.equal(f.reviews(), 1);
   // A second time: the branch is done.
+  assert.match(f.land(work).stdout, /merged already/);
   f.commit(work, { 'd.txt': 'd\n' }, 'late');
   const again = f.land(work);
   assert.equal(again.status, 3);
@@ -245,13 +247,56 @@ test('wrong use is refused before anything runs', (t) => {
   assert.match(f.land(work, '--what').stderr, /Unknown option: --what/);
   assert.match(f.land(work, '--dry-run').stdout, /check: test ! -e broken/);
   fs.writeFileSync(path.join(work, 'new.txt'), '');
-  assert.match(f.land(work).stderr, /commit first/);
+  assert.match(f.land(work).stderr, /commit, remove or ignore these first:\n\?\? new\.txt/);
   fs.rmSync(path.join(work, 'new.txt'));
   f.git(f.repo, 'config', '--unset-all', 'guardex.landCheck');
   const result = f.land(work);
   assert.equal(result.status, 2);
   assert.match(result.stderr, /no check is set/);
   assert.deepEqual(f.github().prs, []);
+});
+
+test('what the session does in the worktree during the checks is never merged', (t) => {
+  for (const [change, reason] of [
+    ['touch notes.txt', /notes\.txt/],
+    ['git checkout -q -b next', /is on next now/],
+    ['git commit -q --allow-empty -m more', /new commits/]
+  ]) {
+    const f = fixture(t);
+    const before = f.main('rev-parse', 'main');
+    const result = f.land(f.branch('work', { 'b.txt': 'b\n' }), '--check', change);
+    assert.equal(result.status, 3, result.stderr);
+    assert.match(result.stderr, reason);
+    assert.equal(f.main('rev-parse', 'main'), before);
+    assert.deepEqual(f.github().prs, []);
+  }
+});
+
+test('an open pull request cannot merge by itself what is not checked yet, and a hold is kept', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { broken: '1\n' });
+  const open = (extra) =>
+    fs.writeFileSync(
+      f.at('gh.json'),
+      JSON.stringify({
+        calls: [],
+        prs: [{ number: 1, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u', ...extra }]
+      })
+    );
+  open({ autoMergeRequest: { mergeMethod: 'SQUASH' } });
+  assert.equal(f.land(work).status, 1);
+  assert.equal(f.github().prs[0].autoMergeRequest, null);
+  open({ body: '<!-- guardex:merge-hold -->' });
+  const held = f.land(work);
+  assert.equal(held.status, 3);
+  assert.match(held.stderr, /on hold/);
+});
+
+test('a branch cannot hide a text file from its review', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { '.gitattributes': '*.sql binary\n', 'b.sql': 'DROP TABLE x;\n' });
+  assert.equal(f.land(work).status, 0);
+  assert.match(fs.readFileSync(`${f.at('review.json')}.prompt`, 'utf8'), /\+DROP TABLE x;/);
 });
 
 test('the ticket of a dead process does not hold the turn', (t) => {
