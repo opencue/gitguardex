@@ -104,6 +104,7 @@ function settings(root, options) {
 
 /** Children get a process group, so a stopped `gx land` leaves no check running. */
 const running = new Set();
+let stopping = false;
 function killAll(signal = 'SIGTERM') {
   for (const child of running) {
     try {
@@ -146,7 +147,7 @@ function tail(log, count = 15) {
 async function runCheck(root, command, log) {
   for (let attempt = 1; ; attempt += 1) {
     const code = await execute('bash', ['-c', command], { cwd: root, log });
-    if (!NOT_RUN.has(code) || attempt === CHECK_TRIES) return { command, code, log };
+    if (stopping || !NOT_RUN.has(code) || attempt === CHECK_TRIES) return { command, code, log };
     say(`no result yet (exit ${code}), again: ${command}`);
     await wait(30_000);
   }
@@ -154,7 +155,7 @@ async function runCheck(root, command, log) {
 
 /**
  * The diff the reviewer reads. A .gitattributes of the branch can call a text file binary, and git then
- * shows nothing of it; such a file is added as text. Only files with a NUL byte stay out.
+ * shows nothing of it; such a file is added as text. Real binary files are named instead.
  */
 function reviewText(root, baseRef, head, skip) {
   const range = `${baseRef}...${head}`;
@@ -165,7 +166,10 @@ function reviewText(root, baseRef, head, skip) {
     const [added, , file] = entry.split('\t');
     if (added !== '-' || !file) continue;
     const text = git(root, [...show, '--text', range, '--', `:(top,literal)${file}`]).out;
-    if (!text.includes('\0')) parts.push(text);
+    // Pictures and archives are full of such characters; a source file with a hidden one is not.
+    const odd = text.match(/[\0\ufffd]/g)?.length ?? 0;
+    if (odd * 100 < text.length) parts.push(text.replaceAll('\0', '\\0'));
+    else say(`binary, not reviewed: ${file}`);
   }
   return `${parts.filter(Boolean).join('\n')}\n`;
 }
@@ -215,10 +219,14 @@ const fetchBase = (root, base) =>
  * The worktree belongs to the session, and it may have gone on in it: during the wait for the turn or
  * the checks. Then nothing here is ours to commit, merge, push or call checked.
  */
-function assertUntouched(root, branch, head) {
+function assertBranch(root, branch) {
   const now = git(root, ['symbolic-ref', '-q', '--short', 'HEAD'], { allowFailure: true }).out;
   if (now !== branch)
     throw new Stop(NEEDS_WORK, `the worktree is on ${now || 'no branch'} now, not on ${branch}`);
+}
+
+function assertUntouched(root, branch, head) {
+  assertBranch(root, branch);
   if (git(root, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], { allowFailure: true }).ok)
     throw new Stop(NEEDS_WORK, 'a merge is open in the worktree; finish it first');
   const dirty = git(root, ['status', '--porcelain', '--untracked-files=all']).out;
@@ -229,7 +237,8 @@ function assertUntouched(root, branch, head) {
 
 /** An open pull request must not merge by itself, or against a hold, what is pushed now. */
 function openPullRequest({ root, slug, branch, base }) {
-  const [pr] = pullRequests(root, slug, branch, 'open');
+  // A fork can have a branch of the same name.
+  const [pr] = pullRequests(root, slug, branch, 'open').filter((one) => !one.isCrossRepository);
   if (!pr) return undefined;
   if (pr.baseRefName !== base)
     throw new Stop(NEEDS_WORK, `${pr.url} goes to ${pr.baseRefName}, not to ${base}`);
@@ -245,6 +254,7 @@ async function bringUpToDate(context) {
   assertUntouched(root, branch);
   openPullRequest(context);
   fetchBase(root, base);
+  assertUntouched(root, branch);
   if (serial && config.prepare) {
     const log = path.join(state, 'prepare.log');
     fs.rmSync(log, { force: true });
@@ -256,7 +266,18 @@ async function bringUpToDate(context) {
     const merging = git(root, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], {
       allowFailure: true
     });
-    // The tree was clean before, so everything in it now comes from the preparation.
+    assertBranch(root, branch);
+    // The preparation may write into the shared paths. What else is new here is the session's own.
+    const others = ['--', '.', ...config.serial.map((spec) => `:(top,exclude)${spec}`)];
+    const foreign = [
+      ...lines(git(root, ['diff', '--name-only', ...others]).out),
+      ...lines(git(root, ['ls-files', '--others', '--exclude-standard', ...others]).out)
+    ];
+    if (foreign.length)
+      throw new Stop(
+        NEEDS_WORK,
+        `changed while "${config.prepare}" ran: ${foreign.join(', ')}\nLook at git status, commit, and run gx land again.`
+      );
     if (merging.ok || git(root, ['status', '--porcelain']).out) {
       git(root, ['add', '-A']);
       git(root, ['commit', '-q', ...(merging.ok ? ['--no-edit'] : ['-m', `Prepare for ${base}`])]);
@@ -299,9 +320,18 @@ const pullRequests = (root, slug, branch, state) =>
   JSON.parse(
     gh(root, slug, [
       ...['pr', 'list', '--head', branch, '--state', state],
-      ...['--json', 'number,headRefOid,baseRefName,url,isDraft,body,autoMergeRequest']
+      ...[
+        '--json',
+        'number,headRefOid,baseRefName,url,isDraft,body,autoMergeRequest,isCrossRepository'
+      ]
     ]).out || '[]'
   );
+
+/** A signal is heard only between two calls that block; after it nothing is opened or merged. */
+async function assertGoing() {
+  await sleep(0);
+  if (stopping) throw new Stop(NO_RESULT, 'stopped');
+}
 
 /** What the base changed since the checks in the files of this branch, or in the ones that take turns. */
 function movedUnder({ root, base, baseRef, config, serial }, checkedBase, head) {
@@ -319,6 +349,7 @@ async function mergePullRequest(context, checkedBase, head) {
   let moved = movedUnder(context, checkedBase, head);
   if (moved) return { moved };
   let pr = openPullRequest(context);
+  await assertGoing();
   if (!pr) {
     const body = options.bodyFile ? ['--body-file', options.bodyFile] : ['--body', ''];
     const text = options.title ? ['--title', options.title, ...body] : ['--fill'];
@@ -333,13 +364,16 @@ async function mergePullRequest(context, checkedBase, head) {
     if (!merge.ok) {
       moved = movedUnder(context, checkedBase, head);
       if (moved) return { moved };
+      await assertGoing();
       const args = ['pr', 'merge', number, '--squash', '--match-head-commit', head];
       merge = gh(root, slug, args, { allowFailure: true });
     }
     const now = JSON.parse(
-      gh(root, slug, ['pr', 'view', number, '--json', 'state,mergeCommit']).out
+      gh(root, slug, ['pr', 'view', number, '--json', 'state,mergeCommit,headRefOid']).out
     );
     if (now.state === 'MERGED') {
+      if (now.headRefOid !== head)
+        throw new Stop(RED, `${pr.url} was merged by somebody else with other commits`);
       fetchBase(root, base);
       const commit = now.mergeCommit?.oid;
       const onBase =
@@ -456,7 +490,9 @@ async function landBranch(options) {
   }
   // New commits on a branch that was merged before never reach the base by themselves.
   const landed = pullRequests(root, slug, branch, 'merged').find(
-    ({ headRefOid }) =>
+    ({ headRefOid, baseRefName, isCrossRepository }) =>
+      baseRefName === base &&
+      !isCrossRepository &&
       git(root, ['merge-base', '--is-ancestor', headRefOid, 'HEAD'], { allowFailure: true }).ok
   );
   if (landed && landed.headRefOid === git(root, ['rev-parse', 'HEAD']).out) {
@@ -483,6 +519,7 @@ async function landBranch(options) {
   };
   // The turn is given on only when the checks are really gone.
   const endChildren = async () => {
+    stopping = true;
     killAll();
     for (let tries = 0; running.size && tries < 50; tries += 1) await sleep(100);
     killAll('SIGKILL');
@@ -497,7 +534,7 @@ async function landBranch(options) {
   process.once('SIGHUP', stop(129));
   try {
     if (readTickets(path.join(state, 'runs')).length > 1)
-      throw new Stop(USAGE_ERROR, `another gx land runs for ${branch}`);
+      throw new Stop(NO_RESULT, `another gx land runs for ${branch}`);
     if (serial) {
       turn = takeTicket(turns, branch);
       await waitForTurn(turns, turn);
@@ -505,7 +542,8 @@ async function landBranch(options) {
     const context = { root, branch, base, baseRef, config, serial, state, slug, options };
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);
-      const checkedBase = git(root, ['rev-parse', baseRef]).out;
+      // Not origin/main as it is now: another session may have fetched a newer one since the merge.
+      const checkedBase = git(root, ['merge-base', baseRef, head]).out;
       say(
         `${branch} ${head.slice(0, 12)}: ${config.checks.length} check(s) and the review by ${config.reviewer}, logs in ${state}`
       );

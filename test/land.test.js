@@ -292,11 +292,55 @@ test('an open pull request cannot merge by itself what is not checked yet, and a
   assert.match(held.stderr, /on hold/);
 });
 
+test('a base that another session fetched during the push counts as not checked', (t) => {
+  const f = fixture(t);
+  f.pushMain({ 'list.txt': '1\n2\n3\n4\n5\n6\n7\n8\n9\n' });
+  const work = f.branch('work', { 'list.txt': 'one\n2\n3\n4\n5\n6\n7\n8\n9\n' });
+  const other = f.at('other');
+  f.git(f.repo, 'worktree', 'add', '-q', '--detach', other, 'origin/main');
+  f.commit(other, { 'list.txt': '1\n2\n3\n4\n5\n6\n7\n8\nnine\n' }, 'other end');
+  // Git runs this hook in the middle of the push.
+  const hook = path.join(f.repo, '.git/hooks/pre-push');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(
+    hook,
+    `#!/bin/sh\nrm "$0"; unset GIT_DIR; cd ${other} && git push -q origin HEAD:main && git fetch -q origin\n`,
+    { mode: 0o755 }
+  );
+  const result = f.land(work);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /changed the same files meanwhile \(list\.txt\), once more/);
+  assert.equal(f.main('show', 'main:list.txt'), 'one\n2\n3\n4\n5\n6\n7\n8\nnine');
+});
+
+test('a file the session writes during the preparation is not committed', (t) => {
+  const f = fixture(t);
+  f.git(f.repo, 'config', 'guardex.landSerial', 'db');
+  f.git(f.repo, 'config', 'guardex.landPrepare', 'echo 2 > db/2.sql; echo x > secret.txt');
+  const work = f.branch('work', { 'db/1.sql': '1\n' });
+  const result = f.land(work);
+  assert.equal(result.status, 3);
+  assert.match(result.stderr, /secret\.txt/);
+  assert.equal(f.git(work, 'log', '-1', '--format=%s'), 'work of work');
+  f.git(f.repo, 'config', 'guardex.landPrepare', 'echo 2 > db/2.sql');
+  fs.rmSync(path.join(work, 'secret.txt'));
+  fs.rmSync(path.join(work, 'db/2.sql'));
+  assert.equal(f.land(work).status, 0);
+  assert.equal(f.main('show', 'main:db/2.sql'), '2');
+});
+
 test('a branch cannot hide a text file from its review', (t) => {
   const f = fixture(t);
-  const work = f.branch('work', { '.gitattributes': '*.sql binary\n', 'b.sql': 'DROP TABLE x;\n' });
+  const work = f.branch('work', {
+    '.gitattributes': '*.sql binary\n',
+    'b.sql': 'DROP TABLE x;\n',
+    'c.js': `${'ok();\n'.repeat(50)}evil();//\0\n`
+  });
   assert.equal(f.land(work).status, 0);
-  assert.match(fs.readFileSync(`${f.at('review.json')}.prompt`, 'utf8'), /\+DROP TABLE x;/);
+  assert.match(
+    fs.readFileSync(`${f.at('review.json')}.prompt`, 'utf8'),
+    /\+DROP TABLE x;[\s\S]*\+evil\(\);/
+  );
 });
 
 test('the ticket of a dead process does not hold the turn', (t) => {

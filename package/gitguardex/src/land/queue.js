@@ -13,7 +13,7 @@ const path = require('node:path');
 function processStart(pid) {
   const result = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
     encoding: 'utf8',
-    env: { ...process.env, LC_ALL: 'C' }
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }
   });
   return String(result.stdout || '').trim();
 }
