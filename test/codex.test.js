@@ -8,6 +8,10 @@ const path = require('node:path');
 
 const codexModule = require('../package/gitguardex/src/cli/commands/codex');
 const abide = require('../package/gitguardex/src/abide');
+const {
+  GIT_AWARENESS_COMMAND,
+  GIT_AWARENESS_HOOK
+} = require('../package/gitguardex/src/cli/commands/claude');
 
 function makeRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-codex-'));
@@ -41,7 +45,9 @@ test("installCodexHooks writes abide-shaped entries pointing at this checkout's 
       'the shim ships with the Codex wiring'
     );
     const commands = commandsIn(repoRoot);
-    assert.equal(commands.length, 5);
+    assert.equal(commands.length, 9);
+    assert.equal(commands.filter((cmd) => cmd === GIT_AWARENESS_COMMAND).length, 4);
+    assert.equal(fs.existsSync(path.join(repoRoot, '.claude/hooks', GIT_AWARENESS_HOOK)), true);
     const shim = path.join(repoRoot, abide.ABIDE_SHIM_REL);
     assert.equal(commands.filter((cmd) => cmd.startsWith(`node "${shim}" `)).length, 4);
     assert.ok(commands.includes('gx locks session-end codex'));
@@ -50,7 +56,7 @@ test("installCodexHooks writes abide-shaped entries pointing at this checkout's 
     assert.deepEqual(status.foreign, []);
 
     assert.equal(codexModule.installCodexHooks(repoRoot, { dryRun: false }).status, 'unchanged');
-    assert.equal(commandsIn(repoRoot).length, 5);
+    assert.equal(commandsIn(repoRoot).length, 9);
 
     // An existing abide-only installation upgrades without rewriting user hooks.
     const config = path.join(repoRoot, '.codex/hooks.json');
@@ -123,8 +129,15 @@ test('pruneAbideEntries removes only abide entries and drops emptied events', ()
     assert.equal(result.status, 'pruned');
     assert.equal(result.removed, 4);
     const after = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.deepEqual(Object.keys(after.hooks), ['Stop', 'SessionEnd']);
-    assert.deepEqual(commandsIn(repoRoot), ['echo keep', 'gx locks session-end codex']);
+    assert.deepEqual(
+      commandsIn(repoRoot).filter((cmd) => cmd !== GIT_AWARENESS_COMMAND),
+      ['echo keep', 'gx locks session-end codex']
+    );
+    assert.equal(
+      commandsIn(repoRoot).filter((cmd) => cmd === GIT_AWARENESS_COMMAND).length,
+      4,
+      'abide alone is removed'
+    );
     assert.equal(codexModule.pruneAbideEntries(repoRoot, { dryRun: false }).status, 'absent');
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
@@ -169,6 +182,7 @@ test('gx codex check: missing → moved → clean-but-no-key; doctor rewrites; u
   try {
     assert.deepEqual(issueKinds(runCodexQuiet(['check', '--target', repoRoot, '--json'])), [
       'warning:abide-missing',
+      'warning:git-awareness-missing',
       'warning:session-end-hook-missing'
     ]);
     codexModule.installCodexHooks(repoRoot, { dryRun: false });
@@ -191,8 +205,9 @@ test('gx codex check: missing → moved → clean-but-no-key; doctor rewrites; u
     );
     assert.match(
       runCodexQuiet(['uninstall', '--target', repoRoot, '--yes']),
-      /Removed 5 managed hook entries/
+      /Removed 9 managed hook entries/
     );
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).hooks, {});
   } finally {
     for (const [k, v] of Object.entries(saved)) {
       if (v === undefined) delete process.env[k];

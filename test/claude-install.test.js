@@ -748,6 +748,24 @@ test('the npm package holds every file that gx claude install wires', (t) => {
   assert.equal(fs.existsSync(path.join(other, '.claude')), false);
 });
 
+test('git awareness is wired into every event it reads, and only its watch may wake the session', () => {
+  const { hooks } = claudeModule.mergeSettings(null, claudeModule.TEMPLATE_DEFAULT_SETTINGS);
+  const mine = (event) =>
+    hooks[event]
+      .flatMap((group) => group.hooks)
+      .filter((hook) => hook.command.includes(claudeModule.GIT_AWARENESS_HOOK));
+  for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse']) {
+    assert.deepEqual(mine(event), [
+      { type: 'command', command: claudeModule.GIT_AWARENESS_COMMAND }
+    ]);
+  }
+  const [remember, watch, ...others] = mine('Stop');
+  assert.deepEqual(remember, { type: 'command', command: claudeModule.GIT_AWARENESS_COMMAND });
+  assert.deepEqual(others, []);
+  assert.match(watch.command, /git_awareness\.cjs" watch$/);
+  assert.deepEqual([watch.async, watch.asyncRewake, watch.timeout], [true, true, 14_400]);
+});
+
 test('branch advisor is wired into SessionStart and UserPromptSubmit', () => {
   const merged = claudeModule.mergeSettings(null, claudeModule.TEMPLATE_DEFAULT_SETTINGS);
   for (const event of ['SessionStart', 'UserPromptSubmit']) {

@@ -14,6 +14,8 @@ Subcommands:
 | `gx pr sync` | Push, ensure PR exists, optionally `--auto-merge` / `--ready`. |
 | `gx pr watch` | Poll PR until merged / failed / timeout (`--timeout 600`). |
 | `gx pr ready` | Promote draft → ready for review. |
+| `gx pr subscribe` | Wake this session when the PR needs it: checks failed or passed, review, comment, conflict, merge. |
+| `gx pr unsubscribe` | Stop that. |
 | `gx pr list` | List open PRs in the current repo. |
 | `gx pr review` | Run AI PR review (Codex first, Claude if Codex cannot launch). |
 
