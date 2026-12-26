@@ -58,6 +58,8 @@ const MANAGED_HOOK_FILES = [
   // for live-session presence. Must ship with them or those hooks fail their
   // import (fail-open, but then presence is silently absent on target repos).
   '_session_presence.py',
+  // What changed in the checkout and on GitHub since the agent last looked: src/git/awareness.js.
+  'git_awareness.cjs',
   // Portable launcher for abide's rule hooks; finds @coldtea/abide at run time.
   'abide_hook.js'
 ];
@@ -74,17 +76,22 @@ const MANAGED_SLASH_COMMANDS = [
 
 const STOP_FINISH_COMMAND =
   'bash "${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}/scripts/agent-claude-stop-finish.sh"';
+const GIT_AWARENESS_HOOK = 'git_awareness.cjs';
+const GIT_AWARENESS_COMMAND = `node "\${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}/.claude/hooks/${GIT_AWARENESS_HOOK}"`;
+// The hook's own watch ends five minutes earlier, so Claude Code never has to kill it.
+const GIT_AWARENESS_WATCH_SEC = 4 * 3600;
 const EXPECTED_HOOK_MATCHERS = {
   SessionStart: [
     'agent-stalled-report.sh',
     'agent_branch_advisor.py',
-    'agent-claude-stop-finish.sh'
+    'agent-claude-stop-finish.sh',
+    GIT_AWARENESS_HOOK
   ],
   SessionEnd: [SESSION_END_COMMAND],
-  UserPromptSubmit: ['skill_activation.py', 'agent_branch_advisor.py'],
+  UserPromptSubmit: ['skill_activation.py', 'agent_branch_advisor.py', GIT_AWARENESS_HOOK],
   PreToolUse: ['skill_guard.py'],
-  PostToolUse: ['post_edit_tracker.py', 'skill_tracker.py'],
-  Stop: ['agent-claude-stop-finish.sh']
+  PostToolUse: ['post_edit_tracker.py', 'skill_tracker.py', GIT_AWARENESS_HOOK],
+  Stop: ['agent-claude-stop-finish.sh', GIT_AWARENESS_HOOK]
 };
 
 const TEMPLATE_DEFAULT_SETTINGS = {
@@ -108,7 +115,8 @@ const TEMPLATE_DEFAULT_SETTINGS = {
             type: 'command',
             command:
               'python3 "${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}/.claude/hooks/agent_branch_advisor.py"'
-          }
+          },
+          { type: 'command', command: GIT_AWARENESS_COMMAND }
         ]
       }
     ],
@@ -124,7 +132,8 @@ const TEMPLATE_DEFAULT_SETTINGS = {
             type: 'command',
             command:
               'python3 "${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}/.claude/hooks/agent_branch_advisor.py"'
-          }
+          },
+          { type: 'command', command: GIT_AWARENESS_COMMAND }
         ]
       }
     ],
@@ -141,6 +150,7 @@ const TEMPLATE_DEFAULT_SETTINGS = {
       }
     ],
     PostToolUse: [
+      { matcher: 'Bash', hooks: [{ type: 'command', command: GIT_AWARENESS_COMMAND }] },
       {
         matcher: 'Edit|Write|MultiEdit',
         hooks: [
@@ -168,6 +178,16 @@ const TEMPLATE_DEFAULT_SETTINGS = {
           {
             type: 'command',
             command: STOP_FINISH_COMMAND
+          },
+          // Not in the background: a prompt that is already queued must find what this turn left.
+          { type: 'command', command: GIT_AWARENESS_COMMAND },
+          {
+            type: 'command',
+            // Ends at once unless `gx pr subscribe` asked to be woken.
+            command: `${GIT_AWARENESS_COMMAND} watch`,
+            async: true,
+            asyncRewake: true,
+            timeout: GIT_AWARENESS_WATCH_SEC
           }
         ]
       }
@@ -259,6 +279,14 @@ function copyFileIfDifferent(srcPath, destPath, { dryRun }) {
     fs.writeFileSync(destPath, srcContent);
   }
   return { status: 'created', dest: destPath };
+}
+
+// A hook that is wired but not there makes Claude Code run a missing script on every prompt and tool call.
+function missingSources(root = CHECKOUT_ROOT) {
+  return [
+    ...MANAGED_HOOK_FILES.map((name) => path.join(HOOKS_REL, name)),
+    ...MANAGED_SLASH_COMMANDS.map((name) => path.join(COMMANDS_REL, name))
+  ].filter((file) => !fs.existsSync(path.join(root, file)));
 }
 
 function installHooks(repoRoot, { dryRun }) {
@@ -880,6 +908,14 @@ function runInstall(rawArgs) {
   const opts = parseInstallArgs(rawArgs);
   const repoRoot = resolveRepoRoot(opts.target);
   logInfo(`Installing Claude Code integration into ${repoRoot}${opts.dryRun ? ' (dry-run)' : ''}`);
+  const missing = missingSources();
+  if (missing.length > 0) {
+    logError(
+      `Nothing was changed: this ${TOOL_NAME} installation lacks ${missing.join(', ')}. Install a newer version.`
+    );
+    process.exitCode = 1;
+    return;
+  }
 
   const settingsResult = installSettings(repoRoot, opts);
   const hookResults = installHooks(repoRoot, opts);
@@ -1196,10 +1232,17 @@ function runUninstall(rawArgs) {
   }
 
   const removed = [];
+  // Codex runs some of these files too. Without them its hooks would fail on every event.
+  const codexHooks = path.join(repoRoot, '.codex', 'hooks.json');
+  const codex = fs.existsSync(codexHooks) ? fs.readFileSync(codexHooks, 'utf8') : '';
+  const kept = MANAGED_HOOK_FILES.filter((hook) => codex.includes(`.claude/hooks/${hook}`));
+  if (kept.length > 0) {
+    logInfo(`Kept for Codex (.codex/hooks.json runs them): ${kept.join(', ')}`);
+  }
   // Remove hook files
   for (const hook of MANAGED_HOOK_FILES) {
     const hookPath = path.join(repoRoot, HOOKS_REL, hook);
-    if (fs.existsSync(hookPath)) {
+    if (fs.existsSync(hookPath) && !kept.includes(hook)) {
       if (!opts.dryRun) fs.unlinkSync(hookPath);
       removed.push(`${HOOKS_REL}/${hook}`);
     }
@@ -1382,6 +1425,8 @@ module.exports = {
   MANAGED_AGENT_SKILLS,
   TEMPLATE_DEFAULT_SETTINGS,
   EXPECTED_HOOK_MATCHERS,
+  GIT_AWARENESS_COMMAND,
+  GIT_AWARENESS_HOOK,
   abideHooksStatus,
   installAbide,
   uninstallAbide,

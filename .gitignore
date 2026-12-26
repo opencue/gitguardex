@@ -32,6 +32,9 @@ node_modules/
 node_modules
 package/frontend/coverage/
 
+# Copied from .claude/ while the npm package is built (scripts/bundle-claude-files.js)
+package/gitguardex/.claude/
+
 # Editors/OS
 .DS_Store
 .idea/

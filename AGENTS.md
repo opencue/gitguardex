@@ -31,6 +31,9 @@ If you are a Claude Code session arriving in this repo for the first time:
    `gx pr status`, `gx pr sync`, or `gx pr watch`. For end-of-task
    commit + push + PR + merge + cleanup, still use the non-negotiable
    `gx branch finish --via-pr --wait-for-merge --cleanup`.
+   `gx pr subscribe` wakes an idle Claude Code session when its PR needs it
+   (failed or passed checks, a review, a comment, a conflict, a merge), so
+   there is no need to poll; `gx pr unsubscribe` stops it.
 4. **Repo wiring** — `gx claude install` writes `.claude/settings.json`,
    hooks, slash commands, the gitguardex skill, and a `.mcp.json` that registers
    the read-only `gx` MCP server (the cross-repo agent radar: `list_agents`,
@@ -55,6 +58,10 @@ If you are a Claude Code session arriving in this repo for the first time:
    hooks into `.codex/hooks.json` for Codex (accept them once via `/hooks`);
    `gx status` and the MCP `my_context` tool show whether the rules are
    enforced here (hooks, rubric freshness, key, last-7-day violations).
+5. **Git awareness** — the hook `git_awareness.cjs` gives the session its git
+   and PR state at the start and afterwards only what changed without it.
+   `GUARDEX_GIT_AWARENESS=local` keeps it from asking GitHub, `0` turns it off;
+   details in `.claude/hooks/HOOKS.md`.
 
 ## ExecPlans
 

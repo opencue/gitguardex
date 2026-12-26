@@ -1,4 +1,4 @@
-// `gx codex` — Codex hook wiring for abide and session lock cleanup.
+// `gx codex` — Codex hook wiring for abide, git awareness and session lock cleanup.
 //
 //   gx codex install     write managed hooks into .codex/hooks.json
 //   gx codex check       diagnose the wiring (read-only)
@@ -17,9 +17,21 @@ const path = require('path');
 const { TOOL_NAME, SHORT_TOOL_NAME } = require('../../context');
 const { resolveRepoRoot } = require('../../git');
 const abide = require('../../abide');
-const { mergeSettings, installHooks } = require('./claude');
+const {
+  mergeSettings,
+  installHooks,
+  GIT_AWARENESS_COMMAND,
+  GIT_AWARENESS_HOOK
+} = require('./claude');
 
 const HOOKS_REL = '.codex/hooks.json';
+// Without the wake-up: that is a Claude Code feature, so in Codex the news wait for the next command or prompt.
+const GIT_AWARENESS_GROUPS = {
+  SessionStart: {},
+  UserPromptSubmit: {},
+  PostToolUse: { matcher: 'Bash' },
+  Stop: {}
+};
 const SESSION_END_COMMAND = `${SHORT_TOOL_NAME} locks session-end codex`;
 const CODEX_AFTERWARDS =
   'Codex trusts new hooks once: start codex, type /hooks, accept the managed entries.';
@@ -74,6 +86,12 @@ function codexHooksTemplate(repoRoot) {
       }
     ];
   }
+  for (const [event, group] of Object.entries(GIT_AWARENESS_GROUPS)) {
+    (hooks[event] ||= []).push({
+      ...group,
+      hooks: [{ type: 'command', command: GIT_AWARENESS_COMMAND, timeout: 30 }]
+    });
+  }
   hooks.SessionEnd = [{ hooks: [{ type: 'command', command: SESSION_END_COMMAND, timeout: 3 }] }];
   return { hooks };
 }
@@ -108,6 +126,7 @@ function codexHooksStatus(repoRoot) {
         Array.isArray(group.hooks) &&
         group.hooks.some((hook) => hook?.type === 'command' && hook.command === SESSION_END_COMMAND)
     );
+  const awarenessFile = path.join(repoRoot, '.claude', 'hooks', GIT_AWARENESS_HOOK);
   return {
     file,
     present,
@@ -115,6 +134,18 @@ function codexHooksStatus(repoRoot) {
     missingEvents,
     foreign,
     sessionEndPresent,
+    awarenessMissing: Object.keys(GIT_AWARENESS_GROUPS).filter(
+      (event) =>
+        !(settings?.hooks?.[event] || []).some((group) =>
+          (group?.hooks || []).some((hook) => hook?.command?.includes(GIT_AWARENESS_HOOK))
+        )
+    ),
+    awarenessFileExists: fs.existsSync(awarenessFile),
+    awarenessFileCurrent:
+      fs.existsSync(awarenessFile) &&
+      fs
+        .readFileSync(awarenessFile)
+        .equals(fs.readFileSync(require.resolve('../../git/awareness'))),
     shimFileExists: fs.existsSync(wanted)
   };
 }
@@ -131,7 +162,11 @@ function pruneAbideEntries(repoRoot, { dryRun, includeSessionEnd = false }) {
         const kept = (group.hooks || []).filter(
           (h) =>
             !abide.isAbideHookCommand(h?.command) &&
-            !(includeSessionEnd && eventName === 'SessionEnd' && h?.command === SESSION_END_COMMAND)
+            !(
+              includeSessionEnd &&
+              ((eventName === 'SessionEnd' && h?.command === SESSION_END_COMMAND) ||
+                h?.command?.includes(GIT_AWARENESS_HOOK))
+            )
         );
         removed += (group.hooks || []).length - kept.length;
         return { ...group, hooks: kept };
@@ -148,12 +183,17 @@ function pruneAbideEntries(repoRoot, { dryRun, includeSessionEnd = false }) {
 function installCodexHooks(repoRoot, { dryRun }) {
   const before = codexHooksStatus(repoRoot);
   const rewrite = before.foreign.length > 0;
-  const wire = before.missingEvents.length > 0 || !before.sessionEndPresent || rewrite;
-  if (!wire && before.shimFileExists) return { status: 'unchanged', dest: before.file };
+  const wire =
+    before.missingEvents.length > 0 ||
+    before.awarenessMissing.length > 0 ||
+    !before.sessionEndPresent ||
+    rewrite;
+  const filesCurrent = before.shimFileExists && before.awarenessFileCurrent;
+  if (!wire && filesCurrent) return { status: 'unchanged', dest: before.file };
   if (dryRun) return { status: rewrite ? 'would-rewrite' : 'would-install', dest: before.file };
 
-  // The shim ships with the Claude hook files; install it if the repo lacks it.
-  if (!before.shimFileExists) installHooks(repoRoot, { dryRun: false });
+  // Both scripts ship with the Claude hook files; install them if the repo lacks one or has an old copy.
+  if (!filesCurrent) installHooks(repoRoot, { dryRun: false });
   if (wire) {
     if (before.missingEvents.length > 0 || rewrite) pruneAbideEntries(repoRoot, { dryRun: false });
     const settings = readJsonIfExists(before.file);
@@ -166,15 +206,18 @@ function installCodexHooks(repoRoot, { dryRun }) {
     writeJson(before.file, mergeSettings(settings, codexHooksTemplate(repoRoot)));
   }
   const after = codexHooksStatus(repoRoot);
-  if (after.missingEvents.length > 0 || !after.sessionEndPresent || !after.shimFileExists) {
+  const missing = [
+    ...after.missingEvents,
+    ...(after.awarenessMissing.length > 0 ? ['git awareness'] : []),
+    ...(!after.sessionEndPresent ? ['SessionEnd'] : []),
+    ...(!after.shimFileExists ? ['shim file'] : []),
+    ...(!after.awarenessFileExists ? [GIT_AWARENESS_HOOK] : [])
+  ];
+  if (missing.length > 0) {
     return {
       status: 'failed',
       dest: before.file,
-      note: `${HOOKS_REL} still lacks: ${[
-        ...after.missingEvents,
-        ...(!after.sessionEndPresent ? ['SessionEnd'] : []),
-        ...(!after.shimFileExists ? ['shim file'] : [])
-      ].join(', ')}`
+      note: `${HOOKS_REL} still lacks: ${missing.join(', ')}`
     };
   }
   return {
@@ -255,6 +298,19 @@ function runCheck(rawArgs) {
         severity: 'warning',
         kind: 'session-end-hook-missing',
         message: `${HOOKS_REL} has no GitGuardex SessionEnd hook (${install}).`
+      });
+    }
+    if (hooks.awarenessMissing.length > 0 || !hooks.awarenessFileExists) {
+      issues.push({
+        severity: 'warning',
+        kind: 'git-awareness-missing',
+        message: `${HOOKS_REL} has no complete git awareness hook (${install}).`
+      });
+    } else if (!hooks.awarenessFileCurrent) {
+      issues.push({
+        severity: 'warning',
+        kind: 'git-awareness-outdated',
+        message: `.claude/hooks/${GIT_AWARENESS_HOOK} is not the version of this ${TOOL_NAME} (${install}).`
       });
     }
     if (hooks.present.length === 0) {
@@ -350,7 +406,7 @@ function printUsage() {
   console.log(`Usage: ${SHORT_TOOL_NAME} codex <subcommand> [flags]
 
 Subcommands:
-  install     write abide rule hooks and the session lock cleanup hook into ${HOOKS_REL}.
+  install     write the abide rule, git awareness and session lock cleanup hooks into ${HOOKS_REL}.
   check       diagnose the Codex wiring (read-only by default).
   doctor      alias: 'check --fix'.
   uninstall   remove managed hooks from ${HOOKS_REL} (--yes required).

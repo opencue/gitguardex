@@ -72,7 +72,7 @@ test('release workflow uploads signed GitHub release assets for the package tarb
   const workflowPath = path.join(repoRoot, '.github', 'workflows', 'release.yml');
   const workflow = fs.readFileSync(workflowPath, 'utf8');
   assert.match(workflow, /name:\s+Pack release tarball/);
-  assert.match(workflow, /npm pack --workspace "\$PACKAGE_NAME" --pack-destination dist/);
+  assert.match(workflow, /"\$\(npm pack --workspace "\$PACKAGE_NAME" --pack-destination dist --silent\)"/);
   assert.match(workflow, /sha256sum "\$PACKAGE_PATH" > "\$PACKAGE_PATH\.sha256"/);
   assert.match(workflow, /cosign sign-blob "\$PACKAGE_PATH" --bundle "\$PACKAGE_PATH\.sigstore\.json"/);
   assert.match(workflow, /name:\s+Sign tarball and attach GitHub release assets/);

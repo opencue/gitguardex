@@ -32,6 +32,24 @@ Use the repository's posting review gate or `gx pr-review --post` to make
 the scores visible in GitHub. When both scores are supported and the PR is
 current and writable, its title gets an `[I63 R21]`-style prefix.
 
+## Git awareness
+
+With `gx claude install` or `gx codex install`, an agent knows its checkout
+without asking. A session starts with the branch, its base, unpushed and
+uncommitted work, the pull request and its checks. Afterwards it hears only what
+changed without it: your commits and edits between two turns, a failed check, a
+review, a conflict, a merge, or a base that changed the same files.
+
+```sh
+gx pr subscribe    # Claude Code: wake the idle session when its PR needs it
+gx pr unsubscribe
+gx context         # the same facts as JSON, under "git"
+```
+
+GitHub is asked in the background with `gh`, and nothing is fetched. Set
+`GUARDEX_GIT_AWARENESS=local` in the environment or the repo's `.env` to stay
+offline, or `0` to turn it off.
+
 ## Agent handoffs
 
 Install with `gx codex install` (accept the hook in `/hooks`) or

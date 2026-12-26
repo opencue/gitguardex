@@ -18,6 +18,7 @@ const { findProjects } = require('../cockpit/projects-finder');
 const { findOpenPrForBranch, listOpenPrsForRepo } = require('../pull-request/index');
 const sharedGitState = require('../git/shared-state');
 const abide = require('../abide');
+const awareness = require('../git/awareness');
 
 const PROTECTED_BRANCHES = new Set(['main', 'master', 'dev']);
 const LOCK_FILE_RELATIVE = path.join('.omx', 'state', 'agent-file-locks.json');
@@ -546,6 +547,8 @@ function readCurrentContext(cwd, includePr) {
     pr: includePr && branch ? safePr(mainRoot, branch) : null,
     lastCommit: lc,
     ageDays: lc ? daysSince(lc.date, Date.now()) : null,
+    // Base, unpushed work and the last known pull request, as the git awareness hook sees them.
+    git: awareness.summary(here),
     // The repo's own AGENTS.md rules: are they enforced here, and what fired lately.
     abide: compactAbide(abide.abideSummary(here))
   };

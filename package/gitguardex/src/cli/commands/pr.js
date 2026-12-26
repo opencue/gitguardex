@@ -8,6 +8,7 @@
 //   gx pr watch      poll PR state until merged / failed / timeout
 //   gx pr list       list open PRs for the current repo
 //   gx pr ready      promote draft -> ready for review
+//   gx pr subscribe  wake the idle Claude Code session when the PR has news
 //   gx pr review     hand off to existing pr-review provider flow
 //   gx pr evidence   print or post a point-in-time merge evidence card
 //   gx pr respond    auto-fix blocking review threads on an agent PR
@@ -15,6 +16,8 @@
 // This is the thin glue layer; logic lives in src/pr.js.
 
 const { TOOL_NAME, SHORT_TOOL_NAME } = require('../../context');
+const path = require('node:path');
+const awareness = require('../../git/awareness');
 const prModule = require('../../pull-request/index');
 const { prReview } = require('./review');
 
@@ -364,6 +367,23 @@ function cmdList(opts) {
   }
 }
 
+function cmdSubscribe(opts, on) {
+  const result = awareness.subscribe(path.resolve(opts.target), on);
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+  if (!on) return logOk(`No longer following the pull request of ${result.branch}.`);
+  logOk(
+    `Following the pull request of ${result.branch}: from the end of this turn, for up to 4 hours after each turn, its news wake the session. Only in Claude Code with the hooks of 'gx claude install'; Codex hears them at its next command or prompt.`,
+  );
+  if (!result.pr) {
+    logInfo(
+      `No open pull request of ${result.branch} is known yet. One opened later in the repository of origin is followed too; one opened from a fork is not.`,
+    );
+  }
+}
+
 function cmdReady(opts) {
   const { repoRoot, branch } = withRepoAndBranch(opts);
   const pr = prModule.findOpenPrForBranch(repoRoot, branch);
@@ -521,6 +541,9 @@ Subcommands:
   watch               Poll PR state until merged / failed / timeout.
   list                List open PRs in this repo.
   ready               Promote a draft PR to ready-for-review.
+  subscribe           Wake the idle Claude Code session on this branch when its PR needs it:
+                      failed or passed checks, a review, a comment, a conflict, a merge.
+  unsubscribe         Stop that. A merged or closed PR ends it by itself.
   review              Run AI PR review (codex/claude provider).
   evidence <number>   Print a merge evidence card; --post updates your PR comment.
   respond             Auto-fix blocking review threads on an agent PR.
@@ -578,6 +601,8 @@ async function pr(rawArgs) {
     if (sub === 'watch') return await cmdWatch(opts);
     if (sub === 'list') return cmdList(opts);
     if (sub === 'ready') return cmdReady(opts);
+    if (sub === 'subscribe') return cmdSubscribe(opts, true);
+    if (sub === 'unsubscribe') return cmdSubscribe(opts, false);
     if (sub === 'review') return prReview(rest);
     if (sub === 'respond') return cmdRespond(rest);
   } catch (error) {

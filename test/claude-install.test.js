@@ -697,6 +697,92 @@ test('agent_branch_advisor.py is a managed (distributed) hook file', () => {
   );
 });
 
+test('the npm package holds every file that gx claude install wires', (t) => {
+  // Installed from npm there is no repository around the package, so a hook that is not packed is wired but missing.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-pack-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Packed from a copy: other test files read the checkout at the same time.
+  const checkout = path.resolve(__dirname, '..');
+  const packageDir = path.join(dir, 'checkout/package/gitguardex');
+  for (const part of ['.claude', 'package/gitguardex']) {
+    fs.cpSync(path.join(checkout, part), path.join(dir, 'checkout', part), {
+      recursive: true,
+      verbatimSymlinks: true,
+      filter: (file) => path.basename(file) !== 'node_modules'
+    });
+  }
+  const run = (command, args, options = {}) => {
+    const result = cp.spawnSync(command, args, { encoding: 'utf8', ...options });
+    assert.equal(result.status, 0, `${command} ${args.join(' ')}\n${result.stderr}`);
+    return result.stdout;
+  };
+  // The release workflow takes stdout for the file name.
+  const tarball = run('npm', ['pack', '--silent', '--pack-destination', dir], { cwd: packageDir });
+  assert.match(tarball, /^gitguardex-[\d.]+\.tgz\n$/);
+  assert.equal(fs.existsSync(path.join(packageDir, '.claude')), false, 'nothing is left behind');
+  run('tar', ['xzf', tarball.trim()], { cwd: dir });
+  fs.symlinkSync(
+    path.resolve(__dirname, '../node_modules'),
+    path.join(dir, 'package/node_modules')
+  );
+  const repoRoot = makeRepo();
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  const cli = path.join(dir, 'package/bin/multiagent-safety.js');
+  run(process.execPath, [cli, 'claude', 'install', '--no-abide', '--no-mcp', '--target', repoRoot]);
+  for (const name of claudeModule.MANAGED_HOOK_FILES) {
+    assert.ok(fs.lstatSync(path.join(repoRoot, '.claude/hooks', name)).isFile(), name);
+  }
+  for (const name of claudeModule.MANAGED_SLASH_COMMANDS) {
+    assert.ok(fs.existsSync(path.join(repoRoot, '.claude/commands', name)), name);
+  }
+
+  // Without them it says so and wires nothing, where it used to report success.
+  fs.rmSync(path.join(dir, 'package/.claude/hooks/skill_guard.py'));
+  const other = makeRepo();
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  const broken = cp.spawnSync(process.execPath, [cli, 'claude', 'install', '--target', other], {
+    encoding: 'utf8'
+  });
+  assert.equal(broken.status, 1);
+  assert.match(broken.stderr, /Nothing was changed: .* lacks \.claude\/hooks\/skill_guard\.py/);
+  assert.equal(fs.existsSync(path.join(other, '.claude')), false);
+});
+
+test('git awareness is wired into every event it reads, and only its watch may wake the session', () => {
+  const { hooks } = claudeModule.mergeSettings(null, claudeModule.TEMPLATE_DEFAULT_SETTINGS);
+  const mine = (event) =>
+    hooks[event]
+      .flatMap((group) => group.hooks)
+      .filter((hook) => hook.command.includes(claudeModule.GIT_AWARENESS_HOOK));
+  for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse']) {
+    assert.deepEqual(mine(event), [
+      { type: 'command', command: claudeModule.GIT_AWARENESS_COMMAND }
+    ]);
+  }
+  const [remember, watch, ...others] = mine('Stop');
+  assert.deepEqual(remember, { type: 'command', command: claudeModule.GIT_AWARENESS_COMMAND });
+  assert.deepEqual(others, []);
+  assert.match(watch.command, /git_awareness\.cjs" watch$/);
+  assert.deepEqual([watch.async, watch.asyncRewake, watch.timeout], [true, true, 14_400]);
+});
+
+test('uninstall leaves the files that the Codex hooks still run', (t) => {
+  const repoRoot = makeRepo();
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  claudeModule.installHooks(repoRoot, { dryRun: false });
+  require('../package/gitguardex/src/cli/commands/codex').installCodexHooks(repoRoot, {
+    dryRun: false
+  });
+  const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
+  const args = [cli, 'claude', 'uninstall', '--yes', '--target', repoRoot];
+  const result = cp.spawnSync(process.execPath, args, { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(fs.readdirSync(path.join(repoRoot, '.claude/hooks')).sort(), [
+    'abide_hook.js',
+    'git_awareness.cjs'
+  ]);
+});
+
 test('branch advisor is wired into SessionStart and UserPromptSubmit', () => {
   const merged = claudeModule.mergeSettings(null, claudeModule.TEMPLATE_DEFAULT_SETTINGS);
   for (const event of ['SessionStart', 'UserPromptSubmit']) {
