@@ -401,7 +401,7 @@ test("another session's push to this branch is told before ours is rejected", as
   await github({ pr: { head: 'b'.repeat(40) } });
   assert.match(
     await hook('PostToolUse'),
-    /The branch on GitHub is at bbbbbbb, which this checkout does not have/
+    /On GitHub, work is at bbbbbbb, which this checkout does not have/
   );
 });
 
@@ -667,7 +667,7 @@ test('commits on the pushed branch are told as fetched, or as our own old ones a
   const theirs = git('commit-tree', '-p', head, '-m', 'by a colleague', 'HEAD^{tree}');
   git('update-ref', 'refs/remotes/origin/work', theirs);
   const text =
-    /The pushed work \(\w{7}\) has 1 commit that this checkout has fetched but not merged/;
+    /The last fetched copy of origin\/work \(\w{7}\) has 1 commit that is not in the branch here/;
   assert.match(await hook('UserPromptSubmit'), text);
   assert.match(await hook('SessionStart'), text);
   assert.equal(await hook('UserPromptSubmit'), null);
@@ -814,6 +814,127 @@ test('a linked worktree follows the .env of the main checkout, and gh is told wh
   fs.writeFileSync(path.join(repo, '.env'), 'GUARDEX_GIT_AWARENESS=local\n');
   assert.match(await hook('SessionStart', { cwd: linked }), /Branch other/);
   assert.equal(calls().length, asked);
+});
+
+test('a session in the main checkout is woken for the worktree it subscribed', async (t) => {
+  const { hook, github, git, repo, root, head } = fixture(t);
+  const linked = path.join(root, 'linked');
+  git('switch', '-q', 'main');
+  git('worktree', 'add', '-q', linked, 'work');
+  await github();
+  await hook('SessionStart');
+  await refresh(linked);
+  subscribe(linked, true, 's1');
+  const options = { every: 50, until: 20_000 };
+  assert.equal(await watch({ session_id: 's2', cwd: repo }, options), null);
+  const waiting = watch({ session_id: 's1', cwd: repo }, options);
+  await github({ runs: [run('build', 'failure')] });
+  assert.match(await waiting, /news from GitHub about work, .*\n- Failed on pull request #7/);
+  const quiet = { every: 50, until: 300 };
+  assert.equal(await watch({ session_id: 's1', cwd: repo }, quiet), null, 'told once');
+  assert.ok(head);
+});
+
+test('a run cancelled by its twin of another event is replaced, a failed one is not', async (t) => {
+  const { hook, github } = fixture(t);
+  const workflows = [
+    { check_suite_id: 1, workflow_id: 10, event: 'push' },
+    { check_suite_id: 2, workflow_id: 10, event: 'pull_request' }
+  ];
+  for (const [conclusion, text] of [
+    ['cancelled', /; checks: 1 passed\./],
+    ['failure', /; checks: 1 failed \(build\), 1 passed\./]
+  ]) {
+    const runs = [
+      run('build', conclusion, { check_suite: { id: 1 } }),
+      run('build', 'success', { check_suite: { id: 2 } })
+    ];
+    await github({ runs, workflows });
+    assert.match(await hook('SessionStart'), text);
+  }
+});
+
+test('the pushed branch of a merged pull request is told as old work, and as a copy when GitHub is silent', async (t) => {
+  const { hook, github, git, commit, repo, head } = fixture(t);
+  git('switch', '-q', 'main');
+  const squashed = commit('mine.txt', 'my work (#7)');
+  git('update-ref', 'refs/remotes/origin/main', squashed);
+  git('branch', '-qD', 'work');
+  git('switch', '-qc', 'work');
+  commit('next.txt', 'next task');
+  await github({ main: squashed, pr: { state: 'merged', head } });
+  const old = await hook('SessionStart');
+  assert.match(
+    old,
+    /On GitHub, work is still the branch of merged pull request #7\. A plain push to that name is rejected/
+  );
+  assert.match(old, /1 commit not in main, 1 not pushed\./);
+  assert.doesNotMatch(old, /fetched but not merged/);
+
+  fs.writeFileSync(path.join(repo, '.git/info/exclude'), '.env\n');
+  fs.writeFileSync(path.join(repo, '.env'), 'GUARDEX_GIT_AWARENESS=local\n');
+  fs.rmSync(path.join(repo, '.git/gitguardex-awareness'), { recursive: true });
+  const alone = await hook('SessionStart');
+  assert.match(alone, /The last fetched copy of origin\/work .* has 1 commit/);
+  assert.doesNotMatch(alone, /is rejected/);
+});
+
+test('an answer of GitHub that is behind our own push does not win', async (t) => {
+  const { hook, github, git, commit, pushed } = fixture(t);
+  await github();
+  commit('more.txt', 'second');
+  pushed();
+  await github(); // still names the commit before
+  assert.doesNotMatch(await hook('SessionStart'), /not pushed|rejected/);
+  await github({ pr: { head: git('rev-parse', 'HEAD') } });
+  git('commit', '--amend', '-qm', 'reworded');
+  git('update-ref', '--create-reflog', '-m', 'update by push', 'refs/remotes/origin/work', 'HEAD');
+  await github();
+  assert.doesNotMatch(await hook('SessionStart'), /not pushed|rejected/);
+});
+
+test('an aborted rebase leaves no news about the branch or its base', async (t) => {
+  const { hook, github, git, commit } = fixture(t);
+  git('switch', '-q', 'main');
+  git('update-ref', 'refs/remotes/origin/main', commit('mine.txt', 'the same file'));
+  git('switch', '-q', 'work');
+  await github({ main: git('rev-parse', 'main') });
+  assert.match(await hook('SessionStart'), /1 behind main/);
+  await hook('Stop');
+  assert.throws(() => git('rebase', 'main'));
+  assert.doesNotMatch(await hook('UserPromptSubmit'), /was moved|moved on|both here/);
+  await hook('Stop');
+  git('rebase', '--abort');
+  const text = await hook('UserPromptSubmit');
+  assert.match(text, /The rebase \(step 1 of 1\) in this checkout is over\./);
+  assert.doesNotMatch(text, /was moved|moved on|both here/);
+});
+
+test('a file the base renamed counts as changed there', async (t) => {
+  const { hook, github, git } = fixture(t);
+  git('switch', '-q', 'main');
+  git('mv', 'a.txt', 'renamed.txt');
+  git('commit', '-qm', 'rename');
+  git('update-ref', 'refs/remotes/origin/main', 'main');
+  git('switch', '-q', 'work');
+  fs.appendFileSync(path.join(git('rev-parse', '--show-toplevel'), 'a.txt'), 'edited\n');
+  await github({ main: git('rev-parse', 'main') });
+  assert.match(
+    await hook('SessionStart'),
+    /Files changed both here and in the newer main: a\.txt\./
+  );
+});
+
+test('a dismissed review is told as dismissed, not as a new approval', async (t) => {
+  const { hook, github } = fixture(t);
+  const review = (id, login, state) => ({ id, user: { login }, state, body: '' });
+  await github({ reviews: [review(1, 'eve', 'APPROVED'), review(3, 'bob', 'CHANGES_REQUESTED')] });
+  await hook('SessionStart');
+  await github({ reviews: [review(1, 'eve', 'APPROVED'), review(3, 'bob', 'DISMISSED')] });
+  const text = await hook('PostToolUse');
+  assert.match(text, /The request for changes on pull request #7 was dismissed\./);
+  assert.doesNotMatch(text, /Review of pull request/);
+  assert.equal(await hook('PostToolUse'), null);
 });
 
 test('git status entries and remote addresses are read in all their shapes', () => {

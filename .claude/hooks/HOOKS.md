@@ -31,7 +31,7 @@ What the agent hears, and when:
 | `UserPromptSubmit` | Only what changed since the agent's last turn ended: commits, files or a branch switch by someone else, and news from GitHub. Nothing changed: no text. |
 | `PostToolUse` (Bash) | Only news from GitHub that matter in the middle of a turn: checks failed or passed, a review, a comment, a conflict, a merge, someone else's push, a base that changed the same files. |
 | `Stop` | Nothing. It remembers the checkout, so that the next prompt can tell the agent's own work from someone else's. |
-| `Stop`, in the background | Claude Code only, after `gx pr subscribe`: wakes the session that subscribed on such news, for up to 4 hours after each turn. Another session of the branch takes over an hour after that one is gone. |
+| `Stop`, in the background | Claude Code only, after `gx pr subscribe`: wakes the session that subscribed on such news, for up to 4 hours after each turn, also when it stands in another checkout than the branch. Another session of the branch takes over an hour after that one is gone. |
 
 - GitHub is asked with `gh api` in a detached process, at most every 2 minutes
   while checks run and every 5 otherwise. Only the first question of a session

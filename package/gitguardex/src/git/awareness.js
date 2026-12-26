@@ -233,6 +233,9 @@ function readLocal(cwd, where = place(cwd)) {
     local.branch = rebasedBranch(gitDir);
     local.rebasing = Boolean(local.branch);
   }
+  // During a rebase HEAD stands somewhere else and the branch has not moved yet: what is told is about the branch.
+  local.rev = local.rebasing ? `refs/heads/${local.branch}` : 'HEAD';
+  if (local.rebasing) local.head = git(top, ['rev-parse', '--verify', '--quiet', local.rev]);
   local.base = baseOf(top, local.branch);
   const tracked = `refs/remotes/origin/${local.base}`;
   local.baseSha =
@@ -241,7 +244,7 @@ function readLocal(cwd, where = place(cwd)) {
       git(top, ['rev-parse', '--verify', '--quiet', `refs/heads/${local.base}`]));
   // No common commit means a shallow clone or an unrelated history: counting would invent numbers.
   local.mergeBase =
-    local.head && local.baseSha ? git(top, ['merge-base', local.baseSha, 'HEAD']) : null;
+    local.head && local.baseSha ? git(top, ['merge-base', local.baseSha, local.rev]) : null;
   // Our copy of the pushed branch. Not the configured upstream: a branch cut from origin/main often tracks that.
   local.pushed =
     local.branch &&
@@ -250,8 +253,8 @@ function readLocal(cwd, where = place(cwd)) {
   local.elsewhere =
     Boolean(local.upstream) &&
     ![`origin/${local.branch}`, `origin/${local.base}`, local.base].includes(local.upstream);
-  local.aheadOfBase = local.mergeBase ? count(top, [`${local.baseSha}..HEAD`]) : null;
-  local.behindBase = local.mergeBase ? count(top, [`HEAD..${local.baseSha}`]) : null;
+  local.aheadOfBase = local.mergeBase ? count(top, [`${local.baseSha}..${local.rev}`]) : null;
+  local.behindBase = local.mergeBase ? count(top, [`${local.rev}..${local.baseSha}`]) : null;
   return local;
 }
 
@@ -264,17 +267,19 @@ function baseNews(local, cache) {
     remote.name === local.base &&
     remote.from === local.baseSha &&
     remote.ahead > 0 &&
-    !(hasCommit(local.top, remote.tip) && isAncestor(local.top, remote.tip, 'HEAD'))
+    !(hasCommit(local.top, remote.tip) && isAncestor(local.top, remote.tip, local.rev))
       ? remote
       : null;
   const behind = local.behindBase + (more?.ahead || 0);
   if (!behind || (!local.aheadOfBase && !local.files.length)) return { behind, overlap: [] };
+  // Looking for renames reads file contents, which a partial clone may not have.
+  const names = ['diff', '--name-only', '--no-renames', '-z'];
   const mine = new Set([
-    ...paths(git(local.top, ['diff', '--name-only', '-z', local.mergeBase])),
+    ...paths(git(local.top, [...names, local.mergeBase, ...(local.rebasing ? [local.rev] : [])])),
     ...local.files.map(({ file }) => file)
   ]);
   const theirs = new Set([
-    ...paths(git(local.top, ['diff', '--name-only', '-z', local.mergeBase, local.baseSha])),
+    ...paths(git(local.top, [...names, local.mergeBase, local.baseSha])),
     ...(more?.files || [])
   ]);
   return { behind, overlap: [...mine].filter((file) => theirs.has(file)).sort() };
@@ -296,18 +301,40 @@ function pullRequestHere(local, pr) {
     return baseSha && isAncestor(top, head, baseSha) ? null : { ...pr, extra: 0 };
   }
   if (!isAncestor(top, pr.head, head)) return null;
-  const extra = count(top, ['HEAD', `^${pr.head}`, ...(baseSha ? [`^${baseSha}`] : [])]);
+  const extra = count(top, [local.rev, `^${pr.head}`, ...(baseSha ? [`^${baseSha}`] : [])]);
   return extra ? { ...pr, extra } : null;
 }
 
-/** Why a push would be rejected: the pushed branch has commits that this checkout's branch does not. */
-function apartFrom(local, tip) {
-  const { top, branch } = local;
-  if (!hasCommit(top, tip)) return { sha: tip, why: 'missing' };
-  if (isAncestor(top, tip, 'HEAD')) return null;
-  const past = git(top, ['log', '-g', '-n', '500', '--format=%H', `refs/heads/${branch}`, '--']);
-  if ((past || '').split('\n').includes(tip)) return { sha: tip, why: 'rewritten' };
-  return { sha: tip, why: 'unmerged', commits: count(top, [`HEAD..${tip}`]) };
+const pastOf = (top, ref) =>
+  (git(top, ['log', '-g', '-n', '500', '--format=%H', ref, '--']) || '').split('\n');
+
+/** The pushed branch has commits that the branch here does not, and why. Null when it has none. */
+function apartFrom(local, tip, cache) {
+  const { top, branch, rev } = local;
+  // Not from GitHub, only our last copy of its branch: it may have been deleted there since.
+  const confirmed = tip === cache?.tip;
+  if (!hasCommit(top, tip)) return { sha: tip, why: 'missing', confirmed };
+  if (isAncestor(top, tip, rev)) return null;
+  const old = cache?.pr;
+  if (confirmed && old && old.state !== 'open' && old.head === tip) {
+    return { sha: tip, why: 'old', confirmed, number: old.number, state: old.state };
+  }
+  if (pastOf(top, `refs/heads/${branch}`).includes(tip)) {
+    return { sha: tip, why: 'rewritten', confirmed };
+  }
+  return { sha: tip, why: 'unmerged', confirmed, commits: count(top, [`${rev}..${tip}`]) };
+}
+
+/** Whether our copy of the pushed branch is newer than GitHub's answer: a push or a fetch from here came after it. */
+function copyIsNewer({ top, branch, pushed }, cache) {
+  if (!cache?.answeredAt) return false;
+  if (pushed !== (cache.pushed ?? null)) return true;
+  // Right after a push GitHub may still name the commit before.
+  if (!pushed || !cache.tip || cache.tip === pushed) return false;
+  return (
+    isAncestor(top, cache.tip, pushed) ||
+    pastOf(top, `refs/remotes/origin/${branch}`).includes(cache.tip)
+  );
 }
 
 /** GitHub's last answer, read against this checkout. */
@@ -322,20 +349,21 @@ function readRemote(local, cache) {
     pr,
     apart: null,
     unpushed: null,
+    // A clone of a single branch keeps no copy of the others, so a push from here shows only in GitHub's next answer.
+    dated: !local.pushed,
     asOf: cache?.answeredAt || 0
   };
-  if (local.elsewhere || local.rebasing || !local.branch) return remote;
-  // Our copy of the branch moved after GitHub answered: a push or a fetch from here, so the copy is newer.
-  const moved = cache?.answeredAt && local.pushed !== (cache.pushed ?? null);
-  const tip = moved || !cache?.tip ? local.pushed : cache.tip;
-  // A clone of a single branch keeps no copy of the others, so a push from here shows only in GitHub's next answer.
-  remote.dated = !local.pushed;
-  if (!moved && cache?.tip === null) remote.unpushed = local.aheadOfBase;
+  if (local.elsewhere || !local.branch) return remote;
+  const newer = copyIsNewer(local, cache);
+  const tip = newer || !cache?.tip ? local.pushed : cache.tip;
+  if (!newer && cache?.tip === null) remote.unpushed = local.aheadOfBase;
   else if (tip) {
-    if (local.branch !== local.base && pr?.state !== 'merged') remote.apart = apartFrom(local, tip);
+    if (local.branch !== local.base && pr?.state !== 'merged') {
+      remote.apart = apartFrom(local, tip, cache);
+    }
     const known = hasCommit(local.top, tip) ? tip : local.pushed;
     const base = local.baseSha ? [`^${local.baseSha}`] : [];
-    if (known) remote.unpushed = count(local.top, ['HEAD', `^${known}`, ...base]);
+    if (known) remote.unpushed = count(local.top, [local.rev, `^${known}`, ...base]);
   }
   return remote;
 }
@@ -434,13 +462,14 @@ async function replacedRuns(api, sha, runs) {
   const { workflow_runs = [] } = await api(`actions/runs?head_sha=${sha}&per_page=100`).catch(
     () => ({})
   );
-  const workflows = new Map(
-    workflow_runs.map((run) => [run.check_suite_id, `${run.workflow_id} ${run.event}`])
-  );
+  const workflows = new Map(workflow_runs.map((run) => [run.check_suite_id, run]));
   const same = (a, b) => {
     if (a.app?.slug !== 'github-actions') return true;
     const [one, other] = [a, b].map((run) => workflows.get(run.check_suite?.id));
-    return one ? one === other : a.conclusion === 'cancelled';
+    const cancelled = a.conclusion === 'cancelled';
+    if (!one || !other) return cancelled;
+    // A concurrency group cancels across events; a failure stands until the same event passes.
+    return one.workflow_id === other.workflow_id && (cancelled || one.event === other.event);
   };
   return new Set(red.filter((run) => newer(run).some((other) => same(run, other))));
 }
@@ -740,15 +769,27 @@ function prText(pr, local, asOf) {
   return `Pull request #${pr.number} into ${pr.base} ${old ? 'was' : 'is'} open${pr.draft ? ' (draft)' : ''}${old}; ${parts.join('; ')}.`;
 }
 
-function apartText({ sha, why, commits }, local) {
+function apartText({ sha, why, confirmed, commits, number, state }, local, { asOf, dated }) {
   const branch = plain(local.branch);
-  if (why === 'missing') {
-    return `The branch on GitHub is at ${short(sha)}, which this checkout does not have: someone else pushed to ${branch}. A push is rejected until that is fetched and merged.`;
-  }
+  const old = dated || Date.now() - asOf > OLD_MS;
+  const when = old ? ` when it last answered (${ago(asOf)})` : '';
+  const [is, has] = old ? ['was', 'had'] : ['is', 'has'];
   if (why === 'rewritten') {
-    return `${branch} was rewritten here after its last push (rebase, amend or reset): GitHub still has the old commits, so a plain push is rejected.`;
+    const there = !confirmed
+      ? 'a plain push is rejected if GitHub still has the old commits'
+      : `GitHub ${old ? 'had' : 'still has'} the old commits${when}, and rejects a plain push over them`;
+    return `${branch} was rewritten here after its last push (rebase, amend or reset): ${there}.`;
   }
-  return `The pushed ${branch} (${short(sha)}) has ${plural(commits, 'commit')} that this checkout has fetched but not merged. A push is rejected until then.`;
+  if (!confirmed) {
+    return `The last fetched copy of origin/${branch} (${short(sha)}) has ${plural(commits || 0, 'commit')} that ${commits === 1 ? 'is' : 'are'} not in the branch here.`;
+  }
+  if (why === 'missing') {
+    return `On GitHub, ${branch} ${is} at ${short(sha)}${when}, which this checkout does not have: someone else pushed to it. A push is rejected until that is fetched and merged.`;
+  }
+  if (why === 'old') {
+    return `On GitHub, ${branch} ${is} still the branch of ${state} pull request #${number}${when}. A plain push to that name is rejected while it is there.`;
+  }
+  return `On GitHub, ${branch} (${short(sha)}) ${has} ${plural(commits, 'commit')}${when} that this checkout has fetched but not merged. A push is rejected until then.`;
 }
 
 const overlapText = (overlap, base) =>
@@ -797,7 +838,7 @@ function snapshot(local, remote) {
   if (local.stash) lines.push(`Stash: ${plural(local.stash, 'entry', 'entries')}.`);
 
   if (remote.pr) lines.push(prText(remote.pr, local, remote.asOf));
-  if (remote.apart) lines.push(apartText(remote.apart, local));
+  if (remote.apart) lines.push(apartText(remote.apart, local, remote));
   if (local.head) {
     const log = (git(local.top, ['log', '-n', '3', '--format=%h %s']) || '').split('\n');
     lines.push(`Last commits: ${log.map((line) => plain(line, 80)).join(' | ')}`);
@@ -842,11 +883,17 @@ function localNews(before, local) {
     );
   } else if (now.head !== before.head) {
     const added =
-      hasCommit(local.top, before.head) && isAncestor(local.top, before.head, 'HEAD')
-        ? count(local.top, [`${before.head}..HEAD`])
+      hasCommit(local.top, before.head) && isAncestor(local.top, before.head, now.head)
+        ? count(local.top, [`${before.head}..${now.head}`])
         : null;
     if (added) {
-      const log = git(local.top, ['log', '-n', '3', '--format=%h %s', `${before.head}..HEAD`]);
+      const log = git(local.top, [
+        'log',
+        '-n',
+        '3',
+        '--format=%h %s',
+        `${before.head}..${now.head}`
+      ]);
       const titles = (log || '').split('\n').map((line) => plain(line, 80));
       lines.push(
         `${plural(added, 'new commit')} on ${plain(now.branch)}: ${titles.join(' | ')}${added > 3 ? ' | …' : ''}`
@@ -917,10 +964,15 @@ function remoteNews(seen, now, local, { quiet = false, floor = null, at = 0 } = 
     if (pr.conflict && !old?.conflict) {
       lines.push(`Pull request #${pr.number} now conflicts with ${pr.base}.`);
     }
-    if (pr.review && pr.review.id !== old?.review?.id) {
+    if (pr.review?.id > (old?.review?.id ?? 0)) {
       const { newest, overall } = pr.review;
       const still = newest === overall ? '' : `; another review still has ${overall}`;
       lines.push(`Review of pull request #${pr.number}: ${newest}${still}.`);
+    } else if (
+      old?.review?.overall === 'changes requested' &&
+      pr.review?.overall !== 'changes requested'
+    ) {
+      lines.push(`The request for changes on pull request #${pr.number} was dismissed.`);
     }
     const told = old ? old.comments : (floor ?? pr.comments);
     if (pr.comments > Math.max(told, floor ?? 0)) {
@@ -932,8 +984,9 @@ function remoteNews(seen, now, local, { quiet = false, floor = null, at = 0 } = 
       else lines.push(prText(pr, local, now.asOf));
     }
   }
-  if (now.apart && now.apart.why !== 'rewritten' && now.apart.sha !== before.apart?.sha) {
-    lines.push(apartText(now.apart, local));
+  const theirs = ['missing', 'unmerged'].includes(now.apart?.why);
+  if (theirs && now.apart.sha !== before.apart?.sha) {
+    lines.push(apartText(now.apart, local, now));
   }
   const overlap = now.overlap.filter((file) => !before.overlap.includes(file));
   if (now.behind > (before.behind ?? 0)) {
@@ -1046,7 +1099,48 @@ function parentAlive() {
   return () => parents() === first;
 }
 
-/** Wait beside an idle session until its subscribed pull request has news. Resolves to the text, or null. */
+/** One look at a subscribed branch: its news as text, null for none, undefined when it is over. */
+async function lookAt(target, input, every) {
+  const { file, me } = target;
+  const now = readJson(file);
+  // Ended by `unsubscribe`, or the session went on and its next stop started a newer watch.
+  if (!now || (target.looked && now.watcher !== me.watcher)) return undefined;
+  writeJson(file, { ...now, ...me, beat: Date.now() });
+  const where = place(now.top);
+  if (!where || mode(where) !== 'full') return undefined;
+  const github = cacheFile(where.dir, now.branch);
+  if (Date.now() - (readJson(github)?.at || 0) > every / 2) await refresh(now.top);
+  const local = readLocal(now.top, where);
+  const cache = readJson(github);
+  if (local?.branch !== now.branch || !cache) return undefined;
+  const remote = readRemote(local, cache);
+  // Comments that were there when the turn ended may be the agent's own: they wait for the next prompt instead of
+  // waking it, or each answer it writes would wake it again.
+  if (!target.looked) target.floor = remote.pr?.comments || 0;
+  target.looked = true;
+  // A session in another checkout of the repository has no memory of this one, so the subscription keeps it.
+  const memory = sessionFile(where.dir, input.session_id || '', where.top);
+  const seen = readJson(memory);
+  const { lines, known } = remoteNews(seen?.remote || now.known, remote, local, {
+    quiet: true,
+    floor: target.floor,
+    at: cache.at
+  });
+  const over = remote.pr && remote.pr.state !== 'open';
+  if (over) fs.rmSync(file, { force: true });
+  if (!lines.length) return over ? undefined : null;
+  if (seen) writeJson(memory, { ...(readJson(memory) || seen), remote: known });
+  else if (!over) writeJson(file, { ...readJson(file), known });
+  return frame(
+    `GUARDEX, news from GitHub about ${plain(now.branch)}, which you subscribed to:`,
+    lines
+  );
+}
+
+/**
+ * Wait beside an idle session until a pull request it subscribed to has news. Resolves to the text, or null. The
+ * session may stand in another checkout than the branch: with gx the work is in a linked worktree.
+ */
 async function watch(
   input,
   { every = WATCH_EVERY_MS, until = WATCH_FOR_MS, alive = parentAlive() } = {}
@@ -1054,50 +1148,33 @@ async function watch(
   if (input.agent_id) return null;
   const cwd = input.cwd || process.cwd();
   const where = place(cwd);
-  const branch = where && git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
-  if (!branch || mode(where) !== 'full') return null;
-  const file = watchFile(where.dir, branch);
+  if (!where || !fs.existsSync(where.dir)) return null;
+  const branch = git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
   const session = hash(input.session_id || '');
-  const claimed = readJson(file);
-  if (!claimed) return null;
-  // One session per branch is woken: the one that subscribed, or another once that one is gone.
-  const holder = claimed.session && claimed.session !== session && claimed.owner !== session;
-  const patience = claimed.owner === claimed.session ? OWNER_GONE_MS : WATCHER_GONE_MS;
-  if (holder && Date.now() - claimed.beat < patience) return null;
-  const mine = `${process.pid}-${Date.now()}`;
-  const memory = sessionFile(where.dir, input.session_id || '', where.top);
-  let floor = null;
-  for (const end = Date.now() + until; Date.now() < end; await sleep(every)) {
-    if (!alive()) return null;
-    const now = readJson(file);
-    // Ended by `unsubscribe`, or the session went on and its next stop started a newer watch.
-    if (!now || (floor !== null && now.watcher !== mine)) return null;
-    writeJson(file, { ...now, session, watcher: mine, beat: Date.now() });
-    const github = cacheFile(where.dir, branch);
-    if (Date.now() - (readJson(github)?.at || 0) > every / 2) await refresh(cwd);
-    const local = readLocal(cwd, where);
-    const cache = readJson(github);
-    const seen = readJson(memory);
-    if (!local || local.branch !== branch || !cache || !seen) return null;
-    const remote = readRemote(local, cache);
-    // Comments that were there when the turn ended may be the agent's own: they wait for the next prompt instead of
-    // waking it, or each answer it writes would wake it again.
-    floor ??= remote.pr?.comments || 0;
-    const { lines, known } = remoteNews(seen.remote, remote, local, {
-      quiet: true,
-      floor,
-      at: cache.at
+  const me = { session, watcher: `${process.pid}-${Date.now()}` };
+  let targets = fs
+    .readdirSync(where.dir)
+    .filter((name) => /^watch-\w+\.json$/.test(name))
+    .map((name) => ({ file: path.join(where.dir, name), me }))
+    .filter(({ file }) => {
+      const claimed = readJson(file);
+      if (!claimed) return false;
+      if (claimed.owner === session) return true;
+      if (claimed.branch !== branch) return false;
+      // One session per branch is woken: the one that subscribed, or another in that checkout once that one is gone.
+      const patience = claimed.owner === claimed.session ? OWNER_GONE_MS : WATCHER_GONE_MS;
+      const free = !claimed.session || claimed.session === session;
+      return free || Date.now() - claimed.beat > patience;
     });
-    const over = remote.pr && remote.pr.state !== 'open';
-    if (over) fs.rmSync(file, { force: true });
-    if (lines.length) {
-      writeJson(memory, { ...(readJson(memory) || seen), remote: known });
-      return frame(
-        `GUARDEX, news from GitHub about ${plain(branch)}, which you subscribed to:`,
-        lines
-      );
+  for (const end = Date.now() + until; Date.now() < end && targets.length; await sleep(every)) {
+    if (!alive()) return null;
+    const over = new Set();
+    for (const target of targets) {
+      const news = await lookAt(target, input, every);
+      if (news) return news;
+      if (news === undefined) over.add(target);
     }
-    if (over) return null;
+    targets = targets.filter((target) => !over.has(target));
   }
   return null;
 }
@@ -1122,9 +1199,17 @@ function subscribe(cwd, on = true, session = process.env.CLAUDE_CODE_SESSION_ID)
     throw new Error('The remote origin is not on GitHub: there is no pull request to follow.');
   }
   const owner = session ? hash(session) : undefined;
-  const claim = { branch, owner, session: owner, beat: Date.now() };
-  if (!writeJson(file, claim)) throw new Error(`Cannot write ${file}.`);
   const cache = readJson(cacheFile(where.dir, branch));
+  const local = readLocal(cwd, where);
+  const claim = {
+    branch,
+    top: where.top,
+    owner,
+    session: owner,
+    beat: Date.now(),
+    known: rememberRemote(readRemote(local, cache), local, cache?.at)
+  };
+  if (!writeJson(file, claim)) throw new Error(`Cannot write ${file}.`);
   return { branch, subscribed: true, pr: cache?.pr?.state === 'open' ? cache.pr.number : null };
 }
 
@@ -1134,7 +1219,7 @@ function summary(cwd) {
   const local = readLocal(cwd, where);
   if (!local) return null;
   const cache = local.branch && readJson(cacheFile(where.dir, local.branch));
-  const { behind, overlap, pr, apart, unpushed, asOf } = readRemote(local, cache);
+  const { behind, overlap, pr, apart, unpushed, asOf, dated } = readRemote(local, cache);
   return {
     base: local.base,
     ahead: local.aheadOfBase,
@@ -1142,7 +1227,7 @@ function summary(cwd) {
     unpushed,
     ...(local.operation ? { operation: local.operation } : {}),
     ...(overlap.length ? { changedOnBothSides: overlap.slice(0, 25) } : {}),
-    ...(apart ? { pushRejected: apartText(apart, local) } : {}),
+    ...(apart ? { pushRejected: apartText(apart, local, { asOf, dated }) } : {}),
     ...(pr ? { pr: prText(pr, local, asOf) } : {}),
     ...(asOf ? { gitHubAnsweredAt: new Date(asOf).toISOString() } : {})
   };
