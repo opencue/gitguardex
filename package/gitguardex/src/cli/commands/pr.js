@@ -377,6 +377,11 @@ function cmdSubscribe(opts, on) {
   logOk(
     `Following the pull request of ${result.branch}: from the end of this turn, for up to 4 hours after each turn, its news wake the session. Only in Claude Code with the hooks of 'gx claude install'; Codex hears them at its next command or prompt.`,
   );
+  if (!result.pr) {
+    logInfo(
+      `No open pull request of ${result.branch} is known yet. One opened later in the repository of origin is followed too; one opened from a fork is not.`,
+    );
+  }
 }
 
 function cmdReady(opts) {

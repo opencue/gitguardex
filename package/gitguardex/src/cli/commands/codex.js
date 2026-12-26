@@ -126,6 +126,7 @@ function codexHooksStatus(repoRoot) {
         Array.isArray(group.hooks) &&
         group.hooks.some((hook) => hook?.type === 'command' && hook.command === SESSION_END_COMMAND)
     );
+  const awarenessFile = path.join(repoRoot, '.claude', 'hooks', GIT_AWARENESS_HOOK);
   return {
     file,
     present,
@@ -139,9 +140,12 @@ function codexHooksStatus(repoRoot) {
           (group?.hooks || []).some((hook) => hook?.command?.includes(GIT_AWARENESS_HOOK))
         )
     ),
-    awarenessFileExists: fs.existsSync(
-      path.join(repoRoot, '.claude', 'hooks', GIT_AWARENESS_HOOK)
-    ),
+    awarenessFileExists: fs.existsSync(awarenessFile),
+    awarenessFileCurrent:
+      fs.existsSync(awarenessFile) &&
+      fs
+        .readFileSync(awarenessFile)
+        .equals(fs.readFileSync(require.resolve('../../git/awareness'))),
     shimFileExists: fs.existsSync(wanted)
   };
 }
@@ -184,12 +188,12 @@ function installCodexHooks(repoRoot, { dryRun }) {
     before.awarenessMissing.length > 0 ||
     !before.sessionEndPresent ||
     rewrite;
-  const filesExist = before.shimFileExists && before.awarenessFileExists;
-  if (!wire && filesExist) return { status: 'unchanged', dest: before.file };
+  const filesCurrent = before.shimFileExists && before.awarenessFileCurrent;
+  if (!wire && filesCurrent) return { status: 'unchanged', dest: before.file };
   if (dryRun) return { status: rewrite ? 'would-rewrite' : 'would-install', dest: before.file };
 
-  // Both scripts ship with the Claude hook files; install them if the repo lacks one.
-  if (!filesExist) installHooks(repoRoot, { dryRun: false });
+  // Both scripts ship with the Claude hook files; install them if the repo lacks one or has an old copy.
+  if (!filesCurrent) installHooks(repoRoot, { dryRun: false });
   if (wire) {
     if (before.missingEvents.length > 0 || rewrite) pruneAbideEntries(repoRoot, { dryRun: false });
     const settings = readJsonIfExists(before.file);
@@ -301,6 +305,12 @@ function runCheck(rawArgs) {
         severity: 'warning',
         kind: 'git-awareness-missing',
         message: `${HOOKS_REL} has no complete git awareness hook (${install}).`
+      });
+    } else if (!hooks.awarenessFileCurrent) {
+      issues.push({
+        severity: 'warning',
+        kind: 'git-awareness-outdated',
+        message: `.claude/hooks/${GIT_AWARENESS_HOOK} is not the version of this ${TOOL_NAME} (${install}).`
       });
     }
     if (hooks.present.length === 0) {

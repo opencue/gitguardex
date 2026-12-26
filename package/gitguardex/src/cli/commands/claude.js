@@ -1232,10 +1232,17 @@ function runUninstall(rawArgs) {
   }
 
   const removed = [];
+  // Codex runs some of these files too. Without them its hooks would fail on every event.
+  const codexHooks = path.join(repoRoot, '.codex', 'hooks.json');
+  const codex = fs.existsSync(codexHooks) ? fs.readFileSync(codexHooks, 'utf8') : '';
+  const kept = MANAGED_HOOK_FILES.filter((hook) => codex.includes(`.claude/hooks/${hook}`));
+  if (kept.length > 0) {
+    logInfo(`Kept for Codex (.codex/hooks.json runs them): ${kept.join(', ')}`);
+  }
   // Remove hook files
   for (const hook of MANAGED_HOOK_FILES) {
     const hookPath = path.join(repoRoot, HOOKS_REL, hook);
-    if (fs.existsSync(hookPath)) {
+    if (fs.existsSync(hookPath) && !kept.includes(hook)) {
       if (!opts.dryRun) fs.unlinkSync(hookPath);
       removed.push(`${HOOKS_REL}/${hook}`);
     }

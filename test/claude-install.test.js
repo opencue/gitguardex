@@ -766,6 +766,23 @@ test('git awareness is wired into every event it reads, and only its watch may w
   assert.deepEqual([watch.async, watch.asyncRewake, watch.timeout], [true, true, 14_400]);
 });
 
+test('uninstall leaves the files that the Codex hooks still run', (t) => {
+  const repoRoot = makeRepo();
+  t.after(() => fs.rmSync(repoRoot, { recursive: true, force: true }));
+  claudeModule.installHooks(repoRoot, { dryRun: false });
+  require('../package/gitguardex/src/cli/commands/codex').installCodexHooks(repoRoot, {
+    dryRun: false
+  });
+  const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
+  const args = [cli, 'claude', 'uninstall', '--yes', '--target', repoRoot];
+  const result = cp.spawnSync(process.execPath, args, { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(fs.readdirSync(path.join(repoRoot, '.claude/hooks')).sort(), [
+    'abide_hook.js',
+    'git_awareness.cjs'
+  ]);
+});
+
 test('branch advisor is wired into SessionStart and UserPromptSubmit', () => {
   const merged = claudeModule.mergeSettings(null, claudeModule.TEMPLATE_DEFAULT_SETTINGS);
   for (const event of ['SessionStart', 'UserPromptSubmit']) {

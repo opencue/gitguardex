@@ -58,6 +58,14 @@ test("installCodexHooks writes abide-shaped entries pointing at this checkout's 
     assert.equal(codexModule.installCodexHooks(repoRoot, { dryRun: false }).status, 'unchanged');
     assert.equal(commandsIn(repoRoot).length, 9);
 
+    // A newer gx brings its newer hook.
+    const hook = path.join(repoRoot, '.claude/hooks', GIT_AWARENESS_HOOK);
+    const current = fs.readFileSync(hook, 'utf8');
+    fs.writeFileSync(hook, '// an old copy');
+    assert.equal(codexModule.codexHooksStatus(repoRoot).awarenessFileCurrent, false);
+    assert.equal(codexModule.installCodexHooks(repoRoot, { dryRun: false }).status, 'updated');
+    assert.equal(fs.readFileSync(hook, 'utf8'), current);
+
     // An existing abide-only installation upgrades without rewriting user hooks.
     const config = path.join(repoRoot, '.codex/hooks.json');
     const old = JSON.parse(fs.readFileSync(config, 'utf8'));
