@@ -14,6 +14,7 @@
     "node": ">=18"
   },
   "files": [
+    ".claude",
     "bin",
     "src",
     "scripts/prepublish-bump-version.js",
@@ -62,6 +63,8 @@
     "semver": "7.8.6"
   },
   "scripts": {
+    "prepack": "node scripts/bundle-claude-files.js",
+    "postpack": "node scripts/bundle-claude-files.js --clean",
     "prepublishOnly": "node scripts/prepublish-bump-version.js",
     "postinstall": "node -e \"require('./src/heavy').installReport()\""
   }

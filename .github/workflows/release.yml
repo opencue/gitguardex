@@ -96,7 +96,8 @@ jobs:
             package_file="$(npm pack "$PACKAGE_NAME@$PACKAGE_VERSION" --pack-destination dist)"
           else
             npm pkg set version="$PACKAGE_VERSION" gitHead="$GITHUB_SHA" --workspace "$PACKAGE_NAME"
-            package_file="$(npm pack --workspace "$PACKAGE_NAME" --pack-destination dist)"
+            # --silent: npm prints the banner of the prepack script to stdout, in front of the file name.
+            package_file="$(npm pack --workspace "$PACKAGE_NAME" --pack-destination dist --silent)"
           fi
           # A bare dist/file.tgz is parsed by npm as GitHub shorthand.
           echo "package_path=./dist/$package_file" >> "$GITHUB_OUTPUT"

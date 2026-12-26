@@ -261,6 +261,14 @@ function copyFileIfDifferent(srcPath, destPath, { dryRun }) {
   return { status: 'created', dest: destPath };
 }
 
+// A hook that is wired but not there makes Claude Code run a missing script on every prompt and tool call.
+function missingSources(root = CHECKOUT_ROOT) {
+  return [
+    ...MANAGED_HOOK_FILES.map((name) => path.join(HOOKS_REL, name)),
+    ...MANAGED_SLASH_COMMANDS.map((name) => path.join(COMMANDS_REL, name))
+  ].filter((file) => !fs.existsSync(path.join(root, file)));
+}
+
 function installHooks(repoRoot, { dryRun }) {
   const results = [];
   for (const hookFile of MANAGED_HOOK_FILES) {
@@ -880,6 +888,14 @@ function runInstall(rawArgs) {
   const opts = parseInstallArgs(rawArgs);
   const repoRoot = resolveRepoRoot(opts.target);
   logInfo(`Installing Claude Code integration into ${repoRoot}${opts.dryRun ? ' (dry-run)' : ''}`);
+  const missing = missingSources();
+  if (missing.length > 0) {
+    logError(
+      `Nothing was changed: this ${TOOL_NAME} installation lacks ${missing.join(', ')}. Install a newer version.`
+    );
+    process.exitCode = 1;
+    return;
+  }
 
   const settingsResult = installSettings(repoRoot, opts);
   const hookResults = installHooks(repoRoot, opts);
