@@ -55,11 +55,14 @@ if (process.env.CLAUDE_CODE_REMOTE === 'true') {
 if (value('--repo') !== 'acme/shop') { console.error('wrong repository'); process.exit(1); }
 const pr = all.prs.find((p) => String(p.number) === args[2]);
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
-if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
+if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), isDraft: args.includes('--draft'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
+if (args[1] === 'ready') { pr.isDraft = false; save(); }
+if (args[1] === 'comment') { pr.comment = value('--body'); save(); }
 if (args[1] === 'checks') { if (all.hold) { pr.body = 'guardex:merge-hold'; save(); } process.exit(all.pending ? 8 : 0); }
 if (args[1] === 'merge') {
   if (all.pending) { all.pending -= 1; save(); console.error('the base branch policy prohibits the merge'); process.exit(1); }
   if (args.includes('--disable-auto')) { pr.autoMergeRequest = null; save(); process.exit(0); }
+  if (pr.isDraft) { console.error('Pull Request is still a draft'); process.exit(1); }
   const head = git('rev-parse', pr.branch);
   if (head !== value('--match-head-commit')) { console.error('head moved'); process.exit(1); }
   const oid = git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', head + '^{tree}', '-p', 'main', '-m', 'squash ' + pr.branch);
@@ -327,6 +330,84 @@ test('an open pull request cannot merge by itself what is not checked yet, and a
   const held = f.land(work);
   assert.equal(held.status, 3);
   assert.match(held.stderr, /on hold/);
+});
+
+test('a draft is landed, one that becomes a draft during the checks is not', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b\n' });
+  const open = (isDraft) =>
+    fs.writeFileSync(
+      f.at('gh.json'),
+      JSON.stringify({
+        calls: [],
+        prs: [{ number: 1, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u', isDraft }]
+      })
+    );
+  open(false);
+  const held = f.land(work, '--check', `sed -i.bak 's/"isDraft":false/"isDraft":true/' ${f.at('gh.json')}`);
+  assert.equal(held.status, 3, held.stdout + held.stderr);
+  assert.match(held.stderr, /made a draft meanwhile/);
+  open(true);
+  const result = f.land(work);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+});
+
+/** Until the process that --draft left behind did its last write. */
+async function until(check) {
+  for (let tries = 0; tries < 300; tries += 1) {
+    try {
+      if (check()) return;
+    } catch {
+      // The file is being written.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.fail('the background process did not get there');
+}
+
+/** The folder of the test is removed at its end: nobody may write into it any more. */
+const ended = (f) =>
+  until(() => {
+    const land = path.join(f.repo, '.git/guardex/land');
+    return fs.readdirSync(land).every((dir) => !readTickets(path.join(land, dir, 'background')).length);
+  });
+
+test('--draft returns before the checks end, and the merge follows', async (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b\n' });
+  const go = f.at('go');
+  const wait = `for i in $(seq 300); do test -e ${go} && exit 0; sleep 0.1; done; exit 1`;
+  const result = f.land(work, '--draft', '--title', 'Work', '--check', wait);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /pull\/1 is open/);
+  assert.equal(f.github().prs[0].isDraft, true);
+  await until(() => f.reviews() === 1);
+  assert.equal(f.land(work, '--draft').status, 96);
+  assert.equal(f.github().prs[0].state, 'OPEN');
+  fs.writeFileSync(go, '');
+  await until(() => f.github().prs[0].state === 'MERGED');
+  await ended(f);
+  assert.equal(f.github().prs[0].comment, undefined);
+});
+
+test('what stops a background landing is written on the pull request, without the output of the check', async (t) => {
+  const f = fixture(t);
+  const before = f.main('rev-parse', 'main');
+  const work = f.branch('work', { 'b.txt': 'b\n' });
+  const mark = f.at('mark');
+  // No result at first: asked again by the background process, not only by the check itself.
+  const check = `echo s3cret; test $(cat ${mark} 2>/dev/null | wc -l) -ge 3 && exit 1; echo >> ${mark}; exit 96`;
+  assert.equal(f.land(work, '--draft', '--check', check).status, 0);
+  await until(() => f.github().prs[0].comment);
+  const { comment, isDraft, state } = f.github().prs[0];
+  assert.match(comment, /did not merge this into main \(exit 1\)/);
+  assert.match(comment, /\[gx land\] exit 1: /);
+  assert.ok(!comment.includes(f.at('work')) && !comment.includes(f.at('repo')), comment);
+  assert.doesNotMatch(comment.replaceAll(/echo s3cret/g, ''), /s3cret/);
+  assert.deepEqual([isDraft, state], [true, 'OPEN']);
+  await ended(f);
+  assert.equal(f.main('rev-parse', 'main'), before);
 });
 
 test('a base that another session fetched during the push counts as not checked', (t) => {

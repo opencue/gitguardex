@@ -22,8 +22,10 @@ sessions about it. Plain `gx overlap` lists the ones that change the same files 
 
 `gx land --title "<title>" --body-file <file>` lands a finished, committed branch in a clone that has
 `guardex.landCheck` set (`gx land --dry-run` shows it): checks and review on the same commit, then the
-pull request and the merge. Do not open the pull request before it. Exit 3: merge the base and fix the
-conflict yourself; 96: no result, run it again.
+pull request and the merge. Exit 3: merge the base and fix the conflict yourself; 96: no result, run it again.
+With `--draft` nobody waits: it opens a draft pull request and returns at once, the rest goes on in the
+background, and only a green branch is merged. Leave that worktree as it is and start the next task in
+another one. What stops it is a comment on the pull request: fix the branch, run `gx land --draft` again.
 
 On Linux, use `gx run-heavy -- <command> [args...]` for foreground builds,
 typechecks and full test suites. Codex and Claude share the same local RAM-based

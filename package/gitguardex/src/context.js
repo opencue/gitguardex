@@ -535,11 +535,13 @@ const CLI_COMMAND_HELP = {
       ['--check <command>', 'One more command that has to pass, beside guardex.landCheck; can be repeated'],
       ['--reviewer <name>', 'codex or claude (default: guardex.landReviewer, then codex; in a Claude Code cloud session claude)'],
       ['--base <branch>', 'Land on this branch instead of the repo base'],
+      ['--draft', 'Open a draft PR and return at once; checks, review and merge go on in the background, and what stops them is written on the PR'],
       ['--dry-run', 'Print what would run'],
       ['--queue', 'Show who has the turn and who waits; with --json for scripts'],
     ],
     examples: [
       'gx land --title "Faster search" --body-file pr.md',
+      'gx land --draft --title "Faster search" --body-file pr.md',
       'git config --add guardex.landCheck "npm test"',
       'git config --add guardex.landSerial db/migrations',
       'git config guardex.landPrepare "node scripts/renumber-migration.mjs"',

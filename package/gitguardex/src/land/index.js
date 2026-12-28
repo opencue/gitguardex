@@ -15,6 +15,7 @@
 const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { currentBranchName, readProtectedBranches, resolveBaseBranch } = require('../git');
@@ -22,7 +23,7 @@ const { github, inCloudSession } = require('./github');
 const { readTickets, takeTicket } = require('./queue');
 
 const USAGE =
-  'Usage: gx land [--title <text>] [--body-file <file>] [--check <command>]... [--reviewer codex|claude] [--base <branch>] [--dry-run] | gx land --queue [--json]';
+  'Usage: gx land [--title <text>] [--body-file <file>] [--check <command>]... [--reviewer codex|claude] [--base <branch>] [--draft] [--dry-run] | gx land --queue [--json]';
 /** Exit codes: what the caller has to do next. */
 const RED = 1;
 const USAGE_ERROR = 2;
@@ -32,6 +33,7 @@ const NO_RESULT = 96;
 const NOT_RUN = new Set([75, NO_RESULT]);
 const ROUNDS = 5;
 const CHECK_TRIES = 3;
+const BACKGROUND_TRIES = 12;
 /** Files nobody reads in a diff. Anything else that cannot be shown stops gx land. */
 const BINARY_FILE =
   /\.(png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|psd|woff2?|ttf|otf|eot|pdf|zip|gz|tgz|br|xz|7z|mp[34]|m4a|wav|ogg|webm|mov)$/i;
@@ -54,7 +56,14 @@ function parseArgs(args) {
     '--reviewer': 'reviewer',
     '--base': 'base'
   };
-  const switches = { '--dry-run': 'dryRun', '--queue': 'queue', '--json': 'json' };
+  const switches = {
+    '--dry-run': 'dryRun',
+    '--queue': 'queue',
+    '--json': 'json',
+    '--draft': 'draft',
+    // The process that --draft leaves behind.
+    '--background': 'background'
+  };
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (switches[arg]) {
@@ -249,15 +258,25 @@ function assertUntouched(root, branch, head) {
     throw new Stop(NEEDS_WORK, `${branch} got new commits meanwhile; run gx land again`);
 }
 
-/** An open pull request must not merge by itself, or against a hold, what is pushed now. */
-function openPullRequest({ hub, branch, base }) {
+/**
+ * An open pull request must not merge by itself, or against a hold, what is pushed now. A draft that was
+ * there at the start is landed: who runs gx land says that it is ready. One that becomes a draft
+ * meanwhile was held back by somebody.
+ */
+function openPullRequest(context) {
+  const { hub, branch, base } = context;
   // A fork can have a branch of the same name.
   const [pr] = hub.list(branch, 'open').filter((one) => !one.isCrossRepository);
   if (!pr) return undefined;
   if (pr.baseRefName !== base)
     throw new Stop(NEEDS_WORK, `${pr.url} goes to ${pr.baseRefName}, not to ${base}`);
-  if (pr.isDraft || /guardex:merge-hold/.test(pr.body || ''))
-    throw new Stop(NEEDS_WORK, `${pr.url} is ${pr.isDraft ? 'a draft' : 'on hold'}`);
+  if (/guardex:merge-hold/.test(pr.body || ''))
+    throw new Stop(NEEDS_WORK, `${pr.url} is on hold`);
+  context.draft ??= pr.isDraft;
+  if (pr.isDraft && !context.draft)
+    throw new Stop(NEEDS_WORK, `${pr.url} was made a draft meanwhile`);
+  if (pr.isDraft && !hub.ready)
+    throw new Stop(NEEDS_WORK, `${pr.url} is a draft; mark it as ready on GitHub first`);
   if (pr.autoMergeRequest) hub.disableAutoMerge(pr.number);
   return pr;
 }
@@ -317,6 +336,11 @@ async function bringUpToDate(context) {
       );
     }
   }
+  return pushBranch(root, branch);
+}
+
+/** Gives the commit that was pushed. */
+function pushBranch(root, branch) {
   const head = git(root, ['rev-parse', 'HEAD']).out;
   const push = git(root, ['push', '-q', '-u', 'origin', `HEAD:refs/heads/${branch}`], {
     allowFailure: true
@@ -373,8 +397,12 @@ async function mergePullRequest(context, checkedBase, head) {
       moved = movedUnder(context, checkedBase, head);
       if (moved) return { moved };
       // Also after an hour of waiting: somebody may have put it on hold or sent it elsewhere.
-      openPullRequest(context);
+      const now = openPullRequest(context);
       await assertGoing();
+      if (now?.isDraft) {
+        hub.ready(pr.number);
+        context.draft = false;
+      }
       merge = hub.merge(pr.number, head);
     }
     const now = hub.view(pr.number);
@@ -446,6 +474,78 @@ async function waitForTurn(dir, ticket) {
   }
 }
 
+/**
+ * Opens the draft and leaves the rest to a process of its own, so the session can go on with its next
+ * task (in another worktree: this one has to stay as it is until the merge).
+ */
+function handOver({ root, branch, base, baseRef, state, hub, options }) {
+  const busy = ['runs', 'background'].some((dir) => readTickets(path.join(state, dir)).length);
+  if (busy) throw new Stop(NO_RESULT, `another gx land runs for ${branch}`);
+  const context = { hub, branch, base };
+  openPullRequest(context);
+  pushBranch(root, branch);
+  let pr = openPullRequest(context);
+  if (!pr) {
+    const { title, bodyFile } = options;
+    const fill = () => textOfCommits(root, baseRef, branch);
+    hub.create({ base, branch, title, bodyFile, fill, draft: true });
+    pr = openPullRequest(context);
+    if (!pr) throw new Error('the new pull request was not found');
+  }
+  const log = path.join(state, 'background.log');
+  // Appended to by two processes, the one left behind and its children.
+  fs.rmSync(log, { force: true });
+  const file = fs.openSync(log, 'a');
+  const args = [
+    ...options.checks.flatMap((check) => ['--check', check]),
+    ...(options.reviewer ? ['--reviewer', options.reviewer] : []),
+    ...(options.base ? ['--base', options.base] : [])
+  ];
+  spawn(process.execPath, [process.argv[1], 'land', '--background', ...args], {
+    cwd: root,
+    stdio: ['ignore', file, file],
+    detached: true
+  }).unref();
+  fs.closeSync(file);
+  say(`${pr.url} is open; it is checked, reviewed and merged in the background, log: ${log}`);
+  say('Leave this worktree as it is and go on in another one. What stops it is written on the PR.');
+}
+
+/** Lands the branch again and again until there is a result. Nobody watches: a bad one goes on the PR. */
+async function landInBackground({ root, common, branch, base, state, hub, args }) {
+  const ticket = takeTicket(path.join(state, 'background'), branch);
+  try {
+    const log = path.join(state, 'background.log');
+    let code;
+    let from;
+    for (let attempt = 1; ; attempt += 1) {
+      from = fs.statSync(log).size;
+      code = await execute(process.execPath, [process.argv[1], 'land', ...args], { cwd: root, log });
+      if (code !== NO_RESULT || attempt === BACKGROUND_TRIES) break;
+      await wait(300_000);
+    }
+    if (code === 0) return;
+    const [pr] = hub.list(branch, 'open').filter((one) => !one.isCrossRepository);
+    if (!pr) return;
+    // Only our own lines: the output of a check may hold what does not belong on GitHub.
+    const said = lines(fs.readFileSync(log).subarray(from).toString())
+      .filter((line) => /^(\[gx land\]| {2}(critical|high|medium|low)) /.test(line))
+      .join('\n')
+      .replaceAll(common, '.git')
+      .replaceAll(root, '.')
+      .replaceAll(os.homedir(), '~')
+      .replaceAll('```', "'''")
+      .slice(-8_000);
+    const folder = path.relative(common, state).split(path.sep).join('/');
+    hub.comment(
+      pr.number,
+      `\`gx land\` did not merge this into ${base} (exit ${code}).\n\n\`\`\`\n${said}\n\`\`\`\n\nFix it on this branch and run \`gx land --draft\` again. The logs are in \`.git/${folder}\` of the clone.`
+    );
+  } finally {
+    ticket.release();
+  }
+}
+
 async function landBranch(options) {
   const top = git(process.cwd(), ['rev-parse', '--show-toplevel'], { allowFailure: true });
   if (!top.ok) throw new Stop(USAGE_ERROR, 'gx land needs a git repository.');
@@ -486,6 +586,18 @@ async function landBranch(options) {
   if (options.bodyFile) options.bodyFile = path.resolve(options.bodyFile);
   if (options.bodyFile && !(options.title && fs.existsSync(options.bodyFile)))
     throw new Stop(USAGE_ERROR, '--body-file needs an existing file and --title');
+  const state = path.join(
+    land,
+    crypto.createHash('sha256').update(branch).digest('hex').slice(0, 16)
+  );
+  const hub = github(root, slug);
+  if (options.background) {
+    const args = process.argv.slice(3).filter((arg) => arg !== '--background');
+    await landInBackground({ root, common, branch, base, state, hub, args });
+    return;
+  }
+  if (options.draft && inCloudSession())
+    throw new Stop(USAGE_ERROR, '--draft needs a machine that stays on; run gx land without it.');
   assertUntouched(root, branch);
 
   fetchBase(root, base);
@@ -504,7 +616,6 @@ async function landBranch(options) {
     say(`review: ${config.reviewer}`);
     return;
   }
-  const hub = github(root, slug);
   // New commits on a branch that was merged before never reach the base by themselves.
   const landed = hub
     .list(branch, 'merged')
@@ -524,11 +635,11 @@ async function landBranch(options) {
       `${branch} was merged already (${landed.url}); put new commits on a new branch.`
     );
 
-  const state = path.join(
-    land,
-    crypto.createHash('sha256').update(branch).digest('hex').slice(0, 16)
-  );
   fs.mkdirSync(state, { recursive: true });
+  if (options.draft) {
+    handOver({ root, branch, base, baseRef, state, hub, options });
+    return;
+  }
   // One gx land per branch: two would write into the same worktree.
   const mine = takeTicket(path.join(state, 'runs'), branch);
   let turn;
