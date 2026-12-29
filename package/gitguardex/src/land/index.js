@@ -296,10 +296,11 @@ const reviewSettings = () =>
 /** The review of this diff by this reviewer. A clean one is kept, so a new round does not pay again. */
 async function runReview({ root, state, head, baseRef, config, draft, worker, smart }) {
   const bugHunter = Boolean(worker) || draft || bugHunterEnabled();
-  const diff = reviewText(root, baseRef, head, config.skip);
+  // Smart mode issues a complete PR review, never a filtered review receipt.
+  const diff = smart ? '' : reviewText(root, baseRef, head, config.skip);
   const log = path.join(state, 'review.log');
   fs.rmSync(log, { force: true });
-  if (!diff.trim()) return bugHunter || smart
+  if (!smart && !diff.trim()) return bugHunter
     ? { clean: false, findings: [], hunter: 'no reviewable diff; check guardex.landReviewSkip', log }
     : { clean: true, findings: [], log };
   const key = crypto
@@ -736,7 +737,8 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
     for (const [file, text] of expected) fs.writeFileSync(path.join(dir, file), text);
     git(dir, ['add', '-u']);
     const tree = git(dir, ['write-tree']).out;
-    if (rejectedTrees?.has(tree)) throw new Stop(NEEDS_WORK, 'Repair would repeat a rejected tree');
+    if (rejectedTrees?.has(tree) || context.unresolved?.has(tree))
+      throw new Stop(NEEDS_WORK, 'Repair would repeat a rejected tree');
     const changes = git(dir, ['diff', '-z', '--raw', '--no-renames', head, tree]).out.split('\0');
     if (changes.length !== 2 * expected.size + 1) return false;
     for (let i = 0; i < changes.length - 1; i += 2) {
@@ -1087,7 +1089,10 @@ async function landBranch(options, cwd = process.cwd()) {
       const trees = fs.existsSync(rejectionMarker) ? JSON.parse(fs.readFileSync(rejectionMarker, 'utf8')) : [];
       if (!Array.isArray(trees) || trees.some((tree) => typeof tree !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)))
         throw new Stop(NEEDS_WORK, 'invalid rejected tree marker');
-      context.rejectedTrees = new Set(trees);
+      // Repaired parents cannot recur. An unresolved review can be retried
+      // after a failed fixer, but a later clean verdict alone cannot clear it.
+      context.rejectedTrees = new Set();
+      context.unresolved = new Set(trees);
     }
     let historySize = 0;
     while (record !== undefined) {
@@ -1170,6 +1175,11 @@ async function landBranch(options, cwd = process.cwd()) {
           checkGroup(context, checkedBase, head, config.checks.filter((command) => !requiredFocus.has(command)), 'check')
         ]);
       }
+      const tree = options.smart && git(root, ['rev-parse', head + '^{tree}']).out;
+      if (options.smart && review.primaryBlocked) {
+        context.unresolved.add(tree);
+        writeRepairMarker(rejectionMarker, [...context.unresolved]);
+      }
       try {
         report(checks, review);
       } catch (error) {
@@ -1183,18 +1193,17 @@ async function landBranch(options, cwd = process.cwd()) {
         // across rewrites without evicting any lineage or blocking manual fixes.
         if (historySize >= MAX_SMART_REPAIRS || used >= MAX_SMART_REPAIRS)
           throw new Stop(NEEDS_WORK, 'repair history full; fix manually and land without --autofix');
-        if (context.rejectedTrees) {
-          context.rejectedTrees.add(git(root, ['rev-parse', head + '^{tree}']).out);
-          writeRepairMarker(rejectionMarker, [...context.rejectedTrees]);
-        }
         history = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, history);
         historySize++;
         if (!history) throw error;
+        context.rejectedTrees?.add(tree);
         used++;
         if (options.smart) round--; // A repair is not a base-movement retry.
         say('agent repaired the branch; checking the new commit from the start');
         continue;
       }
+      if (context.unresolved?.has(tree))
+        throw new Stop(NEEDS_WORK, 'A previous review rejected this content; a matching change is required');
       // What was checked is what gets merged, also when somebody went on in the worktree.
       assertUntouched(root, checkoutBranch, head);
       await enterMerge(head);

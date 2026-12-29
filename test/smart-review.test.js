@@ -150,7 +150,10 @@ test('external review uses only anonymously verified published source and a free
   const last = 'diff --git a/c b/c\n+c\n';
   published = first + 'diff --git a/b b/b\n+generated\n' + last;
   job.diff = first + last;
-  await assert.rejects(publicReview({ ...job, diff: job.diff + '+private\n' }, request), /not verified/);
+  await assert.rejects(
+    publicReview({ ...job, diff: job.diff + '+private\n' }, request),
+    /not verified/
+  );
   assert.deepEqual(await publicReview(job, request), { findings: [] });
   assert.equal(sent, 2);
 });
@@ -330,20 +333,23 @@ test('ordinary repairs update the card; the final review has no inline comments'
   }
   assert.throws(() => runPrReview(opts, { ...deps, publishEvidence: () => ({}) }), /publication/);
   const landingDiff = 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-old\n+new\n';
-  assert.ok(runPrReview(opts, {
-    ...deps,
-    landingDiff,
-    run(cmd, args) {
-      if (args.includes('.url')) return { status: 1 };
-      if (args[1] === 'diff') return { status: 0, stdout: landingDiff + 'diff --git a/gen b/gen\n+generated\n' };
-      return deps.run(cmd, args);
-    },
-    smartReview(job) {
-      assert.equal(job.prUrl, undefined);
-      assert.equal(job.diff, landingDiff + 'diff --git a/gen b/gen\n+generated\n');
-      return { findings: [{ ...bug, line: 1 }] };
-    }
-  }).posted);
+  assert.ok(
+    runPrReview(opts, {
+      ...deps,
+      landingDiff,
+      run(cmd, args) {
+        if (args.includes('.url')) return { status: 1 };
+        if (args[1] === 'diff')
+          return { status: 0, stdout: landingDiff + 'diff --git a/gen b/gen\n+generated\n' };
+        return deps.run(cmd, args);
+      },
+      smartReview(job) {
+        assert.equal(job.prUrl, undefined);
+        assert.equal(job.diff, landingDiff + 'diff --git a/gen b/gen\n+generated\n');
+        return { findings: [{ ...bug, line: 1 }] };
+      }
+    }).posted
+  );
   assert.ok(runPrReview(opts, deps).posted);
   assert.equal(posts.length, 0);
   blocked = false;

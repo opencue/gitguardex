@@ -197,6 +197,7 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
     });
   return {
     at,
+    env,
     gx: (cwd, ...args) => run(cwd, process.execPath, [cli, ...args]),
     dispatch: (cwd, gib, mode = '--dispatch') => {
       const stub = at('memory.cjs');
@@ -924,6 +925,34 @@ test('remote-only land never falls back to running the check locally', (t) => {
   assert.doesNotMatch(result.stdout, /requesting suggested repairs/);
 });
 
+test('smart draft rechecks a repaired head before merging it', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'broken' });
+  const first = f.git(work, 'rev-parse', 'HEAD');
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true }));
+  const stub = f.at('smart-review.cjs');
+  const review = require.resolve('../package/gitguardex/src/review/pull-request');
+  fs.writeFileSync(stub, `
+    if (process.argv[2]?.endsWith('review-job.json') && process.argv[3] === 'smart') {
+      const fs = require('node:fs');
+      require(${JSON.stringify(review)}).runPrReview = opts => {
+        fs.appendFileSync(process.env.FAKE_REVIEW + '.heads', opts.expectedHeadSha + '\\n');
+        const fixed = fs.readFileSync('src/latest.js', 'utf8') === 'fixed';
+        return {posted:true, findings:fixed ? [] : [{path:'src/latest.js',line:1,severity:'high',message:'wrong text'}],
+          bugHunter:{status:'clean',findings:[]}};
+      };
+    }`);
+  f.env.NODE_OPTIONS = '--require=' + stub;
+  const result = f.land(work, '--smart', '--check', 'echo checked >> ' + f.at('checks'));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const fixed = f.git(work, 'rev-parse', 'HEAD');
+  assert.notEqual(first, fixed);
+  assert.equal(fs.readFileSync(f.at('review.json.heads'), 'utf8'), first + '\n' + fixed + '\n');
+  assert.equal(fs.readFileSync(f.at('checks'), 'utf8'), 'checked\nchecked\n');
+  assert.equal(f.github().prs[0].headRefOid, fixed);
+  assert.equal(f.main('show', 'main:src/latest.js'), 'fixed');
+});
+
 test('smart resume rejects a repair parent after a rewind', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'broken' });
@@ -957,7 +986,9 @@ test('smart resume remembers rejected content; ordinary land can recover a long 
   assert.match(smart.stderr, /repeat a rejected tree/);
   assert.equal(f.git(work, 'rev-parse', 'HEAD'), head);
   assert.equal(f.github().prs[0].isDraft, true);
-  assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
+  // A failed focused check and rejected suggestion did not apply a repair.
+  // The same checkout is allowed to retry without a manual dummy edit.
+  assert.match(f.land(work, '--smart').stderr, /Repair would repeat a rejected tree/);
   const manual = f.land(work);
   assert.equal(manual.status, 1, manual.stderr);
   assert.doesNotMatch(manual.stderr, /invalid repair marker/);
