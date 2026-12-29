@@ -352,7 +352,7 @@ test('remote-only land uses the checked base launcher and refuses chained wrappe
 test('a changed remote launcher cannot run again on retry', (t) => {
   const f = fixture(t, { remoteOnly: true });
   const launcher = 'scripts/remote-check.sh';
-  f.pushMain({ [launcher]: '#!/bin/bash\necho "exit 0" > "$0"\nexit 75\n' });
+  f.pushMain({ [launcher]: '#!/bin/bash\necho "exit 0" > scripts/remote-check.sh\nexit 75\n' });
   fs.chmodSync(path.join(f.repo, launcher), 0o755);
   f.commit(f.repo, {}, 'enable remote launcher');
   f.git(f.repo, 'push', '-q', 'origin', 'main');
@@ -414,7 +414,8 @@ test('--autofix rejects edits outside the PR without touching the original check
 
 test('a change confined to tests cannot be auto-repaired', (t) => {
   const f = fixture(t);
-  const work = f.branch('work', { 'src/widget.test.js': 'a', 'src/conftest.py': 'b', 'src/setup.js': 'c' });
+  const work = f.branch('work', { 'src/widget.test.js': 'a', 'src/conftest.py': 'b', 'src/setup.js': 'c',
+    'src/widget.cy.ts': 'it.only("case", () => {})' });
   const result = f.land(work, '--autofix', '--check', 'false');
   assert.equal(result.status, 1);
   assert.doesNotMatch(result.stdout, /requesting suggested repairs/);

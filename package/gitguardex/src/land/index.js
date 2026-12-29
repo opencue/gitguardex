@@ -12,7 +12,7 @@
 //   guardex.landReviewer    codex or claude (without it codex, in a Claude Code cloud session claude)
 //   guardex.landReviewSkip  generated files the review leaves out
 
-const { spawn, spawnSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -180,7 +180,11 @@ function checkInvocation(root, base, command) {
         !fs.readFileSync(target, 'utf8').trim() ||
         !trusted.startsWith(`100755 blob ${git(root, ['hash-object', '--no-filters', script]).out}\t`))
       throw new Stop(78, `not merged. ${script} must be an unchanged executable from the base`);
-    return { command: target, args: [...remote[1].split(' ').filter(Boolean), remote[2] ?? remote[3]] };
+    // Execute only the immutable base blob, never reopen the mutable checkout after validation.
+    const blob = execFileSync('git', ['cat-file', 'blob', base + ':' + script], { cwd: root });
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-remote-'));
+    return { command: path.join(temp, 'remote-check.sh'), blob, temp,
+      args: [...remote[1].split(' ').filter(Boolean), remote[2] ?? remote[3]] };
   }
   const cloud = /^fcc-worker test -d \. (?:'([^']+)'|"([^"\\$`]+)")$/.exec(command);
   if (cloud) return { command: 'fcc-worker', args: ['test', '-d', root, cloud[1] ?? cloud[2]] };
@@ -191,7 +195,13 @@ async function runCheck(root, base, command, log) {
   for (let attempt = 1; ; attempt += 1) {
     const call = checkInvocation(root, base, command);
     const env = call.queued ? { GUARDEX_HEAVY_LOCAL: '0', GUARDEX_HEAVY_LAND_CHECK: '1' } : {};
-    const code = await execute(call.command, call.args, { cwd: root, log, env });
+    let code;
+    try {
+      if (call.blob) fs.writeFileSync(call.command, call.blob, { flag: 'wx', mode: 0o700 });
+      code = await execute(call.command, call.args, { cwd: root, log, env });
+    } finally {
+      if (call.temp) fs.rmSync(call.temp, { recursive: true, force: true });
+    }
     if (stopping || code === 78 || !NOT_RUN.has(code) || attempt === CHECK_TRIES) return { command, code, log };
     say(`no result yet (exit ${code}), again: ${command}`);
     await wait(30_000);
@@ -278,7 +288,7 @@ async function runReview({ root, state, head, baseRef, config, draft }) {
 }
 
 function changedFiles(root, from, to, paths = []) {
-  return lines(git(root, ['diff', '--name-only', '--no-renames', from, to, '--', ...paths]).out);
+  return git(root, ['diff', '-z', '--name-only', '--no-renames', from, to, '--', ...paths]).out.split('\0').filter(Boolean);
 }
 
 function fetchBase(root, base) {
@@ -546,7 +556,7 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
   const allowed = new Set(changedFiles(root, base, head, paths).filter((file) =>
     /(?:^|\/)src\/.+\.(?:[cm]?[jt]sx?|css|vue|svelte)$/.test(file) &&
-    !/(?:^|\/)\.|(?:^|[\/._-])(?:setup|conftest|makefile|tools?|tests?|specs?|scripts?|gates?|preflight|config|fixtures?|migrations?|workflows?|ci)(?:[\/._-]|$)/i.test(file) &&
+    !/(?:^|\/)\.|(?:^|[\/._-])(?:cy|e2e|cypress|setup|conftest|makefile|tools?|tests?|specs?|scripts?|gates?|preflight|config|fixtures?|migrations?|workflows?|ci)(?:[\/._-]|$)/i.test(file) &&
     !/(?:Tests?|Spec|Config|Gate)\.[^.]+$/.test(file)
   ));
   if (!allowed.size) return false;
@@ -592,7 +602,7 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
       if (!fs.existsSync(source) || fs.realpathSync(source) !== source || !fs.statSync(source).isFile())
         return false;
       const text = fs.readFileSync(source, 'utf8');
-      if (/[\0\uFFFD]|\b(?:describe|test|it)\s*\(/.test(text)) return false;
+      if (/[\0\uFFFD]|\b(?:describe|test|it)\s*[.(]/.test(text)) return false;
       const contents = text.split('\n');
       if (line > contents.length) return false;
       contents[line - 1] = suggestion + (contents[line - 1].endsWith('\r') ? '\r' : '');
@@ -600,7 +610,7 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
     }
     git(dir, ['add', '-u']);
     const tree = git(dir, ['write-tree']).out;
-    const changes = lines(git(dir, ['diff', '--raw', '--no-renames', head, tree]).out);
+    const changes = lines(git(dir, ['-c', 'core.quotePath=false', 'diff', '--raw', '--no-renames', head, tree]).out);
     if (!changes.length || changes.some((change) => {
       const match = /^:100644 100644 \w+ \w+ M\t(.+)$/.exec(change);
       return !match || !allowed.has(match[1]);

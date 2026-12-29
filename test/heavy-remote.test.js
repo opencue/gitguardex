@@ -192,7 +192,13 @@ test('GUARDEX_HEAVY_LOCAL=0 runs builds and tests on the check server, never her
   python(
     t,
     `
-os.environ["GUARDEX_HEAVY_LOCAL"] = "0"
+os.environ.update(XDG_CONFIG_HOME=str(root), GUARDEX_HEAVY_LOCAL="1")
+(root / "gitguardex").mkdir()
+settings = root / "gitguardex" / "heavy.env"
+settings.write_text("GUARDEX_HEAVY_LOCAL=0")
+ns["load_host_settings"]()
+assert os.environ["GUARDEX_HEAVY_LOCAL"] == "0"
+settings.unlink()
 room = 1
 answer("exit 3")
 os.environ["GUARDEX_HEAVY_ACTIVE"] = "1"
