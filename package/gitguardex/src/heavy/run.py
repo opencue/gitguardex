@@ -989,7 +989,7 @@ def github_land_check(command: list[str], seconds: int | None) -> int | None:
         return left
 
     def output(*args: str) -> str:
-        timeout = remaining() if deadline is not None else None
+        timeout = min(30, remaining())
         return subprocess.check_output(args, stdin=subprocess.DEVNULL, text=True, timeout=timeout).strip()
 
     # Read the rollup on the commit itself. PR numbers can move to another
@@ -1034,7 +1034,7 @@ def github_land_check(command: list[str], seconds: int | None) -> int | None:
             active = {row["state"] for row in counts if row["count"] > 0}
             if state not in ("PENDING", "EXPECTED") and not active.intersection(
                     {"IN_PROGRESS", "QUEUED", "PENDING", "EXPECTED", "WAITING", "REQUESTED"}):
-                return 0 if state == "SUCCESS" and "SUCCESS" in active else 1
+                return 0 if state == "SUCCESS" and active and active <= {"SUCCESS", "SKIPPED", "NEUTRAL"} else 1
             time.sleep(min(int(interval or 10), remaining()))
     except subprocess.TimeoutExpired:
         return 124
