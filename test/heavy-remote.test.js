@@ -193,6 +193,7 @@ test('remote-only land observes CI for this PR head without executing shell inpu
     t,
     `
 from unittest.mock import patch
+from types import SimpleNamespace
 os.environ.update(GUARDEX_HEAVY_LOCAL="0", GUARDEX_HEAVY_LAND_CHECK="1")
 git("remote", "add", "origin", "git@github.com:acme/shop.git")
 head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -211,7 +212,9 @@ counts = [{"state": "SUCCESS", "count": 1}]
 rollup = {"state": "SUCCESS", "contexts": {"totalCount": 1, "checkRunCountsByState": counts, "statusContextCountsByState": []}}
 commit = {"oid": head, "statusCheckRollup": rollup}
 pr = {"state": "OPEN", "headRefOid": head, "isCrossRepository": False, "commits": {"nodes": [{"commit": commit}]}}
-with patch.object(subprocess, "check_output", view):
+# subprocess itself may call time.sleep while waiting for git. Fake only the watcher's clock.
+clock = SimpleNamespace(monotonic=time.monotonic, sleep=time.sleep)
+with patch.object(subprocess, "check_output", view), patch.dict(impl, time=clock):
     assert ns["run"](command) == 0
     assert seen[-1] == 30
     assert ns["run"](command, 120) == 0
@@ -228,20 +231,26 @@ with patch.object(subprocess, "check_output", view):
         counts[0]["state"] = "SUCCESS"
         rollup["state"] = "SUCCESS"
     counts[0]["state"] = "IN_PROGRESS"
-    with patch.dict(rollup, state="FAILURE"), patch.object(time, "sleep", finish):
+    with patch.dict(rollup, state="FAILURE"), patch.object(clock, "sleep", finish):
         assert ns["run"](command) == 0
+    legacy = {"state": "PENDING", "count": 1}
+    with patch.dict(rollup["contexts"], totalCount=2, statusContextCountsByState=[legacy]):
+        with patch.object(clock, "sleep", lambda _: legacy.update(state="SUCCESS")):
+            assert ns["run"](command) == 0 and legacy["state"] == "SUCCESS"
+        legacy["state"] = "FAILURE"
+        assert ns["run"](command) == 1
     def move_pr(delay):
         finish(delay)
         commit["oid"] = "other"
-    with patch.dict(commit), patch.dict(rollup, state="PENDING"), patch.object(time, "sleep", move_pr):
+    with patch.dict(commit), patch.dict(rollup, state="PENDING"), patch.object(clock, "sleep", move_pr):
         assert ns["run"](command) == 1
     def move_checkout(delay):
         finish(delay)
         git("commit", "--allow-empty", "-qm", "move")
-    with patch.dict(rollup, state="PENDING"), patch.object(time, "sleep", move_checkout):
+    with patch.dict(rollup, state="PENDING"), patch.object(clock, "sleep", move_checkout):
         assert ns["run"](command) == 1
     head = pr["headRefOid"] = commit["oid"] = check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    with patch.dict(rollup, state="PENDING"), patch.object(time, "monotonic", side_effect=[0, 1, 2, 3, 4, 5, 10]), patch.object(time, "sleep") as sleep:
+    with patch.dict(rollup, state="PENDING"), patch.object(clock, "monotonic", side_effect=[0, 1, 2, 3, 4, 5, 10]), patch.object(clock, "sleep") as sleep:
         assert ns["run"](command, 10) == 124
         assert seen[-1] == 7
         sleep.assert_called_once_with(5)
