@@ -788,10 +788,10 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
     const marker = path.join(state, 'fix.log');
     // Keep the prior marker until HEAD proves the new repair was applied.
     const record = { fixed, repairs, retained: [...requiredFocus].map(focusKey), previous };
+    if (!reviewRejected) record.checksOnly = true;
     if (context.smart) {
       record.smart = true;
       record.pr = context.smart.pr;
-      if (!reviewRejected) record.checksOnly = true;
     }
     writeRepairMarker(marker, { ...record, pendingAt: head });
     const priorCount = worker?.repairs ?? 0;

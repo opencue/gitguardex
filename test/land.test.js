@@ -1060,7 +1060,7 @@ for (const [change, expected] of [
   });
 }
 
-test('smart land does not reject content for a check-only repair', (t) => {
+for (const mode of ['--smart', '--autofix']) test(mode + ' does not reject content for a check-only repair', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'broken' });
   const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
@@ -1071,13 +1071,15 @@ test('smart land does not reject content for a check-only repair', (t) => {
     const rename = fs.renameSync;
     fs.renameSync = (from, to) => {
       rename(from, to);
-      if (to.endsWith('/fix.log') && !JSON.parse(fs.readFileSync(to)).pendingAt)
-        fs.writeFileSync(${JSON.stringify(f.at('at-repair'))}, String(fs.existsSync(${JSON.stringify(rejected)})));
+      const record = to.endsWith('/fix.log') && JSON.parse(fs.readFileSync(to));
+      if (record && !record.pendingAt)
+        fs.writeFileSync(${JSON.stringify(f.at('at-repair'))},
+          JSON.stringify([record.checksOnly, fs.existsSync(${JSON.stringify(rejected)})]));
     };
   `);
-  const result = f.land(work, '--smart', '--check', 'grep -q fixed src/latest.js');
+  const result = f.land(work, mode, '--check', 'grep -q fixed src/latest.js');
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.equal(fs.readFileSync(f.at('at-repair'), 'utf8'), 'false');
+  assert.equal(fs.readFileSync(f.at('at-repair'), 'utf8'), '[true,false]');
   assert.equal(fs.existsSync(rejected), false);
 });
 
