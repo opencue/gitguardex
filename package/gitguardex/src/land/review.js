@@ -11,7 +11,7 @@ const { splitDiffForReview } = require('../review/review-batches');
 const MAX_BATCH_CHARS = 180_000;
 
 /** Every file is reviewed, or the review fails: a cut diff is never called clean. */
-function reviewDiff({ repoRoot, diff, provider, bugHunter }, review = runProviderReview) {
+function reviewDiff({ repoRoot, diff, provider, bugHunter }, review = runProviderReview, hunt = runBugHunter) {
   const batches =
     diff.length > MAX_BATCH_CHARS ? splitDiffForReview(diff, MAX_BATCH_CHARS) : [diff];
   if (!batches)
@@ -22,7 +22,7 @@ function reviewDiff({ repoRoot, diff, provider, bugHunter }, review = runProvide
   const clean = evaluateReviewGate(findings).clean;
   if (!bugHunter || !clean) return { findings, clean };
   for (const batch of batches) {
-    const result = runBugHunter(provider, batch, repoRoot);
+    const result = hunt(provider, batch, repoRoot);
     if (result.status !== 'clean')
       return { findings: findings.concat(result.findings), clean: false, hunter: result.status };
   }

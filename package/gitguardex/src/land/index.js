@@ -209,7 +209,9 @@ async function runReview({ root, state, head, baseRef, config, draft }) {
   const diff = reviewText(root, baseRef, head, config.skip);
   const log = path.join(state, 'review.log');
   fs.rmSync(log, { force: true });
-  if (!diff.trim()) return { clean: true, findings: [], log };
+  if (!diff.trim()) return bugHunter
+    ? { clean: false, findings: [], hunter: 'no reviewable diff; check guardex.landReviewSkip', log }
+    : { clean: true, findings: [], log };
   const key = crypto
     .createHash('sha256')
     .update(JSON.stringify([config.reviewer, reviewSettings(), bugHunter, bugHunter && head, diff]))
@@ -452,9 +454,10 @@ function report(checks, review) {
   if (!review.clean && !review.failed)
     problems.push(review.hunter ? `BugHunter: ${review.hunter}` : 'the review found a critical or high problem');
   if (!problems.length) return;
-  const noResult = review.failed || checks.some(({ code }) => NOT_RUN.has(code));
+  const missingReview = review.failed || review.hunter === 'unavailable';
+  const noResult = missingReview || checks.some(({ code }) => NOT_RUN.has(code));
   const red = checks.some(({ code }) => code !== 0 && !NOT_RUN.has(code));
-  const code = red || (!review.clean && !review.failed) || !noResult ? RED : NO_RESULT;
+  const code = red || (!review.clean && !missingReview) || !noResult ? RED : NO_RESULT;
   throw new Stop(code, `not merged.\n${problems.join('\n')}`);
 }
 

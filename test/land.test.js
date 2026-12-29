@@ -351,6 +351,11 @@ test('a draft is landed, one that becomes a draft during the checks is not', (t)
   assert.equal(held.status, 3, held.stdout + held.stderr);
   assert.match(held.stderr, /made a draft meanwhile/);
   open(true);
+  fs.writeFileSync(f.at('review.json.hunter'), 'not JSON');
+  assert.equal(f.land(work).status, 96);
+  assert.equal(f.github().prs[0].isDraft, true);
+  assert.equal(f.reviews(), 3); // the ordinary review above cannot approve a draft
+  fs.unlinkSync(f.at('review.json.hunter'));
   const result = f.land(work);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(f.github().prs[0].state, 'MERGED');
@@ -395,10 +400,20 @@ test('--draft returns before the checks end, and the merge follows', async (t) =
   assert.equal(f.github().prs[0].comment, undefined);
 });
 
+test('--draft cannot land an entirely excluded diff', async (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b\n' });
+  f.git(work, 'config', 'guardex.landReviewSkip', 'b.txt');
+  assert.equal(f.land(work, '--draft').status, 0);
+  await until(() => f.github().prs[0].comment);
+  await ended(f);
+  assert.match(f.github().prs[0].comment, /no reviewable diff/);
+  assert.equal(f.github().prs[0].isDraft, true);
+});
+
 for (const [status, response] of [
   ['findings', '{"findings":[{"path":"b.txt","line":1,"severity":"low","message":"bug"}]}'],
-  ['partial', '{"findings":[{}]}'],
-  ['unavailable', 'not JSON']
+  ['partial', '{"findings":[{}]}']
 ]) {
   test(`--draft stays open when BugHunter reports ${status}`, async (t) => {
     const f = fixture(t);
@@ -591,6 +606,17 @@ test('a large diff is reviewed in whole files, and a file that is too large is r
     true
   );
   assert.equal(seen.length, 2);
+  const hunted = [];
+  const result = reviewDiff(
+    { provider: 'claude', diff: seen.join(''), bugHunter: true },
+    () => [],
+    (_provider, diff) => {
+      hunted.push(diff);
+      return { status: hunted.length === 1 ? 'clean' : 'partial', findings: [] };
+    }
+  );
+  assert.deepEqual(hunted, seen);
+  assert.equal(result.clean, false);
   assert.throws(
     () => reviewDiff({ provider: 'claude', diff: file('a', MAX_BATCH_CHARS + 1) }, review),
     /landReviewSkip/
