@@ -24,7 +24,8 @@ function review(rawArgs) {
 
 function prReview(rawArgs) {
   const options = parsePrReviewArgs(rawArgs);
-  const result = prReviewModule.runPrReview(options);
+  // Standalone and --fix reviews need the same tail coverage as the merge gate.
+  const result = prReviewModule.runPrReview({ ...options, requireCompleteDiff: true });
   prReviewModule.printPrReviewResult(result);
 
   if (options.fix && result.findings.length > 0) {

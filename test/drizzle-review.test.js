@@ -386,7 +386,7 @@ test('a base-only retarget prevents posting a projected review', (t) => {
   assert.equal(revisionReads, 2);
 });
 
-test('complete-review gate blocks unverifiable input and oversized remaining source before provider invocation', async (t) => {
+test('complete review batches raw unverifiable snapshots and oversized remaining source', async (t) => {
   for (const [name, mutate] of [
     [
       'invalid snapshot',
@@ -399,10 +399,23 @@ test('complete-review gate blocks unverifiable input and oversized remaining sou
   ]) {
     await t.test(name, (child) => {
       const { cwd, runner } = fixture(child, mutate);
-      assert.throws(
-        () => runPrReview({ ...reviewOptions, target: cwd }, { run: runner }),
-        /review diff exceeds the 220000 character limit/
-      );
+      const inputs = [];
+      const result = runPrReview({ ...reviewOptions, target: cwd }, {
+        run(cmd, args, options) {
+          if (args[0] !== 'exec') return runner(cmd, args, options);
+          inputs.push(options.input);
+          return { status: 0, stdout: '{"findings":[]}' };
+        }
+      });
+      assert.equal(result.truncated, false);
+      assert.ok(inputs.length > 1);
+      const text = inputs.join('\n');
+      if (name === 'invalid snapshot') {
+        assert.match(text, /Repeated snapshot text/);
+        assert.doesNotMatch(text, /Validated Drizzle PostgreSQL v7 snapshot delta/);
+      } else {
+        assert.equal(text.match(/^\+export const n = 0;$/gm).length, 14_000);
+      }
     });
   }
 });

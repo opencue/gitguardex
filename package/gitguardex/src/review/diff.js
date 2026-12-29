@@ -37,20 +37,33 @@ function addLine(map, filePath, line) {
  * comment anywhere inside a hunk, and being permissive here means fewer
  * legitimate findings get demoted out of the inline view.
  */
-function parseDiffLineMap(diff) {
+function parseDiffLineMap(diff, deletedLines, batch) {
   const map = new Map();
   let currentPath = '';
+  let oldPath = '';
+  let oldEnd = 0;
+  let deletions = null;
+  let fragment = false;
+  let continued = false;
   let newLine = 0;
   let oldRemaining = 0;
   let newRemaining = 0;
 
   for (const raw of String(diff || '').split('\n')) {
     if (oldRemaining <= 0 && newRemaining <= 0) {
+      if (batch && raw === 'gx-f') fragment = true;
+      if (batch && raw === 'gx-c') continued = true;
       // `diff --git` gives a provisional path so an emitter that omits the
       // `+++` header still anchors; a real `+++` line overrides it.
       const gitHeader = GIT_HEADER_RE.exec(raw);
       if (gitHeader) {
+        fragment = continued = false;
+        oldPath = gitHeader[1].trim();
         currentPath = gitHeader[2].trim();
+        continue;
+      }
+      if (raw.startsWith('--- ')) {
+        oldPath = stripPathPrefix(raw.slice(4).split('\t')[0]);
         continue;
       }
       if (raw.startsWith('+++ ')) {
@@ -62,26 +75,51 @@ function parseDiffLineMap(diff) {
         newLine = Number.parseInt(hunk[3], 10);
         oldRemaining = hunk[2] === undefined ? 1 : Number.parseInt(hunk[2], 10);
         newRemaining = hunk[4] === undefined ? 1 : Number.parseInt(hunk[4], 10);
+        oldEnd = Number(hunk[1]) + oldRemaining;
+        deletions = deletedLines ? new Set() : null;
+        if (batch) {
+          if (!continued || batch.path !== currentPath) batch.pending = new Set();
+          batch.path = currentPath;
+          if (newRemaining) batch.hunks?.push({ path: currentPath, start: newLine, end: newLine + newRemaining });
+          continued = false;
+        }
       }
       continue;
     }
 
     if (raw.startsWith('\\')) continue; // "\ No newline at end of file"
+    const context = raw === '' || raw.startsWith(' ');
     if (raw.startsWith('-')) {
+      deletions?.add(oldEnd - oldRemaining);
+      batch?.pending.add(oldEnd - oldRemaining);
+      if (batch?.removed) addLine(batch.removed, currentPath || oldPath, oldEnd - oldRemaining);
+      if (fragment && batch.leftFragments) addLine(batch.leftFragments, currentPath || oldPath, oldEnd - oldRemaining);
       oldRemaining -= 1;
-      continue;
-    }
-    if (raw.startsWith('+')) {
-      if (currentPath) addLine(map, currentPath, newLine);
+    } else {
+      // Only a matching RIGHT coordinate in this change can replace a deletion.
+      if (raw.startsWith('+')) {
+        deletions?.delete(newLine);
+        // Only a contiguous replacement can cancel a deletion from a
+        // preceding synthetic range. Context and new hunks break the run.
+        if (batch?.pending.delete(newLine)) deletedLines.get(currentPath)?.delete(newLine);
+      } else {
+        batch?.pending.clear();
+        if (batch?.context) {
+          if (!batch.context.has(currentPath)) batch.context.set(currentPath, new Map());
+          batch.context.get(currentPath).set(oldEnd - oldRemaining, newLine);
+        }
+        oldRemaining -= 1;
+      }
+      if (fragment && batch.fragments && currentPath) addLine(batch.fragments, currentPath, newLine);
+      if (currentPath && !batch?.deletionsOnly) addLine(map, currentPath, newLine);
       newLine += 1;
       newRemaining -= 1;
-      continue;
     }
-    // Context line (leading space, or the bare empty line some emitters produce).
-    if (currentPath) addLine(map, currentPath, newLine);
-    newLine += 1;
-    oldRemaining -= 1;
-    newRemaining -= 1;
+    if (deletedLines && (context || (!oldRemaining && !newRemaining))) {
+      for (const line of deletions) addLine(deletedLines, currentPath || oldPath, line);
+      deletions.clear();
+      if (!oldRemaining && !newRemaining) fragment = false;
+    }
   }
 
   return map;

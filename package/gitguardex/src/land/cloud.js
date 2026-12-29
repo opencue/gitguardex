@@ -10,6 +10,7 @@ const os = require('node:os');
 const { readTickets, takeTicket } = require('./queue');
 
 function destination(value) {
+  if (value === 'claude') return ['claude'];
   const match = /^([a-zA-Z0-9][\w.@-]*):(\/[\w./-]+)$/.exec(value || '');
   if (!match) throw new Error('configure guardex.landCloud as ssh-alias:/absolute/server/clone');
   return match.slice(1);
@@ -23,6 +24,7 @@ function sshArgs(host, dir, command) {
 }
 
 function submit([host, dir], job) {
+  if (host === 'claude' && !dir) return require('./claude-cloud').submit(job);
   const result = spawnSync('ssh', sshArgs(host, dir, 'land --receive'), {
     input: JSON.stringify(job), encoding: 'utf8', timeout: 60000
   });
@@ -230,6 +232,8 @@ function snapshot(dir) {
 }
 
 async function dashboard(dir, options, remote) {
+  if (remote?.[0] === 'claude' && !remote[1])
+    throw new Error('Claude Cloud jobs run independently. Follow the session URL and GitHub PR printed at handoff.');
   const live = options.live && process.stdout.isTTY && !options.json;
   do {
     let rows;
