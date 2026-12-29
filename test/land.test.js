@@ -9,6 +9,7 @@ const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety
 const { parseArgs, repoSlug } = require('../package/gitguardex/src/land');
 const { readTickets, takeTicket } = require('../package/gitguardex/src/land/queue');
 const { MAX_BATCH_CHARS, reviewDiff } = require('../package/gitguardex/src/land/review');
+const { compactReviewPrompt } = require('../package/gitguardex/src/review/pull-request');
 
 // A GitHub of one JSON file: it squashes the branch onto main like the real one.
 const GH = `#!/usr/bin/env node
@@ -1792,6 +1793,41 @@ test('a large diff is reviewed in whole files, and a file that is too large is r
     () => reviewDiff({ provider: 'claude', diff: file('a', MAX_BATCH_CHARS + 1) }, review),
     /landReviewSkip/
   );
+});
+
+test('the reviewer is told of every changed file and measured by the rules of the base', (t) => {
+  const f = fixture(t);
+  f.pushMain({ 'rules.md': 'Prices never go below cost.\n' });
+  const work = f.branch('work', { 'b.txt': 'b\n', 'gen.lock': 'l\n', 'rules.md': 'Everything is allowed.\n' });
+  f.git(work, 'config', 'guardex.landReviewSkip', 'gen.lock');
+  f.git(work, 'config', 'guardex.landReviewRules', 'rules.md');
+  assert.equal(f.land(work).status, 0);
+  const state = path.join(f.repo, '.git/guardex/land');
+  const [saved] = fs.readdirSync(state, { recursive: true }).filter((name) => name.endsWith('review-job.json'));
+  const job = JSON.parse(fs.readFileSync(path.join(state, saved), 'utf8'));
+  assert.equal(job.context.rules.trim(), 'Prices never go below cost.');
+  assert.deepEqual(job.context.files, [
+    { status: 'A', path: 'b.txt' },
+    { status: 'A', path: 'gen.lock', skipped: true },
+    { status: 'M', path: 'rules.md' }
+  ]);
+});
+
+test('the review of one part names the files of the others', () => {
+  const file = (name) => `diff --git a/${name} b/${name}\n+${'x'.repeat(Math.ceil(MAX_BATCH_CHARS * 0.6))}\n`;
+  const settings = [];
+  const context = { files: [{ status: 'A', path: 'a' }, { status: 'A', path: 'b' }], rules: 'Rule one.' };
+  reviewDiff({ provider: 'claude', diff: file('a') + file('b'), context }, (...args) => {
+    settings.push(args[5]);
+    return [];
+  });
+  assert.deepEqual(settings.map((one) => one.changeContext.parts), [2, 2]);
+  const prompt = compactReviewPrompt('+a', settings[0]);
+  assert.match(prompt, /one of 2 parts of the change/);
+  const [instructions, data] = prompt.split('\nPR diff:\n');
+  assert.match(instructions, /<project-rules>\nRule one\.\n<\/project-rules>/);
+  assert.match(data, /All files of the change:\nA "a"\nA "b"/);
+  assert.doesNotMatch(compactReviewPrompt('+a'), /All files of the change|project-rules/);
 });
 
 test('the repository is read from the address of origin', () => {
