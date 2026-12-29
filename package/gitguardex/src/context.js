@@ -535,7 +535,7 @@ const CLI_COMMAND_HELP = {
       ['--check <command>', 'One more command that has to pass, beside guardex.landCheck; can be repeated'],
       ['--reviewer <name>', 'codex or claude (default: guardex.landReviewer, then codex; in a Claude Code cloud session claude)'],
       ['--base <branch>', 'Land on this branch instead of the repo base'],
-      ['--draft', 'Open a draft PR and return at once; checks, review and merge go on in the background, and what stops them is written on the PR'],
+      ['--draft', 'Open a draft PR immediately; merge in the background only after checks, independent review and a clean BugHunter pass. Report blockers on the PR'],
       ['--dry-run', 'Print what would run'],
       ['--queue', 'Show who has the turn and who waits; with --json for scripts'],
     ],

@@ -74,7 +74,9 @@ if (args[1] === 'view') console.log(JSON.stringify(pr));
 // The reviewer answers with what the test wrote for it.
 const CLAUDE = `#!/usr/bin/env node
 const fs = require('fs'); fs.writeFileSync(process.env.FAKE_REVIEW + '.prompt', fs.readFileSync(0, 'utf8') + process.argv.join(' ')); fs.appendFileSync(process.env.FAKE_REVIEW + '.calls', 'x');
-process.stdout.write(fs.readFileSync(process.env.FAKE_REVIEW, 'utf8'));
+const hunter = fs.readFileSync(process.env.FAKE_REVIEW + '.prompt', 'utf8').includes('independent GitGuardex BugHunter');
+const extra = process.env.FAKE_REVIEW + '.hunter';
+process.stdout.write(fs.readFileSync(hunter && fs.existsSync(extra) ? extra : process.env.FAKE_REVIEW, 'utf8'));
 `;
 
 function fixture(t, { cloud = false } = {}) {
@@ -93,6 +95,7 @@ function fixture(t, { cloud = false } = {}) {
     FAKE_GH: at('gh.json'),
     FAKE_ORIGIN: origin,
     FAKE_REVIEW: at('review.json'),
+    GUARDEX_REVIEW_BUG_HUNTER: '0',
     GUARDEX_GH_BIN: at('bin/gh'),
     GUARDEX_REVIEW_CLAUDE_BIN: at('bin/claude'),
     GUARDEX_LAND_POLL_MS: '50',
@@ -348,6 +351,11 @@ test('a draft is landed, one that becomes a draft during the checks is not', (t)
   assert.equal(held.status, 3, held.stdout + held.stderr);
   assert.match(held.stderr, /made a draft meanwhile/);
   open(true);
+  fs.writeFileSync(f.at('review.json.hunter'), 'not JSON');
+  assert.equal(f.land(work).status, 96);
+  assert.equal(f.github().prs[0].isDraft, true);
+  assert.equal(f.reviews(), 3); // the ordinary review above cannot approve a draft
+  fs.unlinkSync(f.at('review.json.hunter'));
   const result = f.land(work);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(f.github().prs[0].state, 'MERGED');
@@ -382,7 +390,8 @@ test('--draft returns before the checks end, and the merge follows', async (t) =
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /pull\/1 is open/);
   assert.equal(f.github().prs[0].isDraft, true);
-  await until(() => f.reviews() === 1);
+  await until(() => f.reviews() === 2);
+  assert.match(fs.readFileSync(f.at('review.json.prompt'), 'utf8'), /independent GitGuardex BugHunter/);
   assert.equal(f.land(work, '--draft').status, 96);
   assert.equal(f.github().prs[0].state, 'OPEN');
   fs.writeFileSync(go, '');
@@ -390,6 +399,34 @@ test('--draft returns before the checks end, and the merge follows', async (t) =
   await ended(f);
   assert.equal(f.github().prs[0].comment, undefined);
 });
+
+test('--draft cannot land an entirely excluded diff', async (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b\n' });
+  f.git(work, 'config', 'guardex.landReviewSkip', 'b.txt');
+  assert.equal(f.land(work, '--draft').status, 0);
+  await until(() => f.github().prs[0].comment);
+  await ended(f);
+  assert.match(f.github().prs[0].comment, /no reviewable diff/);
+  assert.equal(f.github().prs[0].isDraft, true);
+});
+
+for (const [status, response] of [
+  ['findings', '{"findings":[{"path":"b.txt","line":1,"severity":"low","message":"bug"}]}'],
+  ['partial', '{"findings":[{}]}']
+]) {
+  test(`--draft stays open when BugHunter reports ${status}`, async (t) => {
+    const f = fixture(t);
+    const work = f.branch('work', { 'b.txt': 'b\n' });
+    fs.writeFileSync(f.at('review.json.hunter'), response);
+    assert.equal(f.land(work, '--draft').status, 0);
+    await until(() => f.github().prs[0].comment);
+    await ended(f);
+    const { state, isDraft, comment } = f.github().prs[0];
+    assert.deepEqual([state, isDraft], ['OPEN', true]);
+    assert.match(comment, new RegExp(`BugHunter: ${status}`));
+  });
+}
 
 test('what stops a background landing is written on the pull request, without the output of the check', async (t) => {
   const f = fixture(t);
@@ -569,6 +606,17 @@ test('a large diff is reviewed in whole files, and a file that is too large is r
     true
   );
   assert.equal(seen.length, 2);
+  const hunted = [];
+  const result = reviewDiff(
+    { provider: 'claude', diff: seen.join(''), bugHunter: true },
+    () => [],
+    (_provider, diff) => {
+      hunted.push(diff);
+      return { status: hunted.length === 1 ? 'clean' : 'partial', findings: [] };
+    }
+  );
+  assert.deepEqual(hunted, seen);
+  assert.equal(result.clean, false);
   assert.throws(
     () => reviewDiff({ provider: 'claude', diff: file('a', MAX_BATCH_CHARS + 1) }, review),
     /landReviewSkip/
