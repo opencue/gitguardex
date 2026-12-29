@@ -120,6 +120,19 @@ test('a trailing context row or deletion cannot clear a pending replacement exce
   }
 });
 
+test('large coordinates and offsets fit the budget for an oversized deletion', () => {
+  const header = 'diff --git a/a b/a\n@@ -12345678 +12345677,0 @@\n';
+  const parts = splitDiffForReview(header + '-' + 'x'.repeat(10000) + '\n', 200);
+  assert.ok(parts.length > 10 && parts.every((chunk) => chunk.length <= 200));
+});
+
+test('a surviving LEFT context line is not a deletion', () => {
+  const diff = 'diff --git a/a b/a\n@@ -1 +1,2 @@\n+added\n same\n';
+  const findings = [{ path: 'a', side: 'LEFT', line: 1, message: 'context', suggestion: 'edit' }];
+  const [context] = combineReviewBatches([diff], [{ findings }], []).findings;
+  assert.deepEqual([context.side, context.line, context.message, context.suggestion], ['RIGHT', 2, 'context', '']);
+});
+
 test('large deletions are reviewed on the left, never attached as right-side suggestions', () => {
   const deletion = '-' + 'x'.repeat(180_000) + '\n';
   const header = 'diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n';

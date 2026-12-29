@@ -24,7 +24,12 @@ function splitLargeFile(section, maxChars, chunks) {
     }
     const label = match[5];
     const split = header.length + hunk.length > maxChars;
-    const available = maxChars - header.length - 64 - label.length;
+    const oldMax = Number(match[1]) + Number(match[2] ?? 1);
+    const newMax = Number(match[3]) + Number(match[4] ?? 1);
+    const range = '@@ -' + oldMax + ',' + (match[2] ?? 1) + ' +' + newMax + ',' + (match[4] ?? 1) + ' @@';
+    const metadata = continuationHeader + fragmentHeader + range +
+      ' [partial line at ' + hunk.length + '] [LEFT only]\n';
+    const available = maxChars - header.length - Math.max(64, metadata.length) - label.length;
     const contextBudget = available >= 512 ? Math.min(8192, Math.floor(available / 4)) : 0;
     const room = available - contextBudget;
     // Bound amplification when metadata is repeated in every request.
@@ -218,20 +223,29 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
   const opportunities = new Map();
   const deletedLines = new Map();
   // Later removals can coincide with earlier RIGHT coordinates.
-  const cursor = {};
-  const batches = chunks.map((diff) => {
-    const batch = { ...cursor, hunks: [], fragments: new Map(), leftFragments: new Map(), removed: new Map() };
-    const lineMap = parseDiffLineMap(diff, deletedLines, batch);
-    cursor.pending = batch.pending;
-    cursor.path = batch.path;
-    return { ...batch, lineMap };
-  });
-  for (const [index, batch] of batches.entries()) {
+  const cursor = { deletionsOnly: true };
+  for (const diff of chunks) parseDiffLineMap(diff, deletedLines, cursor);
+  for (const [index, diff] of chunks.entries()) {
     const review = reviews[index];
+    const batch = { hunks: [], fragments: new Map(), leftFragments: new Map(), removed: new Map() };
+    if (review.findings.some((item) => item.side === 'LEFT')) batch.context = new Map();
+    batch.lineMap = parseDiffLineMap(diff, new Map(), batch);
     const { lineMap } = batch;
     for (const finding of review.findings) {
+      const removed = intersects(batch.removed.get(finding.path), finding);
+      if (finding.side === 'LEFT' && !removed) {
+        // An unchanged LEFT row survives, possibly at a different RIGHT
+        // coordinate. Never replay a replacement against translated context.
+        const context = batch.context.get(finding.path);
+        const line = context?.get(finding.line);
+        const startLine = finding.startLine ? context?.get(finding.startLine) : 0;
+        const mapped = { ...finding, side: 'RIGHT', line, startLine, suggestion: '' };
+        findings.push(line && (!finding.startLine || startLine) && coversRange(batch, mapped)
+          ? mapped : { ...finding, line: 0, startLine: 0, suggestion: '' });
+        continue;
+      }
       const anchored = coversRange(batch, finding);
-      const deleted = finding.side === 'LEFT' || (!anchored && intersects(batch.removed.get(finding.path), finding)) ||
+      const deleted = finding.side === 'LEFT' || (!anchored && removed) ||
         (!(anchored && finding.side === 'RIGHT') && intersects(deletedLines.get(finding.path), finding));
       const fragments = deleted ? batch.leftFragments : batch.fragments;
       const partial = intersects(fragments.get(finding.path), finding);

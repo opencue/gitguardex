@@ -80,7 +80,7 @@ function parseDiffLineMap(diff, deletedLines, batch) {
         if (batch) {
           if (!continued || batch.path !== currentPath) batch.pending = new Set();
           batch.path = currentPath;
-          if (newRemaining) batch.hunks.push({ path: currentPath, start: newLine, end: newLine + newRemaining });
+          if (newRemaining) batch.hunks?.push({ path: currentPath, start: newLine, end: newLine + newRemaining });
           continued = false;
         }
       }
@@ -92,8 +92,8 @@ function parseDiffLineMap(diff, deletedLines, batch) {
     if (raw.startsWith('-')) {
       deletions?.add(oldEnd - oldRemaining);
       batch?.pending.add(oldEnd - oldRemaining);
-      if (batch) addLine(batch.removed, currentPath || oldPath, oldEnd - oldRemaining);
-      if (fragment) addLine(batch.leftFragments, currentPath || oldPath, oldEnd - oldRemaining);
+      if (batch?.removed) addLine(batch.removed, currentPath || oldPath, oldEnd - oldRemaining);
+      if (fragment && batch.leftFragments) addLine(batch.leftFragments, currentPath || oldPath, oldEnd - oldRemaining);
       oldRemaining -= 1;
     } else {
       // Only a matching RIGHT coordinate in this change can replace a deletion.
@@ -104,10 +104,14 @@ function parseDiffLineMap(diff, deletedLines, batch) {
         if (batch?.pending.delete(newLine)) deletedLines.get(currentPath)?.delete(newLine);
       } else {
         batch?.pending.clear();
+        if (batch?.context) {
+          if (!batch.context.has(currentPath)) batch.context.set(currentPath, new Map());
+          batch.context.get(currentPath).set(oldEnd - oldRemaining, newLine);
+        }
         oldRemaining -= 1;
       }
-      if (fragment && currentPath) addLine(batch.fragments, currentPath, newLine);
-      if (currentPath) addLine(map, currentPath, newLine);
+      if (fragment && batch.fragments && currentPath) addLine(batch.fragments, currentPath, newLine);
+      if (currentPath && !batch?.deletionsOnly) addLine(map, currentPath, newLine);
       newLine += 1;
       newRemaining -= 1;
     }
