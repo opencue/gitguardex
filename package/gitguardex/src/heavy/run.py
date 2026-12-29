@@ -978,36 +978,60 @@ def github_land_check(command: list[str], seconds: int | None) -> int | None:
     if not match:
         return None
     number, interval = match.groups()
+    deadline = None if seconds is None else time.monotonic() + seconds
+
+    def remaining() -> float:
+        if deadline is None:
+            return float("inf")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(command, seconds)
+        return left
 
     def output(*args: str) -> str:
-        return subprocess.check_output(args, stdin=subprocess.DEVNULL, text=True, timeout=30).strip()
+        return subprocess.check_output(args, stdin=subprocess.DEVNULL, text=True, timeout=min(30, remaining())).strip()
 
+    # Read the rollup on the commit itself. PR numbers can move to another
+    # head and back while a separate "gh pr checks --watch" is running.
+    query = """query($owner:String!, $name:String!, $number:Int!) {
+      repository(owner:$owner, name:$name) {
+        pullRequest(number:$number) {
+          state isCrossRepository headRefOid
+          commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:1) { totalCount } } } } }
+        }
+      }
+    }"""
     try:
         origin = output("git", "config", "--get", "remote.origin.url")
         repo = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
-                            r"([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+?)(?:\.git)?/?", origin)
+                            r"([a-zA-Z0-9_-]+)/([a-zA-Z0-9_.-]+?)(?:\.git)?/?", origin)
         if not repo:
             return LOCAL_OFF
-        target = ["--repo", "github.com/" + repo[1]]
-        head = output("git", "rev-parse", "--verify", "HEAD")
-
-        def current() -> bool:
-            pr = json.loads(output("gh", "pr", "view", number, *target, "--json", "state,headRefOid,isCrossRepository"))
-            return (isinstance(pr, dict) and pr.get("state") == "OPEN" and pr.get("headRefOid") == head
-                    and pr.get("isCrossRepository") is False)
-
-        if current():
-            poll = ["--interval", interval] if interval else []
-            result = subprocess.run(["gh", "pr", "checks", number, "--watch", *poll, *target],
-                                    stdin=subprocess.DEVNULL, timeout=seconds)
-            if result.returncode:
-                return exit_status(result.returncode)
-            if current():
-                return 0
-        print("[gx] GitHub PR does not match the checked commit.", file=sys.stderr)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        revision = ("git", "rev-parse", "--verify", "HEAD")
+        head = output(*revision)
+        while True:
+            response = json.loads(output("gh", "api", "graphql", "--hostname", "github.com", "-f", "query=" + query,
+                                         "-f", "owner=" + repo[1], "-f", "name=" + repo[2], "-F", "number=" + number))
+            pr = response["data"]["repository"]["pullRequest"]
+            commit = pr["commits"]["nodes"][0]["commit"]
+            if (response.get("errors") or pr["state"] != "OPEN" or pr["isCrossRepository"] is not False
+                    or pr["headRefOid"] != head or commit["oid"] != head or output(*revision) != head):
+                print("[gx] GitHub PR does not match the checked commit.", file=sys.stderr)
+                return 1
+            rollup = commit["statusCheckRollup"]
+            if not rollup or not rollup["contexts"]["totalCount"]:
+                print("[gx] No CI checks reported for this commit.", file=sys.stderr)
+                return 1
+            state = rollup["state"]
+            print(f"[gx] GitHub CI #{number} {head[:12]}: {state}", file=sys.stderr)
+            if state not in ("PENDING", "EXPECTED"):
+                return 0 if state == "SUCCESS" else 1
+            time.sleep(min(int(interval or 10), remaining()))
+    except subprocess.TimeoutExpired:
+        return 124
+    except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as error:
         print(f"[gx] Could not verify GitHub CI: {error}", file=sys.stderr)
-    return 1
+        return 1
 
 
 def run_elsewhere(command, seconds=None):

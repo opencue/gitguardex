@@ -197,32 +197,38 @@ os.environ.update(GUARDEX_HEAVY_LOCAL="0", GUARDEX_HEAVY_LAND_CHECK="1")
 git("remote", "add", "origin", "git@github.com:acme/shop.git")
 head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 command = ["bash", "-c", "gh pr checks 85 --watch --interval 45"]
-git_run = subprocess.run
+check_output = subprocess.check_output
 seen = []
-def run(args, **kwargs):
-    if args[0] == "git":
-        return git_run(args, **kwargs)
-    assert args[:3] == ["gh", "pr", "checks"] and not kwargs.get("shell")
-    assert args[3:] == ["85", "--watch", "--interval", "45", "--repo", "github.com/acme/shop"]
-    seen.append(args)
-    return subprocess.CompletedProcess(args, result)
 def view(args, **kwargs):
     if args[0] == "git":
-        return git_run(args, stdout=subprocess.PIPE, check=True, **kwargs).stdout
-    assert args[:4] == ["gh", "pr", "view", "85"]
-    return json.dumps({"state": "OPEN", "headRefOid": heads.pop(0), "isCrossRepository": False})
-with patch.object(subprocess, "check_output", view), patch.object(subprocess, "run", run):
-    heads, result = [head, head], 0
-    assert ns["run"](command) == 0 and not heads
-    heads, result = [head], 1
-    assert ns["run"](command) == 1
-    heads, result = [head, "stale"], 0
-    assert ns["run"](command) != 0
-    heads = ["other"]
-    assert ns["run"](command) != 0 and len(seen) == 3
+        return check_output(args, **kwargs)
+    assert args[:5] == ("gh", "api", "graphql", "--hostname", "github.com")
+    assert args[-6:] == ("-f", "owner=acme", "-f", "name=shop", "-F", "number=85")
+    assert 0 < kwargs["timeout"] <= 30
+    seen.append(args)
+    return json.dumps({"data": {"repository": {"pullRequest": pr}}})
+rollup = {"state": "SUCCESS", "contexts": {"totalCount": 2}}
+commit = {"oid": head, "statusCheckRollup": rollup}
+pr = {"state": "OPEN", "headRefOid": head, "isCrossRepository": False, "commits": {"nodes": [{"commit": commit}]}}
+with patch.object(subprocess, "check_output", view):
+    assert ns["run"](command) == 0
+    assert ns["run"](["bash", "-c", "gh pr checks 85 --watch"]) == 0
+    with patch.dict(rollup, state="FAILURE"):
+        assert ns["run"](command) == 1
+    with patch.dict(rollup, state="PENDING"), patch.object(time, "sleep", lambda _: rollup.update(state="SUCCESS")):
+        assert ns["run"](command) == 0
+    for target, change in [(commit, {"oid": "other"}), (commit, {"statusCheckRollup": None}),
+                           (pr, {"state": "CLOSED"}), (pr, {"isCrossRepository": True}),
+                           (pr, {"headRefOid": "other"}), (pr, {"commits": {}})]:
+        with patch.dict(target, change):
+            assert ns["run"](command) == 1
+    assert ns["run"](command, 0) == 124
+    git("remote", "set-url", "origin", "https://other.invalid/acme/shop")
+    assert ns["run"](command) == 78
+    assert len(seen) == 11
     for suffix in ("; pnpm test", " && pnpm build", " --repo other/shop", "\\nwhoami", " >file"):
         assert ns["run"](["bash", "-c", command[2] + suffix]) == 78
-    assert len(seen) == 3 and not local
+    assert len(seen) == 11 and not local
 `
   );
 });
