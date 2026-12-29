@@ -9,7 +9,9 @@ With the existing land check configuration, use `gx land --smart` (or
 `gx land --draft --smart` in the background). This opens a draft for the
 review and runs the normal land checks on each repair. The restricted
 land fixer still cannot change tests, workflows, scripts or files outside
-its allowlist. Explicit `guardex.landFixLimit` settings still apply, and
+its allowlist. In smart mode, `guardex.landReviewSkip` excludes files from
+local repair, not from review of the published PR diff.
+Explicit `guardex.landFixLimit` settings still apply, and
 the 64-record safety bound on land repair history remains. Cloud dispatch
 is a different trust boundary and rejects this local-only flag.
 
