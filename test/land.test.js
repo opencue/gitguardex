@@ -68,7 +68,10 @@ if (process.env.CLAUDE_CODE_REMOTE === 'true') {
 }
 if (value('--repo') !== 'acme/shop') { console.error('wrong repository'); process.exit(1); }
 const pr = all.prs.find((p) => String(p.number) === args[2]);
-if (all.liveHeads && args[1] === 'list') {
+if (all.headLag && args[1] === 'list' && all.prs.some((p) => p.state === 'OPEN' && p.headRefOid !== git('rev-parse', p.branch))) {
+  all.headLag -= 1;
+  save();
+} else if (all.liveHeads && args[1] === 'list') {
   for (const p of all.prs) if (p.state === 'OPEN') p.headRefOid = git('rev-parse', p.branch);
 }
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
@@ -941,7 +944,7 @@ test('smart draft rechecks a repaired head before merging it', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'broken' });
   const first = f.git(work, 'rev-parse', 'HEAD');
-  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true }));
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true, headLag: 2 }));
   const stub = f.at('smart-review.cjs');
   const review = require.resolve('../package/gitguardex/src/review/pull-request');
   fs.writeFileSync(stub, `

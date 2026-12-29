@@ -34,7 +34,9 @@ function combine(reviews, job) {
     for (const item of findings) {
       const key = JSON.stringify([item.path, item.startLine, item.line, item.message]);
       const prior = unique.get(key);
-      if (!prior || rank[item.severity] > rank[prior.severity]) unique.set(key, item);
+      const worst = !prior || rank[item.severity] > rank[prior.severity] ? item : prior;
+      const suggestion = worst.suggestion || prior?.suggestion || item.suggestion;
+      unique.set(key, suggestion ? { ...worst, suggestion } : worst);
     }
   }
   return { ...report, graph: reviews[0].graph, findings: [...unique.values()] };
@@ -109,7 +111,8 @@ async function publicReview({ pr, head, base, diff, timeout }, request = fetch) 
   if (!response.ok) throw new Error('OpenRouter review unavailable');
   const choice = (await response.json()).choices?.[0];
   signal.throwIfAborted();
-  if (choice?.finish_reason !== 'stop') throw new Error('Incomplete OpenRouter review');
+  if (choice?.finish_reason !== 'stop' || choice.message?.refusal)
+    throw new Error('Incomplete OpenRouter review');
   const raw = JSON.parse(choice.message.content);
   const { normalizeFindings } = require('./pull-request');
   const { parseDiffLineMap, isAnchored } = require('./diff');
@@ -120,9 +123,11 @@ async function publicReview({ pr, head, base, diff, timeout }, request = fetch) 
     raw.findings.length !== findings.length ||
     raw.findings.some(
       (f) =>
+        typeof f.severity !== 'string' ||
         !Object.hasOwn(rank, f.severity) ||
         typeof f.path !== 'string' ||
         typeof f.message !== 'string' ||
+        !f.message.trim() ||
         !Number.isSafeInteger(f.line) ||
         f.line <= 0
     ) ||

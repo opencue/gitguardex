@@ -1224,6 +1224,11 @@ async function landBranch(options, cwd = process.cwd()) {
             fill: () => textOfCommits(root, baseRef, branch), draft: true });
           pr = openPullRequest(context);
         }
+        // GitHub can still show the previous head for a moment after a push.
+        for (let tries = 0; tries < 10 && pr && pr.headRefOid !== head; tries += 1) {
+          await wait(3_000);
+          pr = openPullRequest(context);
+        }
         if (!pr || pr.headRefOid !== head || (context.smart && context.smart.pr !== pr.number))
           throw new Stop(NO_RESULT, 'Smart review needs the same open PR at the pushed head');
         context.bindRejections(pr.number);

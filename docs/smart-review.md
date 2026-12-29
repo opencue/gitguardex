@@ -26,7 +26,8 @@ inline comments in this mode.
 There is no default fixed repair count in smart mode. Each new tree must pass
 a fresh independent review. An unchanged or previously rejected tree, a
 missing reviewer, unverified revision, missing evidence, holds or failed CI
-must not merge. To limit spending use `--gate-autofix-rounds 3` or interrupt.
+must not merge. To limit spending, pass `--gate-autofix-rounds 3` to
+ship or finish, set `guardex.landFixLimit` for land, or interrupt.
 The ordinary non-smart gate retains its existing defaults.
 
 Optional third reviewer: supply `OPENROUTER_API_KEY` through your local secret

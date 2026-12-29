@@ -94,6 +94,22 @@ test('both local reviewers start together; duplicates retain the highest severit
   );
 });
 
+test('a duplicate keeps the only suggestion, distinct findings stay apart', () => {
+  const { combine } = require('../package/gitguardex/src/review/smart');
+  const fix = { ...bug, severity: 'low', suggestion: 'count + 1' };
+  for (const pair of [
+    [fix, bug],
+    [bug, fix]
+  ])
+    assert.deepEqual(
+      combine(
+        pair.map((finding) => ({ findings: [finding] })),
+        { diff: '' }
+      ).findings,
+      [{ ...bug, suggestion: 'count + 1' }]
+    );
+});
+
 test('a completed smart batch persists blockers before a later batch fails', async (t) => {
   const common = gateDirectory(t);
   const store = require('../package/gitguardex/src/review/smart').rejectedTrees(common, 42);
@@ -190,6 +206,7 @@ test('external review uses only anonymously verified published source and a free
   };
   let published = job.diff;
   let content = '{"findings":[]}';
+  let refusal;
   const request = async (url, opts) => {
     if (url.startsWith('https://api.github.com/')) {
       assert.equal(opts.headers.Authorization, undefined);
@@ -209,7 +226,7 @@ test('external review uses only anonymously verified published source and a free
     return {
       ok: true,
       json: async () => ({
-        choices: [{ finish_reason: 'stop', message: { content } }]
+        choices: [{ finish_reason: 'stop', message: { content, refusal } }]
       })
     };
   };
@@ -241,6 +258,13 @@ test('external review uses only anonymously verified published source and a free
     if (valid) assert.equal((await review).findings[0].message, bug.message);
     else await assert.rejects(review, /Invalid OpenRouter review/);
   }
+  for (const patch of [{ severity: ['high'] }, { message: ' ' }]) {
+    content = JSON.stringify({ findings: [{ ...bug, line: 1, ...patch }] });
+    await assert.rejects(publicReview(job, request), /Invalid OpenRouter review/);
+  }
+  content = '{"findings":[]}';
+  refusal = 'no';
+  await assert.rejects(publicReview(job, request), /Incomplete OpenRouter review/);
 });
 
 function gateDirectory(t) {
@@ -344,7 +368,7 @@ test('repair publication requires the same open revision after the comment write
     statusCheckRollup: []
   };
   const writes = [];
-  function publish(change, { existing = false, message = bug.message } = {}) {
+  function publish(change, { existing = false, message = bug.message, count = 1 } = {}) {
     writes.length = 0;
     const json = (value) => ({ status: 0, stdout: JSON.stringify(value) });
     return mergeEvidence('/repo', '42', {
@@ -353,7 +377,7 @@ test('repair publication requires the same open revision after the comment write
       expectedHead: pr.headRefOid,
       expectedBase: pr.baseRefOid,
       expectedBaseBranch: pr.baseRefName,
-      repair: { round: 1, total: 1, blockers: [{ ...bug, message }] },
+      repair: { round: 1, total: 1, blockers: Array(count).fill({ ...bug, message }) },
       runner(_, args) {
         if (args[0] === 'rev-parse') return { status: 1 };
         if (args[0] === 'pr') return json(writes.length ? { ...pr, ...change } : pr);
@@ -368,6 +392,8 @@ test('repair publication requires the same open revision after the comment write
     });
   }
   assert.equal(publish({}).url, pr.url + '#issuecomment-1');
+  assert.doesNotMatch(publish({}).body, /more blocking findings/);
+  assert.match(publish({}, { count: 32 }).body, /2 more blocking findings/);
   const prefix = `${bug.path}:${bug.line} — `;
   for (const length of [448, 449]) {
     const message = 'x'.repeat(length - prefix.length) + '😀';

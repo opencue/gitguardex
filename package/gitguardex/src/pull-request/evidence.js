@@ -173,6 +173,8 @@ function mergeEvidence(
     const items = repair.blockers.slice(0, 30).map(f =>
       `- \`${(f.path + ':' + f.line + ' — ' + f.message).replace(/[\x00-\x1f`]/g, ' ').slice(0, 450).replace(/[\uD800-\uDBFF]$/, '')}\``);
     body += `\n\n**Smart review · round ${repair.round}** — ${repair.total} findings · ${repair.blockers.length} blocking. Repair required for the revision above only.\n` + items.join('\n');
+    const hidden = repair.blockers.length - items.length;
+    if (hidden > 0) body += `\n- ${hidden} more blocking findings are in the local report.`;
   }
   if (!post) return { body };
 
