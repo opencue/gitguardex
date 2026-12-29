@@ -340,7 +340,7 @@ test('ordinary repairs update the card; the final review has no inline comments'
     },
     smartReview(job) {
       assert.equal(job.prUrl, undefined);
-      assert.equal(job.diff, landingDiff);
+      assert.equal(job.diff, landingDiff + 'diff --git a/gen b/gen\n+generated\n');
       return { findings: [{ ...bug, line: 1 }] };
     }
   }).posted);

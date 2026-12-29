@@ -415,6 +415,8 @@ function openPullRequest(context) {
   if (context.smart && pr?.number !== context.smart.pr)
     throw new Stop(NEEDS_WORK, 'The smart review PR closed or changed');
   if (!pr) return undefined;
+  if (context.options?.smart && pr.autoMergeRequest)
+    throw new Stop(NEEDS_WORK, 'Disable auto-merge before smart landing');
   if (context.options?.smart && pr.reviewDecision === 'CHANGES_REQUESTED')
     throw new Stop(NEEDS_WORK, 'Requested changes must be resolved before smart landing');
   if (context.submitOnly && (!pr.isDraft || pr.autoMergeRequest || pr.reviewDecision === 'CHANGES_REQUESTED'))
@@ -493,6 +495,8 @@ async function bringUpToDate(context) {
     context.worker.pushing = git(root, ['rev-parse', 'HEAD']).out;
     context.checkpoint();
   }
+  if (context.rejectedTrees?.size && context.rejectedTrees.has(git(root, ['rev-parse', 'HEAD^{tree}']).out))
+    throw new Stop(NEEDS_WORK, 'Smart landing would repeat a rejected tree');
   // Keep the old head plus push intent on disk until GitHub confirms it.
   return pushBranch(root, branch);
 }

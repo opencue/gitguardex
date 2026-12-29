@@ -945,6 +945,9 @@ test('smart resume remembers rejected content; ordinary land can recover a long 
   const manual = f.land(work);
   assert.equal(manual.status, 1, manual.stderr);
   assert.doesNotMatch(manual.stderr, /invalid repair marker/);
+  f.commit(work, { 'src/latest.js': 'fixed' }, 'manually restore rejected tree');
+  assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
+  assert.equal(f.main('rev-parse', 'work'), head);
 });
 
 test('three repairs each require another check and cannot be refilled by restarting', (t) => {
@@ -1118,6 +1121,10 @@ test('an open pull request cannot merge by itself what is not checked yet, and a
       })
     );
   open({ autoMergeRequest: { mergeMethod: 'SQUASH' } });
+  const smart = f.land(work, '--smart');
+  assert.equal(smart.status, 3, smart.stderr);
+  assert.match(smart.stderr, /Disable auto-merge before smart landing/);
+  assert.deepEqual(f.github().prs[0].autoMergeRequest, { mergeMethod: 'SQUASH' });
   assert.equal(f.land(work).status, 1);
   assert.equal(f.github().prs[0].autoMergeRequest, null);
   open({ body: '<!-- guardex:merge-hold -->' });

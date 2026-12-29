@@ -21,7 +21,7 @@ test('PR review must be complete, published and pinned to the landing revisions'
   const verified = { posted: true, findings: [], bugHunter: { status: 'clean', findings: [] } };
   const run = (patch) =>
     reviewPull(job, (opts, deps) => {
-      assert.equal(deps.landingDiff, job.diff);
+      assert.equal(deps.landingDiff, undefined);
       assert.equal(opts.expectedHeadSha, 'head');
       assert.equal(opts.expectedBaseSha, 'base');
       assert.ok(opts.post && opts.smart && opts.requireCompleteDiff);

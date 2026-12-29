@@ -1256,7 +1256,7 @@ function runPrReview(options, deps = {}) {
     throw new Error('Cannot capture PR head SHA before review; refusing to post an unverified review.');
   }
   const impactStartedAt = Date.now();
-  const rawDiff = deps.landingDiff ?? fetchPrDiff(pr, repoRoot, runner);
+  const rawDiff = fetchPrDiff(pr, repoRoot, runner);
   let projection = { diff: rawDiff };
   if (!lensContext && rawDiff.length > MAX_DIFF_CHARS) {
     const revisions = { pr, repoRoot, expectedBase: options.expectedBaseSha,
