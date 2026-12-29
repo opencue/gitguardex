@@ -7,6 +7,9 @@ test('explicit --via-pr alone holds the PR on both finish commands', () => {
   const args = ['--base', 'main', '--via-pr', '--branch', 'agent/x'];
   assert.deepEqual(splitGateReviewFlags(args).scriptArgs, [...args, '--no-auto-promote']);
   assert.equal(parseFinishArgs(args).holdPr, true);
+  const cancelled = [...args, '--wait-for-merge', '--no-wait-for-merge'];
+  assert.ok(splitGateReviewFlags(cancelled).scriptArgs.includes('--no-auto-promote'));
+  assert.equal(parseFinishArgs(cancelled).holdPr, true);
   for (const flag of ['--wait-for-merge', '--gate-review', '--fast']) {
     assert.ok(!splitGateReviewFlags([...args, flag]).scriptArgs.includes('--no-auto-promote'));
     assert.ok(!parseFinishArgs([...args, flag]).holdPr);

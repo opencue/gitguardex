@@ -1376,8 +1376,9 @@ function parseMergeArgs(rawArgs) {
 // The shell attempts a squash even with --no-wait-for-merge. Use its persistent
 // draft hold unless the caller chose a merge path, not merely a PR transport.
 function shouldHoldPr(args, gateReview) {
-  return args.includes('--via-pr') && !gateReview &&
-    !args.some((arg) => ['--wait-for-merge', '--fast', '--auto-promote', '--no-auto-promote'].includes(arg));
+  const wait = args.lastIndexOf('--wait-for-merge') > args.lastIndexOf('--no-wait-for-merge');
+  return args.includes('--via-pr') && !gateReview && !wait &&
+    !args.some((arg) => ['--fast', '--auto-promote', '--no-auto-promote'].includes(arg));
 }
 
 function parseFinishArgs(rawArgs, defaults = {}) {

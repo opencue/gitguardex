@@ -40,7 +40,7 @@ test('without named CI checks, branch finish leaves the local preflight in charg
     assert.equal(invoke.mock.callCount(), callsBefore + 1);
     const [asset, args, { env }] = invoke.mock.calls.at(-1).arguments;
     assert.equal(asset, 'branchFinish');
-    assert.deepEqual(args, [...finishArgs, ...expectedFlags]);
+    assert.deepEqual(args, [...finishArgs, ...expectedFlags, '--no-auto-promote']);
     assert.equal(env.GUARDEX_FINISH_GATE_DONE, '0');
     assert.equal(env.GUARDEX_FINISH_REVIEWED_HEAD, '');
     assert.equal(env.GUARDEX_FINISH_REVIEWED_BASE, '');

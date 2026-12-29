@@ -169,7 +169,7 @@ test('branch finish --no-gate-review skips the gate and strips the opt-out flag'
   branch(['finish', '--branch', 'agent/claude/z', '--via-pr', '--no-gate-review']);
 
   assert.equal(calls.gate.length, 0, 'opt-out must not run the gate');
-  assert.deepEqual(calls.script[0].args, ['--branch', 'agent/claude/z', '--via-pr']);
+  assert.deepEqual(calls.script[0].args, ['--branch', 'agent/claude/z', '--via-pr', '--no-auto-promote']);
 });
 
 test('branch finish --agent-quiet captures the script and strips the gx-only flag', () => {
@@ -177,7 +177,7 @@ test('branch finish --agent-quiet captures the script and strips the gx-only fla
 
   branch(['finish', '--branch', 'agent/claude/quiet', '--via-pr', '--agent-quiet']);
 
-  assert.deepEqual(calls.script[0].args, ['--branch', 'agent/claude/quiet', '--via-pr']);
+  assert.deepEqual(calls.script[0].args, ['--branch', 'agent/claude/quiet', '--via-pr', '--no-auto-promote']);
   assert.equal(calls.script[0].options.stdio, 'pipe');
 });
 
@@ -187,7 +187,7 @@ test('branch finish --skip-review-gate is honored as an opt-out alias', () => {
   branch(['finish', '--via-pr', '--skip-review-gate']);
 
   assert.equal(calls.gate.length, 0);
-  assert.deepEqual(calls.script[0].args, ['--via-pr']);
+  assert.deepEqual(calls.script[0].args, ['--via-pr', '--no-auto-promote']);
 });
 
 test('branch finish --fast skips local preflight and AI review but keeps PR merge mode', () => {
