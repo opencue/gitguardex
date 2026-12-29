@@ -146,7 +146,12 @@ async function dispatch(server, raw = '1', single) {
     child.once('error', () => resolve(96));
     child.once('close', (code) => resolve(code ?? 96));
   })));
-  if (codes.some(Boolean)) process.exitCode = codes.find((code) => code && ![75, 96].includes(code)) || 96;
+  const status = batchStatus(codes);
+  if (status) process.exitCode = status;
+}
+
+function batchStatus(codes) {
+  return codes.find((code) => code && ![75, 96].includes(code)) || Math.max(0, ...codes);
 }
 
 function snapshot(dir) {
@@ -269,7 +274,7 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       if (job.notification) fs.renameSync(file, file + '.notice-' + Date.now());
       else fs.rmSync(file);
     };
-    if (job.finished) return finish();
+    if (job.finished) return finish(undefined, job.notification ? 'stopped' : 'unknown');
     delete job.held;
     job.attempts++;
     save(file, job);
@@ -328,4 +333,4 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
   }
 }
 
-module.exports = { destination, submit, receive, dispatch, dashboard, capacity };
+module.exports = { destination, submit, receive, dispatch, dashboard, capacity, batchStatus };

@@ -1034,12 +1034,19 @@ async function landBranch(options, cwd = process.cwd()) {
     let record = fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, 'utf8'));
     while (record) {
       const { fixed, retained, repairs = 1 } = record;
-      const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
-      if (!/^[a-f0-9]{40,64}$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > 3)
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > 3)
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
-      // An interrupted repair may have been pruned. Require a successful
-      // history walk before treating an unresolvable hash as unapplied.
-      if (ancestry.ok || (ancestry.status !== 1 && git(root, ['rev-list', 'HEAD']).out.split('\n').includes(fixed))) {
+      const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
+      if (!ancestry.ok && ancestry.status !== 1) {
+        // A detached repair interrupted before its fast-forward can be
+        // pruned. Only skip an explicitly missing object, not Git errors.
+        const info = execFileSync('git', ['cat-file', '--batch-check'], {
+          cwd: root, input: fixed + '\n', encoding: 'utf8'
+        });
+        if (info.trim() !== fixed + ' missing')
+          throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
+      }
+      if (ancestry.ok) {
         applied = record;
         used = Math.max(used, repairs);
         const remaining = new Set(retained);

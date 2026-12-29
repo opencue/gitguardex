@@ -222,7 +222,7 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
   };
 }
 
-function cloudFixture(t) {
+function cloudFixture(t, files = { 'b.txt': 'b' }) {
   const f = fixture(t);
   const server = f.at('server');
   f.git(f.repo, 'clone', '-q', f.at('origin.git'), server);
@@ -238,7 +238,7 @@ function cloudFixture(t) {
     'case "$7" in "cd ' + server + ' && PATH="*" gx land --receive") set -- land --receive;;\n' +
     '"cd ' + server + ' && PATH="*" gx jobs --local --json") set -- jobs --local --json;; *) exit 1;; esac\n' +
     'exec "' + process.execPath + '" "' + cli + '" "$@"\n', { mode: 0o755 });
-  const work = f.branch('agent/cloud', { 'b.txt': 'b' });
+  const work = f.branch('agent/cloud', files);
   const submit = () => f.land(work, '--cloud');
   const result = submit();
   assert.equal(result.status, 0, result.stderr + result.stdout);
@@ -484,6 +484,30 @@ test('a failed notification leaves a local receipt without blocking another subm
   const saved = JSON.parse(fs.readFileSync(path.join(path.dirname(file), receipt), 'utf8'));
   assert.equal(saved.notification, 'retries exhausted');
   assert.equal(f.submit().status, 0);
+});
+
+test('batch status preserves definitive failures, unknown results and temporary capacity', () => {
+  const { batchStatus } = require('../package/gitguardex/src/land/cloud');
+  assert.equal(batchStatus([]), 0);
+  assert.equal(batchStatus([0, 75]), 75);
+  assert.equal(batchStatus([75, 96]), 96);
+  assert.equal(batchStatus([96, 1, 0, 75]), 1);
+});
+
+test('cloud repair allowance survives discarded worktrees after inconclusive checks', (t) => {
+  const f = cloudFixture(t, { 'src/latest.js': 'b' });
+  fs.writeFileSync(f.at('review.json.steps'), '');
+  f.git(f.server, 'config', 'guardex.landFixLimit', '2');
+  f.git(f.server, 'config', 'guardex.landCheck', 'if grep -q step src/latest.js; then exit 96; else exit 1; fi');
+  assert.equal(f.land(f.work, '--cloud', '--autofix').status, 0);
+  for (const count of [1, 2]) {
+    const result = f.watch();
+    assert.equal(result.status, 96, result.stderr + result.stdout);
+    assert.equal(JSON.parse(fs.readFileSync(f.record(), 'utf8')).repairs, count);
+  }
+  assert.equal(f.watch().status, 1);
+  assert.equal(fs.readFileSync(f.at('review.json.steps'), 'utf8'), 'xx');
+  assert.equal(f.github().prs[0].isDraft, true);
 });
 
 test('dispatch capacity leaves headroom and obeys the configured ceiling', () => {
