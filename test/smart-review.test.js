@@ -190,7 +190,7 @@ test('repair publication requires the same open revision after the comment write
     statusCheckRollup: []
   };
   const writes = [];
-  function publish(change, { existing = false, newer = false, message = bug.message } = {}) {
+  function publish(change, { existing = false, message = bug.message } = {}) {
     writes.length = 0;
     const json = (value) => ({ status: 0, stdout: JSON.stringify(value) });
     return mergeEvidence('/repo', '42', {
@@ -203,9 +203,7 @@ test('repair publication requires the same open revision after the comment write
         if (existing && args.some(arg => arg.includes('/42/comments?'))) return json(1);
         if (args.includes('--paginate')) return { status: 0, stdout: '' };
         if (args.includes('user')) return json('gx-owner');
-        if (args.includes('repos/opencue/example/issues/comments/1') && args.includes('--jq'))
-          return json(newer ? 'new evidence' : writes[0]);
-        assert.ok(args.includes(existing || writes.length ? 'PATCH' : 'POST'));
+        assert.ok(args.includes(existing ? 'PATCH' : 'POST'));
         const body = Buffer.from(args.at(-1).slice(5)).toString('utf8');
         writes.push(body);
         return json({ id: 1, body, html_url: pr.url + '#issuecomment-1' });
@@ -224,12 +222,10 @@ test('repair publication requires the same open revision after the comment write
   ]) {
     for (const existing of [false, true]) {
       assert.throws(() => publish(change, { existing }), /revision changed while posting/);
-      assert.equal(writes.length, 2);
-      assert.match(writes[1], /^<!-- gitguardex:merge-evidence -->/);
-      assert.doesNotMatch(writes[1], /Repair required|wrong count/);
+      // Another run can replace the card at any point after the first write.
+      assert.equal(writes.length, 1);
+      assert.match(writes[0], /revision above only/);
     }
-    assert.throws(() => publish(change, { newer: true }), /revision changed while posting/);
-    assert.equal(writes.length, 1);
   }
 });
 
@@ -290,6 +286,20 @@ test('ordinary repairs update the card; the final review has no inline comments'
       return { status: 0, stdout: JSON.stringify({ id: 9, commit_id: head }) };
     }
   };
+  const key = process.env.OPENROUTER_API_KEY;
+  t.after(() => {
+    if (key === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = key;
+  });
+  process.env.OPENROUTER_API_KEY = 'test';
+  for (const lookup of [{ status: 1, stdout: 'partial' }, { status: 0, stdout: '  ' }]) {
+    const run = (cmd, args) => {
+      if (args[0] === 'repo') return { status: 0, stdout: PUBLIC_REPO.toUpperCase() };
+      if (args.includes('.url')) return lookup;
+      return deps.run(cmd, args);
+    };
+    assert.throws(() => runPrReview(opts, { ...deps, run }), /Cannot verify PR URL/);
+  }
   assert.throws(() => runPrReview(opts, { ...deps, publishEvidence: () => ({}) }), /publication/);
   assert.ok(runPrReview(opts, deps).posted);
   assert.equal(posts.length, 0);

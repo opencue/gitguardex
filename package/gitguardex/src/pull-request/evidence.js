@@ -172,7 +172,7 @@ function mergeEvidence(
       throw new Error('Cannot publish a repair report for this PR revision.');
     const items = repair.blockers.slice(0, 30).map(f =>
       `- \`${(f.path + ':' + f.line + ' — ' + f.message).replace(/[\x00-\x1f`]/g, ' ').slice(0, 450).replace(/[\uD800-\uDBFF]$/, '')}\``);
-    body += `\n\n**Smart review · round ${repair.round}** — ${repair.total} findings · ${repair.blockers.length} blocking. Repair required before merge.\n` + items.join('\n');
+    body += `\n\n**Smart review · round ${repair.round}** — ${repair.total} findings · ${repair.blockers.length} blocking. Repair required for the revision above only.\n` + items.join('\n');
   }
   if (!post) return { body };
 
@@ -228,13 +228,7 @@ function mergeEvidence(
   if (gatePhase === 'repairing') {
     if (result.body !== body) throw new Error('GitHub did not confirm the repair evidence.');
     if (revisionChanged(readPr(runner, repoRoot, number, fields))) {
-      // Withdraw only our own report. A newer run may already have replaced it.
-      const id = comment || result.id;
-      const target = `${endpoint}/issues/comments/${id}`;
-      if (Number.isSafeInteger(id) && id > 0 && api(target, '--jq', '.body | tojson') === body) {
-        api('--method', 'PATCH', target, '-f',
-          `body=${MARKER}\n\nPR changed during review. Rerun evidence for the current revision.`);
-      }
+      // A withdrawal PATCH could overwrite newer evidence even after a body check.
       throw new Error('The PR revision changed while posting repair evidence.');
     }
   }
