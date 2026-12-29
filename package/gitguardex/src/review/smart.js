@@ -8,7 +8,13 @@ const PUBLIC_REPO = 'opencue/gitguardex';
 const rank = { low: 0, medium: 1, high: 2, critical: 3 };
 
 // Never collapse unrelated reports just because they share a line.
-function combine(reviews) {
+function combine(reviews, job) {
+  const { combineReviewBatches } = require('./review-batches');
+  const report = combineReviewBatches(
+    reviews.map(() => job.diff),
+    reviews,
+    job.settings?.previousImpact || []
+  );
   const unique = new Map();
   for (const { findings } of reviews) {
     for (const item of findings) {
@@ -17,7 +23,7 @@ function combine(reviews) {
       if (!prior || rank[item.severity] > rank[prior.severity]) unique.set(key, item);
     }
   }
-  return { ...reviews[0], findings: [...unique.values()] };
+  return { ...report, graph: reviews[0].graph, findings: [...unique.values()] };
 }
 
 // Fetch independently without GitHub credentials. Never forward a local diff,
@@ -120,7 +126,10 @@ async function parallel(job, local = localReview, external = publicReview) {
   const results = await Promise.allSettled(tasks);
   const failed = results.findIndex((r) => r.status === 'rejected');
   if (failed >= 0) throw new Error((providers[failed] || 'OpenRouter') + ' review incomplete');
-  return combine(results.map((r) => r.value));
+  return combine(
+    results.map((r) => r.value),
+    job
+  );
 }
 
 // The gate is synchronous. Keep blocking provider CLIs in separate workers.
@@ -128,8 +137,9 @@ function smartReview(job) {
   const run = spawnSync(process.execPath, [__filename], {
     input: JSON.stringify(job),
     encoding: 'utf8',
-    maxBuffer: 8 * 1024 * 1024,
-    timeout: job.timeout * 2 + 30000
+    // Each CLI and HTTP request has its own deadline. Wait for all children
+    // to settle rather than terminating their supervisor mid-call.
+    maxBuffer: 8 * 1024 * 1024
   });
   if (run.status !== 0)
     throw new Error('Smart review incomplete: ' + (run.stderr?.trim() || 'worker unavailable'));
@@ -141,7 +151,7 @@ if (!isMainThread && workerData?.job && workerData.provider && require.main === 
   const { runProviderReviewPayload } = require('./pull-request');
   const { run } = require('../core/runtime');
   const primary = provider === job.provider;
-  const settings = primary ? job.settings : { ...job.settings, model: undefined, prLens: false };
+  const settings = primary ? job.settings : { ...job.settings, model: undefined };
   const result = runProviderReviewPayload(provider, job.diff, job.repoRoot, job.timeout, run, {
     ...settings,
     agentQuiet: true,

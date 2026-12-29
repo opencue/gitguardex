@@ -1332,7 +1332,7 @@ function runPrReview(options, deps = {}) {
   const previousImpact = [
     ...(history?.previous ?? []), ...priorImprovements.slice(0, MAX_IMPROVEMENTS_PER_REVIEW)
   ];
-  const providerDiff = !truncated && !lensContext && !batches
+  const providerDiff = !options.smart && !truncated && !lensContext && !batches
     && /^(1|true|yes|on)$/i.test(String(env.GUARDEX_REVIEW_COMPACT_DIFF || '').trim())
     ? compactGeneratedReviewDiff(diff)
     : diff;

@@ -25,21 +25,41 @@ test('both local reviewers start together; duplicates retain the highest severit
     resume = resolve;
   });
   const result = parallel(
-    { provider: 'codex', repo: 'other/private', pr: 1 },
+    {
+      provider: 'codex',
+      repo: 'other/private',
+      pr: 1,
+      diff: 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-old\n+new\n'
+    },
     async (_, provider) => {
       started.push(provider);
       if (provider === 'codex') {
         await wait;
-        return { findings: [{ ...bug, severity: 'low' }], value: 'primary' };
+        return { findings: [{ ...bug, severity: 'low' }], graph: 'primary' };
       }
-      return { findings: [bug, { ...bug, message: 'another defect' }] };
+      return {
+        findings: [bug, { ...bug, message: 'another defect' }],
+        value: {
+          drivers: [
+            {
+              area: 'product',
+              impact: 'neutral',
+              magnitude: 0,
+              reason: 'Changes text',
+              evidence: { path: 'a.js', line: 1 }
+            }
+          ],
+          improvements: ['Verify new text']
+        }
+      };
     },
     () => assert.fail('private diff sent externally')
   );
   assert.deepEqual(started, ['codex', 'claude']);
   resume();
   const report = await result;
-  assert.equal(report.value, 'primary');
+  assert.equal(report.graph, 'primary');
+  assert.deepEqual(report.value.improvements, ['Verify new text']);
   assert.deepEqual(report.findings, [bug, { ...bug, message: 'another defect' }]);
   await assert.rejects(
     parallel({}, async () => {
@@ -137,8 +157,8 @@ test('ordinary repairs update the card; the final review has no inline comments'
   const path = require('node:path');
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'smart-card-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const head = 'a'.repeat(40),
-    base = 'b'.repeat(40);
+  const head = 'a'.repeat(40);
+  const base = 'b'.repeat(40);
   let blocked = true;
   const posts = [];
   const opts = {
@@ -214,18 +234,33 @@ test(
       const file = path.join(dir, name);
       fs.writeFileSync(
         file,
-        "#!/bin/sh\ncat >/dev/null\necho '" +
+        '#!/bin/sh\ncat > "$0.prompt"\nprintf \'%s\' "$*" > "$0.args"\necho \'' +
           JSON.stringify({ findings: [{ ...bug, message: name }] }) +
           "'\n",
         { mode: 0o700 }
       );
       process.env[key] = file;
     }
-    const job = { repoRoot: dir, provider: 'codex', timeout: 10000, diff: 'diff', settings: {} };
+    const job = {
+      repoRoot: dir,
+      provider: 'codex',
+      timeout: 10000,
+      diff: 'diff',
+      settings: { prLens: true, snapshotPath: 'snapshot.json', model: 'only-primary' }
+    };
     assert.deepEqual(
       smartReview(job).findings.map((f) => f.message),
       ['codex', 'claude']
     );
+    for (const name of ['codex', 'claude']) {
+      const prompt = fs.readFileSync(path.join(dir, name + '.prompt'), 'utf8');
+      assert.match(prompt, /PR Lens schema/);
+      assert.match(prompt, /snapshot.json/);
+      assert.equal(
+        fs.readFileSync(path.join(dir, name + '.args'), 'utf8').includes('only-primary'),
+        name === 'codex'
+      );
+    }
     fs.writeFileSync(path.join(dir, 'claude'), '#!/bin/sh\nexit 1\n');
     assert.throws(() => smartReview(job), /incomplete/);
   }
