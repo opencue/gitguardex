@@ -284,6 +284,21 @@ test('retry removes generated files; locked terminal cleanup retries without mer
   assert.equal(fs.existsSync(checkout), false);
 });
 
+test('a stale draft response after promotion waits for confirmation without promoting twice', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, promoting: true }));
+  assert.equal(f.watch().status, 96);
+  const data = f.github();
+  assert.equal(data.prs[0].isDraft, true);
+  data.prs[0].isDraft = false;
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+});
+
 test('a worker never re-promotes a draft withdrawn after readiness', (t) => {
   const f = cloudFixture(t);
   const file = f.record();

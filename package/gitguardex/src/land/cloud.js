@@ -60,6 +60,7 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
       throw new Error('expected an unheld draft at the submitted commit');
     const file = path.join(dir, key(branch) + '.json');
     const previous = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (previous?.finished) throw new Error('worker notification or cleanup still pending');
     const same = previous && previous.repo === repo && previous.base === base && previous.head === head &&
       previous.number === number && !previous.finished && !previous.promoted;
     if (!same) save(file, { repo, branch, number, head, base, autofix: autofix === true, attempts: 0 });
@@ -93,7 +94,15 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
   if (!next) return;
   const { file } = next;
   try {
-    const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+    let job;
+    try {
+      job = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!job || typeof job.branch !== 'string' || !Number.isSafeInteger(job.attempts))
+        throw new SyntaxError('invalid queue record');
+    } catch (error) {
+      if (error instanceof SyntaxError) fs.renameSync(file, file + '.invalid-' + Date.now());
+      throw error;
+    }
     const { branch } = job;
     // Rotate before any network call. A missing credential for one job must
     // not starve other PRs. Terminal records only retry worktree cleanup.
@@ -122,7 +131,8 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       save(file, job);
       if (message) {
         try {
-          hub.comment(job.number, 'GX cloud stopped: ' + message + '. Check worker logs and resubmit the draft.');
+          hub.comment(job.number, 'GX cloud stopped: ' + message +
+            '. Check worker logs. To resubmit, convert the PR back to draft if ready and run gx land --cloud.');
           delete job.notification;
           save(file, job);
         } catch {
@@ -153,6 +163,11 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       delete job.pushing;
       save(file, job);
     }
+    if (job.promoting && pr && !pr.isDraft) {
+      job.promoted = true;
+      delete job.promoting;
+      save(file, job);
+    }
     if (!pr || pr.baseRefName !== base || pr.headRefOid !== job.head || pr.autoMergeRequest ||
         pr.isDraft === Boolean(job.promoted)) {
       finish(pr && 'PR state or head changed');
@@ -167,12 +182,14 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       finish('retries exhausted');
       throw blocked('cloud retries exhausted; resubmit the draft');
     }
+    if (job.promoting) throw new Error('waiting for readiness confirmation; will not promote twice');
     try {
       const ref = 'refs/remotes/origin/' + branch;
       git(root, ['fetch', '-q', 'origin', '+refs/heads/' + branch + ':' + ref]);
       const fetched = git(root, ['rev-parse', ref]).out;
       if (fetched === job.pushing && fetched !== job.head) throw new Error('waiting for PR head to catch up with push');
       if (fetched !== job.head) throw blocked('cloud branch moved');
+      delete job.pushing;
       // Only a private detached checkout belongs to the job. A fresh
       // submission may be a rebase; never reset or delete a named branch.
       cleanup();

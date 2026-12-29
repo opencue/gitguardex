@@ -372,6 +372,15 @@ function openPullRequest(context) {
   // A fork can have a branch of the same name.
   const pr = hub.list(branch, 'open').find((one) => !one.isCrossRepository &&
     (!context.worker || one.number === context.worker.number));
+  const worker = context.worker;
+  if (worker && pr && (worker.pushing || worker.promoting)) {
+    if (pr.headRefOid !== worker.head || (worker.promoting && pr.isDraft))
+      throw new Stop(NO_RESULT, 'waiting for GitHub to confirm the published head and readiness');
+    delete worker.pushing;
+    if (worker.promoting) worker.promoted = true;
+    delete worker.promoting;
+    context.checkpoint();
+  }
   if (context.worker && (!pr || pr.number !== context.worker.number || pr.headRefOid !== context.worker.head ||
       pr.reviewDecision === 'CHANGES_REQUESTED' || pr.autoMergeRequest ||
       pr.isDraft === Boolean(context.worker.promoted)))
@@ -454,11 +463,8 @@ async function bringUpToDate(context) {
     context.checkpoint();
   }
   const pushed = pushBranch(root, branch);
-  if (context.worker) {
-    context.worker.head = pushed;
-    delete context.worker.pushing;
-    context.checkpoint();
-  }
+  // Keep the old head plus push intent on disk until GitHub confirms it.
+  if (context.worker) context.worker.head = pushed;
   return pushed;
 }
 
@@ -524,7 +530,7 @@ async function mergePullRequest(context, checkedBase, head) {
       await assertGoing();
       if (now?.isDraft) {
         if (context.worker) {
-          context.worker.promoted = true;
+          context.worker.promoting = true;
           context.checkpoint();
         }
         try {
@@ -532,7 +538,7 @@ async function mergePullRequest(context, checkedBase, head) {
         } catch (error) {
           // A lost response cannot be distinguished from an author withdrawing
           // a ready PR. Never promote twice without a fresh handoff.
-          if (context.worker) throw new Stop(NEEDS_WORK, 'readiness uncertain; verify the PR and resubmit');
+          if (context.worker) throw new Stop(NO_RESULT, 'readiness uncertain; wait for confirmation');
           throw error;
         }
         context.draft = false;
