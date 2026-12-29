@@ -496,6 +496,7 @@ test('batch status preserves definitive failures, unknown results and temporary 
 
 test('cloud repair allowance survives discarded worktrees after inconclusive checks', (t) => {
   const f = cloudFixture(t, { 'src/latest.js': 'b' });
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true }));
   fs.writeFileSync(f.at('review.json.steps'), '');
   f.git(f.server, 'config', 'guardex.landFixLimit', '2');
   assert.equal(f.gx(f.work, 'ship', '--autofix', '--cloud').status, 0);
@@ -519,6 +520,7 @@ test('low memory skips malformed jobs and finishes terminal cleanup without chec
   const file = f.record();
   const bad = path.join(path.dirname(file), '0'.repeat(64) + '.json');
   fs.writeFileSync(bad, '{');
+  assert.equal(JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout).length, 1);
   fs.utimesSync(bad, 1, 1);
   fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), finished: true }));
   const result = f.dispatch(f.server, 1);

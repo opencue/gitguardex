@@ -176,6 +176,17 @@ function readJob(file) {
   }
 }
 
+function snapshotRecord(file) {
+  try {
+    const job = readJob(file);
+    if (job === undefined || (typeof job?.branch === 'string' && typeof job.head === 'string' &&
+        Number.isSafeInteger(job.number) && Number.isSafeInteger(job.attempts))) return job;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  console.error('Skipping malformed cloud status: ' + path.basename(file));
+}
+
 function snapshot(dir) {
   if (!fs.existsSync(dir)) return [];
   const rows = [];
@@ -188,9 +199,9 @@ function snapshot(dir) {
     let last;
     let before;
     do {
-      before = readJob(file + '.last');
-      active = readJob(file + '.json');
-      last = readJob(file + '.last');
+      before = snapshotRecord(file + '.last');
+      active = snapshotRecord(file + '.json');
+      last = snapshotRecord(file + '.last');
     } while (before?.id !== last?.id);
     for (const job of [active, last]) {
       if (!job || (job === last && active?.id && active.id === last.id)) continue;
@@ -272,6 +283,19 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupO
     if (job.repo !== slug || job.base !== base || file !== path.join(dir, key(branch) + '.json'))
       throw new Error('worker target changed; check the queue');
     const checkout = path.join(dir, key(branch), 'checkout');
+    // Reconcile before disposing the original checkout. A fresh checkout
+    // starts at the submitted head and cannot prove whether a fix ran.
+    if (job.repairPending) {
+      const { gitDir, head, priorCount } = job.repairPending;
+      if (fs.existsSync(checkout) && fs.realpathSync(checkout) === checkout &&
+          git(checkout, ['rev-parse', '--absolute-git-dir']).out === gitDir &&
+          git(checkout, ['symbolic-ref', '-q', 'HEAD'], { allowFailure: true }).status === 1 &&
+          git(checkout, ['rev-parse', 'HEAD']).out === head &&
+          Number.isInteger(priorCount) && priorCount >= 0 && priorCount < job.repairs)
+        job.repairs = priorCount;
+      delete job.repairPending;
+      save(file, job);
+    }
     // This directory is exclusively a throwaway worker sandbox. Never force
     // removal of a named branch, a linked path or a foreign checkout.
     const cleanup = () => {

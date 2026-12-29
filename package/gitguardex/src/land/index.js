@@ -730,21 +730,28 @@ function repair({ root, branch, config, state, worker, checkpoint }, base, head,
     const marker = path.join(state, 'fix.log');
     // Keep the prior marker until HEAD proves the new repair was applied.
     const record = { fixed, repairs, retained: [...requiredFocus].map(focusKey), previous };
-    writeRepairMarker(marker, { ...record, pendingAt: head, jobId: worker?.id, priorCount: worker?.repairs ?? 0 });
+    writeRepairMarker(marker, { ...record, pendingAt: head });
+    const priorCount = worker?.repairs ?? 0;
     // Charge a validated repair commit before applying it to the disposable
     // checkout. A crash must not give the next worker a fresh allowance.
     if (worker) {
+      worker.repairPending = { head, priorCount, gitDir: git(root, ['rev-parse', '--absolute-git-dir']).out };
       worker.repairs = repairs;
       checkpoint();
     }
     try {
       git(root, ['merge', '--ff-only', fixed]);
       writeRepairMarker(marker, record);
+      if (worker) {
+        delete worker.repairPending;
+        checkpoint();
+      }
     } catch (error) {
       if (git(root, ['rev-parse', 'HEAD']).out === head) {
         writeRepairMarker(marker, previous);
         if (worker) {
-          worker.repairs = repairs - 1;
+          worker.repairs = priorCount;
+          delete worker.repairPending;
           checkpoint();
         }
       }
@@ -1056,11 +1063,6 @@ async function landBranch(options, cwd = process.cwd()) {
       // that an interrupted fast-forward did not apply this repair.
       if (record === history && record.pendingAt) {
         if (record.pendingAt === git(root, ['rev-parse', 'HEAD']).out) {
-          if (options.worker && record.jobId === options.worker.id && options.worker.repairs === repairs &&
-              Number.isInteger(record.priorCount) && record.priorCount >= 0 && record.priorCount < repairs) {
-            used = options.worker.repairs = record.priorCount;
-            options.checkpoint();
-          }
           record = history = record.previous;
           writeRepairMarker(marker, history);
           continue;
@@ -1069,9 +1071,9 @@ async function landBranch(options, cwd = process.cwd()) {
       const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
       if (!ancestry.ok && ancestry.status !== 1) {
         // A superseded repair on a rewritten branch may have been pruned.
-        // Only tolerate it after a verified match and a complete, unshallow
+        // Only tolerate a historical entry after a complete, unshallow
         // walk proving that every commit reachable from HEAD is present.
-        if (!ancestors.size || git(root, ['rev-parse', '--is-shallow-repository']).out !== 'false' ||
+        if (record === history || git(root, ['rev-parse', '--is-shallow-repository']).out !== 'false' ||
             !git(root, ['rev-list', '--quiet', 'HEAD'], { allowFailure: true }).ok ||
             git(root, ['cat-file', '-e', fixed], { allowFailure: true }).ok)
           throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
