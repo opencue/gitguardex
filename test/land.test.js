@@ -537,12 +537,28 @@ test('a completed receipt stays visible during cleanup even with all slots occup
   }
 });
 
+test('jobs ignores incomplete receipts and distinguishes cleanup locks from workers', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const key = file.slice(0, -5);
+  fs.copyFileSync(file, key + '.last');
+  for (const [purpose, state] of [['cleanup', 'queued'], ['worker', 'running']]) {
+    const ticket = takeTicket(key, purpose);
+    try {
+      const rows = JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout);
+      assert.deepEqual(rows.map((row) => row.state), [state]);
+    } finally {
+      ticket.release();
+    }
+  }
+});
+
 test('low memory skips malformed jobs and finishes terminal cleanup without checks', (t) => {
   const f = cloudFixture(t);
   const file = f.record();
   const bad = path.join(path.dirname(file), '0'.repeat(64) + '.json');
   fs.writeFileSync(bad, '{');
-  fs.writeFileSync(bad.slice(0, -5) + '.last', JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), id: {} }));
+  fs.writeFileSync(bad.slice(0, -5) + '.last', JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), outcome: 'merged', id: {} }));
   assert.equal(JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout).length, 1);
   fs.utimesSync(bad, 1, 1);
   fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), finished: true }));

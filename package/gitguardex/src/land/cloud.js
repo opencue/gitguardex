@@ -44,9 +44,9 @@ function save(file, job) {
   fs.renameSync(tmp, file);
 }
 
-function lock(dir, id) {
+function lock(dir, id, purpose = id) {
   const tickets = path.join(dir, id);
-  const ticket = takeTicket(tickets, id);
+  const ticket = takeTicket(tickets, purpose);
   if (readTickets(tickets).length !== 1) {
     ticket.release();
     return null;
@@ -181,6 +181,7 @@ function snapshotRecord(file) {
     const job = readJob(file);
     if (job === undefined || (typeof job?.branch === 'string' && typeof job.head === 'string' &&
         (job.id === undefined || typeof job.id === 'string') &&
+        (job.outcome === undefined && !file.endsWith('.last') || ['merged', 'stopped', 'unknown'].includes(job.outcome)) &&
         Number.isSafeInteger(job.number) && Number.isSafeInteger(job.attempts))) return job;
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
@@ -213,7 +214,8 @@ function snapshot(dir) {
     for (const job of [active, last]) {
       if (!job || (job === last && active?.id && active.id === last.id)) continue;
       const state = job === last ? job.outcome : job.finished ? 'cleanup' :
-        readTickets(file).length ? 'running' : job.held ? 'held' : job.attempts ? 'retry' : 'queued';
+        readTickets(file).some((ticket) => ticket.branch === 'worker') ? 'running' :
+        job.held ? 'held' : job.attempts ? 'retry' : 'queued';
       rows.push({ number: job.number, branch: job.branch, head: job.head, state,
         outcome: job.outcome ?? (active?.id && active.id === last?.id ? last.outcome : undefined),
         attempts: job.attempts, repairs: job.repairs || 0 });
@@ -250,7 +252,7 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupO
   let ticket;
   const next = pending(dir).find(({ file }) => {
     if (process.env.GUARDEX_LAND_ITEM && path.basename(file) !== process.env.GUARDEX_LAND_ITEM) return false;
-    ticket = lock(dir, path.basename(file, '.json'));
+    ticket = lock(dir, path.basename(file, '.json'), cleanupOnly ? 'cleanup' : 'worker');
     if (!ticket) return false;
     let keep = false;
     try {
