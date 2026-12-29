@@ -161,25 +161,28 @@ async function parallel(job, local = localReview, external = publicReview) {
     process.env.OPENROUTER_API_KEY
   )
     tasks.push(external(job));
-  const persist = ({ findings }) => {
+  const policy = job.rejection?.blockSeverities?.map((s) => String(s).toLowerCase());
+  // A duplicate can raise severity. Only persist early if every upgrade also blocks.
+  const immediate = policy?.filter((severity) =>
+    Object.keys(rank).every((other) => rank[other] <= rank[severity] || policy.includes(other))
+  );
+  const persist = ({ findings }, blockSeverities) => {
     if (!job.rejection) return;
-    const { common, tree, blockSeverities } = job.rejection;
+    const { common, tree } = job.rejection;
     if (require('./pull-request').evaluateReviewGate(findings, { blockSeverities }).blocking.length)
       rejectedTrees(common, job.pr).add(tree);
   };
   const results = await Promise.allSettled(
     tasks.map(async (task) => {
       const result = await task;
-      // A custom policy may block high but allow critical. Wait for duplicate
-      // severity resolution in that case; default blockers cannot be downgraded.
-      if (!job.rejection?.blockSeverities) persist(result);
+      persist(result, immediate);
       return result;
     })
   );
   const failed = results.findIndex((r) => r.status === 'rejected');
   if (failed >= 0) throw new Error((providers[failed] || 'OpenRouter') + ' review incomplete');
   const report = combine(results.map((r) => r.value), job);
-  if (job.rejection?.blockSeverities) persist(report);
+  if (policy && immediate.length !== policy.length) persist(report, policy);
   return report;
 }
 

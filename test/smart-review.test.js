@@ -117,6 +117,28 @@ test('a completed smart batch persists blockers before a later batch fails', asy
   assert.ok(store.has(tree));
 });
 
+test('explicit policies retain confirmed blockers when another reviewer fails', async (t) => {
+  const common = gateDirectory(t);
+  const store = require('../package/gitguardex/src/review/smart').rejectedTrees(common, 42);
+  for (const [severity, blockSeverities, expected] of [
+    ['high', ['high', 'critical'], true],
+    ['critical', ['high', 'critical'], true],
+    ['critical', ['medium', 'critical'], true],
+    ['medium', ['medium', 'critical'], false]
+  ]) {
+    const tree = [severity, ...blockSeverities].join('-');
+    const job = { pr: 42, rejection: { common, tree, blockSeverities } };
+    await assert.rejects(
+      parallel(job, async (_, provider) => {
+        if (provider === 'claude') throw new Error('offline');
+        return { findings: [{ ...bug, severity }] };
+      }),
+      /claude review incomplete/
+    );
+    assert.equal(store.has(tree), expected, tree);
+  }
+});
+
 test('external review matches only the eligible repository regardless of case', async (t) => {
   const key = process.env.OPENROUTER_API_KEY;
   t.after(() => {
