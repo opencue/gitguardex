@@ -24,8 +24,8 @@ function splitLargeFile(section, maxChars, chunks, partial) {
     const label = match[5];
     const split = header.length + hunk.length > maxChars;
     const available = maxChars - header.length - 64 - label.length;
-    const contextBudget = available >= 256 ? Math.min(1024, Math.floor(available / 4)) : 0;
-    let room = available - contextBudget;
+    const contextBudget = available >= 512 ? Math.min(4096, Math.floor(available / 4)) : 0;
+    const room = available - contextBudget;
     // Bound amplification when metadata is repeated in every request.
     if (split && room < Math.max(40, maxChars / 4)) return false;
     // A zero-count range points *before* the cursor.
@@ -39,31 +39,27 @@ function splitLargeFile(section, maxChars, chunks, partial) {
     let context = '';
     let deletionStart = -1;
     let replacement = '';
-    let unanchoredDeletion = false;
-    function includeDeletion() {
-      if (!replacement || body) return true;
-      if (context !== replacement) context = replacement + context;
-      room = available - Math.max(contextBudget, context.length);
-      return room >= Math.max(40, maxChars / 4);
-    }
+    let opening = '';
     function flush(offset, advance = true) {
-      // Only an adjacent replacement carries the full deletion into an anchored batch.
-      if (!added && !replacement) unanchoredDeletion = true;
       let title = label;
       if (offset !== undefined) {
-        partial.add(chunks.length);
+        partial.set(chunks.length, 'fragment');
         title = ' [partial line at ' + offset + ']' + label;
+      }
+      if (!added) {
+        partial.set(chunks.length, 'deleted');
+        title += ' [LEFT only]';
       }
       const left = removed ? old : old - 1;
       const right = added ? next : next - 1;
       const range = '@@ -' + left + ',' + removed + ' +' + right + ',' + added + ' @@';
-      chunks.push(header + range + title + context + '\n' + body);
-      room = available - contextBudget;
+      const extra = replacement && added && !context.includes(replacement) ? replacement : '';
+      chunks.push(header + range + title + context + extra + opening + '\n' + body);
       context = '';
       // The next reviewer sees both sides of the boundary. Keep this excerpt
       // outside the diff body so it creates no competing anchors or edits.
       if (contextBudget) {
-        const tail = body.slice(-Math.floor((contextBudget - 32) / 6));
+        const tail = body.slice(-Math.floor((contextBudget / 2 - 32) / 6));
         context = ' [preceding context only: ' + JSON.stringify(tail) + ']';
       }
       if (advance) {
@@ -90,19 +86,27 @@ function splitLargeFile(section, maxChars, chunks, partial) {
         if (prefix !== '-') deletionStart = -1;
         else if (deletionStart < 0) deletionStart = row.index;
       } else if (split && deletionStart >= 0) {
-        // A trailing excerpt cannot establish what a replacement removed.
+        // Every deleted row is reviewed on the LEFT. Carry small deletions
+        // into the replacement as well, but never replicate a huge old line.
         const deletion = hunk.slice(deletionStart, row.index);
         if (body && deletion.length > body.length) flush();
-        const tag = contextBudget ? ' [preceding context only: ' : ' [removed: ';
-        replacement = tag + JSON.stringify(deletion) + ']';
+        const budget = Math.floor(contextBudget / 3);
+        if (budget) {
+          const full = deletion.length <= budget ? JSON.stringify(deletion) : '';
+          const excerpt = full && full.length + 20 <= budget
+            ? full : JSON.stringify(deletion.slice(0, Math.floor((budget - 32) / 6)));
+          replacement = ' [removed start: ' + excerpt + ']';
+        }
         deletionStart = -1;
       }
       if (split && body && body.length + line.length > room) flush();
-      if (!includeDeletion()) return false;
       if (split && line.length > room) {
         // A minified line may span many requests. Keep one real line number.
         for (let start = 1; start < text.length;) {
-          if (start > 1 && !includeDeletion()) return false;
+          if (start > 1 && contextBudget >= 256) {
+            const head = text.slice(1, 1 + Math.floor((contextBudget / 6 - 24) / 6));
+            opening = ' [line start: ' + JSON.stringify(head) + ']';
+          }
           let end = Math.min(text.length, start + room - suffix.length - 1);
           if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
           body = prefix + text.slice(start, end) + (end === text.length ? suffix : '');
@@ -111,6 +115,7 @@ function splitLargeFile(section, maxChars, chunks, partial) {
           flush(start - 1, end === text.length);
           start = end;
         }
+        opening = '';
       } else {
         if (split) body += line;
         removed += left;
@@ -118,7 +123,6 @@ function splitLargeFile(section, maxChars, chunks, partial) {
       }
     }
     if (body) flush();
-    if (unanchoredDeletion) return false;
     if (old + removed - firstOld !== Number(match[2] ?? 1) ||
         next + added - firstNew !== Number(match[4] ?? 1)) return false;
     if (!split) chunk += hunk;
@@ -133,12 +137,10 @@ function splitDiffForReview(diff, maxChars) {
   if (!diff.startsWith('diff --git ')) return null;
   const sections = diff.split(/(?<=\n)(?=diff --git )/);
   const chunks = [];
-  const partial = new Set();
+  const partial = new Map();
   fragments.set(chunks, partial);
   let chunk = '';
   for (const section of sections) {
-    // Whole hunks can also lack a right-side anchor, even in a small file.
-    if (/^@@ -\d+(?:,\d+)? \+\d+,0 @@/m.test(section)) return null;
     if (section.length > maxChars) {
       if (chunk) chunks.push(chunk);
       if (!splitLargeFile(section, maxChars, chunks, partial)) return null;
@@ -192,9 +194,15 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
   for (const [index, diff] of chunks.entries()) {
     const review = reviews[index];
     // A replacement for a fragment would overwrite the entire original line.
-    const partial = fragments.get(chunks)?.has(index);
+    const partial = fragments.get(chunks)?.get(index);
     for (const finding of review.findings) {
-      findings.push(partial ? { ...finding, suggestion: '' } : finding);
+      if (partial === 'deleted') {
+        // A left-side number must never attach to an unrelated RIGHT line.
+        findings.push({ ...finding, line: 0, startLine: 0, suggestion: '',
+          message: 'Deleted line ' + finding.line + ': ' + finding.message });
+      } else {
+        findings.push(partial ? { ...finding, suggestion: '' } : finding);
+      }
     }
     const { lineMap } = partitionByAnchor([], diff);
     for (const row of normalizeImpactFollowUp(previousImpact, review.followUp, lineMap)) {

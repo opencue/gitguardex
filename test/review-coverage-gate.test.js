@@ -34,7 +34,7 @@ test('a minified line keeps every character, its path and its anchor, without a 
   const oversized = fileDiff('last.js', body);
   const chunks = splitDiffForReview(valid + oversized, 180_000);
   assert.equal(chunks[0], valid);
-  assert.match(chunks[1], /@@ -1,1 \+0,0 @@\n-old\n$/);
+  assert.match(chunks[1], /@@ -1,1 \+0,0 @@ \[LEFT only\]\n-old\n$/);
   assert.ok(chunks.length > 8);
   for (const part of chunks.slice(2)) {
     assert.ok(part.length <= 180_000);
@@ -66,19 +66,38 @@ test('replacement batches retain the entire deletion even beyond the trailing ex
   }
 });
 
-test('unrepresentable replacements and deletions without a right-side anchor fail closed', () => {
+test('large deletions are reviewed on the left, never attached as right-side suggestions', () => {
   const deletion = '-' + 'x'.repeat(180_000) + '\n';
   const header = 'diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n';
-  assert.equal(splitDiffForReview(header + '@@ -1 +1 @@\n' + deletion + '+new\n', 180_000), null);
-  assert.equal(splitDiffForReview(header + '@@ -1 +0,0 @@\n' + deletion, 180_000), null);
+  const chunks = splitDiffForReview(header + '@@ -1 +0,0 @@\n' + deletion, 180_000);
+  assert.ok(chunks.every((part) => part.includes('[LEFT only]')));
+  const reviews = chunks.map(() => ({ findings: [] }));
+  reviews[0].findings.push({ path: 'app.js', line: 1, severity: 'high', message: 'Guard removed' });
+  const { findings } = combineReviewBatches(chunks, reviews, []);
+  assert.equal(findings[0].line, 0);
+  assert.equal(evaluateReviewGate(findings).clean, false);
   const removed = header + '@@ -1 +0,0 @@\n-guard();\n';
-  assert.equal(splitDiffForReview(removed + fileDiff('other.js', 'a'.repeat(100)), 200), null);
+  assert.equal(splitDiffForReview(removed + fileDiff('other.js', 'a'.repeat(100)), 200)[0], removed);
+});
+
+test('both sides of a minified search index replacement reach the reviewer intact', () => {
+  const old = 'before' + 'x'.repeat(810_000);
+  const next = 'after' + 'y'.repeat(830_000);
+  const chunks = splitDiffForReview(fileDiff('search.json', next).replace('-old', '-' + old), 180_000);
+  assert.ok(chunks.every((part) => part.length <= 180_000));
+  const bodies = chunks.map((part) => part.slice(part.indexOf('\n', part.indexOf('@@')) + 1));
+  const side = (prefix) => bodies.filter((line) => line[0] === prefix).map((line) => line.slice(1)).join('');
+  assert.equal(side('-'), old + '\n');
+  assert.equal(side('+'), next + '\n');
+  assert.match(chunks.at(-1), /\[line start: "after/);
+  assert.match(chunks.at(-1), /\[removed start: "-before/);
 });
 
 test('a split deletion needs context in its own batch when an unchanged row breaks the replacement', () => {
   const header = 'diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n@@ -1,2 +1,2 @@\n';
   const addition = '+' + 'a'.repeat(300) + '\n';
-  assert.equal(splitDiffForReview(header + '-guard();\n ' + 'x'.repeat(80) + '\n' + addition, 200), null);
+  const separated = splitDiffForReview(header + '-guard();\n ' + 'x'.repeat(80) + '\n' + addition, 200);
+  assert.match(separated[0], /\[LEFT only\]\n-guard/);
   const chunks = splitDiffForReview(header + '-guard();\n context\n' + addition, 200);
   assert.match(chunks[0], /@@ -1,2 \+1,1 @@\n-guard\(\);\n context\n$/);
 });
