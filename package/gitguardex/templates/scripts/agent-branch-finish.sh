@@ -40,7 +40,7 @@ heavy_local_off() {
     try {
       const file = path.join(config, "gitguardex", "heavy.env");
       const data = new TextDecoder("utf-8", { fatal: true }).decode(require("node:fs").readFileSync(file));
-      if (!/^\s*GUARDEX_HEAVY_LOCAL=0\s*$/m.test(data)) process.exit(42);
+      if (!data.split(/[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]/).some(line => line.trim() === "GUARDEX_HEAVY_LOCAL=0")) process.exit(42);
     } catch (error) {
       if (error.code === "ENOENT") process.exit(42);
     }
