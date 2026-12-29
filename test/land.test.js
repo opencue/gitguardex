@@ -317,14 +317,26 @@ test('focus checks select matching paths once, before the mandatory gate', (t) =
   assert.equal(fs.readFileSync(mark, 'utf8'), 'focus\ngate\n');
 });
 
+test('a cleanup error after a confirmed merge is a warning, not a failed landing', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b' });
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
+  const result = f.land(work, '--check', 'mkdir "' + marker + '"');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stderr, /could not remove repair marker/);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+});
+
 test('a successful mandatory focus runs once before the remaining checks', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'b.txt': 'b' });
   const mark = f.at('count');
-  const command = 'echo x >> ' + mark;
+  const command = 'sleep 0.3; echo x >> ' + mark;
   f.git(work, 'config', 'guardex.landFocus', 'b.txt ' + command);
-  f.git(work, 'config', 'guardex.landCheck', command);
-  const result = f.land(work, '--check', 'test -s ' + mark);
+  f.git(work, 'config', 'guardex.landCheck', 'test -s ' + mark);
+  f.git(work, 'config', '--add', 'guardex.landCheck', command);
+  const result = f.land(work);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(fs.readFileSync(mark, 'utf8'), 'x\n');
 });
