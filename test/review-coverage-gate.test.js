@@ -66,11 +66,21 @@ test('replacement batches retain the entire deletion even beyond the trailing ex
   }
 });
 
-test('an unrepresentable replacement fails closed while a pure deletion can still split', () => {
+test('unrepresentable replacements and deletions without a right-side anchor fail closed', () => {
   const deletion = '-' + 'x'.repeat(180_000) + '\n';
   const header = 'diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n';
   assert.equal(splitDiffForReview(header + '@@ -1 +1 @@\n' + deletion + '+new\n', 180_000), null);
-  assert.ok(splitDiffForReview(header + '@@ -1 +0,0 @@\n' + deletion, 180_000).length > 1);
+  assert.equal(splitDiffForReview(header + '@@ -1 +0,0 @@\n' + deletion, 180_000), null);
+  const removed = header + '@@ -1 +0,0 @@\n-guard();\n';
+  assert.equal(splitDiffForReview(removed + fileDiff('other.js', 'a'.repeat(100)), 200), null);
+});
+
+test('a split deletion needs context in its own batch when an unchanged row breaks the replacement', () => {
+  const header = 'diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n@@ -1,2 +1,2 @@\n';
+  const addition = '+' + 'a'.repeat(300) + '\n';
+  assert.equal(splitDiffForReview(header + '-guard();\n ' + 'x'.repeat(80) + '\n' + addition, 200), null);
+  const chunks = splitDiffForReview(header + '-guard();\n context\n' + addition, 200);
+  assert.match(chunks[0], /@@ -1,2 \+1,1 @@\n-guard\(\);\n context\n$/);
 });
 
 test('split hunks retain old and new counters, context, literal headers and later hunks', () => {

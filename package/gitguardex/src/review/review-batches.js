@@ -39,6 +39,7 @@ function splitLargeFile(section, maxChars, chunks, partial) {
     let context = '';
     let deletionStart = -1;
     let replacement = '';
+    let unanchoredDeletion = false;
     function includeDeletion() {
       if (!replacement || body) return true;
       if (context !== replacement) context = replacement + context;
@@ -46,6 +47,8 @@ function splitLargeFile(section, maxChars, chunks, partial) {
       return room >= Math.max(40, maxChars / 4);
     }
     function flush(offset, advance = true) {
+      // Only an adjacent replacement carries the full deletion into an anchored batch.
+      if (!added && !replacement) unanchoredDeletion = true;
       let title = label;
       if (offset !== undefined) {
         partial.add(chunks.length);
@@ -115,6 +118,7 @@ function splitLargeFile(section, maxChars, chunks, partial) {
       }
     }
     if (body) flush();
+    if (unanchoredDeletion) return false;
     if (old + removed - firstOld !== Number(match[2] ?? 1) ||
         next + added - firstNew !== Number(match[4] ?? 1)) return false;
     if (!split) chunk += hunk;
@@ -133,6 +137,8 @@ function splitDiffForReview(diff, maxChars) {
   fragments.set(chunks, partial);
   let chunk = '';
   for (const section of sections) {
+    // Whole hunks can also lack a right-side anchor, even in a small file.
+    if (/^@@ -\d+(?:,\d+)? \+\d+,0 @@/m.test(section)) return null;
     if (section.length > maxChars) {
       if (chunk) chunks.push(chunk);
       if (!splitLargeFile(section, maxChars, chunks, partial)) return null;

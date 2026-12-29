@@ -414,7 +414,7 @@ test('complete review batches raw unverifiable snapshots and oversized remaining
         assert.match(text, /Repeated snapshot text/);
         assert.doesNotMatch(text, /Validated Drizzle PostgreSQL v7 snapshot delta/);
       } else {
-        assert.equal(text.match(/export const n = 0;/g).length, 14_000);
+        assert.equal(text.match(/^\+export const n = 0;$/gm).length, 14_000);
       }
     });
   }
