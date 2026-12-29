@@ -111,9 +111,9 @@ function settings(root, options) {
   return {
     checks: [...configList(root, 'landCheck'), ...options.checks],
     focus: configList(root, 'landFocus').map((rule) => {
-      const match = /^(\S+)\s+(.+)$/.exec(rule);
+      const match = /^(?:"([^"]+)"|([^"\s]\S*))\s+(.+)$/.exec(rule);
       if (!match) throw new Stop(USAGE_ERROR, 'guardex.landFocus needs a git pathspec and a command');
-      return { pathspec: match[1], command: match[2] };
+      return { pathspec: match[1] ?? match[2], command: match[3] };
     }),
     serial: configList(root, 'landSerial'),
     prepare: configList(root, 'landPrepare').at(-1),
@@ -182,6 +182,9 @@ function checkInvocation(root, base, command) {
       throw new Stop(78, `not merged. ${script} must be an unchanged executable from the base`);
     // Execute only the immutable base blob, never reopen the mutable checkout after validation.
     const blob = execFileSync('git', ['cat-file', 'blob', base + ':' + script], { cwd: root });
+    // Snapshot launchers must locate the checkout through cwd, not their temporary filename.
+    if (/dirname[^\n]*(?:BASH_SOURCE|\$0|\$\{0\})/.test(blob.toString()))
+      throw new Stop(78, 'remote-check.sh must resolve the root from cwd (git rev-parse --show-toplevel)');
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-remote-'));
     return { command: path.join(temp, 'remote-check.sh'), blob, temp,
       args: [...remote[1].split(' ').filter(Boolean), remote[2] ?? remote[3]] };
@@ -554,7 +557,9 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
-  const allowed = new Set(changedFiles(root, base, head, paths).filter((file) =>
+  const candidates = new Set(git(root, ['diff', '-z', '--name-only', '--find-renames', '--diff-filter=AM',
+    base, head]).out.split('\0'));
+  const allowed = new Set(changedFiles(root, base, head, paths).filter((file) => candidates.has(file) &&
     /(?:^|\/)src\/.+\.(?:[cm]?[jt]sx?|css|vue|svelte)$/.test(file) &&
     !/(?:^|\/)\.|(?:^|[\/._-])(?:cy|e2e|cypress|setup|conftest|makefile|tools?|tests?|specs?|scripts?|gates?|preflight|config|fixtures?|migrations?|workflows?|ci)(?:[\/._-]|$)/i.test(file) &&
     !/(?:Tests?|Spec|Config|Gate)\.[^.]+$/.test(file)
@@ -587,6 +592,7 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
     }
     if (!edits.length || edits.length > 20) return false;
     const seen = new Set();
+    const expected = new Map();
     git(root, ['worktree', 'add', '-q', '--detach', dir, head]);
     for (const edit of edits) {
       const { path: file, line, startLine, suggestion } = edit;
@@ -601,19 +607,22 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
       const source = path.join(dir, file);
       if (!fs.existsSync(source) || fs.realpathSync(source) !== source || !fs.statSync(source).isFile())
         return false;
-      const text = fs.readFileSync(source, 'utf8');
-      if (/[\0\uFFFD]|\b(?:describe|test|it)\s*[.(]/.test(text)) return false;
+      const text = expected.get(file) ?? execFileSync('git', ['cat-file', 'blob', head + ':' + file],
+        { cwd: root, encoding: 'utf8' });
+      if (/[\0\uFFFD]|(?<![\w$.])(?:describe|test|it)\s*[.(]/.test(text)) return false;
       const contents = text.split('\n');
       if (line > contents.length) return false;
       contents[line - 1] = suggestion + (contents[line - 1].endsWith('\r') ? '\r' : '');
-      fs.writeFileSync(source, contents.join('\n'));
+      expected.set(file, contents.join('\n'));
     }
+    for (const [file, text] of expected) fs.writeFileSync(path.join(dir, file), text);
     git(dir, ['add', '-u']);
     const tree = git(dir, ['write-tree']).out;
     const changes = lines(git(dir, ['-c', 'core.quotePath=false', 'diff', '--raw', '--no-renames', head, tree]).out);
     if (!changes.length || changes.some((change) => {
       const match = /^:100644 100644 \w+ \w+ M\t(.+)$/.exec(change);
-      return !match || !allowed.has(match[1]);
+      return !match || !expected.has(match[1]) ||
+        execFileSync('git', ['cat-file', 'blob', tree + ':' + match[1]], { cwd: dir, encoding: 'utf8' }) !== expected.get(match[1]);
     })) return false;
     git(dir, ['commit', '-qm', 'Fix issues found by the landing gate']);
     const fixed = git(dir, ['rev-parse', 'HEAD']).out;

@@ -306,9 +306,9 @@ git merge -q --no-commit --no-ff origin/main && git mv "$new" "db/2_\${new#db/1_
 
 test('focus checks select matching paths once, before the mandatory gate', (t) => {
   const f = fixture(t);
-  const work = f.branch('work', { 'web/a.js': 'a' });
+  const work = f.branch('work', { 'web app/a.js': 'a' });
   const mark = f.at('order');
-  for (const spec of ['web', '*.js'])
+  for (const spec of ['"web app"', '"web app/*.js"'])
     f.git(work, 'config', '--add', 'guardex.landFocus', spec + ' echo focus >> ' + mark);
   f.git(work, 'config', '--add', 'guardex.landFocus', 'api exit 12');
   f.git(work, 'config', 'guardex.landCheck', 'echo gate >> ' + mark);
