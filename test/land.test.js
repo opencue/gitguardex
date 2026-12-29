@@ -498,13 +498,17 @@ test('cloud repair allowance survives discarded worktrees after inconclusive che
   const f = cloudFixture(t, { 'src/latest.js': 'b' });
   fs.writeFileSync(f.at('review.json.steps'), '');
   f.git(f.server, 'config', 'guardex.landFixLimit', '2');
-  f.git(f.server, 'config', 'guardex.landCheck', 'if grep -q step src/latest.js; then exit 96; else exit 1; fi');
   assert.equal(f.gx(f.work, 'ship', '--autofix', '--cloud').status, 0);
   for (const count of [1, 2]) {
+    // The worker publishes each repair before its checks. On restart
+    // fail that published head, then simulate an outage on the next fix.
+    f.git(f.server, 'config', 'guardex.landCheck',
+      'if grep -q step' + count + ' src/latest.js; then exit 96; else exit 1; fi');
     const result = f.watch();
     assert.equal(result.status, 96, result.stderr + result.stdout);
-    assert.equal(JSON.parse(fs.readFileSync(f.record(), 'utf8')).repairs, count);
+    assert.equal(JSON.parse(fs.readFileSync(f.record(), 'utf8')).repairs, count, result.stderr + result.stdout);
   }
+  f.git(f.server, 'config', 'guardex.landCheck', 'false');
   assert.equal(f.watch().status, 1);
   assert.equal(fs.readFileSync(f.at('review.json.steps'), 'utf8'), 'xx');
   assert.equal(f.github().prs[0].isDraft, true);

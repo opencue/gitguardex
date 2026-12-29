@@ -1039,12 +1039,12 @@ async function landBranch(options, cwd = process.cwd()) {
     if (options.autofix && !/^[123]$/.test(limit))
       throw new Stop(USAGE_ERROR, 'guardex.landFixLimit must be 1, 2 or 3');
     let used = options.worker?.repairs ?? 0;
-    let applied;
     const requiredFocus = new Set();
     // Bind the repair budget and checks to the repaired lineage across both
     // foreground and background retries. Never execute commands from a log.
     const marker = path.join(state, 'fix.log');
     let record = fs.existsSync(marker) ? JSON.parse(fs.readFileSync(marker, 'utf8')) : undefined;
+    let history = record;
     while (record !== undefined) {
       if (!record || typeof record !== 'object' || !Array.isArray(record.retained))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
@@ -1053,16 +1053,21 @@ async function landBranch(options, cwd = process.cwd()) {
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
       // Only a pending marker with the unchanged pre-merge head proves
       // that an interrupted fast-forward did not apply this repair.
-      if (record.pendingAt && record.pendingAt === git(root, ['rev-parse', 'HEAD']).out) {
-        record = record.previous;
-        writeRepairMarker(marker, record);
-        continue;
+      if (record === history && record.pendingAt) {
+        if (record.pendingAt === git(root, ['rev-parse', 'HEAD']).out) {
+          record = history = record.previous;
+          writeRepairMarker(marker, history);
+          continue;
+        }
       }
       const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
       if (!ancestry.ok && ancestry.status !== 1)
         throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
       if (ancestry.ok) {
-        applied = record;
+        if (record === history && record.pendingAt) {
+          delete record.pendingAt;
+          writeRepairMarker(marker, history);
+        }
         used = Math.max(used, repairs);
         const remaining = new Set(retained);
         for (const command of [...config.checks, ...config.focus.map((rule) => rule.command)])
@@ -1097,8 +1102,8 @@ async function landBranch(options, cwd = process.cwd()) {
             review.hunter === 'unavailable' || checks.some(({ code }) => NOT_RUN.has(code))) throw error;
         assertUntouched(root, checkoutBranch, head);
         openPullRequest(context); // Look up an existing PR for holds; never creates a PR.
-        applied = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, applied);
-        if (!applied) throw error;
+        history = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, history);
+        if (!history) throw error;
         used++;
         say('agent repaired the branch; checking the new commit from the start');
         continue;

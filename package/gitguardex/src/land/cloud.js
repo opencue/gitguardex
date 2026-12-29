@@ -121,7 +121,13 @@ async function dispatch(server, raw = '1', single) {
   const pendingJobs = pending(dir);
   if (!pendingJobs.length) return;
   const count = capacity(Number(raw), available());
-  if (!count) throw new Error('insufficient available memory; jobs remain queued');
+  if (!count) {
+    // Terminal cleanup does not start checks. Re-read under the job lock
+    // before acting: a new submission could replace a finished record.
+    const done = pendingJobs.find(({ file }) => readJob(file)?.finished === true);
+    if (done) return watch(server, done.file);
+    throw new Error('insufficient available memory; jobs remain queued');
+  }
   if (single) {
     // Serialize only the reservation. Every child keeps its own durable
     // ticket until its checks stop, independent of the dispatcher's life.
@@ -219,9 +225,10 @@ async function dashboard(dir, options, remote) {
   } while (live);
 }
 
-async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
+async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupOnly) {
   let ticket;
   const next = pending(dir).find(({ file }) => {
+    if (cleanupOnly && file !== cleanupOnly) return false;
     if (process.env.GUARDEX_LAND_ITEM && path.basename(file) !== process.env.GUARDEX_LAND_ITEM) return false;
     ticket = lock(dir, path.basename(file, '.json'));
     if (!ticket) return false;
@@ -242,6 +249,7 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       throw error;
     }
     const { branch } = job;
+    if (cleanupOnly && job.finished !== true) return;
     job.id ??= crypto.randomUUID();
     // Rotate before any network call. A missing credential for one job must
     // not starve other PRs. Terminal records only retry worktree cleanup.
