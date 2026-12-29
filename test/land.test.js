@@ -602,6 +602,10 @@ test('ship hands off a draft and jobs reports a hold, then the final result', (t
   fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
   assert.equal(f.watch().status, 0);
   assert.equal(jobs()[0].state, 'held');
+  fs.writeFileSync(f.at('gh.json'), '{');
+  assert.notEqual(f.watch().status, 0);
+  assert.equal(jobs()[0].state, 'held');
+  assert.equal(jobs()[0].attempts, 0);
   delete data.prs[0].reviewDecision;
   fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
   f.git(f.server, 'config', 'guardex.landWorkers', '21');
@@ -927,7 +931,8 @@ test('three repairs each require another check and cannot be refilled by restart
   const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
   const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
   fs.mkdirSync(path.dirname(marker), { recursive: true });
-  fs.writeFileSync(marker, JSON.stringify({ fixed: f.git(other, 'rev-parse', 'HEAD'), retained: [], repairs: 3 }));
+  const unrelated = { fixed: f.git(other, 'rev-parse', 'HEAD'), retained: [], repairs: 3 };
+  fs.writeFileSync(marker, JSON.stringify(unrelated));
   fs.writeFileSync(f.at('review.json.steps'), '');
   f.git(work, 'config', 'guardex.landFixLimit', '3');
   const attempt = () => f.land(work, '--autofix', '--check', 'echo x >> ' + f.at('runs') + '; false');
@@ -939,7 +944,11 @@ test('three repairs each require another check and cannot be refilled by restart
   const saved = JSON.parse(fs.readFileSync(marker, 'utf8'));
   assert.equal(saved.previous.repairs, 2);
   assert.equal(saved.previous.previous.repairs, 1);
-  assert.equal(saved.previous.previous.previous, undefined);
+  assert.equal(saved.previous.previous.previous.fixed, f.git(other, 'rev-parse', 'HEAD'));
+  let full;
+  for (let i = 0; i < 64; i++) full = { ...unrelated, previous: full };
+  fs.writeFileSync(marker, JSON.stringify(full));
+  assert.match(attempt().stderr, /repair history full/);
   // An interrupted fast-forward can leave an unreachable (even pruned)
   // commit above the applied marker. It must not restore the fix budget.
   const missing = { fixed: 'f'.repeat(40), retained: [], previous: saved };

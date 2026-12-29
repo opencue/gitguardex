@@ -1053,7 +1053,7 @@ async function landBranch(options, cwd = process.cwd()) {
     let record = fs.existsSync(marker) ? JSON.parse(fs.readFileSync(marker, 'utf8')) : undefined;
     let history = record;
     const ancestors = new Set();
-    const lineage = [];
+    let historySize = 0;
     while (record !== undefined) {
       if (!record || typeof record !== 'object' || !Array.isArray(record.retained))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
@@ -1088,7 +1088,6 @@ async function landBranch(options, cwd = process.cwd()) {
           delete record.pendingAt;
           writeRepairMarker(marker, history);
         }
-        if (!ancestors.has(fixed)) lineage.push(record);
         ancestors.add(fixed);
         used = Math.max(used, repairs, ancestors.size);
         const remaining = new Set(retained);
@@ -1097,11 +1096,9 @@ async function landBranch(options, cwd = process.cwd()) {
         if (remaining.size)
           throw new Stop(NEEDS_WORK, 'restore the configured focused checks required by the repair');
       }
+      historySize++;
       record = record.previous;
     }
-    // A rewritten branch starts a different lineage. Carry only reachable
-    // repairs into the next marker, newest first, not every prior rewrite.
-    history = lineage.reduceRight((previous, entry) => ({ ...entry, previous }), undefined);
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);
       // Not origin/main as it is now: another session may have fetched a newer one since the merge.
@@ -1126,7 +1123,12 @@ async function landBranch(options, cwd = process.cwd()) {
             review.hunter === 'unavailable' || checks.some(({ code }) => NOT_RUN.has(code))) throw error;
         assertUntouched(root, checkoutBranch, head);
         openPullRequest(context); // Look up an existing PR for holds; never creates a PR.
+        // A restored branch must retain its checks and budget. Bound growth
+        // across rewrites without evicting any lineage or blocking manual fixes.
+        if (historySize >= 64)
+          throw new Stop(NEEDS_WORK, 'repair history full; fix manually and land without --autofix');
         history = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, history);
+        historySize++;
         if (!history) throw error;
         used++;
         say('agent repaired the branch; checking the new commit from the start');

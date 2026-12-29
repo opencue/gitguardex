@@ -361,13 +361,13 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupO
       else fs.rmSync(file);
     };
     if (job.finished) return finish(undefined, job.notification ? 'stopped' : 'unknown');
-    delete job.held;
-    job.attempts++;
-    save(file, job);
     let pr;
     try {
       pr = hub.list(branch, 'open').find((item) => item.number === job.number && !item.isCrossRepository);
     } catch (error) {
+      if (job.held) throw error;
+      job.attempts++;
+      save(file, job);
       if (job.attempts >= 12) finish('GitHub lookup retries exhausted');
       throw error;
     }
@@ -388,10 +388,12 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupO
     }
     if (/guardex:merge-hold/.test(pr.body || '') || pr.reviewDecision === 'CHANGES_REQUESTED') {
       job.held = true;
-      job.attempts--;
       save(file, job);
       return;
     }
+    delete job.held;
+    job.attempts++;
+    save(file, job);
     if (job.attempts > 12) {
       finish('retries exhausted');
       throw blocked('cloud retries exhausted; resubmit the draft');
