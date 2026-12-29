@@ -501,7 +501,8 @@ async function bringUpToDate(context) {
     const tree = git(root, ['rev-parse', 'HEAD^{tree}']).out;
     // An already pushed head may still be reviewed to obtain a repair.
     if (context.rejectedTrees.has(tree) ||
-        (context.sharedRejections?.has(tree) && existing.headRefOid !== git(root, ['rev-parse', 'HEAD']).out))
+        ((context.unresolved.has(tree) || context.sharedRejections?.has(tree)) &&
+          existing?.headRefOid !== git(root, ['rev-parse', 'HEAD']).out))
       throw new Stop(NEEDS_WORK, 'Smart landing would repeat a rejected tree');
   }
   // Keep the old head plus push intent on disk until GitHub confirms it.
@@ -560,6 +561,11 @@ async function mergePullRequest(context, checkedBase, head) {
     if (!pr) throw new Error('the new pull request was not found');
   }
   let merge = { ok: false };
+  const tree = context.sharedRejections && git(root, ['rev-parse', head + '^{tree}']).out;
+  const assertAccepted = () => {
+    if (context.sharedRejections?.has(tree))
+      throw new Stop(NEEDS_WORK, 'A previous review rejected this content; a matching change is required');
+  };
   // GitHub needs a moment before it can merge a new pull request, and another to say that it did.
   for (let refused = 0, asked = 0, pending = 0; ; ) {
     if (!merge.ok) {
@@ -575,6 +581,7 @@ async function mergePullRequest(context, checkedBase, head) {
           context.worker.promoting = true;
           context.checkpoint();
         }
+        assertAccepted();
         try {
           hub.ready(pr.number);
         } catch (error) {
@@ -586,8 +593,7 @@ async function mergePullRequest(context, checkedBase, head) {
         context.draft = false;
       }
       if (context.worker) openPullRequest(context);
-      if (context.sharedRejections?.has(git(root, ['rev-parse', head + '^{tree}']).out))
-        throw new Stop(NEEDS_WORK, 'A previous review rejected this content; a matching change is required');
+      assertAccepted();
       merge = hub.merge(pr.number, head);
     }
     const now = hub.view(pr.number);
@@ -765,7 +771,10 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
     const marker = path.join(state, 'fix.log');
     // Keep the prior marker until HEAD proves the new repair was applied.
     const record = { fixed, repairs, retained: [...requiredFocus].map(focusKey), previous };
-    if (context.smart) record.smart = true;
+    if (context.smart) {
+      record.smart = true;
+      record.pr = context.smart.pr;
+    }
     writeRepairMarker(marker, { ...record, pendingAt: head });
     const priorCount = worker?.repairs ?? 0;
     // Charge a validated repair commit before applying it to the disposable
@@ -1093,8 +1102,12 @@ async function landBranch(options, cwd = process.cwd()) {
     let incompleteHead;
     const ancestors = new Set();
     const rejectionMarker = path.join(state, 'rejected.log');
+    const parents = [];
     if (options.smart) {
-      const trees = fs.existsSync(rejectionMarker) ? JSON.parse(fs.readFileSync(rejectionMarker, 'utf8')) : [];
+      const saved = fs.existsSync(rejectionMarker) ? JSON.parse(fs.readFileSync(rejectionMarker, 'utf8')) : [];
+      const trees = Array.isArray(saved) ? saved : saved?.trees;
+      if (!Array.isArray(saved) && (!Number.isSafeInteger(saved?.pr) || saved.pr < 1))
+        throw new Stop(NEEDS_WORK, 'invalid rejected tree marker');
       if (!Array.isArray(trees) || trees.some((tree) => typeof tree !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)))
         throw new Stop(NEEDS_WORK, 'invalid rejected tree marker');
       // Repaired parents cannot recur. An unresolved review can be retried
@@ -1108,8 +1121,15 @@ async function landBranch(options, cwd = process.cwd()) {
         }
         context.rejectionPr = number;
         context.sharedRejections = require('../review/smart').rejectedTrees(common, number);
+        // Legacy arrays protect an unpublished head. Their original PR already
+        // has the shared rejection, so never import them into an unknown PR.
+        if (saved.pr !== number) context.unresolved.clear();
         for (const tree of context.unresolved) context.sharedRejections.add(tree);
-        for (const tree of context.rejectedTrees) context.sharedRejections.add(tree);
+        context.rejectedTrees.clear();
+        for (const parent of parents) {
+          if (parent.pr === undefined || parent.pr === number) context.rejectedTrees.add(parent.tree);
+          if (parent.pr === number) context.sharedRejections.add(parent.tree);
+        }
       };
     }
     let historySize = 0;
@@ -1146,8 +1166,11 @@ async function landBranch(options, cwd = process.cwd()) {
       }
       // Older markers only identify the rejected tree through the repair's
       // parent. A rewind changes the budget, but not that rejection.
-      if (context.rejectedTrees && (ancestry.ok || (ancestry.status === 1 && !record.pendingAt)))
-        context.rejectedTrees.add(git(root, ['rev-parse', fixed + '^1^{tree}']).out);
+      if (context.rejectedTrees && (ancestry.ok || (ancestry.status === 1 && !record.pendingAt))) {
+        const tree = git(root, ['rev-parse', fixed + '^1^{tree}']).out;
+        parents.push({ tree, pr: record.pr });
+        context.rejectedTrees.add(tree);
+      }
       if (ancestry.ok) {
         if (record === history && record.pendingAt) {
           delete record.pendingAt;
@@ -1198,7 +1221,7 @@ async function landBranch(options, cwd = process.cwd()) {
       if (options.smart && review.primaryBlocked) {
         context.sharedRejections.add(tree);
         context.unresolved.add(tree);
-        writeRepairMarker(rejectionMarker, [...context.unresolved]);
+        writeRepairMarker(rejectionMarker, { pr: context.rejectionPr, trees: [...context.unresolved] });
       }
       try {
         report(checks, review);
@@ -1217,6 +1240,7 @@ async function landBranch(options, cwd = process.cwd()) {
         historySize++;
         if (!history) throw error;
         context.rejectedTrees?.add(tree);
+        context.sharedRejections?.add(tree);
         used++;
         if (options.smart) round--; // A repair is not a base-movement retry.
         say('agent repaired the branch; checking the new commit from the start');

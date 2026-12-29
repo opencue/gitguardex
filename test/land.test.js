@@ -955,21 +955,85 @@ test('smart draft rechecks a repaired head before merging it', (t) => {
   assert.equal(f.main('show', 'main:src/latest.js'), 'fixed');
 });
 
+function cleanSmartReview(f, setup = '') {
+  const stub = f.at('smart-clean.cjs');
+  const review = require.resolve('../package/gitguardex/src/review/pull-request');
+  fs.writeFileSync(stub, `
+    ${setup}
+    if (process.argv[3] === 'smart')
+      require(${JSON.stringify(review)}).runPrReview = () => ({ posted: true, findings: [], bugHunter: { status: 'clean' } });
+  `);
+  f.env.NODE_OPTIONS = '--require=' + stub;
+}
+
 test('smart land refuses a clean review of content rejected by finish', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'fixed' });
   const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
   fs.mkdirSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree), { recursive: true });
-  const stub = f.at('smart-clean.cjs');
-  const review = require.resolve('../package/gitguardex/src/review/pull-request');
-  fs.writeFileSync(stub, `
-    if (process.argv[3] === 'smart')
-      require(${JSON.stringify(review)}).runPrReview = () => ({ posted: true, findings: [], bugHunter: { status: 'clean' } });
-  `);
-  f.env.NODE_OPTIONS = '--require=' + stub;
+  cleanSmartReview(f);
   const result = f.land(work, '--smart', '--check', 'true');
   assert.match(result.stderr, /previous review rejected this content/);
   assert.equal(f.github().prs[0].state, 'OPEN');
+});
+
+test('smart land leaves the draft untouched when rejected during the merge wait', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'fixed' });
+  const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
+  const rejected = path.join(f.repo, '.git/guardex/rejected-trees/1', tree);
+  cleanSmartReview(f, `
+    const queue = require(${JSON.stringify(require.resolve('../package/gitguardex/src/land/queue'))});
+    const read = queue.readTickets;
+    let reads = 0;
+    queue.readTickets = dir => {
+      if (dir.endsWith('/merges/main') && ++reads === 2)
+        require('node:fs').mkdirSync(${JSON.stringify(rejected)}, { recursive: true });
+      return read(dir);
+    };
+  `);
+  const result = f.land(work, '--smart', '--check', 'true');
+  assert.match(result.stderr, /previous review rejected this content/);
+  assert.equal(f.github().prs[0].isDraft, true);
+  assert.equal(f.github().prs[0].state, 'OPEN');
+});
+
+test('smart land shares a check-only repair parent even after successful cleanup', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'broken' });
+  const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true }));
+  cleanSmartReview(f);
+  const result = f.land(work, '--smart', '--check', 'grep -q fixed src/latest.js');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.ok(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree)));
+});
+
+test('smart land blocks republication without a PR but isolates a replacement PR', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'changed' });
+  const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'rejected.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  cleanSmartReview(f);
+  for (const saved of [[tree], { pr: 1, trees: [tree] }]) {
+    fs.writeFileSync(marker, JSON.stringify(saved));
+    assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
+    assert.equal(f.main('branch', '--list', 'work'), '');
+    assert.equal(f.github().prs.length, 0);
+  }
+  f.git(work, 'push', '-q', 'origin', 'work');
+  const pr = { number: 2, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u',
+    headRefOid: f.git(work, 'rev-parse', 'HEAD'), isDraft: true };
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [{ ...pr, number: 1 }] }));
+  const retry = f.land(work, '--smart', '--check', 'true');
+  assert.match(retry.stderr, /previous review rejected this content/);
+  assert.ok(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree)));
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [pr] }));
+  const result = f.land(work, '--smart', '--check', 'true');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/2', tree)), false);
 });
 
 test('smart resume rejects a rewound repair parent but retries an unapplied pending repair', (t) => {
