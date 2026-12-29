@@ -222,16 +222,29 @@ async function runReview({ root, state, head, baseRef, config, draft }) {
     return { ...JSON.parse(fs.readFileSync(kept, 'utf8')), log };
   }
   const job = path.join(state, 'review-job.json');
-  const out = path.join(state, 'review-result.json');
-  fs.rmSync(out, { force: true });
-  fs.writeFileSync(job, JSON.stringify({ repoRoot: root, diff, provider: config.reviewer, bugHunter, out }));
-  const code = await execute(process.execPath, [path.join(__dirname, 'review.js'), job], {
-    cwd: root,
-    log
-  });
-  if (code !== 0 || !fs.existsSync(out)) return { clean: false, failed: true, findings: [], log };
-  const result = JSON.parse(fs.readFileSync(out, 'utf8'));
-  if (result.clean) fs.renameSync(out, kept);
+  fs.writeFileSync(job, JSON.stringify({ repoRoot: root, diff, provider: config.reviewer }));
+  // Both provider calls block. Give each its own tracked process and output, but the same input.
+  const pass = async (name) => {
+    const out = path.join(state, `${name}-result.json`);
+    fs.rmSync(out, { force: true });
+    const args = [path.join(__dirname, 'review.js'), job, name, out];
+    const code = await execute(process.execPath, args, { cwd: root, log });
+    if (code !== 0 || !fs.existsSync(out)) return null;
+    return JSON.parse(fs.readFileSync(out, 'utf8'));
+  };
+  const [primary, hunter] = await Promise.all([pass('review'), bugHunter && pass('hunter')]);
+  const result = {
+    clean: primary?.clean === true && (!bugHunter || hunter?.hunter === 'clean'),
+    failed: !primary || (bugHunter && !hunter),
+    findings: [...(primary?.findings ?? []), ...(hunter?.findings ?? [])],
+    ...(bugHunter && { hunter: hunter?.hunter ?? 'unavailable' }),
+    primaryBlocked: primary?.clean === false
+  };
+  if (result.clean) {
+    const tmp = path.join(state, 'review-clean.tmp');
+    fs.writeFileSync(tmp, JSON.stringify(result));
+    fs.renameSync(tmp, kept);
+  }
   return { ...result, log };
 }
 
@@ -451,13 +464,12 @@ function report(checks, review) {
   for (const { severity, path: file, line, message } of review.findings)
     console.log(`  ${severity} ${file}:${line} ${message}`);
   if (review.hunter) say(`BugHunter: ${review.hunter}`);
-  if (!review.clean && !review.failed)
-    problems.push(review.hunter ? `BugHunter: ${review.hunter}` : 'the review found a critical or high problem');
+  if (review.primaryBlocked) problems.push('the review found a critical or high problem');
+  if (review.hunter && review.hunter !== 'clean') problems.push(`BugHunter: ${review.hunter}`);
   if (!problems.length) return;
-  const missingReview = review.failed || review.hunter === 'unavailable';
-  const noResult = missingReview || checks.some(({ code }) => NOT_RUN.has(code));
+  const hunterBlocked = review.hunter && !['clean', 'unavailable'].includes(review.hunter);
   const red = checks.some(({ code }) => code !== 0 && !NOT_RUN.has(code));
-  const code = red || (!review.clean && !missingReview) || !noResult ? RED : NO_RESULT;
+  const code = red || review.primaryBlocked || hunterBlocked ? RED : NO_RESULT;
   throw new Stop(code, `not merged.\n${problems.join('\n')}`);
 }
 
