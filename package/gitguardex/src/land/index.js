@@ -384,7 +384,7 @@ function openPullRequest(context) {
   context.draft ??= pr.isDraft;
   if (pr.isDraft && !context.draft)
     throw new Stop(NEEDS_WORK, `${pr.url} was made a draft meanwhile`);
-  if (pr.isDraft && !hub.ready)
+  if (pr.isDraft && !hub.ready && !context.submitOnly)
     throw new Stop(NEEDS_WORK, `${pr.url} is a draft; mark it as ready on GitHub first`);
   if (pr.autoMergeRequest) hub.disableAutoMerge(pr.number);
   return pr;
@@ -525,7 +525,14 @@ async function mergePullRequest(context, checkedBase, head) {
           context.worker.promoted = true;
           context.checkpoint();
         }
-        hub.ready(pr.number);
+        try {
+          hub.ready(pr.number);
+        } catch (error) {
+          // A lost response cannot be distinguished from an author withdrawing
+          // a ready PR. Never promote twice without a fresh handoff.
+          if (context.worker) throw new Stop(NEEDS_WORK, 'readiness uncertain; verify the PR and resubmit');
+          throw error;
+        }
         context.draft = false;
       }
       merge = hub.merge(pr.number, head);
@@ -735,7 +742,7 @@ async function waitForTurn(dir, ticket, settle = 1_000) {
 function handOver({ root, branch, base, baseRef, state, hub, options, slug }) {
   const busy = ['runs', 'background'].some((dir) => readTickets(path.join(state, dir)).length);
   if (busy) throw new Stop(NO_RESULT, `another gx land runs for ${branch}`);
-  const context = { hub, branch, base };
+  const context = { hub, branch, base, submitOnly: options.cloud };
   openPullRequest(context);
   pushBranch(root, branch);
   let pr = openPullRequest(context);
@@ -889,7 +896,7 @@ async function landBranch(options, cwd = process.cwd()) {
     await landInBackground({ root, common, branch, base, state, hub, args });
     return;
   }
-  if (options.draft && inCloudSession())
+  if (options.draft && !options.cloud && inCloudSession())
     throw new Stop(USAGE_ERROR, '--draft needs a machine that stays on; run gx land without it.');
   assertUntouched(root, checkoutBranch, options.worker?.head);
 

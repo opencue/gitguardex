@@ -28,7 +28,7 @@ if (process.env.CLAUDE_CODE_REMOTE === 'true') {
   const show = (p) => ({
     number: p.number, state: p.state === 'OPEN' ? 'open' : 'closed', merged: p.state === 'MERGED',
     merged_at: p.state === 'MERGED' ? 'now' : null, merge_commit_sha: p.mergeCommit?.oid ?? 'trial', body: p.body ?? null,
-    html_url: p.url, draft: false, auto_merge: p.autoMergeRequest ?? null,
+    html_url: p.url, draft: p.isDraft ?? false, auto_merge: p.autoMergeRequest ?? null,
     head: { sha: p.state === 'MERGED' ? p.headRefOid : git('rev-parse', p.branch), repo: { full_name: 'acme/shop' } },
     base: { ref: p.baseRefName, repo: { full_name: 'acme/shop' } }
   });
@@ -36,7 +36,7 @@ if (process.env.CLAUDE_CODE_REMOTE === 'true') {
   const pr = all.prs.find((p) => String(p.number) === number);
   let answer;
   if (route === 'GET pulls') answer = all.prs.filter((p) => url.searchParams.get('head') === 'acme:' + p.branch && (p.state === 'OPEN') === (url.searchParams.get('state') === 'open')).map(show);
-  else if (route === 'POST pulls') { all.prs.push({ number: all.prs.length + 1, branch: body.head, state: 'OPEN', baseRefName: body.base, title: body.title, body: body.body, url: 'u' }); save(); answer = {}; }
+  else if (route === 'POST pulls') { all.prs.push({ number: all.prs.length + 1, branch: body.head, state: 'OPEN', isDraft: body.draft, baseRefName: body.base, title: body.title, body: body.body, url: 'u' }); save(); answer = {}; }
   else if (route === 'GET pulls/' + number) answer = show(pr);
   else if (route === 'DELETE pulls/' + number + '/ccr/auto_merge') { pr.autoMergeRequest = null; save(); answer = {}; }
   else if (/^GET commits\\/\\w+\\/status$/.test(route)) answer = { state: 'pending', total_count: 0 };
@@ -222,16 +222,18 @@ test('a submitted draft survives the client, deduplicates and lands with server 
   assert.equal(fs.readFileSync(f.at('cloud-runs'), 'utf8'), 'checked\n');
 });
 
-test('a later submission replaces the private checkout left by a retryable check', (t) => {
+test('a later submission replaces a dirty retry checkout even after a rebase', (t) => {
   const f = cloudFixture(t);
-  f.git(f.server, 'config', 'guardex.landCheck', 'exit 96');
+  f.git(f.server, 'config', 'guardex.landCheck', 'touch generated; exit 96');
   assert.equal(f.watch().status, 96);
-  f.commit(f.work, { 'b.txt': 'next' }, 'update draft');
+  fs.writeFileSync(path.join(f.work, 'b.txt'), 'next');
+  f.git(f.work, 'commit', '-qam', 'replace draft', '--amend');
+  f.git(f.work, 'push', '-q', '--force-with-lease', 'origin', 'HEAD:refs/heads/agent/cloud');
   const data = f.github();
   data.prs[0].headRefOid = f.git(f.work, 'rev-parse', 'HEAD');
   fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
   assert.equal(f.submit().status, 0);
-  f.git(f.server, 'config', 'guardex.landCheck', 'grep next b.txt');
+  f.git(f.server, 'config', 'guardex.landCheck', 'test ! -e generated && grep next b.txt');
   const result = f.watch();
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(f.main('show', 'main:b.txt'), 'next');

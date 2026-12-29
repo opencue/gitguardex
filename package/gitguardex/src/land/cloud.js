@@ -59,7 +59,8 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
       throw new Error('expected an unheld draft at the submitted commit');
     const file = path.join(dir, key(branch) + '.json');
     const previous = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8'));
-    const same = previous && previous.head === head && previous.number === number && !previous.finished && !previous.promoted;
+    const same = previous && previous.repo === repo && previous.base === base && previous.head === head &&
+      previous.number === number && !previous.finished && !previous.promoted;
     if (!same) save(file, { repo, branch, number, head, base, autofix: autofix === true, attempts: 0 });
     else if (previous.autofix !== (autofix === true)) {
       const time = fs.statSync(file).mtime;
@@ -99,6 +100,16 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
     if (job.repo !== slug || job.base !== base || file !== path.join(dir, key(branch) + '.json'))
       throw new Error('worker target changed; check the queue');
     const checkout = path.join(dir, key(branch), 'checkout');
+    // This directory is exclusively a throwaway worker sandbox. Never force
+    // removal of a named branch, a linked path or a foreign checkout.
+    const cleanup = () => {
+      if (!fs.existsSync(checkout)) return;
+      if (fs.realpathSync(checkout) !== checkout ||
+          git(checkout, ['rev-parse', '--show-toplevel']).out !== checkout ||
+          git(checkout, ['symbolic-ref', '-q', 'HEAD'], { allowFailure: true }).status !== 1)
+        throw new Error('not a private detached checkout: ' + checkout);
+      git(root, ['worktree', 'remove', '--force', checkout]);
+    };
     const finish = (message) => {
       job.finished = true;
       save(file, job);
@@ -109,8 +120,10 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
           console.error('Cannot notify PR #' + job.number);
         }
       }
-      // Never force removal, delete user branches or retry a completed merge.
-      if (fs.existsSync(checkout) && !git(root, ['worktree', 'remove', checkout], { allowFailure: true }).ok) {
+      try {
+        cleanup();
+      } catch {
+        fs.renameSync(file, file + '.cleanup');
         console.error('Cleanup pending: inspect ' + checkout);
         return;
       }
@@ -143,7 +156,7 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       if (git(root, ['rev-parse', ref]).out !== job.head) throw blocked('cloud branch moved');
       // Only a private detached checkout belongs to the job. A fresh
       // submission may be a rebase; never reset or delete a named branch.
-      if (fs.existsSync(checkout)) git(root, ['worktree', 'remove', checkout]);
+      cleanup();
       git(root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', '--detach', checkout, job.head]);
       await run(checkout, job, () => save(file, job));
     } catch (error) {
