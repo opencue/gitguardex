@@ -1153,7 +1153,7 @@ test('smart resume remembers rejected content; ordinary land can recover a long 
   const full = { fixed: head, retained: [], smart: true, repairs: 64 };
   fs.writeFileSync(marker, JSON.stringify(full));
   assert.match(f.land(work, '--smart').stderr, /repair history full/);
-  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), full);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), { ...full, pr: f.github().prs[0].number });
   fs.writeFileSync(marker, JSON.stringify({ ...full, repairs: 4 }));
   const smart = f.land(work, '--smart');
   assert.match(smart.stderr, /repeat a rejected tree/);
