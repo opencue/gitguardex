@@ -28,10 +28,40 @@ test('complete review batches preserve file boundaries, order and every byte', (
   assert.equal(splitDiffForReview(diff, budget).join(''), diff);
 });
 
-test('a complete review will not slice an oversized file or accept a missing diff header', () => {
+test('a minified line keeps every character, its path and its anchor, without a partial replacement', () => {
   const valid = fileDiff('first.js', 'ok');
-  const oversized = fileDiff('last.js', 'a'.repeat(300));
-  assert.equal(splitDiffForReview(valid + oversized, 200), null);
+  const body = 'a😀'.repeat(540_000) + 'last';
+  const oversized = fileDiff('last.js', body);
+  const chunks = splitDiffForReview(valid + oversized, 180_000);
+  assert.equal(chunks.shift(), valid);
+  assert.match(chunks.shift(), /@@ -1,1 \+1,0 @@\n-old\n$/);
+  assert.ok(chunks.length > 8);
+  for (const part of chunks) {
+    assert.ok(part.length <= 180_000);
+    assert.match(part, /^diff --git a\/last.js b\/last.js/);
+    assert.match(part, /@@ -2,0 \+1,1 @@ \[partial line at \d+\]\n\+/);
+    assert.equal(Buffer.from(part).toString(), part);
+  }
+  assert.equal(chunks.map((part) => part.slice(part.lastIndexOf('\n+') + 2)).join(''), body + '\n');
+  const reviews = chunks.map(() => ({ findings: [] }));
+  reviews.at(-1).findings.push({ path: 'last.js', line: 1, severity: 'high', suggestion: 'part' });
+  const { findings } = combineReviewBatches(chunks, reviews, []);
+  assert.equal(findings[0].suggestion, '');
+  assert.equal(evaluateReviewGate(findings).clean, false);
+});
+
+test('split hunks retain old and new counters, context, literal headers and later hunks', () => {
+  const first = fileDiff('app.js', 'first').replace('@@ -1 +1 @@', '@@ -4,2 +9,4 @@');
+  const diff = first + ' context\n+++ b/literal\n+' + 'a'.repeat(350) + '\n@@ -21 +42 @@\n-a\n+b\n';
+  const chunks = splitDiffForReview(diff, 200);
+  assert.match(chunks[0], /@@ -4,2 \+9,3 @@\n-old\n\+first\n context\n\+\+\+ b\/literal/);
+  assert.ok(chunks.slice(1, -1).every((part) => part.includes('@@ -6,0 +12,1 @@')));
+  assert.match(chunks.at(-1), /@@ -21 \+42 @@\n-a\n\+b\n$/);
+});
+
+test('a complete review will not guess missing file or hunk headers', () => {
+  const valid = fileDiff('first.js', 'ok');
+  assert.equal(splitDiffForReview('diff --git a/a b/a\n+' + 'a'.repeat(300), 200), null);
   assert.equal(splitDiffForReview('partial diff\n' + valid, 200), null);
 });
 
@@ -384,31 +414,33 @@ test('collated batches without a diff-backed driver have no value record, as an 
   assert.equal(combineReviewBatches(chunks, [noDrivers, noDrivers], []).value, null);
 });
 
-test('a complete review of a single file over the limit is refused before the provider runs', () => {
-  const head = 'a'.repeat(40);
-  const diff = fileDiff('huge.js', 'x'.repeat(230_000));
-  const calls = [];
-  assert.throws(
-    () =>
-      runPrReview(
-        { pr: 42, post: false, requireCompleteDiff: true, prLens: false, abide: false, provider: 'claude' },
-        {
-          env: {},
-          run(_cmd, args, settings) {
-            calls.push(args.slice(0, 2).join(' '));
-            if (settings?.input) assert.fail('the provider must not run on an unsplittable diff');
-            if (args[1] === 'diff') return { status: 0, stdout: diff };
-            if (args[0] === 'pr' && args[1] === 'view') {
-              const stdout = args.includes('baseRefOid,headRefOid')
-                ? JSON.stringify({ baseRefOid: 'b'.repeat(40), headRefOid: head })
-                : head;
-              return { status: 0, stdout };
-            }
-            return { status: 0, stdout: '' };
-          }
-        }
-      ),
-    /exceeds the 220000 character limit/
+test('a single oversized file gets one gate verdict including the final line fragment', (t) => {
+  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-review-huge-'));
+  t.after(() => fs.rmSync(target, { recursive: true, force: true }));
+  const diff = fileDiff('huge.js', 'x'.repeat(1_600_000) + 'TAIL');
+  const seen = [];
+  const result = runPrReview(
+    {
+      pr: 42, target, artifact: 'review.md', requireCompleteDiff: true,
+      prLens: false, abide: false, provider: 'claude'
+    },
+    {
+      env: {},
+      run(_cmd, args, settings) {
+        if (args[1] === 'diff') return { status: 0, stdout: diff };
+        const input = settings.input;
+        assert.doesNotMatch(input, /diff truncated/);
+        seen.push(input);
+        const findings = input.includes('TAIL')
+          ? [{ path: 'huge.js', line: 1, severity: 'high', message: 'Tail hazard', suggestion: 'part' }]
+          : [];
+        return { status: 0, stdout: JSON.stringify({ findings }) };
+      }
+    }
   );
-  assert.ok(calls.includes('pr diff'));
+  assert.ok(seen.length >= 8);
+  assert.equal(result.truncated, false);
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.findings[0].suggestion, '');
+  assert.equal(evaluateReviewGate(result.findings).clean, false);
 });

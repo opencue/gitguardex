@@ -5,22 +5,96 @@ const {
   normalizeImpactFollowUp
 } = require('../pull-request/value-history');
 
+// Prefer whole files. For an oversized file repeat its metadata, then keep
+// complete hunks together whenever possible. Never guess where a hunk starts.
+function splitLargeFile(section, maxChars) {
+  const [header, ...hunks] = section.split(/(?<=\n)(?=@@ -)/);
+  if (!hunks.length || header.length >= maxChars) return null;
+  const chunks = [];
+  let chunk = header;
+  for (const hunk of hunks) {
+    if (chunk.length + hunk.length > maxChars && chunk !== header) {
+      chunks.push(chunk);
+      chunk = header;
+    }
+    if (header.length + hunk.length <= maxChars) {
+      chunk += hunk;
+      continue;
+    }
+    const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@([^\n]*)\n/.exec(hunk);
+    if (!match) return null;
+    let old = Number(match[1]);
+    let next = Number(match[2]);
+    let removed = 0;
+    let added = 0;
+    let body = '';
+    const flush = (label = match[3], advance = true) => {
+      const range = `@@ -${old},${removed} +${next},${added} @@${label}\n`;
+      chunks.push(header + range + body);
+      if (advance) {
+        old += removed;
+        next += added;
+      }
+      removed = 0;
+      added = 0;
+      body = '';
+    };
+    // Reserve room for four counters and a label. A minified line may be
+    // larger than the entire prompt. Its fragments share one real line number.
+    const room = maxChars - header.length - 64 - match[3].length;
+    if (room < 4) return null;
+    for (const row of hunk.slice(match[0].length).matchAll(/[^\n]*\n|[^\n]+$/g)) {
+      const line = row[0];
+      if (body && body.length + line.length > room) flush();
+      const prefix = line[0];
+      if (!['+', '-', ' ', '\\'].includes(prefix)) return null;
+      if (line.length > room) {
+        let start = 1;
+        while (start < line.length) {
+          let end = Math.min(line.length, start + room - 1);
+          if (end === line.length - 1 && line.endsWith('\n')) end--;
+          if (end < line.length && /[\uD800-\uDBFF]/.test(line[end - 1])) end--;
+          body = prefix + line.slice(start, end);
+          removed = Number(prefix === '-' || prefix === ' ');
+          added = Number(prefix === '+' || prefix === ' ');
+          flush(` [partial line at ${start - 1}]${match[3]}`, end === line.length);
+          start = end;
+        }
+      } else {
+        body += line;
+        if (prefix === '-' || prefix === ' ') removed++;
+        if (prefix === '+' || prefix === ' ') added++;
+      }
+    }
+    if (body) flush();
+  }
+  if (chunk !== header) chunks.push(chunk);
+  return chunks.length && chunks.every((part) => part.length <= maxChars) ? chunks : null;
+}
+
 // Git adds a prefix to every hunk body line, so only an unprefixed Git header
-// starts a new file. Keep entire files together to preserve the original anchors.
+// starts a new file.
 function splitDiffForReview(diff, maxChars) {
   if (!diff.startsWith('diff --git ')) return null;
   const sections = diff.split(/(?<=\n)(?=diff --git )/);
   const chunks = [];
   let chunk = '';
   for (const section of sections) {
-    if (section.length > maxChars) return null;
+    if (section.length > maxChars) {
+      const parts = splitLargeFile(section, maxChars);
+      if (!parts) return null;
+      if (chunk) chunks.push(chunk);
+      for (const part of parts) chunks.push(part);
+      chunk = '';
+      continue;
+    }
     if (chunk.length + section.length > maxChars) {
       chunks.push(chunk);
       chunk = '';
     }
     chunk += section;
   }
-  chunks.push(chunk);
+  if (chunk) chunks.push(chunk);
   return chunks;
 }
 
@@ -60,7 +134,11 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
   const opportunities = new Map();
   for (const [index, diff] of chunks.entries()) {
     const review = reviews[index];
-    findings.push(...review.findings);
+    // A replacement for a fragment would overwrite the entire original line.
+    const partial = /^@@ .*? @@ \[partial line at /m.test(diff);
+    for (const finding of review.findings) {
+      findings.push(partial ? { ...finding, suggestion: '' } : finding);
+    }
     const { lineMap } = partitionByAnchor([], diff);
     for (const row of normalizeImpactFollowUp(previousImpact, review.followUp, lineMap)) {
       const current = followUp.get(row.id);
