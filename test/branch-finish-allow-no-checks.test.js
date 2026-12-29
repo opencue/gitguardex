@@ -10,6 +10,9 @@ test('explicit --via-pr alone holds the PR on both finish commands', () => {
   const cancelled = [...args, '--wait-for-merge', '--no-wait-for-merge'];
   assert.ok(splitGateReviewFlags(cancelled).scriptArgs.includes('--no-auto-promote'));
   assert.equal(parseFinishArgs(cancelled).holdPr, true);
+  const restored = [...args, '--no-wait-for-merge', '--wait-for-merge'];
+  assert.ok(!splitGateReviewFlags(restored).scriptArgs.includes('--no-auto-promote'));
+  assert.ok(!parseFinishArgs(restored).holdPr);
   for (const flag of ['--wait-for-merge', '--gate-review', '--fast']) {
     assert.ok(!splitGateReviewFlags([...args, flag]).scriptArgs.includes('--no-auto-promote'));
     assert.ok(!parseFinishArgs([...args, flag]).holdPr);
