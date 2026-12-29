@@ -155,7 +155,7 @@ function changeContextInstructions({ rules, parts = 1 }) {
   return [
     `You see ${parts > 1 ? `one of ${parts} parts of the change` : 'only the diff'}, not the repository. "All files of the change" after the diff lists every changed file; one marked "not shown" was changed too, but its text was left out on purpose.`,
     'Never report that a file, module, import, export, route, test or lockfile entry is missing, unused or not updated because you do not see it: it can stand in an unchanged file, another part or a file not shown. The type check and the build find unresolved imports. Report it only when the shown lines themselves prove it.',
-    'Use high or critical only when the shown lines prove the defect: name the input or state, the path through the code and the wrong result. When it depends on code you do not see, use medium at most and say what to look up. Security holes and loss of data are the exception: report those at their full severity when they are plausible, and say what is unproven.',
+    'Use high or critical only when the shown lines prove the defect: name the input or state, the path through the code and the wrong result. When it depends on code you do not see, use medium at most and say what to look up. Security holes, loss of data and a database change that breaks the code now running are the exception: report those at their full severity when they are plausible, and say what is unproven.',
     'Before you return a finding, look for the guard, caller or test in the diff that refutes it, and drop it when there is one.',
     ...(rules
       ? ['The maintainers set the project rules between the two marks. A change that breaks one is a finding; name the rule.', '<project-rules>', rules.trim(), '</project-rules>']
