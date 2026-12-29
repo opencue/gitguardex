@@ -724,16 +724,18 @@ function repair({ root, branch, config, state, worker }, base, head, checks, rev
     // Keep the prior marker until HEAD proves the new repair was applied.
     const tmpMarker = marker + '.' + process.pid;
     const record = { fixed, repairs, retained: [...requiredFocus].map(focusKey), previous };
-    fs.writeFileSync(tmpMarker, JSON.stringify(record));
-    fs.renameSync(tmpMarker, marker);
+    const write = (value) => {
+      fs.writeFileSync(tmpMarker, JSON.stringify(value));
+      fs.renameSync(tmpMarker, marker);
+    };
+    write({ ...record, pendingAt: head });
     try {
       git(root, ['merge', '--ff-only', fixed]);
+      write(record);
     } catch (error) {
       if (git(root, ['rev-parse', 'HEAD']).out === head) {
-        if (previous) {
-          fs.writeFileSync(tmpMarker, JSON.stringify(previous));
-          fs.renameSync(tmpMarker, marker);
-        } else fs.rmSync(marker, { force: true });
+        if (previous) write(previous);
+        else fs.rmSync(marker, { force: true });
       }
       throw error;
     }
@@ -1031,21 +1033,22 @@ async function landBranch(options, cwd = process.cwd()) {
     // Bind the repair budget and checks to the repaired lineage across both
     // foreground and background retries. Never execute commands from a log.
     const marker = path.join(state, 'fix.log');
-    let record = fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, 'utf8'));
-    while (record) {
+    let record = fs.existsSync(marker) ? JSON.parse(fs.readFileSync(marker, 'utf8')) : undefined;
+    while (record !== undefined) {
+      if (!record || typeof record !== 'object' || !Array.isArray(record.retained))
+        throw new Stop(NEEDS_WORK, 'invalid repair marker');
       const { fixed, retained, repairs = 1 } = record;
       if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > 3)
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
-      const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
-      if (!ancestry.ok && ancestry.status !== 1) {
-        // A detached repair interrupted before its fast-forward can be
-        // pruned. Only skip an explicitly missing object, not Git errors.
-        const info = execFileSync('git', ['cat-file', '--batch-check'], {
-          cwd: root, input: fixed + '\n', encoding: 'utf8'
-        });
-        if (info.trim() !== fixed + ' missing')
-          throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
+      // Only a pending marker with the unchanged pre-merge head proves
+      // that an interrupted fast-forward did not apply this repair.
+      if (record.pendingAt && record.pendingAt === git(root, ['rev-parse', 'HEAD']).out) {
+        record = record.previous;
+        continue;
       }
+      const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
+      if (!ancestry.ok && ancestry.status !== 1)
+        throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
       if (ancestry.ok) {
         applied = record;
         used = Math.max(used, repairs);

@@ -100,7 +100,8 @@ function pending(dir) {
 }
 
 function capacity(max, free) {
-  // Reserve 1 GiB for the host and budget 2 GiB per new worker.
+  // Conservative total slot ceiling: reserve 1 GiB and charge every
+  // active worker, including those still starting their checks.
   return Math.max(0, Math.min(max, Math.floor((free / 2 ** 30 - 1) / 2)));
 }
 
@@ -170,7 +171,7 @@ function snapshot(dir) {
         throw error;
       }
       if (suffix === '.json') active = job;
-      else if (active && (active.id ? job.id === active.id : job.number === active.number)) rows.pop();
+      else if (active?.id && job.id === active.id) rows.pop();
       const state = suffix === '.last' ? job.outcome : job.finished ? 'cleanup' :
         readTickets(file).length ? 'running' : job.held ? 'held' : job.attempts ? 'retry' : 'queued';
       rows.push({ number: job.number, branch: job.branch, head: job.head, state,
@@ -225,6 +226,7 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       throw error;
     }
     const { branch } = job;
+    job.id ??= crypto.randomUUID();
     // Rotate before any network call. A missing credential for one job must
     // not starve other PRs. Terminal records only retry worktree cleanup.
     save(file, job);
