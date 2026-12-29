@@ -665,7 +665,8 @@ function writeRepairMarker(marker, value) {
   fs.renameSync(tmp, marker);
 }
 
-function repair({ root, branch, config, state, worker, checkpoint, rejectedTrees }, base, head, checks, review, requiredFocus, repairs, previous) {
+function repair(context, base, head, checks, review, requiredFocus, repairs, previous) {
+  const { root, branch, config, state, worker, checkpoint, rejectedTrees } = context;
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
@@ -744,9 +745,12 @@ function repair({ root, branch, config, state, worker, checkpoint, rejectedTrees
     const fixed = git(dir, ['rev-parse', 'HEAD']).out;
     if (git(dir, ['show', '-s', '--format=%T %P', fixed]).out !== `${tree} ${head}`) return false;
     assertUntouched(root, worker ? '' : branch, head);
+    if (context.smart && openPullRequest(context)?.headRefOid !== head)
+      throw new Stop(NEEDS_WORK, 'The PR head changed during repair');
     const marker = path.join(state, 'fix.log');
     // Keep the prior marker until HEAD proves the new repair was applied.
     const record = { fixed, repairs, retained: [...requiredFocus].map(focusKey), previous };
+    if (context.smart) record.smart = true;
     writeRepairMarker(marker, { ...record, pendingAt: head });
     const priorCount = worker?.repairs ?? 0;
     // Charge a validated repair commit before applying it to the disposable
@@ -1073,12 +1077,13 @@ async function landBranch(options, cwd = process.cwd()) {
     let history = record;
     let incompleteHead;
     const ancestors = new Set();
+    if (options.smart) context.rejectedTrees = new Set();
     let historySize = 0;
     while (record !== undefined) {
       if (!record || typeof record !== 'object' || !Array.isArray(record.retained))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
       const { fixed, retained, repairs = 1 } = record;
-      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > (options.smart ? 64 : 3))
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > (record.smart === true ? 64 : 3))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
       // HEAD can have been rewound after applying a pending repair. Keep
       // its marker for a later restore, but only charge reachable commits.
@@ -1111,6 +1116,7 @@ async function landBranch(options, cwd = process.cwd()) {
           writeRepairMarker(marker, history);
         }
         ancestors.add(fixed);
+        context.rejectedTrees?.add(git(root, ['rev-parse', fixed + '^1^{tree}']).out);
         used = Math.max(used, repairs, ancestors.size);
         const remaining = new Set(retained);
         for (const command of [...config.checks, ...config.focus.map((rule) => rule.command)])
@@ -1121,7 +1127,6 @@ async function landBranch(options, cwd = process.cwd()) {
       historySize++;
       record = record.previous;
     }
-    if (options.smart) context.rejectedTrees = new Set();
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);
       // Not origin/main as it is now: another session may have fetched a newer one since the merge.
@@ -1157,7 +1162,9 @@ async function landBranch(options, cwd = process.cwd()) {
         if (!options.autofix || !(used < Number(limit)) || (!options.smart && round === ROUNDS) || error.code !== RED || review.failed ||
             review.hunter === 'unavailable' || checks.some(({ code }) => NOT_RUN.has(code))) throw error;
         assertUntouched(root, checkoutBranch, head);
-        openPullRequest(context); // Look up an existing PR for holds; never creates a PR.
+        const current = openPullRequest(context); // Also checks holds.
+        if (context.smart && current?.headRefOid !== head)
+          throw new Stop(NEEDS_WORK, 'The PR head changed before repair');
         // A restored branch must retain its checks and budget. Bound growth
         // across rewrites without evicting any lineage or blocking manual fixes.
         if (historySize >= 64)

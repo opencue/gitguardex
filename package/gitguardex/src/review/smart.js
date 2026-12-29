@@ -76,6 +76,8 @@ async function publicReview({ pr, head, base, diff, timeout }, request = fetch) 
     },
     body: JSON.stringify({
       model: 'openrouter/free',
+      max_tokens: 3072,
+      response_format: { type: 'json_object' },
       messages: [
         {
           role: 'system',
@@ -96,7 +98,14 @@ async function publicReview({ pr, head, base, diff, timeout }, request = fetch) 
   if (
     !Array.isArray(raw?.findings) ||
     raw.findings.length !== findings.length ||
-    raw.findings.some((f) => !Object.hasOwn(rank, f.severity))
+    raw.findings.some(
+      (f) =>
+        !Object.hasOwn(rank, f.severity) ||
+        typeof f.path !== 'string' ||
+        typeof f.message !== 'string' ||
+        !Number.isSafeInteger(f.line) ||
+        f.line <= 0
+    )
   )
     throw new Error('Invalid OpenRouter review');
   return { findings };

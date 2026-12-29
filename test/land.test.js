@@ -924,6 +924,25 @@ test('remote-only land never falls back to running the check locally', (t) => {
   assert.doesNotMatch(result.stdout, /requesting suggested repairs/);
 });
 
+test('smart resume remembers rejected content; ordinary land can recover a long history', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'fixed' });
+  f.commit(work, { 'src/latest.js': 'broken' }, 'last repair');
+  const head = f.git(work, 'rev-parse', 'HEAD');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify({ fixed: head, retained: [], smart: true, repairs: 4 }));
+  f.git(work, 'config', 'guardex.landFocus', 'src/latest.js false');
+  const smart = f.land(work, '--smart');
+  assert.match(smart.stderr, /repeat a rejected tree/);
+  assert.equal(f.git(work, 'rev-parse', 'HEAD'), head);
+  assert.equal(f.github().prs[0].isDraft, true);
+  const manual = f.land(work);
+  assert.equal(manual.status, 1, manual.stderr);
+  assert.doesNotMatch(manual.stderr, /invalid repair marker/);
+});
+
 test('three repairs each require another check and cannot be refilled by restarting', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'b' });
