@@ -1128,7 +1128,7 @@ async function landBranch(options, cwd = process.cwd()) {
       }
       // Older markers only identify the rejected tree through the repair's
       // parent. A rewind changes the budget, but not that rejection.
-      if (context.rejectedTrees && (ancestry.ok || ancestry.status === 1))
+      if (context.rejectedTrees && (ancestry.ok || (ancestry.status === 1 && !record.pendingAt)))
         context.rejectedTrees.add(git(root, ['rev-parse', fixed + '^1^{tree}']).out);
       if (ancestry.ok) {
         if (record === history && record.pendingAt) {

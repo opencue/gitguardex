@@ -953,7 +953,7 @@ test('smart draft rechecks a repaired head before merging it', (t) => {
   assert.equal(f.main('show', 'main:src/latest.js'), 'fixed');
 });
 
-test('smart resume rejects a repair parent after a rewind', (t) => {
+test('smart resume rejects a rewound repair parent but retries an unapplied pending repair', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'broken' });
   f.git(work, 'switch', '-c', 'repair');
@@ -966,6 +966,15 @@ test('smart resume rejects a repair parent after a rewind', (t) => {
   fs.writeFileSync(marker, JSON.stringify({ fixed, retained: [], smart: true }));
   assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
   assert.equal(f.github().prs.length, 0);
+
+  const pendingAt = f.git(work, 'rev-parse', 'HEAD');
+  fs.writeFileSync(marker, JSON.stringify({ fixed, retained: [], smart: true, pendingAt }));
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true }));
+  const command = 'echo retry > ' + f.at('retry') + '; exit 78';
+  f.git(work, 'config', 'guardex.landFocus', 'src/latest.js ' + command);
+  const result = f.land(work, '--smart', '--check', command);
+  assert.doesNotMatch(result.stderr, /Smart landing would repeat a rejected tree/);
+  assert.equal(fs.readFileSync(f.at('retry'), 'utf8').trim(), 'retry');
 });
 
 test('smart resume remembers rejected content; ordinary land can recover a long history', (t) => {

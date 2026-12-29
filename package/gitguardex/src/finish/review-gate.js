@@ -8,7 +8,8 @@
 // skips the merge for that branch. Synchronous, to match finish().
 
 const { run } = require('../core/runtime');
-const { TOOL_NAME } = require('../context');
+const { TOOL_NAME, fs, path } = require('../context');
+const { commonGitDirectory } = require('../worktree/start');
 const pr = require('../pull-request/index');
 const prReview = require('../review/pull-request');
 const { bugHunterStatusLine } = require('../review/bug-hunter');
@@ -530,6 +531,18 @@ function enforceReviewGate(
   // treated as repaired when its file was touched — see resolveCarriedFindings.
   const blockedPaths = new Set();
   const blockedTrees = new Set();
+  let rejectionDir;
+  if (options.smart) {
+    // One marker per tree keeps concurrent rejections across worktrees and retries.
+    const common = (deps.commonGitDirectory || commonGitDirectory)(repoRoot);
+    rejectionDir = path.join(common, 'guardex', 'rejected-trees', String(prNumber));
+    fs.mkdirSync(rejectionDir, { recursive: true });
+    for (const tree of fs.readdirSync(rejectionDir)) blockedTrees.add(tree);
+    const initialTree = treeSha(fixCwd, initialHeadSha);
+    if (!initialTree) throw new Error('Cannot track smart repair progress; refusing to continue.');
+    if (blockedTrees.has(initialTree))
+      throw new Error('review gate: file content already blocked by review. Change the tree before retrying.');
+  }
   const previousBugHunter = new Set();
   const findingIdentity = ({ path, line, message }) => JSON.stringify([path, line, message]);
   const repairedPaths = new Set();
@@ -626,10 +639,12 @@ function enforceReviewGate(
         hasPathlessBlocker = true;
       }
     }
-    if (verdict.clean || round === maxFixRounds) break;
+    if (verdict.clean || (!options.smart && round === maxFixRounds)) break;
     const blockedTree = treeSha(fixCwd, pushedHeadSha);
     if (options.smart && !blockedTree) throw new Error('Cannot track smart repair progress; refusing to continue.');
+    if (rejectionDir) fs.mkdirSync(path.join(rejectionDir, blockedTree), { recursive: true });
     if (blockedTree) blockedTrees.add(blockedTree);
+    if (round === maxFixRounds) break;
 
     logProgress(
       `PR #${prNumber}: ${verdict.blocking.length} blocking finding(s) — auto-fix round ${round + 1}${Number.isFinite(maxFixRounds) ? '/' + maxFixRounds : ''}`
