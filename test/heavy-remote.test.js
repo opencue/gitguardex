@@ -239,6 +239,11 @@ with patch.object(subprocess, "check_output", view), patch.dict(impl, time=clock
             assert ns["run"](command) == 0 and legacy["state"] == "SUCCESS"
         legacy["state"] = "FAILURE"
         assert ns["run"](command) == 1
+        # GitHub includes buckets for states that have no matching job.
+        legacy["count"] = 0
+        counts.append({"state": "IN_PROGRESS", "count": 0})
+        with patch.object(clock, "sleep", side_effect=AssertionError("empty buckets must not block")):
+            assert ns["run"](command) == 0
     def move_pr(delay):
         finish(delay)
         commit["oid"] = "other"
