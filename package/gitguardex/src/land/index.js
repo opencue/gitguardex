@@ -21,6 +21,7 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { bugHunterEnabled } = require('../review/bug-hunter');
 const { currentBranchName, readProtectedBranches, resolveBaseBranch } = require('../git');
 const { github, inCloudSession } = require('./github');
+const cloud = require('./cloud');
 const { readTickets, takeTicket } = require('./queue');
 const { heavyInvocation, remoteOnly } = require('../heavy');
 
@@ -63,6 +64,9 @@ function parseArgs(args) {
     '--queue': 'queue',
     '--json': 'json',
     '--draft': 'draft',
+    '--cloud': 'cloud',
+    '--receive': 'receive',
+    '--watch': 'watch',
     '--autofix': 'autofix',
     // The process that --draft leaves behind.
     '--background': 'background'
@@ -81,6 +85,10 @@ function parseArgs(args) {
     if (arg === '--check') options.checks.push(value);
     else options[values[arg]] = value;
   }
+  if ((options.receive || options.watch) && args.length !== 1)
+    throw new Stop(USAGE_ERROR, '--receive and --watch are standalone server commands');
+  if (options.cloud && (options.checks.length || options.reviewer || options.background || options.queue))
+    throw new Stop(USAGE_ERROR, '--cloud uses the server checks and reviewer; do not pass local commands');
   return options;
 }
 
@@ -275,8 +283,8 @@ const reviewSettings = () =>
     .sort();
 
 /** The review of this diff by this reviewer. A clean one is kept, so a new round does not pay again. */
-async function runReview({ root, state, head, baseRef, config, draft }) {
-  const bugHunter = draft || bugHunterEnabled();
+async function runReview({ root, state, head, baseRef, config, draft, worker }) {
+  const bugHunter = Boolean(worker) || draft || bugHunterEnabled();
   const diff = reviewText(root, baseRef, head, config.skip);
   const log = path.join(state, 'review.log');
   fs.rmSync(log, { force: true });
@@ -362,8 +370,30 @@ function assertUntouched(root, branch, head) {
 function openPullRequest(context) {
   const { hub, branch, base } = context;
   // A fork can have a branch of the same name.
-  const [pr] = hub.list(branch, 'open').filter((one) => !one.isCrossRepository);
+  const pr = hub.list(branch, 'open').find((one) => !one.isCrossRepository &&
+    (!context.worker || one.number === context.worker.number));
+  const worker = context.worker;
+  if (worker && pr && (pr.reviewDecision === 'CHANGES_REQUESTED' || /guardex:merge-hold/.test(pr.body || ''))) {
+    worker.attempts--;
+    context.checkpoint();
+    throw new Stop(NO_RESULT, 'cloud PR is paused until the hold or change request is resolved');
+  }
+  if (worker && pr && (worker.pushing || worker.promoting)) {
+    if (pr.headRefOid !== (worker.pushing || worker.head) || (worker.promoting && pr.isDraft))
+      throw new Stop(NO_RESULT, 'waiting for GitHub to confirm the published head and readiness');
+    worker.head = pr.headRefOid;
+    delete worker.pushing;
+    if (worker.promoting) worker.promoted = true;
+    delete worker.promoting;
+    context.checkpoint();
+  }
+  if (context.worker && (!pr || pr.number !== context.worker.number || pr.headRefOid !== context.worker.head ||
+      pr.autoMergeRequest ||
+      pr.isDraft === Boolean(context.worker.promoted)))
+    throw new Stop(NEEDS_WORK, 'cloud PR changed; refusing to publish or merge');
   if (!pr) return undefined;
+  if (context.submitOnly && (!pr.isDraft || pr.autoMergeRequest || pr.reviewDecision === 'CHANGES_REQUESTED'))
+    throw new Stop(NEEDS_WORK, 'cloud handoff needs a draft without auto-merge or requested changes');
   if (pr.baseRefName !== base)
     throw new Stop(NEEDS_WORK, `${pr.url} goes to ${pr.baseRefName}, not to ${base}`);
   if (/guardex:merge-hold/.test(pr.body || ''))
@@ -371,7 +401,7 @@ function openPullRequest(context) {
   context.draft ??= pr.isDraft;
   if (pr.isDraft && !context.draft)
     throw new Stop(NEEDS_WORK, `${pr.url} was made a draft meanwhile`);
-  if (pr.isDraft && !hub.ready)
+  if (pr.isDraft && !hub.ready && !context.submitOnly)
     throw new Stop(NEEDS_WORK, `${pr.url} is a draft; mark it as ready on GitHub first`);
   if (pr.autoMergeRequest) hub.disableAutoMerge(pr.number);
   return pr;
@@ -380,10 +410,11 @@ function openPullRequest(context) {
 /** Takes in the base (and the preparation of the repository). Gives the commit to land, pushed. */
 async function bringUpToDate(context) {
   const { root, branch, baseRef, base, config, serial, state } = context;
-  assertUntouched(root, branch);
+  const checkoutBranch = context.worker ? '' : branch;
+  assertUntouched(root, checkoutBranch);
   openPullRequest(context);
   fetchBase(root, base);
-  assertUntouched(root, branch);
+  assertUntouched(root, checkoutBranch);
   if (serial && config.prepare) {
     const log = path.join(state, 'prepare.log');
     fs.rmSync(log, { force: true });
@@ -395,7 +426,7 @@ async function bringUpToDate(context) {
     const merging = git(root, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], {
       allowFailure: true
     });
-    assertBranch(root, branch);
+    assertBranch(root, checkoutBranch);
     // The preparation may write into the shared paths. What else is new here is the session's own.
     const others = ['--', '.', ...config.serial.map((spec) => `:(top,exclude)${spec}`)];
     // Staged counts too: against what this commit has to be, HEAD or its merge with the other side.
@@ -432,6 +463,12 @@ async function bringUpToDate(context) {
       );
     }
   }
+  if (context.worker) {
+    openPullRequest(context);
+    context.worker.pushing = git(root, ['rev-parse', 'HEAD']).out;
+    context.checkpoint();
+  }
+  // Keep the old head plus push intent on disk until GitHub confirms it.
   return pushBranch(root, branch);
 }
 
@@ -496,9 +533,21 @@ async function mergePullRequest(context, checkedBase, head) {
       const now = openPullRequest(context);
       await assertGoing();
       if (now?.isDraft) {
-        hub.ready(pr.number);
+        if (context.worker) {
+          context.worker.promoting = true;
+          context.checkpoint();
+        }
+        try {
+          hub.ready(pr.number);
+        } catch (error) {
+          // A lost response cannot be distinguished from an author withdrawing
+          // a ready PR. Never promote twice without a fresh handoff.
+          if (context.worker) throw new Stop(NO_RESULT, 'readiness uncertain; wait for confirmation');
+          throw error;
+        }
         context.draft = false;
       }
+      if (context.worker) openPullRequest(context);
       merge = hub.merge(pr.number, head);
     }
     const now = hub.view(pr.number);
@@ -583,7 +632,7 @@ async function checkGroup({ root, state }, base, head, commands, prefix) {
 
 // Use the review provider's read-only, no-tools mode. GX alone writes the
 // proposed replacements, on a detached head, and validates the resulting tree.
-function repair({ root, branch, config, state }, base, head, checks, review, requiredFocus) {
+function repair({ root, branch, config, state, worker }, base, head, checks, review, requiredFocus) {
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
@@ -660,7 +709,7 @@ function repair({ root, branch, config, state }, base, head, checks, review, req
     git(dir, ['-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Fix issues found by the landing gate']);
     const fixed = git(dir, ['rev-parse', 'HEAD']).out;
     if (git(dir, ['show', '-s', '--format=%T %P', fixed]).out !== `${tree} ${head}`) return false;
-    assertUntouched(root, branch, head);
+    assertUntouched(root, worker ? '' : branch, head);
     fs.writeFileSync(path.join(state, 'fix.log'), JSON.stringify({ fixed, retained: [...requiredFocus].map(focusKey) }));
     try {
       git(root, ['merge', '--ff-only', fixed]);
@@ -703,12 +752,13 @@ async function waitForTurn(dir, ticket, settle = 1_000) {
  * Opens the draft and leaves the rest to a process of its own, so the session can go on with its next
  * task (in another worktree: this one has to stay as it is until the merge).
  */
-function handOver({ root, branch, base, baseRef, state, hub, options }) {
+function handOver({ root, branch, base, baseRef, state, hub, options, slug }) {
   const busy = ['runs', 'background'].some((dir) => readTickets(path.join(state, dir)).length);
   if (busy) throw new Stop(NO_RESULT, `another gx land runs for ${branch}`);
-  const context = { hub, branch, base };
-  openPullRequest(context);
-  pushBranch(root, branch);
+  const context = { hub, branch, base, submitOnly: options.cloud };
+  const existing = openPullRequest(context);
+  // A receiver refusal must never move a PR already owned by a worker.
+  if (!options.cloud || !existing) pushBranch(root, branch);
   let pr = openPullRequest(context);
   if (!pr) {
     const { title, bodyFile } = options;
@@ -716,6 +766,14 @@ function handOver({ root, branch, base, baseRef, state, hub, options }) {
     hub.create({ base, branch, title, bodyFile, fill, draft: true });
     pr = openPullRequest(context);
     if (!pr) throw new Error('the new pull request was not found');
+  }
+  if (options.cloud) {
+    const head = git(root, ['rev-parse', 'HEAD']).out;
+    if (!pr.isDraft || pr.headRefOid !== head)
+      throw new Stop(NEEDS_WORK, 'cloud handoff requires a draft at the pushed head; publish changes to existing drafts explicitly');
+    cloud.submit(options.destination, { repo: slug, branch, base, head, number: pr.number, autofix: !!options.autofix });
+    say(`${pr.url} queued on the server at ${head.slice(0, 12)}; no local worker started`);
+    return;
   }
   const log = path.join(state, 'background.log');
   // Appended to by two processes, the one left behind and its children.
@@ -777,8 +835,8 @@ async function landInBackground({ root, common, branch, base, state, hub, args }
 
 const focusKey = (command) => crypto.createHash('sha256').update(command).digest('hex');
 
-async function landBranch(options) {
-  const top = git(process.cwd(), ['rev-parse', '--show-toplevel'], { allowFailure: true });
+async function landBranch(options, cwd = process.cwd()) {
+  const top = git(cwd, ['rev-parse', '--show-toplevel'], { allowFailure: true });
   if (!top.ok) throw new Stop(USAGE_ERROR, 'gx land needs a git repository.');
   const root = top.out;
   const common = git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).out;
@@ -808,12 +866,27 @@ async function landBranch(options) {
     return;
   }
 
-  const branch = currentBranchName(root);
+  if (options.receive || options.watch) {
+    const slug = repoSlug(git(root, ['config', '--get', 'remote.origin.url']).out);
+    if (!slug || inCloudSession() || !configList(root, 'landCheck').length)
+      throw new Stop(USAGE_ERROR, 'use a dedicated GitHub worker clone with gh and guardex.landCheck');
+    const server = { dir: path.join(land, 'cloud'), slug, base, root, git, hub: github(root, slug),
+      protectedBranches: readProtectedBranches(root), blocked: (message) => new Stop(NEEDS_WORK, message),
+      run: (checkout, worker, checkpoint) => landBranch({ checks: [], base, worker, checkpoint,
+        autofix: worker.autofix }, checkout) };
+    return options.receive ? cloud.receive(server) : cloud.watch(server);
+  }
+  if (options.cloud) {
+    options.destination = cloud.destination(configList(root, 'landCloud').at(-1));
+    options.draft = true;
+  }
+  const branch = options.worker?.branch ?? currentBranchName(root);
+  const checkoutBranch = options.worker ? '' : branch;
   const baseRef = `refs/remotes/origin/${base}`;
   if (branch === base || readProtectedBranches(root).includes(branch))
     throw new Stop(USAGE_ERROR, `${branch} is a protected branch; land a branch of its own.`);
   const config = settings(root, options);
-  if (!config.checks.length)
+  if (!options.cloud && !config.checks.length)
     throw new Stop(
       USAGE_ERROR,
       'no check is set. Set one for this clone: git config --add guardex.landCheck "<command>"'
@@ -837,9 +910,9 @@ async function landBranch(options) {
     await landInBackground({ root, common, branch, base, state, hub, args });
     return;
   }
-  if (options.draft && inCloudSession())
+  if (options.draft && !options.cloud && inCloudSession())
     throw new Stop(USAGE_ERROR, '--draft needs a machine that stays on; run gx land without it.');
-  assertUntouched(root, branch);
+  assertUntouched(root, checkoutBranch, options.worker?.head);
 
   fetchBase(root, base);
   const fork = () => git(root, ['merge-base', baseRef, 'HEAD']).out;
@@ -879,7 +952,7 @@ async function landBranch(options) {
 
   fs.mkdirSync(state, { recursive: true });
   if (options.draft) {
-    handOver({ root, branch, base, baseRef, state, hub, options });
+    handOver({ root, branch, base, baseRef, state, hub, options, slug });
     return;
   }
   // One gx land per branch: two would write into the same worktree.
@@ -916,14 +989,15 @@ async function landBranch(options) {
     const enterMerge = async (head) => {
       mergeTurn = takeTicket(merges, branch);
       await waitForTurn(merges, mergeTurn, 50);
-      assertUntouched(root, branch, head);
+      assertUntouched(root, checkoutBranch, head);
     };
     const waitForChecks = async (head) => {
       mergeTurn.release();
       await wait(15_000);
       await enterMerge(head);
     };
-    const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks };
+    const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks,
+      worker: options.worker, checkpoint: options.checkpoint };
     let canFix = options.autofix;
     const requiredFocus = new Set();
     // Bind the repair budget and checks to the repaired lineage across both
@@ -954,7 +1028,7 @@ async function landBranch(options) {
       let checks = await checkGroup(context, checkedBase, head, [...requiredFocus], 'focus');
       let review = { skipped: true, findings: [] };
       if (checks.every(({ code }) => code === 0)) {
-        assertUntouched(root, branch, head);
+        assertUntouched(root, checkoutBranch, head);
         [review, checks] = await settleAll([
           runReview({ ...context, baseRef: checkedBase, head }),
           checkGroup(context, checkedBase, head, config.checks.filter((command) => !requiredFocus.has(command)), 'check')
@@ -965,7 +1039,7 @@ async function landBranch(options) {
       } catch (error) {
         if (!canFix || round === ROUNDS || error.code !== RED || review.failed ||
             review.hunter === 'unavailable' || checks.some(({ code }) => NOT_RUN.has(code))) throw error;
-        assertUntouched(root, branch, head);
+        assertUntouched(root, checkoutBranch, head);
         openPullRequest(context); // Look up an existing PR for holds; never creates a PR.
         canFix = false;
         if (!repair(context, checkedBase, head, checks, review, requiredFocus)) throw error;
@@ -973,7 +1047,7 @@ async function landBranch(options) {
         continue;
       }
       // What was checked is what gets merged, also when somebody went on in the worktree.
-      assertUntouched(root, branch, head);
+      assertUntouched(root, checkoutBranch, head);
       await enterMerge(head);
       const { moved, url, commit } = await mergePullRequest(context, checkedBase, head);
       mergeTurn.release();

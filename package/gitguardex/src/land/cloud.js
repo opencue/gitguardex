@@ -1,0 +1,213 @@
+'use strict';
+
+// Only an authenticated SSH submitter can enqueue work. PR text, labels and
+// comments are never instructions. Checks and provider come from the server.
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+const { readTickets, takeTicket } = require('./queue');
+
+function destination(value) {
+  const match = /^([a-zA-Z0-9][\w.@-]*):(\/[\w./-]+)$/.exec(value || '');
+  if (!match) throw new Error('configure guardex.landCloud as ssh-alias:/absolute/server/clone');
+  return match.slice(1);
+}
+
+function submit([host, dir], job) {
+  const result = spawnSync('ssh', ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+    host, 'cd ' + dir + ' && gx land --receive'], {
+    input: JSON.stringify(job), encoding: 'utf8', timeout: 60000
+  });
+  if (result.status !== 0 || !result.stdout.trim().endsWith('queued ' + job.head))
+    throw new Error('cloud handoff unconfirmed; the job may still merge. Inspect the server queue and PR #' + job.number +
+      ' before resubmitting the same draft');
+}
+
+function key(branch) {
+  return crypto.createHash('sha256').update(branch).digest('hex');
+}
+
+function save(file, job) {
+  const tmp = file + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(job), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+function lock(dir, id) {
+  const tickets = path.join(dir, id);
+  const ticket = takeTicket(tickets, id);
+  if (readTickets(tickets).length !== 1) {
+    ticket.release();
+    return null;
+  }
+  return ticket;
+}
+
+function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
+  const { repo, branch, number, head, base: target, autofix } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  if (repo !== slug || target !== base || !Number.isSafeInteger(number) || number < 1 ||
+      typeof head !== 'string' || !/^[a-f0-9]{40}$/.test(head) || typeof branch !== 'string' ||
+      branch.startsWith('-') || branch === base || protectedBranches.includes(branch) ||
+      !git(root, ['check-ref-format', 'refs/heads/' + branch], { allowFailure: true }).ok)
+    throw new Error('invalid cloud request or wrong server repository/base');
+  const ticket = lock(dir, key(branch));
+  if (!ticket) throw new Error('another cloud worker owns this branch');
+  try {
+    const pr = hub.list(branch, 'open').find((item) => item.number === number && !item.isCrossRepository);
+    if (!pr?.isDraft || pr.headRefOid !== head || pr.baseRefName !== base || pr.autoMergeRequest ||
+        /guardex:merge-hold/.test(pr.body || '') || pr.reviewDecision === 'CHANGES_REQUESTED')
+      throw new Error('expected an unheld draft at the submitted commit');
+    const file = path.join(dir, key(branch) + '.json');
+    const previous = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (previous?.finished) throw new Error('worker notification or cleanup still pending');
+    const same = previous && previous.repo === repo && previous.base === base && previous.number === number &&
+      (previous.head === head || previous.pushing === head) && !previous.promoted;
+    if (!same) save(file, { repo, branch, number, head, base, autofix: autofix === true, attempts: 0 });
+    else if (previous.autofix !== (autofix === true) || previous.promoting || previous.pushing) {
+      const time = fs.statSync(file).mtime;
+      // Only a new, explicit submission of a verified draft can reauthorize
+      // promotion. Reconcile a published head without refilling its budget.
+      delete previous.promoting;
+      delete previous.pushing;
+      save(file, { ...previous, head, autofix: autofix === true });
+      fs.utimesSync(file, time, time);
+    }
+    console.log('queued ' + head);
+  } finally {
+    ticket.release();
+  }
+}
+
+// One sweep claims one branch. A timer can restart this command after a
+// reboot; the job stays on disk until the outcome is known.
+async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
+  fs.mkdirSync(dir, { recursive: true });
+  const jobs = fs.readdirSync(dir).filter((name) => /^[a-f0-9]{64}\.json$/.test(name))
+    .map((name) => path.join(dir, name))
+    .map((file) => ({ file, time: fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs }))
+    .filter(({ time }) => time !== undefined).sort((a, b) => a.time - b.time);
+  let ticket;
+  const next = jobs.find(({ file }) => {
+    ticket = lock(dir, path.basename(file, '.json'));
+    if (!ticket) return false;
+    if (fs.existsSync(file)) return true;
+    ticket.release();
+    return false;
+  });
+  if (!next) return;
+  const { file } = next;
+  try {
+    let job;
+    try {
+      job = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!job || typeof job.branch !== 'string' || !Number.isSafeInteger(job.attempts))
+        throw new SyntaxError('invalid queue record');
+    } catch (error) {
+      if (error instanceof SyntaxError) fs.renameSync(file, file + '.invalid-' + Date.now());
+      throw error;
+    }
+    const { branch } = job;
+    // Rotate before any network call. A missing credential for one job must
+    // not starve other PRs. Terminal records only retry worktree cleanup.
+    save(file, job);
+    if (job.repo !== slug || job.base !== base || file !== path.join(dir, key(branch) + '.json'))
+      throw new Error('worker target changed; check the queue');
+    const checkout = path.join(dir, key(branch), 'checkout');
+    // This directory is exclusively a throwaway worker sandbox. Never force
+    // removal of a named branch, a linked path or a foreign checkout.
+    const cleanup = () => {
+      if (!fs.existsSync(checkout)) {
+        const registered = git(root, ['worktree', 'list', '--porcelain', '-z']).out.split('\0');
+        if (registered.includes('worktree ' + checkout))
+          git(root, ['worktree', 'remove', '--force', checkout]);
+        return;
+      }
+      if (fs.realpathSync(checkout) !== checkout ||
+          git(checkout, ['rev-parse', '--show-toplevel']).out !== checkout ||
+          git(checkout, ['symbolic-ref', '-q', 'HEAD'], { allowFailure: true }).status !== 1)
+        throw new Error('not a private detached checkout: ' + checkout);
+      git(root, ['worktree', 'remove', '--force', checkout]);
+    };
+    const finish = (message) => {
+      job.finished = true;
+      if (message) job.notification = message;
+      save(file, job);
+      if (message) {
+        // Comment delivery is at most once: an acknowledgement may be lost.
+        try {
+          hub.comment(job.number, 'GX cloud stopped: ' + message +
+            '. Check worker logs. To resubmit, convert the PR back to draft if ready and run gx land --cloud.');
+          delete job.notification;
+          save(file, job);
+        } catch {
+          console.error('Unconfirmed notification for PR #' + job.number);
+        }
+      }
+      try {
+        cleanup();
+      } catch {
+        console.error('Cleanup pending: inspect ' + checkout);
+        return;
+      }
+      if (job.notification) fs.renameSync(file, file + '.notice-' + Date.now());
+      else fs.rmSync(file);
+    };
+    if (job.finished) return finish();
+    job.attempts++;
+    save(file, job);
+    let pr;
+    try {
+      pr = hub.list(branch, 'open').find((item) => item.number === job.number && !item.isCrossRepository);
+    } catch (error) {
+      if (job.attempts >= 12) finish('GitHub lookup retries exhausted');
+      throw error;
+    }
+    if (job.pushing && pr?.headRefOid === job.pushing) {
+      job.head = job.pushing;
+      delete job.pushing;
+      save(file, job);
+    }
+    if (job.promoting && pr && !pr.isDraft) {
+      job.promoted = true;
+      delete job.promoting;
+      save(file, job);
+    }
+    if (!pr || pr.baseRefName !== base || pr.headRefOid !== job.head || pr.autoMergeRequest ||
+        pr.isDraft === Boolean(job.promoted)) {
+      finish(pr && 'PR state or head changed');
+      throw blocked('cloud job stopped: PR closed, replaced or changed; submit the new head explicitly');
+    }
+    if (/guardex:merge-hold/.test(pr.body || '') || pr.reviewDecision === 'CHANGES_REQUESTED') {
+      job.attempts--;
+      save(file, job);
+      return;
+    }
+    if (job.attempts > 12) {
+      finish('retries exhausted');
+      throw blocked('cloud retries exhausted; resubmit the draft');
+    }
+    if (job.promoting) throw new Error('waiting for readiness confirmation; will not promote twice');
+    try {
+      const ref = 'refs/remotes/origin/' + branch;
+      git(root, ['fetch', '-q', 'origin', '+refs/heads/' + branch + ':' + ref]);
+      const fetched = git(root, ['rev-parse', ref]).out;
+      if (fetched === job.pushing && fetched !== job.head) throw new Error('waiting for PR head to catch up with push');
+      if (fetched !== job.head) throw blocked('cloud branch moved');
+      delete job.pushing;
+      // Only a private detached checkout belongs to the job. A fresh
+      // submission may be a rebase; never reset or delete a named branch.
+      cleanup();
+      git(root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', '--detach', checkout, job.head]);
+      await run(checkout, job, () => save(file, job));
+    } catch (error) {
+      if ([1, 2, 3, 78].includes(error.code)) finish('exit ' + error.code);
+      throw error;
+    }
+    finish();
+  } finally {
+    ticket.release();
+  }
+}
+
+module.exports = { destination, submit, receive, watch };

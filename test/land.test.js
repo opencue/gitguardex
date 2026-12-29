@@ -28,7 +28,7 @@ if (process.env.CLAUDE_CODE_REMOTE === 'true') {
   const show = (p) => ({
     number: p.number, state: p.state === 'OPEN' ? 'open' : 'closed', merged: p.state === 'MERGED',
     merged_at: p.state === 'MERGED' ? 'now' : null, merge_commit_sha: p.mergeCommit?.oid ?? 'trial', body: p.body ?? null,
-    html_url: p.url, draft: false, auto_merge: p.autoMergeRequest ?? null,
+    html_url: p.url, draft: p.isDraft ?? false, auto_merge: p.autoMergeRequest ?? null,
     head: { sha: p.state === 'MERGED' ? p.headRefOid : git('rev-parse', p.branch), repo: { full_name: 'acme/shop' } },
     base: { ref: p.baseRefName, repo: { full_name: 'acme/shop' } }
   });
@@ -36,7 +36,7 @@ if (process.env.CLAUDE_CODE_REMOTE === 'true') {
   const pr = all.prs.find((p) => String(p.number) === number);
   let answer;
   if (route === 'GET pulls') answer = all.prs.filter((p) => url.searchParams.get('head') === 'acme:' + p.branch && (p.state === 'OPEN') === (url.searchParams.get('state') === 'open')).map(show);
-  else if (route === 'POST pulls') { all.prs.push({ number: all.prs.length + 1, branch: body.head, state: 'OPEN', baseRefName: body.base, title: body.title, body: body.body, url: 'u' }); save(); answer = {}; }
+  else if (route === 'POST pulls') { all.prs.push({ number: all.prs.length + 1, branch: body.head, state: 'OPEN', isDraft: body.draft, baseRefName: body.base, title: body.title, body: body.body, url: 'u' }); save(); answer = {}; }
   else if (route === 'GET pulls/' + number) answer = show(pr);
   else if (route === 'DELETE pulls/' + number + '/ccr/auto_merge') { pr.autoMergeRequest = null; save(); answer = {}; }
   else if (/^GET commits\\/\\w+\\/status$/.test(route)) answer = { state: 'pending', total_count: 0 };
@@ -57,7 +57,7 @@ const pr = all.prs.find((p) => String(p.number) === args[2]);
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
 if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), isDraft: args.includes('--draft'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
 if (args[1] === 'ready') { pr.isDraft = false; save(); }
-if (args[1] === 'comment') { pr.comment = value('--body'); save(); }
+if (args[1] === 'comment') { if (all.noComments) process.exit(1); pr.comment = value('--body'); save(); }
 if (args[1] === 'checks') { if (all.hold) { pr.body = 'guardex:merge-hold'; save(); } process.exit(all.pending ? 8 : 0); }
 if (args[1] === 'merge') {
   if (all.pending) { all.pending -= 1; save(); console.error('the base branch policy prohibits the merge'); process.exit(1); }
@@ -111,6 +111,7 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
   fs.writeFileSync(at('review.json.calls'), '');
   const env = {
     ...process.env,
+    PATH: at('bin') + path.delimiter + process.env.PATH,
     FAKE_GH: at('gh.json'),
     XDG_CONFIG_HOME: at('config'),
     GUARDEX_HEAVY_LOCAL: remoteOnly ? '0' : '1',
@@ -186,6 +187,246 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
     main: (...args) => git(origin, ...args)
   };
 }
+
+function cloudFixture(t) {
+  const f = fixture(t);
+  const server = f.at('server');
+  f.git(f.repo, 'clone', '-q', f.at('origin.git'), server);
+  f.git(server, 'config', 'remote.origin.url', 'https://github.com/acme/shop.git');
+  f.git(server, 'config', 'url.' + f.at('origin.git') + '.insteadOf', 'https://github.com/acme/shop.git');
+  f.git(server, 'config', 'guardex.landReviewer', 'claude');
+  f.git(server, 'config', 'guardex.landCheck', 'echo checked >> ' + f.at('cloud-runs'));
+  f.git(f.repo, 'config', 'guardex.landCloud', 'worker:' + server);
+  f.git(f.repo, 'config', 'guardex.landCheck', 'exit 1');
+  fs.writeFileSync(f.at('bin/ssh'), '#!/bin/sh\n' +
+    '[ "$*" = "-T -o BatchMode=yes -o StrictHostKeyChecking=yes worker cd ' + server + ' && gx land --receive" ] || exit 1\n' +
+    'cd "' + server + '" || exit 1\nexec "' +
+    process.execPath + '" "' + cli + '" land --receive\n', { mode: 0o755 });
+  const work = f.branch('agent/cloud', { 'b.txt': 'b' });
+  const submit = () => f.land(work, '--cloud');
+  const result = submit();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const queue = path.join(server, '.git/guardex/land/cloud');
+  const record = () => path.join(queue, fs.readdirSync(queue).find((name) => name.endsWith('.json')));
+  return { ...f, submit, work, server, record, watch: () => f.land(server, '--watch') };
+}
+
+for (const isDraft of [true, false]) {
+  test('a rejected cloud submission preserves the existing PR and remote head: draft=' + isDraft, (t) => {
+    const f = fixture(t);
+    const work = f.branch('agent/existing', { 'b.txt': 'b' });
+    f.git(work, 'config', 'guardex.landCloud', 'worker:/server');
+    f.git(work, 'push', '-q', 'origin', 'HEAD');
+    const head = f.main('rev-parse', 'agent/existing');
+    const pr = { number: 1, branch: 'agent/existing', state: 'OPEN', baseRefName: 'main',
+      headRefOid: head, isDraft, autoMergeRequest: isDraft ? {} : null };
+    fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [pr], calls: [] }));
+    f.commit(work, { 'b.txt': 'changed' }, 'new work');
+    assert.equal(f.land(work, '--cloud').status, 3);
+    assert.deepEqual(f.github().prs[0], pr);
+    assert.equal(f.main('rev-parse', 'agent/existing'), head);
+  });
+}
+
+test('a rejected update never pushes over an existing cloud draft', (t) => {
+  const f = cloudFixture(t);
+  const head = f.main('rev-parse', 'agent/cloud');
+  f.commit(f.work, { 'b.txt': 'unsubmitted' }, 'more changes');
+  assert.equal(f.submit().status, 3);
+  assert.equal(f.main('rev-parse', 'agent/cloud'), head);
+});
+
+test('a submitted draft survives the client, deduplicates and lands with server gates and BugHunter', (t) => {
+  const f = cloudFixture(t);
+  assert.equal(f.github().prs[0].isDraft, true);
+  assert.equal(f.submit().status, 0);
+  assert.equal(f.reviews(), 0);
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+  assert.equal(f.watch().status, 0);
+  assert.equal(f.reviews(), 2);
+  assert.equal(fs.readFileSync(f.at('cloud-runs'), 'utf8'), 'checked\n');
+});
+
+test('a later submission replaces a dirty retry checkout even after a rebase', (t) => {
+  const f = cloudFixture(t);
+  f.git(f.server, 'config', 'guardex.landCheck', 'touch generated; exit 96');
+  assert.equal(f.watch().status, 96);
+  fs.writeFileSync(path.join(f.work, 'b.txt'), 'next');
+  f.git(f.work, 'commit', '-qam', 'replace draft', '--amend');
+  f.git(f.work, 'push', '-q', '--force-with-lease', 'origin', 'HEAD:refs/heads/agent/cloud');
+  const data = f.github();
+  data.prs[0].headRefOid = f.git(f.work, 'rev-parse', 'HEAD');
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.submit().status, 0);
+  f.git(f.server, 'config', 'guardex.landCheck', 'test ! -e generated && grep next b.txt');
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.main('show', 'main:b.txt'), 'next');
+});
+
+test('retry removes generated files; locked terminal cleanup retries without merging twice', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const checkout = path.join(file.slice(0, -5), 'checkout');
+  f.git(f.server, 'config', 'guardex.landCheck', 'touch generated; exit 96');
+  assert.equal(f.watch().status, 96);
+  f.git(f.server, 'config', 'guardex.landCheck', 'test ! -e generated && git worktree lock "$PWD"');
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).finished, true);
+  for (let i = 0; i < 3; i++) assert.equal(f.watch().status, 0);
+  f.git(f.server, 'worktree', 'unlock', checkout);
+  assert.equal(f.watch().status, 0);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(checkout), false);
+});
+
+test('a stale draft response after promotion waits for confirmation without promoting twice', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, promoting: true }));
+  assert.equal(f.watch().status, 96);
+  const data = f.github();
+  assert.equal(data.prs[0].isDraft, true);
+  data.prs[0].isDraft = false;
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+});
+
+test('explicit draft resubmission reconciles an unconfirmed push without resetting attempts', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, head: f.main('rev-parse', 'main'),
+    pushing: job.head, attempts: 4 }));
+  assert.equal(f.submit().status, 0);
+  const confirmed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(confirmed.head, job.head);
+  assert.equal(confirmed.attempts, 4);
+  assert.equal(confirmed.pushing, undefined);
+  fs.writeFileSync(file, JSON.stringify({ ...confirmed, promoting: true }));
+  assert.equal(f.submit().status, 0);
+  const renewed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(renewed.promoting, undefined);
+  assert.equal(renewed.attempts, 4);
+  fs.writeFileSync(file, JSON.stringify({ ...renewed, pushing: 'a'.repeat(40), autofix: true }));
+  assert.equal(f.submit().status, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), renewed);
+});
+
+test('a change request during the last attempt pauses without consuming that attempt', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, attempts: 11 }));
+  const hold = f.at('pause.js');
+  fs.writeFileSync(hold, "const fs = require('fs'); const file = process.env.FAKE_GH; " +
+    "const data = JSON.parse(fs.readFileSync(file)); data.prs[0].reviewDecision = 'CHANGES_REQUESTED'; " +
+    "fs.writeFileSync(file, JSON.stringify(data));");
+  f.git(f.server, 'config', 'guardex.landCheck', 'node ' + hold);
+  assert.equal(f.watch().status, 96);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).attempts, 11);
+  const data = f.github();
+  delete data.prs[0].reviewDecision;
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  f.git(f.server, 'config', 'guardex.landCheck', 'true');
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+});
+
+test('a stale PR after a worker push waits for the Git ref and PR to agree', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const prior = f.main('rev-parse', 'main');
+  fs.writeFileSync(file, JSON.stringify({ ...job, head: prior, pushing: job.head }));
+  const data = f.github();
+  data.prs[0].headRefOid = prior;
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.watch().status, 96);
+  assert.equal(f.reviews(), 0);
+  data.prs[0].headRefOid = job.head;
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+});
+
+test('a worker never re-promotes a draft withdrawn after readiness', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, promoted: true }));
+  assert.equal(f.watch().status, 3);
+  assert.equal(f.github().prs[0].isDraft, true);
+  assert.equal(f.reviews(), 0);
+});
+
+test('a duplicate preserves the retry budget and exhaustion notifies the PR', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, autofix: true, attempts: 12 }));
+  assert.equal(f.submit().status, 0);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).autofix, false);
+  const data = f.github();
+  data.prs[0].body = 'guardex:merge-hold';
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.watch().status, 0);
+  data.prs[0].body = '';
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.watch().status, 3);
+  assert.match(f.github().prs[0].comment, /retries exhausted/);
+  assert.equal(f.reviews(), 0);
+});
+
+test('a failed notification leaves a local receipt without blocking another submission', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, attempts: 12 }));
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), noComments: true }));
+  assert.equal(f.watch().status, 3);
+  const receipt = fs.readdirSync(path.dirname(file)).find((name) => name.includes('.notice-'));
+  const saved = JSON.parse(fs.readFileSync(path.join(path.dirname(file), receipt), 'utf8'));
+  assert.equal(saved.notification, 'retries exhausted');
+  assert.equal(f.submit().status, 0);
+});
+
+test('the watcher skips a claimed job and processes the next submitted draft', (t) => {
+  const f = cloudFixture(t);
+  const ticket = takeTicket(f.record().slice(0, -5), 'busy');
+  try {
+    const other = f.branch('agent/other', { 'c.txt': 'c' });
+    assert.equal(f.land(other, '--cloud').status, 0);
+    const result = f.watch();
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.deepEqual(f.github().prs.map((pr) => pr.state), ['OPEN', 'MERGED']);
+  } finally {
+    ticket.release();
+  }
+});
+
+test('a worker waits on requested changes and refuses a different PR head', (t) => {
+  const f = cloudFixture(t);
+  const data = f.github();
+  data.prs[0].reviewDecision = 'CHANGES_REQUESTED';
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.watch().status, 0);
+  delete data.prs[0].reviewDecision;
+  data.prs[0].headRefOid = 'a'.repeat(40);
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.watch().status, 3);
+  assert.equal(f.reviews(), 0);
+  assert.equal(f.github().prs[0].state, 'OPEN');
+});
 
 test('a green branch is merged on top of the newest main, and only its own pull request is opened', (t) => {
   const f = fixture(t);

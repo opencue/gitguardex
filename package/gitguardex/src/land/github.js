@@ -34,7 +34,7 @@ function porcelain(root, slug) {
           ...['list', '--head', branch, '--state', state],
           ...[
             '--json',
-            'number,headRefOid,baseRefName,url,isDraft,body,autoMergeRequest,isCrossRepository'
+            'number,headRefOid,baseRefName,url,isDraft,body,autoMergeRequest,isCrossRepository,reviewDecision'
           ]
         ]).out || '[]'
       ),
@@ -96,11 +96,11 @@ function rest(root, slug) {
           isCrossRepository: pr.head.repo?.full_name !== pr.base.repo.full_name
         }));
     },
-    create({ base, branch, title, bodyFile, fill }) {
+    create({ base, branch, title, bodyFile, fill, draft }) {
       const text = title
         ? { title, body: bodyFile ? fs.readFileSync(bodyFile, 'utf8') : '' }
         : fill();
-      send('POST', 'pulls', { base, head: branch, ...text });
+      send('POST', 'pulls', { base, head: branch, ...text, ...(draft ? { draft: true } : {}) });
     },
     disableAutoMerge: (number) =>
       gh(root, ['api', '-X', 'DELETE', `${repo}/pulls/${number}/ccr/auto_merge`]),
