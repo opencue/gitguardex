@@ -642,6 +642,13 @@ async function checkGroup({ root, state }, base, head, commands, prefix) {
 
 // Use the review provider's read-only, no-tools mode. GX alone writes the
 // proposed replacements, on a detached head, and validates the resulting tree.
+function writeRepairMarker(marker, value) {
+  if (value === undefined) return fs.rmSync(marker, { force: true });
+  const tmp = marker + '.' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(value));
+  fs.renameSync(tmp, marker);
+}
+
 function repair({ root, branch, config, state, worker, checkpoint }, base, head, checks, review, requiredFocus, repairs, previous) {
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
@@ -722,13 +729,8 @@ function repair({ root, branch, config, state, worker, checkpoint }, base, head,
     assertUntouched(root, worker ? '' : branch, head);
     const marker = path.join(state, 'fix.log');
     // Keep the prior marker until HEAD proves the new repair was applied.
-    const tmpMarker = marker + '.' + process.pid;
     const record = { fixed, repairs, retained: [...requiredFocus].map(focusKey), previous };
-    const write = (value) => {
-      fs.writeFileSync(tmpMarker, JSON.stringify(value));
-      fs.renameSync(tmpMarker, marker);
-    };
-    write({ ...record, pendingAt: head });
+    writeRepairMarker(marker, { ...record, pendingAt: head });
     // Charge a validated repair commit before applying it to the disposable
     // checkout. A crash must not give the next worker a fresh allowance.
     if (worker) {
@@ -737,11 +739,10 @@ function repair({ root, branch, config, state, worker, checkpoint }, base, head,
     }
     try {
       git(root, ['merge', '--ff-only', fixed]);
-      write(record);
+      writeRepairMarker(marker, record);
     } catch (error) {
       if (git(root, ['rev-parse', 'HEAD']).out === head) {
-        if (previous) write(previous);
-        else fs.rmSync(marker, { force: true });
+        writeRepairMarker(marker, previous);
         if (worker) {
           worker.repairs = repairs - 1;
           checkpoint();
@@ -1054,6 +1055,7 @@ async function landBranch(options, cwd = process.cwd()) {
       // that an interrupted fast-forward did not apply this repair.
       if (record.pendingAt && record.pendingAt === git(root, ['rev-parse', 'HEAD']).out) {
         record = record.previous;
+        writeRepairMarker(marker, record);
         continue;
       }
       const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });

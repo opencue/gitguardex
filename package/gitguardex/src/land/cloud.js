@@ -145,7 +145,9 @@ async function dispatch(server, raw = '1', single) {
       slot.release();
     }
   }
-  const jobs = pendingJobs.filter(({ file }) => !readTickets(file.slice(0, -5)).length).slice(0, count);
+  const free = count - readTickets(path.join(dir, 'slots')).length;
+  if (free <= 0) return;
+  const jobs = pendingJobs.filter(({ file }) => !readTickets(file.slice(0, -5)).length).slice(0, free);
   const codes = await Promise.all(jobs.map(({ file }) => new Promise((resolve) => {
     const child = spawn(process.execPath, [process.argv[1], 'land', '--watch'], {
       cwd: server.root, stdio: ['ignore', 'inherit', 'inherit'],
@@ -162,30 +164,31 @@ function batchStatus(codes) {
   return codes.find((code) => code && ![75, 96].includes(code)) || Math.max(0, ...codes);
 }
 
+function readJob(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
 function snapshot(dir) {
   if (!fs.existsSync(dir)) return [];
   const rows = [];
   const ids = new Set(fs.readdirSync(dir).filter((s) => /^[a-f0-9]{64}\.(last|json)$/.test(s)).map((s) => s.slice(0, 64)));
   for (const id of ids) {
     const file = path.join(dir, id);
-    let active;
-    for (const suffix of ['.json', '.last']) {
-      let job;
-      try {
-        job = JSON.parse(fs.readFileSync(file + suffix, 'utf8'));
-      } catch (error) {
-        if (error.code === 'ENOENT') continue;
-        throw error;
-      }
-      if (suffix === '.json') active = job;
-      else if (active?.id && job.id === active.id) {
-        if (fs.existsSync(file + '.json')) {
-          rows[rows.length - 1].state = 'cleanup';
-          continue;
-        }
-        rows.pop();
-      }
-      const state = suffix === '.last' ? job.outcome : job.finished ? 'cleanup' :
+    // A job publishes its receipt before retiring its queue file. Read
+    // around that file so both rows correspond to one submission boundary.
+    let active, last, before;
+    do {
+      before = readJob(file + '.last');
+      active = readJob(file + '.json');
+      last = readJob(file + '.last');
+    } while (before?.id !== last?.id);
+    for (const job of [active, last]) {
+      if (!job || (job === last && active?.id && active.id === last.id)) continue;
+      const state = job === last ? job.outcome : job.finished ? 'cleanup' :
         readTickets(file).length ? 'running' : job.held ? 'held' : job.attempts ? 'retry' : 'queued';
       rows.push({ number: job.number, branch: job.branch, head: job.head, state,
         attempts: job.attempts, repairs: job.repairs || 0 });
