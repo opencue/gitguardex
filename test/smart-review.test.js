@@ -83,6 +83,9 @@ test('external review uses only anonymously verified published source and a free
     };
   };
   await assert.rejects(publicReview({ ...job, diff: 'local change' }, request));
+  await assert.rejects(publicReview({ ...job, diff: 'public' }, request));
+  await assert.rejects(publicReview({ ...job, diff: 'public diff ' }, request));
+  await assert.rejects(publicReview({ ...job, pr: null }, request));
   await assert.rejects(publicReview({ ...job, head: 'new' }, request));
   assert.deepEqual(await publicReview(job, request), { findings: [] });
   assert.equal(sent, 1);
@@ -126,6 +129,70 @@ function gate(repeat = false) {
 test('fresh heads continue past five repairs; repeated trees never merge', () => {
   assert.equal(gate().reviewedHeadSha, 'head-6');
   assert.throws(() => gate(true), /already blocked/);
+});
+
+test('ordinary repairs update the card; the final review has no inline comments', (t) => {
+  const { runPrReview } = require('../package/gitguardex/src/review/pull-request');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'smart-card-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const head = 'a'.repeat(40),
+    base = 'b'.repeat(40);
+  let blocked = true;
+  const posts = [];
+  const opts = {
+    pr: 42,
+    provider: 'codex',
+    smart: true,
+    post: true,
+    artifact: path.join(dir, 'report.md'),
+    prLens: false,
+    abide: false,
+    baseBranch: 'main',
+    expectedBaseSha: base,
+    expectedHeadSha: head,
+    repairRound: 1
+  };
+  const deps = {
+    env: { GUARDEX_REVIEW_BUG_HUNTER: '0' },
+    smartReview: () => ({ findings: [{ ...bug, line: 1, severity: blocked ? 'high' : 'low' }] }),
+    publishEvidence: (_, pr, card) => {
+      assert.equal(card.expectedHead, head);
+      assert.equal(card.expectedBase, base);
+      assert.equal(card.repair.blockers.length, 1);
+      return { url: 'https://example.test/card' };
+    },
+    run(cmd, args) {
+      if (cmd === 'git') return { status: 1 };
+      if (args[0] === 'repo') return { status: 0, stdout: 'example/private' };
+      if (args[0] === 'auth' || args.includes('--paginate')) return { status: 0, stdout: '' };
+      if (args[1] === 'view')
+        return {
+          status: 0,
+          stdout: args.includes('baseRefOid,headRefOid')
+            ? JSON.stringify({ headRefOid: head, baseRefOid: base })
+            : head
+        };
+      if (args[1] === 'diff')
+        return {
+          status: 0,
+          stdout: 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-old\n+new\n'
+        };
+      assert.ok(args.includes('--input'));
+      posts.push(JSON.parse(fs.readFileSync(args[args.indexOf('--input') + 1], 'utf8')));
+      return { status: 0, stdout: JSON.stringify({ id: 9, commit_id: head }) };
+    }
+  };
+  assert.throws(() => runPrReview(opts, { ...deps, publishEvidence: () => ({}) }), /publication/);
+  assert.ok(runPrReview(opts, deps).posted);
+  assert.equal(posts.length, 0);
+  blocked = false;
+  assert.equal(runPrReview(opts, deps).reviewId, 9);
+  assert.deepEqual(
+    posts.map((p) => p.comments),
+    [[]]
+  );
 });
 
 test(
