@@ -1256,7 +1256,7 @@ function runPrReview(options, deps = {}) {
     throw new Error('Cannot capture PR head SHA before review; refusing to post an unverified review.');
   }
   const impactStartedAt = Date.now();
-  const rawDiff = fetchPrDiff(pr, repoRoot, runner);
+  const rawDiff = deps.landingDiff ?? fetchPrDiff(pr, repoRoot, runner);
   let projection = { diff: rawDiff };
   if (!lensContext && rawDiff.length > MAX_DIFF_CHARS) {
     const revisions = { pr, repoRoot, expectedBase: options.expectedBaseSha,
@@ -1327,6 +1327,7 @@ function runPrReview(options, deps = {}) {
   );
   const prUrl = urlResult?.status === 0 ? urlResult.stdout?.trim() : undefined;
   if (options.smart && process.env.OPENROUTER_API_KEY &&
+      (!smartRepo || require('./smart').isPublicRepo(smartRepo)) &&
       (!smartRepo || !prUrl || !/^https:\/\/[\w.-]+\//i.test(prUrl) ||
        !prUrl.toLowerCase().endsWith('/' + smartRepo.toLowerCase() + '/pull/' + pr) ||
        new URL(prUrl).pathname.toLowerCase() !== '/' + smartRepo.toLowerCase() + '/pull/' + pr)) {

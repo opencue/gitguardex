@@ -38,6 +38,7 @@ function reviewDiff(job, review = runProviderReview, hunt = runBugHunter) {
 function reviewPull(job, review = require('../review/pull-request').runPrReview) {
   const result = review({ ...job.smart, target: job.repoRoot, smart: true, post: true,
     requireCompleteDiff: true, provider: job.provider }, {
+    landingDiff: job.diff,
     env: { ...process.env, GUARDEX_REVIEW_BUG_HUNTER: job.bugHunter ? '1' : '0' }
   });
   if (!result.posted || result.truncated || !Array.isArray(result.findings) ||

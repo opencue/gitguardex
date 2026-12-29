@@ -14,12 +14,14 @@ test('local smart landing opts into repair without changing cloud authorization'
 test('PR review must be complete, published and pinned to the landing revisions', () => {
   const job = {
     smart: { pr: 2, expectedBaseSha: 'base', expectedHeadSha: 'head' },
+    diff: 'diff --git a/included.js b/included.js\n',
     provider: 'codex',
     bugHunter: true
   };
   const verified = { posted: true, findings: [], bugHunter: { status: 'clean', findings: [] } };
   const run = (patch) =>
-    reviewPull(job, (opts) => {
+    reviewPull(job, (opts, deps) => {
+      assert.equal(deps.landingDiff, job.diff);
       assert.equal(opts.expectedHeadSha, 'head');
       assert.equal(opts.expectedBaseSha, 'base');
       assert.ok(opts.post && opts.smart && opts.requireCompleteDiff);

@@ -35,6 +35,7 @@ const NO_RESULT = 96;
 /** A check that ends with one of these did not run to its end. */
 const NOT_RUN = new Set([75, NO_RESULT]);
 const ROUNDS = 5;
+const MAX_SMART_REPAIRS = 64;
 const CHECK_TRIES = 3;
 const BACKGROUND_TRIES = 12;
 /** Files nobody reads in a diff. Anything else that cannot be shown stops gx land. */
@@ -1083,7 +1084,7 @@ async function landBranch(options, cwd = process.cwd()) {
       if (!record || typeof record !== 'object' || !Array.isArray(record.retained))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
       const { fixed, retained, repairs = 1 } = record;
-      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > (record.smart === true ? 64 : 3))
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > (record.smart === true ? MAX_SMART_REPAIRS : 3))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
       // HEAD can have been rewound after applying a pending repair. Keep
       // its marker for a later restore, but only charge reachable commits.
@@ -1167,7 +1168,7 @@ async function landBranch(options, cwd = process.cwd()) {
           throw new Stop(NEEDS_WORK, 'The PR head changed before repair');
         // A restored branch must retain its checks and budget. Bound growth
         // across rewrites without evicting any lineage or blocking manual fixes.
-        if (historySize >= 64)
+        if (historySize >= MAX_SMART_REPAIRS || used >= MAX_SMART_REPAIRS)
           throw new Stop(NEEDS_WORK, 'repair history full; fix manually and land without --autofix');
         context.rejectedTrees?.add(git(root, ['rev-parse', head + '^{tree}']).out);
         history = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, history);

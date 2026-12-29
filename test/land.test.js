@@ -938,6 +938,10 @@ test('smart resume remembers rejected content; ordinary land can recover a long 
   assert.match(smart.stderr, /repeat a rejected tree/);
   assert.equal(f.git(work, 'rev-parse', 'HEAD'), head);
   assert.equal(f.github().prs[0].isDraft, true);
+  const full = { fixed: head, retained: [], smart: true, repairs: 64 };
+  fs.writeFileSync(marker, JSON.stringify(full));
+  assert.match(f.land(work, '--smart').stderr, /repair history full/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), full);
   const manual = f.land(work);
   assert.equal(manual.status, 1, manual.stderr);
   assert.doesNotMatch(manual.stderr, /invalid repair marker/);
