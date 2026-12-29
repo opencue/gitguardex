@@ -338,6 +338,11 @@ test('remote-only land uses the checked base launcher and refuses chained wrappe
   f.git(work, 'config', 'guardex.landCheck', check + ' && ' + check);
   assert.equal(f.land(work).status, 78);
   f.git(work, 'config', 'guardex.landCheck', check);
+  fs.chmodSync(path.join(work, launcher), 0o644);
+  f.commit(work, {}, 'drop executable mode');
+  assert.equal(f.land(work).status, 78);
+  fs.chmodSync(path.join(work, launcher), 0o755);
+  f.commit(work, {}, 'restore executable mode');
   const other = f.branch('other', { [launcher]: '#!/bin/bash\nexit 0\n' });
   assert.equal(f.land(other).status, 78);
   const result = f.land(work);

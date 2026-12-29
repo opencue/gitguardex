@@ -176,7 +176,8 @@ function checkInvocation(root, base, command) {
     const target = path.join(root, script);
     const trusted = git(root, ['ls-tree', base, '--', script]).out;
     if (!trusted.startsWith('100755 blob ') || !fs.existsSync(target) ||
-        fs.realpathSync(target) !== target || !fs.readFileSync(target, 'utf8').trim() ||
+        fs.realpathSync(target) !== target || !(fs.statSync(target).mode & 0o100) ||
+        !fs.readFileSync(target, 'utf8').trim() ||
         !trusted.startsWith(`100755 blob ${git(root, ['hash-object', '--no-filters', script]).out}\t`))
       throw new Stop(78, `not merged. ${script} must be an unchanged executable from the base`);
     return { command: target, args: [...remote[1].split(' ').filter(Boolean), remote[2] ?? remote[3]] };
@@ -551,8 +552,10 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
   if (!allowed.size) return false;
   const failures = checks.filter(({ code }) => code).map(({ code, log }) => {
     // Don't forward arbitrary log lines (they may contain credentials).
-    const locations = tail(log, 100).match(/[\w./-]+\.\w+[:(]\d+(?:[:,]\d+)?|\bTS\d{4}\b/g) ?? [];
-    return { code, locations: locations.slice(0, 20) };
+    const matches = tail(log, 100).matchAll(/([\w./-]+\.\w+)[:(](\d+)\b/g);
+    const locations = [...matches].filter(([, file]) => allowed.has(file))
+      .slice(0, 20).map(([, file, line]) => ({ file, line: Number(line) }));
+    return { code, locations };
   });
   const diff = reviewText(root, base, head, config.skip);
   if (!diff.trim() || diff.length > 180_000) return false;
@@ -581,7 +584,7 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
       if (!allowed.has(file) || startLine || /[\r\n\0]/.test(suggestion) || seen.has(key)) return false;
       seen.add(key);
       const patch = git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
-        '--unified=0', base, head, '--', `:(top,literal)${file}`]).out;
+        '--unified=0', '--inter-hunk-context=0', base, head, '--', `:(top,literal)${file}`]).out;
       const hunks = patch.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm);
       if (![...hunks].some(([, first, count = 1]) =>
         line >= Number(first) && line < Number(first) + Number(count))) return false;
@@ -610,7 +613,7 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
     return true;
   } finally {
     try {
-      if (fs.existsSync(dir)) git(root, ['worktree', 'remove', '--force', dir], { allowFailure: true });
+      if (fs.existsSync(dir)) git(root, ['worktree', 'remove', '--force', dir]);
       fs.rmSync(tmp, { recursive: true, force: true });
     } catch {
       console.error(`Could not clean temporary repair files: ${tmp}`);
@@ -885,7 +888,7 @@ async function landBranch(options) {
         if (!canFix || round === ROUNDS || error.code !== RED || review.failed ||
             review.hunter === 'unavailable' || checks.some(({ code }) => NOT_RUN.has(code))) throw error;
         assertUntouched(root, branch, head);
-        openPullRequest(context);
+        openPullRequest(context); // Look up an existing PR for holds; never creates a PR.
         canFix = false;
         if (!repair(context, checkedBase, head, checks, review)) throw error;
         say('agent repaired the branch; checking the new commit from the start');
