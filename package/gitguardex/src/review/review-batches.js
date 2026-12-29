@@ -185,14 +185,12 @@ function runReviewBatches(chunks, timeoutMs, review) {
   });
 }
 
-function coversRange(lineMap, finding) {
+function coversRange({ lineMap, hunks }, finding) {
   if (!isAnchored(lineMap, finding)) return false;
   const { startLine, line } = finding;
   if (!startLine) return true;
-  const lines = lineMap.get(finding.path);
-  if (startLine > line || line - startLine >= lines.size) return false;
-  for (let n = startLine + 1; n < line; n++) if (!lines.has(n)) return false;
-  return true;
+  return startLine <= line && hunks.some((hunk) =>
+    hunk.path === finding.path && hunk.start <= startLine && line < hunk.end);
 }
 
 function intersects(lines, { line, startLine }) {
@@ -219,25 +217,32 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
   const improvements = new Map();
   const opportunities = new Map();
   const deletedLines = new Map();
-  const batch = {};
-  for (const [index, diff] of chunks.entries()) {
-    const review = reviews[index];
-    // A replacement for a fragment would overwrite the entire original line.
-    batch.fragments = new Map();
+  // Later removals can coincide with earlier RIGHT coordinates.
+  const cursor = {};
+  const batches = chunks.map((diff) => {
+    const batch = { ...cursor, hunks: [], fragments: new Map(), leftFragments: new Map(), removed: new Map() };
     const lineMap = parseDiffLineMap(diff, deletedLines, batch);
+    cursor.pending = batch.pending;
+    cursor.path = batch.path;
+    return { ...batch, lineMap };
+  });
+  for (const [index, batch] of batches.entries()) {
+    const review = reviews[index];
+    const { lineMap } = batch;
     for (const finding of review.findings) {
-      const anchored = coversRange(lineMap, finding);
-      const partial = intersects(batch.fragments.get(finding.path), finding);
-      const deleted = !(anchored && finding.side === 'RIGHT') &&
-        intersects(deletedLines.get(finding.path), finding);
-      if (partial && anchored) {
-        const key = JSON.stringify([deleted, finding.path, finding.side,
+      const anchored = coversRange(batch, finding);
+      const deleted = finding.side === 'LEFT' || (!anchored && intersects(batch.removed.get(finding.path), finding)) ||
+        (!(anchored && finding.side === 'RIGHT') && intersects(deletedLines.get(finding.path), finding));
+      const fragments = deleted ? batch.leftFragments : batch.fragments;
+      const partial = intersects(fragments.get(finding.path), finding);
+      if (partial && (deleted || anchored)) {
+        const key = JSON.stringify([deleted, anchored, finding.path, finding.side,
           finding.startLine, finding.line, finding.severity,
           finding.category, finding.message]);
         if (fragmentFindings.has(key)) continue;
         fragmentFindings.add(key);
       }
-      if (finding.side === 'LEFT' || deleted) {
+      if (deleted) {
         // A left-side number must never attach to an unrelated RIGHT line.
         findings.push({ ...finding, line: 0, startLine: 0, suggestion: '',
           message: 'Deleted line ' + finding.line + ': ' + finding.message });

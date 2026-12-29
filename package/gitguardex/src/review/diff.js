@@ -80,6 +80,7 @@ function parseDiffLineMap(diff, deletedLines, batch) {
         if (batch) {
           if (!continued || batch.path !== currentPath) batch.pending = new Set();
           batch.path = currentPath;
+          if (newRemaining) batch.hunks.push({ path: currentPath, start: newLine, end: newLine + newRemaining });
           continued = false;
         }
       }
@@ -91,6 +92,8 @@ function parseDiffLineMap(diff, deletedLines, batch) {
     if (raw.startsWith('-')) {
       deletions?.add(oldEnd - oldRemaining);
       batch?.pending.add(oldEnd - oldRemaining);
+      if (batch) addLine(batch.removed, currentPath || oldPath, oldEnd - oldRemaining);
+      if (fragment) addLine(batch.leftFragments, currentPath || oldPath, oldEnd - oldRemaining);
       oldRemaining -= 1;
     } else {
       // Only a matching RIGHT coordinate in this change can replace a deletion.

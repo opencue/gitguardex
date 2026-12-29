@@ -127,7 +127,9 @@ test('large deletions are reviewed on the left, never attached as right-side sug
   assert.ok(chunks.every((part) => part.includes('[LEFT only]')));
   const reviews = chunks.map(() => ({ findings: [] }));
   reviews[0].findings.push({ path: 'app.js', line: 1, severity: 'high', message: 'Guard removed' });
+  reviews.at(-1).findings.push({ ...reviews[0].findings[0] });
   const { findings } = combineReviewBatches(chunks, reviews, []);
+  assert.equal(findings.length, 1);
   assert.equal(findings[0].line, 0);
   assert.equal(evaluateReviewGate(findings).clean, false);
   const removed = header + '@@ -1 +0,0 @@\n-guard();\n';
@@ -214,6 +216,20 @@ test('an ambiguous range cannot edit through an interior deleted coordinate', ()
     ({ path: 'app.js', startLine: 1, line: 3, side, suggestion: 'edit' }));
   assert.deepEqual(combineReviewBatches([diff], [{ findings }], []).findings
     .map(({ line, suggestion }) => [line, suggestion]), [[0, ''], [3, 'edit']]);
+});
+
+test('a later deletion protects earlier ambiguous suggestions but not explicit RIGHT edits', () => {
+  const header = 'diff --git a/app.js b/app.js\n';
+  const chunks = [header + '@@ -0,0 +1 @@\n+new\n', header + '@@ -1 +1,0 @@\n-old\n'];
+  const findings = [undefined, 'RIGHT'].map((side) => ({ path: 'app.js', side, line: 1, suggestion: 'edit' }));
+  assert.deepEqual(combineReviewBatches(chunks, [{ findings }, { findings: [] }], []).findings
+    .map(({ line, suggestion }) => [line, suggestion]), [[0, ''], [1, 'edit']]);
+});
+
+test('consecutive coordinates from separate hunks are not a single replacement range', () => {
+  const diff = 'diff --git a/app.js b/app.js\n@@ -1 +1 @@\n one\n@@ -3 +2 @@\n two\n';
+  const findings = [{ path: 'app.js', line: 2, startLine: 1, side: 'RIGHT', suggestion: 'edit' }];
+  assert.equal(combineReviewBatches([diff], [{ findings }], []).findings[0].suggestion, '');
 });
 
 test('a shorter replacement cannot redirect a deletion onto surviving context', () => {
