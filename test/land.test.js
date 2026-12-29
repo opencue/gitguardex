@@ -14,6 +14,16 @@ const { MAX_BATCH_CHARS, reviewDiff } = require('../package/gitguardex/src/land/
 const GH = `#!/usr/bin/env node
 const fs = require('fs'); const { execFileSync } = require('child_process');
 const args = process.argv.slice(2); const file = process.env.FAKE_GH;
+const lock = file + '.lock';
+const delay = new Int32Array(new SharedArrayBuffer(4));
+for (let i = 0; ; i++) {
+  try { fs.mkdirSync(lock); break; }
+  catch (error) {
+    if (error.code !== 'EEXIST' || i >= 1000) throw error;
+    Atomics.wait(delay, 0, 0, 10);
+  }
+}
+process.on('exit', () => fs.rmdirSync(lock));
 const all = JSON.parse(fs.readFileSync(file, 'utf8')); all.calls ??= []; const save = () => {
   const tmp = file + '.' + process.pid;
   fs.writeFileSync(tmp, JSON.stringify(all));
@@ -188,14 +198,14 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
   return {
     at,
     gx: (cwd, ...args) => run(cwd, process.execPath, [cli, ...args]),
-    dispatch: (cwd, gib) => {
+    dispatch: (cwd, gib, mode = '--dispatch') => {
       const stub = at('memory.cjs');
       fs.writeFileSync(stub, `const fs = require('node:fs');
         const read = fs.readFileSync;
         fs.readFileSync = (name, ...args) => name === '/proc/meminfo'
           ? 'MemAvailable: ${gib * 2 ** 20} kB' : read(name, ...args);
         require('node:os').freemem = () => ${gib * 2 ** 30};`);
-      return spawnSync(process.execPath, [cli, 'land', '--dispatch'], {
+      return spawnSync(process.execPath, [cli, 'land', mode], {
         cwd, encoding: 'utf8', env: { ...env, NODE_OPTIONS: '--require=' + stub }
       });
     },
@@ -223,16 +233,18 @@ function cloudFixture(t) {
   f.git(f.repo, 'config', 'guardex.landCloud', 'worker:' + server);
   f.git(f.repo, 'config', 'guardex.landCheck', 'exit 1');
   fs.writeFileSync(f.at('bin/ssh'), '#!/bin/sh\n' +
-    '[ "$*" = "-T -o BatchMode=yes -o StrictHostKeyChecking=yes worker cd ' + server + ' && gx land --receive" ] || exit 1\n' +
-    'cd "' + server + '" || exit 1\nexec "' +
-    process.execPath + '" "' + cli + '" land --receive\n', { mode: 0o755 });
+    '[ "$1 $2 $3 $4 $5 $6" = "-T -o BatchMode=yes -o StrictHostKeyChecking=yes worker" ] || exit 1\n' +
+    'cd "' + server + '" || exit 1\n' +
+    'case "$7" in "cd ' + server + ' && PATH="*" gx land --receive") set -- land --receive;;\n' +
+    '"cd ' + server + ' && PATH="*" gx jobs --local --json") set -- jobs --local --json;; *) exit 1;; esac\n' +
+    'exec "' + process.execPath + '" "' + cli + '" "$@"\n', { mode: 0o755 });
   const work = f.branch('agent/cloud', { 'b.txt': 'b' });
   const submit = () => f.land(work, '--cloud');
   const result = submit();
   assert.equal(result.status, 0, result.stderr + result.stdout);
   const queue = path.join(server, '.git/guardex/land/cloud');
   const record = () => path.join(queue, fs.readdirSync(queue).find((name) => name.endsWith('.json')));
-  return { ...f, submit, work, server, record, watch: () => f.land(server, '--watch') };
+  return { ...f, submit, work, server, record, watch: () => f.dispatch(server, 8, '--watch') };
 }
 
 for (const isDraft of [true, false]) {
@@ -489,6 +501,7 @@ test('ship hands off a draft and jobs reports a hold, then the final result', (t
   assert.equal(f.reviews(), 0);
   const jobs = () => JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout);
   assert.equal(jobs()[0].state, 'queued');
+  assert.deepEqual(JSON.parse(f.gx(f.work, 'jobs', '--json').stdout), jobs());
   const data = f.github();
   data.prs[0].reviewDecision = 'CHANGES_REQUESTED';
   fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
@@ -500,6 +513,7 @@ test('ship hands off a draft and jobs reports a hold, then the final result', (t
   assert.notEqual(f.land(f.server, '--dispatch').status, 0);
   f.git(f.server, 'config', 'guardex.landWorkers', '2');
   assert.equal(f.dispatch(f.server, 2).status, 96);
+  assert.equal(f.dispatch(f.server, 2, '--watch').status, 96);
   assert.equal(jobs()[0].attempts, 0);
   const occupied = takeTicket(path.join(path.dirname(f.record()), 'slot-1'), 'busy');
   try {
@@ -820,6 +834,11 @@ test('three repairs each require another check and cannot be refilled by restart
   assert.equal(fs.readFileSync(f.at('runs'), 'utf8'), 'x\nx\nx\nx\n');
   assert.equal(attempt().status, 1);
   assert.equal(fs.readFileSync(f.at('review.json.steps'), 'utf8'), 'xxx');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
+  const saved = JSON.parse(fs.readFileSync(marker, 'utf8'));
+  assert.equal(saved.previous.repairs, 2);
+  assert.equal(saved.previous.previous.repairs, 1);
   assert.deepEqual(f.github().prs, []);
 });
 

@@ -642,7 +642,7 @@ async function checkGroup({ root, state }, base, head, commands, prefix) {
 
 // Use the review provider's read-only, no-tools mode. GX alone writes the
 // proposed replacements, on a detached head, and validates the resulting tree.
-function repair({ root, branch, config, state, worker }, base, head, checks, review, requiredFocus, repairs, anchor) {
+function repair({ root, branch, config, state, worker }, base, head, checks, review, requiredFocus, repairs, previous) {
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
@@ -721,13 +721,13 @@ function repair({ root, branch, config, state, worker }, base, head, checks, rev
     if (git(dir, ['show', '-s', '--format=%T %P', fixed]).out !== `${tree} ${head}`) return false;
     assertUntouched(root, worker ? '' : branch, head);
     const marker = path.join(state, 'fix.log');
-    // Keep the first applied repair as the lineage anchor. A crash before
-    // a later fast-forward must not discard the earlier budget or checks.
+    // Keep the prior marker until HEAD proves the new repair was applied.
     const tmpMarker = marker + '.' + process.pid;
-    fs.writeFileSync(tmpMarker, JSON.stringify({ fixed: anchor || fixed, repairs, retained: [...requiredFocus].map(focusKey) }));
+    const record = { fixed, repairs, retained: [...requiredFocus].map(focusKey), previous };
+    fs.writeFileSync(tmpMarker, JSON.stringify(record));
     fs.renameSync(tmpMarker, marker);
     git(root, ['merge', '--ff-only', fixed]);
-    return fixed;
+    return record;
   } finally {
     try {
       if (fs.existsSync(dir)) git(root, ['worktree', 'remove', '--force', dir]);
@@ -1016,25 +1016,28 @@ async function landBranch(options, cwd = process.cwd()) {
     if (options.autofix && !/^[123]$/.test(limit))
       throw new Stop(USAGE_ERROR, 'guardex.landFixLimit must be 1, 2 or 3');
     let used = options.worker?.repairs ?? 0;
-    let anchor;
+    let applied;
     const requiredFocus = new Set();
     // Bind the repair budget and checks to the repaired lineage across both
     // foreground and background retries. Never execute commands from a log.
     const marker = path.join(state, 'fix.log');
-    if (fs.existsSync(marker)) {
-      const { fixed, retained, repairs = 1 } = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    let record = fs.existsSync(marker) && JSON.parse(fs.readFileSync(marker, 'utf8'));
+    while (record) {
+      const { fixed, retained, repairs = 1 } = record;
       const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
       if (!ancestry.ok && ancestry.status !== 1)
         throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
       if (ancestry.ok) {
-        anchor = fixed;
+        applied = record;
         used = Math.max(used, repairs);
         const remaining = new Set(retained);
         for (const command of [...config.checks, ...config.focus.map((rule) => rule.command)])
           if (remaining.delete(focusKey(command))) requiredFocus.add(command);
         if (remaining.size)
           throw new Stop(NEEDS_WORK, 'restore the configured focused checks required by the repair');
+        break;
       }
+      record = record.previous;
     }
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);
@@ -1060,14 +1063,13 @@ async function landBranch(options, cwd = process.cwd()) {
             review.hunter === 'unavailable' || checks.some(({ code }) => NOT_RUN.has(code))) throw error;
         assertUntouched(root, checkoutBranch, head);
         openPullRequest(context); // Look up an existing PR for holds; never creates a PR.
+        applied = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, applied);
+        if (!applied) throw error;
         used++;
         if (options.worker) {
           options.worker.repairs = used;
           options.checkpoint();
         }
-        const fixed = repair(context, checkedBase, head, checks, review, requiredFocus, used, anchor);
-        if (!fixed) throw error;
-        anchor ??= fixed;
         say('agent repaired the branch; checking the new commit from the start');
         continue;
       }

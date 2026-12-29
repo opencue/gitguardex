@@ -15,9 +15,15 @@ function destination(value) {
   return match.slice(1);
 }
 
+// Non-interactive SSH often omits user-installed tools from PATH. Extend it
+// only with fixed, user-owned locations, never with the repository itself.
+function sshArgs(host, dir, command) {
+  return ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', host,
+    'cd ' + dir + ' && PATH="$PATH:$HOME/.local/share/gx-cloud/node_modules/.bin:$HOME/.local/bin" gx ' + command];
+}
+
 function submit([host, dir], job) {
-  const result = spawnSync('ssh', ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-    host, 'cd ' + dir + ' && gx land --receive'], {
+  const result = spawnSync('ssh', sshArgs(host, dir, 'land --receive'), {
     input: JSON.stringify(job), encoding: 'utf8', timeout: 60000
   });
   if (result.status !== 0 || !result.stdout.trim().endsWith('queued ' + job.head)) {
@@ -112,7 +118,8 @@ async function dispatch(server, raw = '1', single) {
   if (!/^([1-9]|1\d|20)$/.test(raw)) throw new Error('guardex.landWorkers must be 1–20');
   const { dir } = server;
   if (single) {
-    const limit = process.env.GUARDEX_LAND_ITEM ? capacity(Number(raw), available()) : Number(raw);
+    const limit = capacity(Number(raw), available());
+    if (!limit) throw new Error('insufficient available memory; jobs remain queued');
     for (let i = 0; i < limit; i++) {
       const slot = lock(dir, 'slot-' + i);
       if (!slot) continue;
@@ -148,20 +155,19 @@ function snapshot(dir) {
   const ids = new Set(fs.readdirSync(dir).filter((s) => /^[a-f0-9]{64}\.(last|json)$/.test(s)).map((s) => s.slice(0, 64)));
   for (const id of ids) {
     const file = path.join(dir, id);
-    let active = true;
-    let job;
-    try {
-      job = JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      active = false;
-      if (!fs.existsSync(file + '.last')) continue;
-      job = JSON.parse(fs.readFileSync(file + '.last', 'utf8'));
+    for (const suffix of ['.json', '.last']) {
+      let job;
+      try {
+        job = JSON.parse(fs.readFileSync(file + suffix, 'utf8'));
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
+      const state = suffix === '.last' ? job.outcome : job.finished ? 'cleanup' :
+        readTickets(file).length ? 'running' : job.held ? 'held' : job.attempts ? 'retry' : 'queued';
+      rows.push({ number: job.number, branch: job.branch, head: job.head, state,
+        attempts: job.attempts, repairs: job.repairs || 0 });
     }
-    const state = !active ? job.outcome : job.finished ? 'cleanup' :
-      readTickets(file).length ? 'running' : job.held ? 'held' : job.attempts ? 'retry' : 'queued';
-    rows.push({ number: job.number, branch: job.branch, head: job.head, state,
-      attempts: job.attempts, repairs: job.repairs || 0 });
   }
   return rows;
 }
@@ -172,8 +178,7 @@ async function dashboard(dir, options, remote) {
     let rows;
     if (remote) {
       const [host, clone] = remote;
-      const result = spawnSync('ssh', ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-        host, 'cd ' + clone + ' && gx jobs --local --json'], { encoding: 'utf8', timeout: 15000 });
+      const result = spawnSync('ssh', sshArgs(host, clone, 'jobs --local --json'), { encoding: 'utf8', timeout: 15000 });
       if (result.status !== 0) throw new Error('cloud job lookup failed');
       rows = JSON.parse(result.stdout);
     } else rows = snapshot(dir);
