@@ -370,8 +370,11 @@ function assertUntouched(root, branch, head) {
 function openPullRequest(context) {
   const { hub, branch, base } = context;
   // A fork can have a branch of the same name.
-  const pr = hub.list(branch, 'open').find((one) => !one.isCrossRepository &&
+  const candidates = hub.list(branch, 'open').filter((one) => !one.isCrossRepository &&
     (!context.worker || one.number === context.worker.number));
+  const pr = context.submitOnly
+    ? candidates.find((one) => one.baseRefName === base) ?? candidates[0]
+    : candidates[0];
   const worker = context.worker;
   if (worker && pr && (pr.reviewDecision === 'CHANGES_REQUESTED' || /guardex:merge-hold/.test(pr.body || ''))) {
     worker.attempts--;

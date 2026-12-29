@@ -54,6 +54,9 @@ if (process.env.CLAUDE_CODE_REMOTE === 'true') {
 }
 if (value('--repo') !== 'acme/shop') { console.error('wrong repository'); process.exit(1); }
 const pr = all.prs.find((p) => String(p.number) === args[2]);
+if (all.liveHeads && args[1] === 'list') {
+  for (const p of all.prs) if (p.state === 'OPEN') p.headRefOid = git('rev-parse', p.branch);
+}
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
 if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), isDraft: args.includes('--draft'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
 if (args[1] === 'ready') { pr.isDraft = false; save(); }
@@ -266,6 +269,27 @@ test('a later submission replaces a dirty retry checkout even after a rebase', (
   assert.equal(f.main('show', 'main:b.txt'), 'next');
 });
 
+for (const mode of ['named', 'detached', 'unregistered']) {
+  test('missing worker checkout cleanup: ' + mode, (t) => {
+    const f = cloudFixture(t);
+    const file = f.record();
+    const checkout = path.join(file.slice(0, -5), 'checkout');
+    const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({ ...job, finished: true }));
+    if (mode !== 'unregistered') {
+      const args = mode === 'named' ? ['-b', 'user-kept'] : ['--detach'];
+      f.git(f.server, 'worktree', 'add', '-q', ...args, checkout, 'HEAD');
+      fs.renameSync(checkout, f.at('removed-checkout'));
+    }
+    const result = f.watch();
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    const listed = f.git(f.server, 'worktree', 'list', '--porcelain', '-z').split('\0');
+    assert.equal(listed.includes('worktree ' + checkout), mode === 'named');
+    assert.equal(fs.existsSync(file), mode === 'named');
+    assert.equal(f.reviews(), 0);
+  });
+}
+
 test('retry removes generated files; locked terminal cleanup retries without merging twice', (t) => {
   const f = cloudFixture(t);
   const file = f.record();
@@ -357,6 +381,35 @@ test('a stale PR after a worker push waits for the Git ref and PR to agree', (t)
   const result = f.watch();
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(f.github().prs[0].state, 'MERGED');
+});
+
+test('a submitted worker publishes an updated base from its detached checkout', (t) => {
+  const f = cloudFixture(t);
+  const original = f.github().prs[0].headRefOid;
+  f.pushMain({ 'upstream.txt': 'base' });
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true }));
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.notEqual(f.github().prs[0].headRefOid, original);
+  assert.equal(f.main('show', 'main:upstream.txt'), 'base');
+  assert.equal(f.main('show', 'main:b.txt'), 'b');
+});
+
+test('explicit resubmission preserves promoted job attempts and selects the requested base', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, promoted: true, attempts: 7 }));
+  const data = f.github();
+  data.prs.unshift({ ...data.prs[0], number: 7, baseRefName: 'other' });
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.submit().status, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { ...job, attempts: 7 });
+  fs.writeFileSync(file, JSON.stringify({ ...job, base: 'old' }));
+  const rejected = f.submit();
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /worker target changed/);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).base, 'old');
 });
 
 test('a worker never re-promotes a draft withdrawn after readiness', (t) => {
