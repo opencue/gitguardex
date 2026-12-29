@@ -1373,6 +1373,14 @@ function parseMergeArgs(rawArgs) {
   return options;
 }
 
+// The shell attempts a squash even with --no-wait-for-merge. Use its persistent
+// draft hold unless the caller chose a merge path, not merely a PR transport.
+function shouldHoldPr(args, gateReview) {
+  const wait = args.lastIndexOf('--wait-for-merge') > args.lastIndexOf('--no-wait-for-merge');
+  return args.includes('--via-pr') && !gateReview && !wait &&
+    !args.some((arg) => ['--fast', '--auto-promote', '--no-auto-promote'].includes(arg));
+}
+
 function parseFinishArgs(rawArgs, defaults = {}) {
   // `GUARDEX_AUTO_SHIP=1` (opt-in) makes a bare `gx finish` / `gx branch finish`
   // behave like `gx ship`: open a PR from the worktree, wait for merge, clean up,
@@ -1595,6 +1603,7 @@ function parseFinishArgs(rawArgs, defaults = {}) {
     options.gateAutofix = false;
   }
 
+  if (shouldHoldPr(rawArgs, options.gateReview)) options.holdPr = true;
   if (options.branch && !options.branch.startsWith('agent/')) {
     throw new Error(`--branch must reference an agent/* branch (received: ${options.branch})`);
   }
@@ -1617,4 +1626,5 @@ module.exports = {
   parseCleanupArgs,
   parseMergeArgs,
   parseFinishArgs,
+  shouldHoldPr,
 };

@@ -13,7 +13,8 @@
 # Same harness as finish-via-pr.sh: local bare origin, stateful bash mock
 # for `gh` injected through `GUARDEX_GH_BIN`, no network.
 #
-# Stage 1  finish --no-auto-promote      → draft PR, marker placed, no merge,
+# Stage 1  finish --via-pr (both entry points, plus an explicit hold)
+#                                        → draft PR, marker placed, no merge,
 #                                          exit 0, worktree retained
 # Stage 2  finish (no flag; stop-hook    → hold honored: no promote, no merge,
 #          shape)                          marker + draft retained, exit 0
@@ -21,6 +22,13 @@
 #                                          cleaned up
 
 set -euo pipefail
+
+if [[ $# -eq 0 ]]; then
+  for mode in explicit implicit shortcut; do
+    bash "${BASH_SOURCE[0]}" "$mode"
+  done
+  exit 0
+fi
 
 # ---- locate repo + CLI ----------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -306,6 +314,11 @@ git -C "${AGENT_WORKTREE}" commit --quiet -m "e2e: change held behind --no-auto-
 run_finish() {
   local out_file="$1"
   shift
+  local command=(branch finish --wait-timeout-seconds 30 --wait-poll-seconds 0)
+  if [[ "${1:-}" == shortcut ]]; then
+    command=(finish)
+    shift
+  fi
   set +e
   (
     cd "${FIXTURE_REPO}"
@@ -315,13 +328,10 @@ run_finish() {
       GUARDEX_E2E_GH_STATE="${GH_MOCK_STATE}" \
       GUARDEX_E2E_ORIGIN_DIR="${ORIGIN_DIR}" \
       GUARDEX_E2E_BASE_BRANCH="main" \
-      "${NODE_BIN}" "${CLI_ENTRY}" branch finish \
+      "${NODE_BIN}" "${CLI_ENTRY}" "${command[@]}" \
       --branch "${AGENT_BRANCH}" \
       --base main \
       --via-pr \
-      --wait-for-merge \
-      --wait-timeout-seconds 30 \
-      --wait-poll-seconds 0 \
       --cleanup \
       "$@"
   ) >"${out_file}" 2>&1
@@ -346,9 +356,12 @@ assert_not_on_base() {
 }
 
 # ---- stage 1: place the hold ----------------------------------------------
-echo "==> stage 1: gx branch finish --no-auto-promote (place hold)"
+echo "==> stage 1: gx branch finish --via-pr $* (place hold)"
 FINISH_OUT_1="${SCRATCH}/finish-1.out"
-if ! run_finish "${FINISH_OUT_1}" --no-auto-promote; then
+first=()
+if [[ "$1" == explicit ]]; then first=(--wait-for-merge --no-auto-promote); fi
+if [[ "$1" == shortcut ]]; then first=(shortcut); fi
+if ! run_finish "${FINISH_OUT_1}" "${first[@]}"; then
   cat "${FINISH_OUT_1}"
   echo "FAIL: held finish exited non-zero (must exit 0)" >&2
   exit 1
@@ -379,7 +392,7 @@ echo "    OK: agent commit did not reach origin/main"
 # ---- stage 2: unflagged re-run must NOT lift the hold ----------------------
 echo "==> stage 2: gx branch finish (no flag) — hold must survive"
 FINISH_OUT_2="${SCRATCH}/finish-2.out"
-if ! run_finish "${FINISH_OUT_2}"; then
+if ! run_finish "${FINISH_OUT_2}" --wait-for-merge; then
   cat "${FINISH_OUT_2}"
   echo "FAIL: unflagged re-run on a held lane exited non-zero" >&2
   exit 1
@@ -413,7 +426,7 @@ echo "    OK: worktree retained"
 # ---- stage 3: explicit --auto-promote lifts the hold and merges ------------
 echo "==> stage 3: gx branch finish --auto-promote (lift hold)"
 FINISH_OUT_3="${SCRATCH}/finish-3.out"
-if ! run_finish "${FINISH_OUT_3}" --auto-promote; then
+if ! run_finish "${FINISH_OUT_3}" --wait-for-merge --auto-promote; then
   cat "${FINISH_OUT_3}"
   echo "FAIL: lifting finish exited non-zero" >&2
   cat "${GH_MOCK_STATE}/gh-calls.log" >&2 || true
