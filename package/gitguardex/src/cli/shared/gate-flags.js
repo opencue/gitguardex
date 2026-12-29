@@ -29,6 +29,10 @@ const REVIEW_PROVIDERS = ['codex', 'claude'];
  */
 function applyGateFlagAt(rawArgs, index, opts) {
   const arg = rawArgs[index];
+  if (arg === '--smart') {
+    opts.smart = true;
+    return 1;
+  }
 
   if (arg === '--gate-review') {
     opts.gateReview = true;
@@ -128,4 +132,12 @@ function applyGateFlagAt(rawArgs, index, opts) {
   return 0;
 }
 
-module.exports = { REVIEW_PROVIDERS, applyGateFlagAt };
+function enableSmartReview(args, opts) {
+  if (!opts.smart && process.env.GUARDEX_SMART_REVIEW !== '1') return;
+  if (args.some(arg => ['--fast', '--no-gate-review', '--skip-review-gate', '--no-gate-autofix'].includes(arg)))
+    throw new Error('--smart requires review and auto-fix');
+  opts.smart = opts.gateReview = opts.gateAutofix = true;
+  if (!args.some(arg => arg.split('=')[0] === '--gate-autofix-rounds')) opts.gateAutofixRounds = Infinity;
+}
+
+module.exports = { REVIEW_PROVIDERS, applyGateFlagAt, enableSmartReview };

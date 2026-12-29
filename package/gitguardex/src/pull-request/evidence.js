@@ -56,6 +56,7 @@ function mergeEvidence(
     expectedBase,
     expectedBaseBranch,
     gatePhase,
+    repair,
     checkingBody,
     retryOnChange = true
   } = {}
@@ -158,7 +159,7 @@ function mergeEvidence(
   // The receipt verifies its own review ID and body on GitHub; the display-only
   // report fetched earlier may be from a different observation.
   // Clear a stale in-progress status using current evidence without carrying over the gate result.
-  const body = evidenceCard(
+  let body = evidenceCard(
     pr,
     report,
     receipt,
@@ -166,6 +167,11 @@ function mergeEvidence(
     observed,
     revisionMismatch ? undefined : gatePhase
   );
+  if (repair && gatePhase === 'repairing' && !revisionMismatch) {
+    const items = repair.blockers.slice(0, 30).map(f =>
+      `- \`${(f.path + ':' + f.line + ' — ' + f.message).replace(/[\x00-\x1f`]/g, ' ').slice(0, 450)}\``);
+    body += `\n\n**Smart review · round ${repair.round}** — ${repair.total} findings · ${repair.blockers.length} blocking. Repair required before merge.\n` + items.join('\n');
+  }
   if (!post) return { body };
 
   // A failed lookup is not "no comment"; abort instead of creating a duplicate.

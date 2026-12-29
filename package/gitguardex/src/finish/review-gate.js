@@ -492,7 +492,7 @@ function enforceReviewGate(
   const readPending = deps.readPendingImprovements || ((head) =>
     deps.runPrReview ? [] : readPublishedImprovements(repoRoot, prNumber, run, { head, base: reviewedBaseSha })
   );
-  const reusable = opened.pr.headRefOid === initialHeadSha && readPending(initialHeadSha)?.length === 0
+  const reusable = !options.smart && opened.pr.headRefOid === initialHeadSha && readPending(initialHeadSha)?.length === 0
     ? getReceipt(initialHeadSha)?.read()
     : null;
 
@@ -553,7 +553,7 @@ function enforceReviewGate(
       progress,
       'start',
       'review',
-      `round ${round + 1}/${maxFixRounds + 1} via ${provider || 'codex (auto)'}`
+      options.smart ? `smart review round ${round + 1}` : `round ${round + 1}/${maxFixRounds + 1} via ${provider || 'codex (auto)'}`
     );
     try {
       review = runPrReview({
@@ -561,6 +561,7 @@ function enforceReviewGate(
         pr: prNumber,
         provider,
         post: true,
+        ...(options.smart ? { smart: true, repairRound: round + 1, baseBranch } : {}),
         requireCompleteDiff: true,
         expectedBaseSha: reviewedBaseSha,
         expectedHeadSha: pushedHeadSha,
@@ -627,17 +628,18 @@ function enforceReviewGate(
     }
     if (verdict.clean || round === maxFixRounds) break;
     const blockedTree = treeSha(fixCwd, pushedHeadSha);
+    if (options.smart && !blockedTree) throw new Error('Cannot track smart repair progress; refusing to continue.');
     if (blockedTree) blockedTrees.add(blockedTree);
 
     logProgress(
-      `PR #${prNumber}: ${verdict.blocking.length} blocking finding(s) — auto-fix round ${round + 1}/${maxFixRounds}`
+      `PR #${prNumber}: ${verdict.blocking.length} blocking finding(s) — auto-fix round ${round + 1}${Number.isFinite(maxFixRounds) ? '/' + maxFixRounds : ''}`
     );
     autofixAttempted = true;
     reportProgress(
       progress,
       'start',
       'autofix',
-      `round ${round + 1}/${maxFixRounds}: ${verdict.blocking.length} blocking finding(s)`
+      `round ${round + 1}${Number.isFinite(maxFixRounds) ? '/' + maxFixRounds : ''}: ${verdict.blocking.length} blocking finding(s)`
     );
     let fix;
     try {
@@ -661,6 +663,7 @@ function enforceReviewGate(
     }
     // A different commit SHA can still restore previously blocked file content.
     const fixedTree = treeSha(fixCwd, headSha(fixCwd));
+    if (options.smart && !fixedTree) throw new Error('Cannot verify smart repair progress; not pushing.');
     if (fixedTree && blockedTrees.has(fixedTree)) {
       const message = 'Auto-fix returned to file content already blocked by review; fix commit was not pushed.';
       reportProgress(progress, 'fail', 'autofix', message);

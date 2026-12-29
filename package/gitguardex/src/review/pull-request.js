@@ -152,10 +152,11 @@ function capDiff(diff, maxChars = MAX_DIFF_CHARS) {
 
 function compactReviewPrompt(
   diff,
-  { prLens = false, compactedLockContext = false, snapshotPath, sourceMapPath, truncated = false, previousImpact = [], requirementComparisons = '' } = {}
+  { focus, prLens = false, compactedLockContext = false, snapshotPath, sourceMapPath, truncated = false, previousImpact = [], requirementComparisons = '' } = {}
 ) {
   return [
     'As gitguardex-code-assist, review this PR diff for bugs, regressions, security issues and missing tests.',
+    ...(focus ? ['Prioritize ' + focus + '.'] : []),
     'Review every changed behavior visible in the diff; do not stop at the first defect. Trace relevant success, error, cleanup and retry paths, including neighboring boundary cases.',
     'Group symptoms of the same root cause when one fix covers them; name each affected case. Report independent defects separately.',
     'Return JSON only with a "findings" array (empty if clean). Finding format:',
@@ -1317,7 +1318,8 @@ function runPrReview(options, deps = {}) {
     : options.pendingImprovements ?? [];
   // Batches take longer, so pin the base the review ran against and let the
   // post-time check refuse a review whose base moved meanwhile.
-  const prBaseSha = prHeadSha && (priorImprovements.length || refs || batches) ? scope.base : undefined;
+  const prBaseSha = prHeadSha && (options.smart || priorImprovements.length || refs || batches) ? scope.base : undefined;
+  if (options.smart && !prBaseSha) throw new Error('Cannot pin smart review to the PR base.');
   if (prBaseSha && options.expectedBaseSha && prBaseSha !== options.expectedBaseSha) {
     throw new Error(`PR #${pr} base changed before review; rerun against the current diff.`);
   }
@@ -1338,8 +1340,8 @@ function runPrReview(options, deps = {}) {
   const requirementComparisons = !truncated && prBaseSha
     ? evidenceChecker.context(previousImpact.filter((item) => item.revision && item.revision !== revision))
     : '';
-  const reviewChunk = (chunk, timeoutMs) =>
-    runProviderReviewPayload(provider, chunk, repoRoot, timeoutMs, runner, {
+  const reviewChunk = (chunk, timeoutMs) => {
+    const settings = {
       model,
       agentQuiet: options.agentQuiet,
       compactedLockContext: providerDiff !== diff,
@@ -1349,7 +1351,15 @@ function runPrReview(options, deps = {}) {
       requirementComparisons,
       prLens: Boolean(lensContext),
       truncated
-    });
+    };
+    if (options.smart) {
+      return (deps.smartReview || require('./smart').smartReview)({
+        provider, diff: chunk, repoRoot, settings, timeout: resolveReviewTimeoutMs(timeoutMs),
+        repo: repoNameWithOwner(repoRoot, runner), pr, head: prHeadSha, base: prBaseSha
+      });
+    }
+    return runProviderReviewPayload(provider, chunk, repoRoot, timeoutMs, runner, settings);
+  };
   const reviewWithProvider = () => {
     if (!batches) return reviewChunk(providerDiff, options.timeoutMs);
     console.log(`${TOOL_PREFIX} review diff exceeds ${MAX_DIFF_CHARS} characters; reviewing ${batches.length} whole-file batches`);
@@ -1559,6 +1569,23 @@ function runPrReview(options, deps = {}) {
   if (!prHeadSha) {
     throw new Error('Cannot publish required improvement history without a verified PR head.');
   }
+  if (options.smart) {
+    // Keep signed-off review history for requirements and the final revision.
+    // Intermediate ordinary blockers update the existing evidence card instead.
+    if (!gate.clean && gate.blocking.length && !priorImprovements.length && !issuedImprovements.length) {
+      const artifactPath = savedArtifact || writeArtifact(repoRoot, options.artifact, payload);
+      const publish = deps.publishEvidence || require('../pull-request/evidence').mergeEvidence;
+      const card = publish(repoRoot, pr, {
+        post: true, runner, expectedHead: prHeadSha, expectedBase: prBaseSha,
+        expectedBaseBranch: options.baseBranch, gatePhase: 'repairing',
+        repair: { round: options.repairRound, blockers: gate.blocking, total: findings.length + (bugHunter?.findings.length || 0) }
+      });
+      if (!card?.url) throw new Error('Cannot confirm repair status publication.');
+      return { posted: true, provider, findings, pendingImprovements, artifactPath, ...hunterResult };
+    }
+    payload.anchored = [];
+    payload.unanchored = findings;
+  }
   const outcome = postGithubReview(
     pr, { ...payload, expectedBaseSha: options.expectedBaseSha }, repoRoot, runner
   );
@@ -1673,6 +1700,7 @@ module.exports = {
   resolveReviewModel,
   splitMessage,
   runProviderReview,
+  runProviderReviewPayload,
   runBugHunter,
   runPrReview,
   resolveOutdatedReviewThreads,

@@ -1,0 +1,28 @@
+# Smart review and repair
+
+Run `gx ship --smart` on your task branch. For repeat use, set
+`GUARDEX_SMART_REVIEW=1` in the trusted shell that launches ship or finish.
+This opts into using both local CLI accounts, editing, committing, pushing
+and re-reviewing the branch. It does not lift an existing merge hold.
+
+GX sends the same complete review batches to Codex and Claude concurrently.
+One repair call receives all blockers, preserving distinct defects even on
+the same line. Exact duplicates keep the highest severity. Smart mode
+updates the existing merge-status comment for ordinary failed rounds and
+retains a local report. A final GitHub review is still required. Required
+improvement decisions also keep their GitHub review records. Neither posts
+inline comments in this mode.
+
+There is no default fixed repair count in smart mode. Each new tree must pass
+a fresh independent review. An unchanged or previously rejected tree, a
+missing reviewer, unverified revision, missing evidence, holds or failed CI
+must not merge. To limit spending use `--gate-autofix-rounds 3` or interrupt.
+The ordinary non-smart gate retains its existing defaults.
+
+Optional third reviewer: supply `OPENROUTER_API_KEY` through your local secret
+manager. Only public `opencue/gitguardex` PRs are eligible, on the pinned
+GitHub.com head and base. GX fetches the published diff anonymously, never
+sends private checkout content, and requests only `openrouter/free`.
+Without a key only the two CLI reviewers participate. If enabled and the
+public diff cannot be verified or the reviewer fails, the gate stops.
+No key belongs in repository settings, test fixtures or PR comments.
