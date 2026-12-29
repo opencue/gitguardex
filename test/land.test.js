@@ -79,7 +79,9 @@ const prompt = fs.readFileSync(0, 'utf8') + process.argv.join(' ');
 if (prompt.includes('gitguardex-code-assist in FIX mode')) {
   if (fs.existsSync('.git')) process.exit(1);
   fs.appendFileSync(base + '.fixes', 'x');
-  fs.writeFileSync(fs.existsSync(base + '.foreign') ? 'a.txt' : 'b.txt', 'fixed');
+  if (!process.argv.includes('--tools') || !process.argv.includes('')) process.exit(1);
+  const file = fs.existsSync(base + '.foreign') ? 'a.txt' : 'b.txt';
+  process.stdout.write(JSON.stringify({ edits: [{ path: file, before: 'b', after: 'fixed' }] }));
   fs.writeFileSync(base, '{"findings":[]}');
   process.exit(0);
 }
@@ -96,7 +98,7 @@ const extra = process.env.FAKE_REVIEW + '.hunter';
 process.stdout.write(fs.readFileSync(hunter && fs.existsSync(extra) ? extra : process.env.FAKE_REVIEW, 'utf8'));
 `;
 
-function fixture(t, { cloud = false, remoteOnly = false } = {}) {
+function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-land-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const at = (...parts) => path.join(dir, ...parts);
@@ -117,7 +119,7 @@ function fixture(t, { cloud = false, remoteOnly = false } = {}) {
     GUARDEX_REVIEW_BUG_HUNTER: '0',
     GUARDEX_GH_BIN: at('bin/gh'),
     GUARDEX_REVIEW_CLAUDE_BIN: at('bin/claude'),
-    GUARDEX_LAND_POLL_MS: '50',
+    GUARDEX_LAND_POLL_MS: poll,
     CLAUDE_CODE_REMOTE: cloud ? 'true' : '',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_SYSTEM: '/dev/null',
@@ -676,6 +678,24 @@ test('what the session stages during the preparation is not committed, what the 
   const landed = f.land(work);
   assert.equal(landed.status, 0, landed.stderr);
   assert.equal(f.main('show', 'main:c.txt'), 'c');
+});
+
+test('pending GitHub checks yield the merge turn and need it back before merging', async (t) => {
+  const f = fixture(t, { poll: '350' });
+  const dir = path.join(f.repo, '.git/guardex/land/merges/main');
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], calls: [], pending: 2 }));
+  const result = f.start(f.branch('work', { 'b.txt': 'b' }));
+  await until(() => f.github().pending === 1 && readTickets(dir).length === 0);
+  const ticket = takeTicket(dir, 'sibling');
+  try {
+    await until(() => readTickets(dir).some(({ branch }) => branch === 'work'));
+    assert.equal(f.github().prs[0].state, 'OPEN');
+  } finally {
+    ticket.release();
+  }
+  const done = await result;
+  assert.equal(done.status, 0, done.out);
+  assert.match(done.out, /ahead: sibling/);
 });
 
 test('checks that the base requires on GitHub are waited for', (t) => {
