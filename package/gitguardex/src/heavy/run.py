@@ -1408,10 +1408,10 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
 
 def run(command, seconds=None, retried=False):
     strict = require_scope()
-    if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
-        return execute(command, seconds)
     if os.environ.get("GUARDEX_HEAVY_LOCAL") == "0" and not is_dev_server(command):
         return run_elsewhere(command, seconds)
+    if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
+        return execute(command, seconds)
     if os.environ.get("GUARDEX_HEAVY_QUEUE") == "0":
         return scope_unavailable() if strict else execute(command, seconds)
     if strict and os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1":
@@ -1811,7 +1811,11 @@ def load_host_settings():
         name, found, value = line.partition("=")
         # GUARDEX_HEAVY_ACTIVE marks a running job: that is no setting.
         if found and "\0" not in value and SETTING.fullmatch(name) and name != "GUARDEX_HEAVY_ACTIVE":
-            os.environ.setdefault(name, value)
+            # A nested launcher may inherit a local opt-in. The machine's veto still wins.
+            if name == "GUARDEX_HEAVY_LOCAL" and value == "0":
+                os.environ[name] = value
+            else:
+                os.environ.setdefault(name, value)
         else:  # without the text: it may be a secret that does not belong here
             print(f"[gx] Ignoring line {number} of {path}: expected GUARDEX_HEAVY_…=value.", file=sys.stderr)
 

@@ -1595,7 +1595,7 @@ test('with builds off on the machine only a pull-request finish goes on without 
     script.slice(switchStart, script.indexOf('\n}\n', switchStart) + 2),
     extractPreflightFunctions(),
     'finish_progress() { :; }',
-    'run_guardex_cli() { return 78; }',
+    'run_guardex_cli() { echo RUNNER_STARTED >&2; return 78; }',
     'CLI_ENTRY=stub',
     'PREFLIGHT_ENABLED=1',
     'PREFLIGHT_REQUIRED=0',
@@ -1610,6 +1610,7 @@ test('with builds off on the machine only a pull-request finish goes on without 
   const viaPr = finish('pr', '0');
   assert.equal(viaPr.status, 0, viaPr.stderr);
   assert.match(viaPr.stderr, /NOT RUN/);
+  assert.doesNotMatch(viaPr.stderr, /RUNNER_STARTED/);
   for (const mode of ['auto', 'direct']) {
     const direct = finish(mode, '0');
     assert.notEqual(direct.status, 0);

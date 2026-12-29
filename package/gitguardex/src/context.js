@@ -536,6 +536,7 @@ const CLI_COMMAND_HELP = {
       ['--reviewer <name>', 'codex or claude (default: guardex.landReviewer, then codex; in a Claude Code cloud session claude)'],
       ['--base <branch>', 'Land on this branch instead of the repo base'],
       ['--draft', 'Open a draft PR immediately; merge in the background only after checks, independent review and a clean BugHunter pass. Report blockers on the PR'],
+      ['--autofix', 'Allow one isolated repair by the configured provider on a failed check or review. Recheck and review the new commit before merging.'],
       ['--dry-run', 'Print what would run'],
       ['--queue', 'Show who has the turn and who waits; with --json for scripts'],
     ],
@@ -543,11 +544,14 @@ const CLI_COMMAND_HELP = {
       'gx land --title "Faster search" --body-file pr.md',
       'gx land --draft --title "Faster search" --body-file pr.md',
       'git config --add guardex.landCheck "npm test"',
+      'git config --add guardex.landFocus "web npm run test:web"',
       'git config --add guardex.landSerial db/migrations',
       'git config guardex.landPrepare "node scripts/renumber-migration.mjs"',
     ],
     notes: [
       'Exit codes: 0 merged, 1 red check or review, 2 wrong use, 3 the branch needs work (conflict), 96 no result, run it again.',
+      'landFocus selects extra checks by git pathspec before the full gate. Format: <pathspec> <command>. The required landCheck commands are never replaced.',
+      'Worktrees share a final merge queue. On remote-only machines use guardex.heavyRemote or scripts/remote-check.sh with a quoted check.',
     ],
   },
   overlap: {

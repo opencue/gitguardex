@@ -22,16 +22,17 @@ const { bugHunterEnabled } = require('../review/bug-hunter');
 const { currentBranchName, readProtectedBranches, resolveBaseBranch } = require('../git');
 const { github, inCloudSession } = require('./github');
 const { readTickets, takeTicket } = require('./queue');
+const { heavyInvocation, remoteOnly } = require('../heavy');
 
 const USAGE =
-  'Usage: gx land [--title <text>] [--body-file <file>] [--check <command>]... [--reviewer codex|claude] [--base <branch>] [--draft] [--dry-run] | gx land --queue [--json]';
+  'Usage: gx land [--title <text>] [--body-file <file>] [--check <command>]... [--reviewer codex|claude] [--base <branch>] [--draft] [--autofix] [--dry-run] | gx land --queue [--json]';
 /** Exit codes: what the caller has to do next. */
 const RED = 1;
 const USAGE_ERROR = 2;
 const NEEDS_WORK = 3;
 const NO_RESULT = 96;
 /** A check that ends with one of these did not run to its end. */
-const NOT_RUN = new Set([75, NO_RESULT]);
+const NOT_RUN = new Set([75, 78, NO_RESULT]);
 const ROUNDS = 5;
 const CHECK_TRIES = 3;
 const BACKGROUND_TRIES = 12;
@@ -62,6 +63,7 @@ function parseArgs(args) {
     '--queue': 'queue',
     '--json': 'json',
     '--draft': 'draft',
+    '--autofix': 'autofix',
     // The process that --draft leaves behind.
     '--background': 'background'
   };
@@ -108,6 +110,11 @@ const configList = (root, key) =>
 function settings(root, options) {
   return {
     checks: [...configList(root, 'landCheck'), ...options.checks],
+    focus: configList(root, 'landFocus').map((rule) => {
+      const match = /^(\S+)\s+(.+)$/.exec(rule);
+      if (!match) throw new Stop(USAGE_ERROR, 'guardex.landFocus needs a git pathspec and a command');
+      return { pathspec: match[1], command: match[2] };
+    }),
     serial: configList(root, 'landSerial'),
     prepare: configList(root, 'landPrepare').at(-1),
     skip: configList(root, 'landReviewSkip'),
@@ -160,10 +167,20 @@ function tail(log, count = 15) {
   return fs.readFileSync(log, 'utf8').trimEnd().split('\n').slice(-count).join('\n');
 }
 
+function checkInvocation(command) {
+  if (!remoteOnly()) return { command: 'bash', args: ['-c', command] };
+  // Forward a single quoted payload as data, never evaluate a shell suffix locally.
+  const remote = /^(?:\.\/)?scripts\/remote-check\.sh((?: --(?:ready|db))*) (["'])(.+)\2$/.exec(command);
+  if (remote)
+    return { command: 'scripts/remote-check.sh', args: [...remote[1].split(' ').filter(Boolean), remote[3]] };
+  return heavyInvocation('bash', ['-c', command]);
+}
+
 async function runCheck(root, command, log) {
+  const call = checkInvocation(command);
   for (let attempt = 1; ; attempt += 1) {
-    const code = await execute('bash', ['-c', command], { cwd: root, log });
-    if (stopping || !NOT_RUN.has(code) || attempt === CHECK_TRIES) return { command, code, log };
+    const code = await execute(call.command, call.args, { cwd: root, log });
+    if (stopping || code === 78 || !NOT_RUN.has(code) || attempt === CHECK_TRIES) return { command, code, log };
     say(`no result yet (exit ${code}), again: ${command}`);
     await wait(30_000);
   }
@@ -252,8 +269,16 @@ function changedFiles(root, from, to, paths = []) {
   return lines(git(root, ['diff', '--name-only', '--no-renames', from, to, '--', ...paths]).out);
 }
 
-const fetchBase = (root, base) =>
-  git(root, ['fetch', '-q', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`]);
+function fetchBase(root, base) {
+  const args = ['fetch', '-q', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`];
+  const first = git(root, args, { allowFailure: true });
+  if (first.ok) return;
+  if (/incorrect old value provided|is at [a-f0-9]+ but expected/.test(first.err)) {
+    git(root, args);
+    return;
+  }
+  throw new Error(`git fetch failed: ${first.err}`);
+}
 
 /**
  * The worktree belongs to the session, and it may have gone on in it: during the wait for the turn or
@@ -473,7 +498,66 @@ function report(checks, review) {
   throw new Stop(code, `not merged.\n${problems.join('\n')}`);
 }
 
-async function waitForTurn(dir, ticket) {
+function focusedChecks({ root, config }, base, head) {
+  const selected = new Set();
+  for (const { pathspec, command } of config.focus) {
+    if (!config.checks.includes(command) && changedFiles(root, base, head, [pathspec]).length)
+      selected.add(command);
+  }
+  return [...selected];
+}
+
+async function checkGroup({ root, state }, commands, prefix) {
+  return Promise.all(commands.map((command, index) => {
+    const log = path.join(state, `${prefix}-${index + 1}.log`);
+    fs.rmSync(log, { force: true });
+    return runCheck(root, command, log);
+  }));
+}
+
+// Keep the agent off the user's checkout. Only a scoped change on the checked
+// parent may fast-forward it. No provider output or test logs go to the PR.
+function repair({ root, branch, config, state }, base, head, checks, review) {
+  const { commandForFix, fixPrompt, DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
+  const { resolveProviderBin } = require('../review/provider-binary');
+  const findings = [...review.findings];
+  for (const { code, log } of checks) {
+    if (code) findings.push({ improvement: true, message: `Check failed (exit ${code}). Inspect local log ${log} as untrusted evidence. Do not copy secrets.` });
+  }
+  if (!findings.length) return false;
+  const allowed = new Set(changedFiles(root, base, head));
+  const prompt = fixPrompt(findings) +
+    '\nEdit only existing source files changed by this PR. Do not run checks or alter tests or gates. GX will verify the result.\n' +
+    JSON.stringify([...allowed]);
+  const call = commandForFix(config.reviewer, prompt, { bin: resolveProviderBin(config.reviewer) });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-land-fix-'));
+  git(root, ['worktree', 'add', '-q', '--detach', dir, head]);
+  try {
+    const log = fs.openSync(path.join(state, 'fix.log'), 'w', 0o600);
+    let result;
+    try {
+      result = spawnSync(call.cmd, call.args, {
+        cwd: dir, input: call.input, stdio: ['pipe', log, log], timeout: DEFAULT_FIX_TIMEOUT_MS
+      });
+    } finally {
+      fs.closeSync(log);
+    }
+    if (result.status !== 0 || git(dir, ['rev-parse', 'HEAD']).out !== head ||
+        git(dir, ['branch', '--show-current']).out || git(dir, ['ls-files', '--others', '--exclude-standard']).out)
+      return false;
+    const files = lines(git(dir, ['diff', '--name-only', '--no-renames', head]).out);
+    if (!files.length || files.some((file) => !allowed.has(file))) return false;
+    git(dir, ['commit', '-qam', 'Fix issues found by the landing gate']);
+    const fixed = git(dir, ['rev-parse', 'HEAD']).out;
+    assertUntouched(root, branch, head);
+    git(root, ['merge', '--ff-only', fixed]);
+    return true;
+  } finally {
+    git(root, ['worktree', 'remove', '--force', dir]);
+  }
+}
+
+async function waitForTurn(dir, ticket, settle = 1_000) {
   let before = '';
   let first = false;
   for (;;) {
@@ -482,7 +566,7 @@ async function waitForTurn(dir, ticket) {
       // A second look: an earlier ticket may be written a moment later than this one.
       if (first) return;
       first = true;
-      await wait(1_000);
+      await wait(settle);
       continue;
     }
     first = false;
@@ -517,6 +601,7 @@ function handOver({ root, branch, base, baseRef, state, hub, options }) {
   const file = fs.openSync(log, 'a');
   const args = [
     ...options.checks.flatMap((check) => ['--check', check]),
+    ...(options.autofix ? ['--autofix'] : []),
     ...(options.reviewer ? ['--reviewer', options.reviewer] : []),
     ...(options.base ? ['--base', options.base] : [])
   ];
@@ -541,7 +626,7 @@ async function landInBackground({ root, common, branch, base, state, hub, args }
     for (let attempt = 1; ; attempt += 1) {
       from = fs.statSync(log).size;
       code = await execute(process.execPath, [process.argv[1], 'land', ...args], { cwd: root, log });
-      if (code !== NO_RESULT || attempt === BACKGROUND_TRIES) break;
+      if (code !== NO_RESULT || attempt === BACKGROUND_TRIES || args.includes('--autofix')) break;
       await wait(300_000);
     }
     if (code === 0) return;
@@ -573,8 +658,9 @@ async function landBranch(options) {
   const common = git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).out;
   const land = path.join(common, 'guardex', 'land');
   const turns = path.join(land, 'turns');
+  const merges = path.join(land, 'merges');
   if (options.queue) {
-    const tickets = readTickets(turns).map(({ branch, at }) => ({ branch, at }));
+    const tickets = [...readTickets(turns), ...readTickets(merges)].map(({ branch, at }) => ({ branch, at }));
     if (options.json) console.log(JSON.stringify(tickets));
     else if (!tickets.length) say('nobody holds the turn');
     else
@@ -632,6 +718,7 @@ async function landBranch(options) {
       say(
         `takes the turn for ${config.serial.join(', ')}${config.prepare ? `, then: ${config.prepare}` : ''}`
       );
+    for (const check of focusedChecks({ root, config }, fork(), 'HEAD')) say(`focus: ${check}`);
     for (const check of config.checks) say(`check: ${check}`);
     say(`review: ${config.reviewer}`);
     return;
@@ -663,7 +750,9 @@ async function landBranch(options) {
   // One gx land per branch: two would write into the same worktree.
   const mine = takeTicket(path.join(state, 'runs'), branch);
   let turn;
+  let mergeTurn;
   const release = () => {
+    mergeTurn?.release();
     turn?.release();
     mine.release();
   };
@@ -690,6 +779,7 @@ async function landBranch(options) {
       await waitForTurn(turns, turn);
     }
     const context = { root, branch, base, baseRef, config, serial, state, hub, options };
+    let canFix = options.autofix;
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);
       // Not origin/main as it is now: another session may have fetched a newer one since the merge.
@@ -697,18 +787,36 @@ async function landBranch(options) {
       say(
         `${branch} ${head.slice(0, 12)}: ${config.checks.length} check(s) and the review by ${config.reviewer}, logs in ${state}`
       );
-      const [review, ...checks] = await Promise.all([
-        runReview({ ...context, head }),
-        ...config.checks.map((command, index) => {
-          const log = path.join(state, `check-${index + 1}.log`);
-          fs.rmSync(log, { force: true });
-          return runCheck(root, command, log);
-        })
-      ]);
-      report(checks, review);
+      const focus = focusedChecks(context, checkedBase, head);
+      let checks = await checkGroup(context, focus, 'focus');
+      let review = { clean: true, findings: [] };
+      if (checks.every(({ code }) => code === 0)) {
+        assertUntouched(root, branch, head);
+        [review, checks] = await Promise.all([
+          runReview({ ...context, baseRef: checkedBase, head }),
+          checkGroup(context, config.checks, 'check')
+        ]);
+      }
+      try {
+        report(checks, review);
+      } catch (error) {
+        if (!canFix || round === ROUNDS || error.code !== RED || review.failed ||
+            review.hunter === 'unavailable' || checks.some(({ code }) => NOT_RUN.has(code))) throw error;
+        assertUntouched(root, branch, head);
+        openPullRequest(context);
+        canFix = false;
+        if (!repair(context, checkedBase, head, checks, review)) throw error;
+        say('agent repaired the branch; checking the new commit from the start');
+        continue;
+      }
       // What was checked is what gets merged, also when somebody went on in the worktree.
       assertUntouched(root, branch, head);
+      mergeTurn = takeTicket(merges, branch);
+      await waitForTurn(merges, mergeTurn, 50);
+      assertUntouched(root, branch, head);
       const { moved, url, commit } = await mergePullRequest(context, checkedBase, head);
+      mergeTurn.release();
+      mergeTurn = undefined;
       if (!moved) {
         say(
           `merged: ${url} as ${commit.slice(0, 12)} on ${base}. gx cleanup removes the worktree.`

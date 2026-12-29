@@ -32,7 +32,7 @@ PREFLIGHT_REQUIRED_RAW="${GUARDEX_FINISH_REQUIRE_PREFLIGHT:-false}"
 heavy_local_off() {
   local config="${XDG_CONFIG_HOME:-}"
   [[ "$config" == /* ]] || config="${HOME:-}/.config"
-  if [[ -n "${GUARDEX_HEAVY_LOCAL:-}" ]]; then [[ "$GUARDEX_HEAVY_LOCAL" == 0 ]]; return; fi
+  if [[ "${GUARDEX_HEAVY_LOCAL:-}" == 0 ]]; then return 0; fi
   grep -qE '^[[:space:]]*GUARDEX_HEAVY_LOCAL=0[[:space:]]*$' "$config/gitguardex/heavy.env" 2>/dev/null
 }
 PREFLIGHT_CACHE_ENABLED_RAW="${GUARDEX_FINISH_PREFLIGHT_CACHE:-true}"
@@ -1072,6 +1072,18 @@ run_preflight_checks() (
     finish_progress skipped preflight "no executable pre-flight script"
     echo "[agent-branch-finish] No executable pre-flight script at ${PREFLIGHT_SCRIPT_RAW} (in ${worktree}); skipping pre-flight." >&2
     return 0
+  fi
+  # Never launch a script (including a cache probe) on a remote-only host.
+  # This must also hold when the CLI runner is missing or already in a heavy scope.
+  if declare -F heavy_local_off >/dev/null && heavy_local_off; then
+    if [[ "${MERGE_MODE:-}" == pr && "${PREFLIGHT_REQUIRED:-0}" != 1 ]]; then
+      finish_progress skipped preflight "builds and tests are off on this machine"
+      echo "[agent-branch-finish] Pre-flight NOT RUN: GUARDEX_HEAVY_LOCAL=0. The pull request's CI decides." >&2
+      return 0
+    fi
+    finish_progress failed preflight "builds and tests are off on this machine"
+    echo "[agent-branch-finish] Pre-flight NOT RUN: GUARDEX_HEAVY_LOCAL=0. Use --via-pr with CI; required local pre-flight cannot run." >&2
+    return 1
   fi
   local preflight_cwd="$worktree"
   local trusted_tree=""
