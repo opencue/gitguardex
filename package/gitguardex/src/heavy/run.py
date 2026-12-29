@@ -1,4 +1,6 @@
 """Per-user Linux admission control for foreground build and test commands."""
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import glob
@@ -968,6 +970,46 @@ def is_dev_server(command):
     return bool(DEV_SERVER.search(text)) and not BUILD_OR_TEST.search(text)
 
 
+def github_land_check(command: list[str], seconds: int | None) -> int | None:
+    """Observe GitHub CI only. Never hand a check string to a local shell."""
+    if len(command) != 3 or command[:2] != ["bash", "-c"]:
+        return None
+    match = re.fullmatch(r"gh pr checks ([1-9][0-9]*) --watch(?: --interval ([1-9][0-9]{0,2}))?", command[2])
+    if not match:
+        return None
+    number, interval = match.groups()
+
+    def output(*args: str) -> str:
+        return subprocess.check_output(args, stdin=subprocess.DEVNULL, text=True, timeout=30).strip()
+
+    try:
+        origin = output("git", "config", "--get", "remote.origin.url")
+        repo = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                            r"([a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+?)(?:\.git)?/?", origin)
+        if not repo:
+            return LOCAL_OFF
+        target = ["--repo", "github.com/" + repo[1]]
+        head = output("git", "rev-parse", "--verify", "HEAD")
+
+        def current() -> bool:
+            pr = json.loads(output("gh", "pr", "view", number, *target, "--json", "state,headRefOid,isCrossRepository"))
+            return (isinstance(pr, dict) and pr.get("state") == "OPEN" and pr.get("headRefOid") == head
+                    and pr.get("isCrossRepository") is False)
+
+        if current():
+            poll = ["--interval", interval] if interval else []
+            result = subprocess.run(["gh", "pr", "checks", number, "--watch", *poll, *target],
+                                    stdin=subprocess.DEVNULL, timeout=seconds)
+            if result.returncode:
+                return exit_status(result.returncode)
+            if current():
+                return 0
+        print("[gx] GitHub PR does not match the checked commit.", file=sys.stderr)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"[gx] Could not verify GitHub CI: {error}", file=sys.stderr)
+    return 1
+
+
 def run_elsewhere(command, seconds=None):
     """GUARDEX_HEAVY_LOCAL=0: builds and tests run on the repository's check server, never on this machine."""
     def tell(text):
@@ -1411,6 +1453,10 @@ def run(command, seconds=None, retried=False):
     if os.environ.get("GUARDEX_HEAVY_LOCAL") == "0" and (
         os.environ.get("GUARDEX_HEAVY_LAND_CHECK") == "1" or not is_dev_server(command)
     ):
+        if os.environ.get("GUARDEX_HEAVY_LAND_CHECK") == "1":
+            status = github_land_check(command, seconds)
+            if status is not None:
+                return status
         return run_elsewhere(command, seconds)
     if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
         return execute(command, seconds)

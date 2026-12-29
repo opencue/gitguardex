@@ -188,6 +188,45 @@ assert ns["run"](["pnpm", "run", "deploy"]) == 137 and len(local) == 1, "never a
   }
 );
 
+test('remote-only land observes CI for this PR head without executing shell input', { skip: !linux }, (t) => {
+  python(
+    t,
+    `
+from unittest.mock import patch
+os.environ.update(GUARDEX_HEAVY_LOCAL="0", GUARDEX_HEAVY_LAND_CHECK="1")
+git("remote", "add", "origin", "git@github.com:acme/shop.git")
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+command = ["bash", "-c", "gh pr checks 85 --watch --interval 45"]
+git_run = subprocess.run
+seen = []
+def run(args, **kwargs):
+    if args[0] == "git":
+        return git_run(args, **kwargs)
+    assert args[:3] == ["gh", "pr", "checks"] and not kwargs.get("shell")
+    assert args[3:] == ["85", "--watch", "--interval", "45", "--repo", "github.com/acme/shop"]
+    seen.append(args)
+    return subprocess.CompletedProcess(args, result)
+def view(args, **kwargs):
+    if args[0] == "git":
+        return git_run(args, stdout=subprocess.PIPE, check=True, **kwargs).stdout
+    assert args[:4] == ["gh", "pr", "view", "85"]
+    return json.dumps({"state": "OPEN", "headRefOid": heads.pop(0), "isCrossRepository": False})
+with patch.object(subprocess, "check_output", view), patch.object(subprocess, "run", run):
+    heads, result = [head, head], 0
+    assert ns["run"](command) == 0 and not heads
+    heads, result = [head], 1
+    assert ns["run"](command) == 1
+    heads, result = [head, "stale"], 0
+    assert ns["run"](command) != 0
+    heads = ["other"]
+    assert ns["run"](command) != 0 and len(seen) == 3
+    for suffix in ("; pnpm test", " && pnpm build", " --repo other/shop", "\\nwhoami", " >file"):
+        assert ns["run"](["bash", "-c", command[2] + suffix]) == 78
+    assert len(seen) == 3 and not local
+`
+  );
+});
+
 test('GUARDEX_HEAVY_LOCAL=0 runs builds and tests on the check server, never here', { skip: !linux }, (t) => {
   python(
     t,
