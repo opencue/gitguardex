@@ -77,19 +77,21 @@ function parseDiffLineMap(diff, deletedLines) {
     }
 
     if (raw.startsWith('\\')) continue; // "\ No newline at end of file"
+    const context = raw.startsWith(' ');
     if (raw.startsWith('-')) {
       deletions?.push(oldEnd - oldRemaining);
       oldRemaining -= 1;
     } else {
-      // Only a real insertion makes this a replacement. Context advances both cursors.
+      // An insertion makes only the current contiguous change a replacement.
       if (raw.startsWith('+')) deletions = null;
       else oldRemaining -= 1;
       if (currentPath) addLine(map, currentPath, newLine);
       newLine += 1;
       newRemaining -= 1;
     }
-    if (deletions && !oldRemaining && !newRemaining) {
-      for (const line of deletions) addLine(deletedLines, currentPath || oldPath, line);
+    if (deletedLines && (context || (!oldRemaining && !newRemaining))) {
+      for (const line of deletions || []) addLine(deletedLines, currentPath || oldPath, line);
+      deletions = [];
     }
   }
 
