@@ -400,7 +400,7 @@ test(
     for (const name of ['codex', 'claude']) {
       const prompt = fs.readFileSync(path.join(dir, name + '.prompt'), 'utf8');
       assert.match(prompt, /PR Lens schema/);
-      assert.match(prompt, /snapshot.json/);
+      assert.match(prompt, /validated Drizzle snapshot delta/);
       assert.equal(
         fs.readFileSync(path.join(dir, name + '.args'), 'utf8').includes('only-primary'),
         name === 'codex'

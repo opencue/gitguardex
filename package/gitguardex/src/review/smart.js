@@ -80,7 +80,8 @@ async function publicReview({ pr, head, base, diff, timeout }, request = fetch) 
     },
     body: JSON.stringify({
       model: 'openrouter/free',
-      max_tokens: 3072,
+      max_tokens: 6144,
+      reasoning: { enabled: false },
       response_format: { type: 'json_object' },
       messages: [
         {
