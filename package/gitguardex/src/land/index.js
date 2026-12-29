@@ -1052,7 +1052,7 @@ async function landBranch(options, cwd = process.cwd()) {
     const marker = path.join(state, 'fix.log');
     let record = fs.existsSync(marker) ? JSON.parse(fs.readFileSync(marker, 'utf8')) : undefined;
     let history = record;
-    const shallow = record && git(root, ['rev-parse', '--is-shallow-repository']).out !== 'false';
+    let incompleteHead;
     const ancestors = new Set();
     let historySize = 0;
     while (record !== undefined) {
@@ -1064,7 +1064,18 @@ async function landBranch(options, cwd = process.cwd()) {
       // HEAD can have been rewound after applying a pending repair. Keep
       // its marker for a later restore, but only charge reachable commits.
       const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
-      if (!ancestry.ok && shallow)
+      if (!ancestry.ok && incompleteHead === undefined) {
+        incompleteHead = false;
+        if (git(root, ['rev-parse', '--is-shallow-repository']).out !== 'false') {
+          // A shallow boundary on an unrelated ref cannot hide an ancestor
+          // of HEAD. Git presents reachable boundaries as root commits.
+          const file = git(root, ['rev-parse', '--git-path', 'shallow']).out;
+          const boundaries = new Set(lines(fs.readFileSync(path.resolve(root, file), 'utf8')));
+          incompleteHead = lines(git(root, ['rev-list', '--max-parents=0', 'HEAD']).out)
+            .some((commit) => boundaries.has(commit));
+        }
+      }
+      if (!ancestry.ok && incompleteHead)
         throw new Stop(NEEDS_WORK, 'fetch full history to establish repair ancestry');
       if (!ancestry.ok && ancestry.status !== 1) {
         // A superseded repair on a rewritten branch may have been pruned.

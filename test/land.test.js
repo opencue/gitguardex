@@ -933,10 +933,15 @@ test('three repairs each require another check and cannot be refilled by restart
   fs.mkdirSync(path.dirname(marker), { recursive: true });
   const unrelated = { fixed: f.git(other, 'rev-parse', 'HEAD'), retained: [], repairs: 3 };
   fs.writeFileSync(marker, JSON.stringify(unrelated));
+  const shallow = path.join(f.repo, '.git/shallow');
+  fs.writeFileSync(shallow, f.git(work, 'rev-parse', 'HEAD') + '\n');
+  assert.match(f.land(work, '--check', 'false').stderr, /fetch full history/);
+  fs.writeFileSync(shallow, unrelated.fixed + '\n');
   fs.writeFileSync(f.at('review.json.steps'), '');
   f.git(work, 'config', 'guardex.landFixLimit', '3');
   const attempt = () => f.land(work, '--autofix', '--check', 'echo x >> ' + f.at('runs') + '; false');
   const result = attempt();
+  fs.unlinkSync(shallow);
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.equal(fs.readFileSync(f.at('runs'), 'utf8'), 'x\nx\nx\nx\n');
   assert.equal(attempt().status, 1);
