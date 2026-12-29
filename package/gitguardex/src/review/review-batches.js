@@ -1,4 +1,4 @@
-const { parseDiffLineMap } = require('./diff');
+const { isAnchored, parseDiffLineMap } = require('./diff');
 const { normalizeReviewValue } = require('../pull-request/value');
 const {
   MAX_IMPROVEMENTS_PER_REVIEW,
@@ -200,13 +200,15 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
     const lineMap = parseDiffLineMap(diff, deletedLines);
     for (const finding of review.findings) {
       if (partial) {
-        const key = JSON.stringify([partial, finding.path, finding.line, finding.severity,
+        const key = JSON.stringify([partial, finding.path, finding.side, finding.line, finding.severity,
           finding.category, finding.message]);
         if (fragmentFindings.has(key)) continue;
         fragmentFindings.add(key);
       }
-      const deleted = deletedLines.get(finding.path);
-      if (partial === 'deleted' || deleted?.has(finding.line) || deleted?.has(finding.startLine)) {
+      const right = finding.side === 'RIGHT' && isAnchored(lineMap, finding);
+      const deleted = right ? undefined : deletedLines.get(finding.path);
+      if (partial === 'deleted' || finding.side === 'LEFT' ||
+          deleted?.has(finding.line) || deleted?.has(finding.startLine)) {
         // A left-side number must never attach to an unrelated RIGHT line.
         findings.push({ ...finding, line: 0, startLine: 0, suggestion: '',
           message: 'Deleted line ' + finding.line + ': ' + finding.message });

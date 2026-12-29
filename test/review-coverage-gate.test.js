@@ -145,13 +145,24 @@ test('unsplit hunks protect deletions on either side of an unrelated insertion',
   const header = 'diff --git a/app.js b/app.js\n@@ -1,4 +1,4 @@\n';
   for (const [body, deleted] of [
     ['-guard();\n context\n+added();\n', 1],
-    ['+added();\n context\n-guard();\n', 2]
+    ['+added();\n context\n-guard();\n', 2],
+    ['-guard();\n\n+added();\n', 1],
+    ['+added();\n\n-guard();\n', 2]
   ]) {
     const diff = header + body + ' unchanged\n-old\n+new\n';
     const findings = [deleted, 4].map((line) => ({ path: 'app.js', line, suggestion: 'edit' }));
     assert.deepEqual(combineReviewBatches([diff], [{ findings }], []).findings
       .map(({ line, suggestion }) => [line, suggestion]), [[0, ''], [4, 'edit']]);
   }
+});
+
+test('a shorter replacement cannot redirect a deletion onto surviving context', () => {
+  const diff = 'diff --git a/app.js b/app.js\n@@ -1,3 +1,2 @@\n-first\n-second\n+new\n kept\n';
+  const findings = [[2], [1, 'LEFT'], [1, 'RIGHT'], [2, 'RIGHT'], [1]]
+    .map(([line, side]) => ({ path: 'app.js', line, side, suggestion: 'edit' }));
+  assert.deepEqual(combineReviewBatches([diff], [{ findings }], []).findings
+    .map(({ line, suggestion }) => [line, suggestion]),
+    [[0, ''], [0, ''], [1, 'edit'], [2, 'edit'], [1, 'edit']]);
 });
 
 test('a split deletion needs context in its own batch when an unchanged row breaks the replacement', () => {

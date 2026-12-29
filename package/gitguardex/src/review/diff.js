@@ -71,27 +71,27 @@ function parseDiffLineMap(diff, deletedLines) {
         oldRemaining = hunk[2] === undefined ? 1 : Number.parseInt(hunk[2], 10);
         newRemaining = hunk[4] === undefined ? 1 : Number.parseInt(hunk[4], 10);
         oldEnd = Number(hunk[1]) + oldRemaining;
-        deletions = deletedLines ? [] : null;
+        deletions = deletedLines ? new Set() : null;
       }
       continue;
     }
 
     if (raw.startsWith('\\')) continue; // "\ No newline at end of file"
-    const context = raw.startsWith(' ');
+    const context = raw === '' || raw.startsWith(' ');
     if (raw.startsWith('-')) {
-      deletions?.push(oldEnd - oldRemaining);
+      deletions?.add(oldEnd - oldRemaining);
       oldRemaining -= 1;
     } else {
-      // An insertion makes only the current contiguous change a replacement.
-      if (raw.startsWith('+')) deletions = null;
+      // Only a matching RIGHT coordinate in this change can replace a deletion.
+      if (raw.startsWith('+')) deletions?.delete(newLine);
       else oldRemaining -= 1;
       if (currentPath) addLine(map, currentPath, newLine);
       newLine += 1;
       newRemaining -= 1;
     }
     if (deletedLines && (context || (!oldRemaining && !newRemaining))) {
-      for (const line of deletions || []) addLine(deletedLines, currentPath || oldPath, line);
-      deletions = [];
+      for (const line of deletions) addLine(deletedLines, currentPath || oldPath, line);
+      deletions.clear();
     }
   }
 
