@@ -31,17 +31,28 @@ function command(job) {
     'cd "$d"',
     `npm install --prefix "$d" --ignore-scripts --no-fund --no-audit https://registry.npmjs.org/gitguardex/-/gitguardex-${version}.tgz`,
     'cd - >/dev/null',
-    `node "$d/node_modules/gitguardex/src/land/claude-cloud.js" ${data}`
+    `GUARDEX_REVIEW_BUG_HUNTER=1 node "$d/node_modules/gitguardex/src/land/claude-cloud.js" ${data}`
   ].join('\n');
 }
 
 function submit(job, launch = spawnSync) {
-  const result = launch('fcc-worker', ['test', '-d', process.cwd(), '--detach', '-s', job.head,
-    '-t', '7200', command(job)], { encoding: 'utf8', timeout: 240000 });
-  const receipt = /^detached ([\w-]+) ([a-f0-9]{40}) (https:\/\/claude\.ai\/code\/session_[a-zA-Z0-9]+)$/.exec(result.stdout?.trim());
-  if (result.status === 75) throw new Error('Claude Cloud capacity unavailable; draft not submitted');
+  const result = launch(
+    'fcc-worker',
+    ['test', '-d', process.cwd(), '--detach', '-s', job.head, '-t', '7200', command(job)],
+    { encoding: 'utf8', timeout: 240000 }
+  );
+  const receipt =
+    /^detached ([\w-]+) ([a-f0-9]{40}) (https:\/\/claude\.ai\/code\/session_[a-zA-Z0-9]+)$/.exec(
+      result.stdout?.trim()
+    );
+  if (result.status === 75)
+    throw new Error('Claude Cloud capacity unavailable; draft not submitted');
   if (result.status !== 0 || !receipt || receipt[2] !== job.head)
-    throw new Error('Claude Cloud handoff unconfirmed; check fcc-worker and PR #' + job.number + ' before retrying');
+    throw new Error(
+      'Claude Cloud handoff unconfirmed; check fcc-worker and PR #' +
+        job.number +
+        ' before retrying'
+    );
   console.log('Claude Cloud: ' + receipt[3] + ' (' + receipt[1] + ')');
 }
 
@@ -49,8 +60,13 @@ async function run(job) {
   if (!inCloudSession()) throw new Error('a Claude Code cloud session is required');
   const { landBranch, repoSlug } = require('./index');
   const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
-  if (repoSlug(git('remote', 'get-url', 'origin')) !== job.repo || git('rev-parse', 'HEAD') !== job.head ||
-      git('branch', '--show-current') || !Number.isSafeInteger(job.number) || job.number <= 0)
+  if (
+    repoSlug(git('remote', 'get-url', 'origin')) !== job.repo ||
+    git('rev-parse', 'HEAD') !== job.head ||
+    git('branch', '--show-current') ||
+    !Number.isSafeInteger(job.number) ||
+    job.number <= 0
+  )
     throw new Error('Claude checkout does not match the submitted job');
   git('check-ref-format', '--branch', job.branch);
   git('check-ref-format', '--branch', job.base);
@@ -58,15 +74,29 @@ async function run(job) {
   const worker = { branch: job.branch, head: job.head, number: job.number, attempts: 1 };
   const check = checks.get(job.check);
   if (!check) throw new Error('unrecognized cloud check');
+  // Use GX's verified base-script snapshot for the Haszno launcher, even
+  // when the cloud VM has no machine-wide development policy installed.
+  if (job.check === 'remote') process.env.GUARDEX_HEAVY_LOCAL = '0';
   try {
     // One session performs one attempt. On interruption a new submission is
     // required: never retry an uncertain promotion or merge automatically.
-    await landBranch({ base: job.base, checks: [check], reviewer: 'claude',
-      autofix: job.autofix === true, worker, checkpoint() {} });
+    await landBranch({
+      base: job.base,
+      checks: [check],
+      reviewer: 'claude',
+      autofix: job.autofix === true,
+      worker,
+      checkpoint() {}
+    });
   } catch (error) {
     try {
-      hub.comment(job.number, 'GX: Claude Cloud stopped for ' + job.head + '. Inspect the session before retrying.');
-    } catch { /* The session log remains available. */ }
+      hub.comment(
+        job.number,
+        'GX: Claude Cloud stopped for ' + job.head + '. Inspect the session before retrying.'
+      );
+    } catch {
+      /* The session log remains available. */
+    }
     throw error;
   }
 }
