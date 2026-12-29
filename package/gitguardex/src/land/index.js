@@ -979,7 +979,11 @@ async function landBranch(options) {
       mergeTurn.release();
       mergeTurn = undefined;
       if (!moved) {
-        fs.rmSync(marker, { force: true });
+        try {
+          fs.rmSync(marker, { force: true });
+        } catch {
+          console.error('Merged, but could not remove repair marker: ' + marker);
+        }
         say(
           `merged: ${url} as ${commit.slice(0, 12)} on ${base}. gx cleanup removes the worktree.`
         );

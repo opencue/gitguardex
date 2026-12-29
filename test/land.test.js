@@ -317,7 +317,19 @@ test('focus checks select matching paths once, before the mandatory gate', (t) =
   assert.equal(fs.readFileSync(mark, 'utf8'), 'focus\ngate\n');
 });
 
-test('a mandatory check selected for focus runs early and only once', (t) => {
+test('a successful mandatory focus runs once before the remaining checks', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b' });
+  const mark = f.at('count');
+  const command = 'echo x >> ' + mark;
+  f.git(work, 'config', 'guardex.landFocus', 'b.txt ' + command);
+  f.git(work, 'config', 'guardex.landCheck', command);
+  const result = f.land(work, '--check', 'test -s ' + mark);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(mark, 'utf8'), 'x\n');
+});
+
+test('a local exit 78 from a mandatory focus fails before review', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'b.txt': 'b' });
   const mark = f.at('count');
@@ -360,6 +372,22 @@ test('remote-only land uses the checked base launcher and refuses chained wrappe
   assert.equal(f.land(other).status, 78);
   const result = f.land(work);
   assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+test('a host veto separated by a vertical tab preserves a remote exit 78 without retry', (t) => {
+  const f = fixture(t);
+  fs.mkdirSync(f.at('config/gitguardex'), { recursive: true });
+  fs.writeFileSync(f.at('config/gitguardex/heavy.env'), 'GUARDEX_HEAVY_QUEUE=0\vGUARDEX_HEAVY_LOCAL=0\n');
+  const launcher = 'scripts/remote-check.sh';
+  f.pushMain({ [launcher]: '#!/bin/bash\necho x >> "' + f.at('count') + '"\nexit 78\n' });
+  fs.chmodSync(path.join(f.repo, launcher), 0o755);
+  f.commit(f.repo, {}, 'enable remote launcher');
+  f.git(f.repo, 'push', '-q', 'origin', 'main');
+  const work = f.branch('work', { 'b.txt': 'b' });
+  f.git(work, 'config', 'guardex.landCheck', 'scripts/remote-check.sh "npm test"');
+  const result = f.land(work, '--autofix');
+  assert.equal(result.status, 78, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(f.at('count'), 'utf8'), 'x\n');
 });
 
 test('a changed remote launcher cannot run again on retry', (t) => {
