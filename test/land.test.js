@@ -541,6 +541,11 @@ test('jobs ignores incomplete receipts and distinguishes cleanup locks from work
   const f = cloudFixture(t);
   const file = f.record();
   const key = file.slice(0, -5);
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const invalid of [{ id: undefined }, { repairs: -1 }, { repairs: '1' }]) {
+    fs.writeFileSync(key + '.last', JSON.stringify({ ...job, id: 'other', outcome: 'merged', ...invalid }));
+    assert.equal(JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout).length, 1);
+  }
   fs.copyFileSync(file, key + '.last');
   for (const [purpose, state] of [['cleanup', 'queued'], ['worker', 'running']]) {
     const ticket = takeTicket(key, purpose);
@@ -931,6 +936,9 @@ test('three repairs each require another check and cannot be refilled by restart
   // commit above the applied marker. It must not restore the fix budget.
   const missing = { fixed: 'f'.repeat(40), retained: [], previous: saved };
   fs.writeFileSync(marker, JSON.stringify({ ...missing, pendingAt: f.git(work, 'rev-parse', 'HEAD') }));
+  assert.equal(attempt().status, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), saved);
+  fs.writeFileSync(marker, JSON.stringify({ ...missing, pendingAt: f.git(work, 'rev-parse', 'HEAD^') }));
   assert.equal(attempt().status, 1);
   assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), saved);
   for (const invalid of [missing, null, false, 0, '']) {

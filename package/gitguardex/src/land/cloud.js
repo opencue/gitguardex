@@ -179,10 +179,15 @@ function readJob(file) {
 function snapshotRecord(file) {
   try {
     const job = readJob(file);
-    if (job === undefined || (typeof job?.branch === 'string' && typeof job.head === 'string' &&
-        (job.id === undefined || typeof job.id === 'string') &&
-        (job.outcome === undefined && !file.endsWith('.last') || ['merged', 'stopped', 'unknown'].includes(job.outcome)) &&
-        Number.isSafeInteger(job.number) && Number.isSafeInteger(job.attempts))) return job;
+    if (job === undefined) return;
+    const receipt = file.endsWith('.last');
+    if (typeof job?.branch === 'string' && job.branch && typeof job.head === 'string' && /^[a-f0-9]{40}$/.test(job.head) &&
+        ((!receipt && job.id === undefined) || (typeof job.id === 'string' && job.id.trim())) &&
+        ((!receipt && job.outcome === undefined) || ['merged', 'stopped', 'unknown'].includes(job.outcome)) &&
+        Number.isSafeInteger(job.number) && job.number > 0 && Number.isSafeInteger(job.attempts) && job.attempts >= 0 &&
+        (job.repairs === undefined || (Number.isSafeInteger(job.repairs) && job.repairs >= 0 && job.repairs <= 3)) &&
+        (job.held === undefined || typeof job.held === 'boolean') &&
+        (job.finished === undefined || typeof job.finished === 'boolean')) return job;
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
   }
