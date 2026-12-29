@@ -33,7 +33,12 @@ heavy_local_off() {
   local config="${XDG_CONFIG_HOME:-}"
   [[ "$config" == /* ]] || config="${HOME:-}/.config"
   if [[ "${GUARDEX_HEAVY_LOCAL:-}" == 0 ]]; then return 0; fi
-  grep -qE '^[[:space:]]*GUARDEX_HEAVY_LOCAL=0[[:space:]]*$' "$config/gitguardex/heavy.env" 2>/dev/null
+  local policy="$config/gitguardex/heavy.env" status=0
+  [[ -e "$policy" || -L "$policy" ]] || return 1
+  [[ -f "$policy" ]] || return 0
+  grep -E '^[[:space:]]*GUARDEX_HEAVY_LOCAL=0[[:space:]]*$' "$policy" >/dev/null || status=$?
+  # Only an unambiguous no-match permits local work; read errors do not.
+  [[ "$status" != 1 ]]
 }
 PREFLIGHT_CACHE_ENABLED_RAW="${GUARDEX_FINISH_PREFLIGHT_CACHE:-true}"
 PREFLIGHT_LOCK_TIMEOUT_S="${GUARDEX_FINISH_PREFLIGHT_LOCK_TIMEOUT_S:-1800}"

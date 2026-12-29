@@ -175,6 +175,8 @@ function checkInvocation(root, base, command) {
     const script = 'scripts/remote-check.sh';
     const target = path.join(root, script);
     const trusted = git(root, ['ls-tree', base, '--', script]).out;
+    // scripts/ is a single trust boundary: shell helpers can load each other
+    // dynamically. Never infer a partial dependency list by parsing Bash.
     if (changedFiles(root, base, 'HEAD', ['scripts']).length)
       throw new Stop(78, 'remote launcher helpers under scripts/ changed; use a configured external runner');
     if (!trusted.startsWith('100755 blob ') || !fs.existsSync(target) ||
@@ -602,7 +604,7 @@ function repair({ root, branch, config, state }, base, head, checks, review, req
     for (const edit of edits) {
       const { path: file, line, startLine, suggestion } = edit;
       const key = file + ':' + line;
-      if (!allowed.has(file) || startLine || /[\r\n\0]/.test(suggestion) || seen.has(key)) return false;
+      if (!allowed.has(file) || startLine || /[\r\n\0\u2028\u2029]/.test(suggestion) || seen.has(key)) return false;
       seen.add(key);
       const patch = git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
         '--unified=0', '--inter-hunk-context=0', base, head, '--', `:(top,literal)${file}`]).out;
@@ -904,8 +906,10 @@ async function landBranch(options) {
       const { fixed, retained } = JSON.parse(fs.readFileSync(marker, 'utf8'));
       if (git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true }).ok) {
         canFix = false;
-        for (const { command } of config.focus) if (retained.includes(focusKey(command))) requiredFocus.add(command);
-        if (requiredFocus.size !== retained.length)
+        const remaining = new Set(retained);
+        for (const command of config.checks) remaining.delete(focusKey(command));
+        for (const { command } of config.focus) if (remaining.delete(focusKey(command))) requiredFocus.add(command);
+        if (remaining.size)
           throw new Stop(NEEDS_WORK, 'restore the configured focused checks required by the repair');
       }
     }

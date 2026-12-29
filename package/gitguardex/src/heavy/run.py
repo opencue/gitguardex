@@ -1806,7 +1806,15 @@ def load_host_settings():
             return
         config = os.path.join(home, ".config")
     path = os.path.join(config, "gitguardex", "heavy.env")
-    for number, line in enumerate(read(path).splitlines(), 1):
+    try:
+        settings = Path(path).read_text()
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeError):
+        os.environ["GUARDEX_HEAVY_LOCAL"] = "0"
+        print("[gx] Cannot read heavy.env; local execution disabled.", file=sys.stderr)
+        return
+    for number, line in enumerate(settings.splitlines(), 1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
