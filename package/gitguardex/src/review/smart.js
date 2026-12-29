@@ -7,7 +7,8 @@ const path = require('node:path');
 
 // Per-tree directories are append-only and visible to all active worktrees.
 function rejectedTrees(common, pr) {
-  if (!/^[1-9]\d*$/.test(String(pr))) throw new Error('Cannot track rejections without a PR number.');
+  if (!/^[1-9]\d*$/.test(String(pr)))
+    throw new Error('Cannot track rejections without a PR number.');
   const dir = path.join(common, 'guardex', 'rejected-trees', String(pr));
   mkdirSync(dir, { recursive: true });
   return {
@@ -208,4 +209,12 @@ if (!isMainThread && workerData?.job && workerData.provider && require.main === 
   );
 }
 
-module.exports = { smartReview, combine, parallel, publicReview, PUBLIC_REPO, isPublicRepo, rejectedTrees };
+module.exports = {
+  smartReview,
+  combine,
+  parallel,
+  publicReview,
+  PUBLIC_REPO,
+  isPublicRepo,
+  rejectedTrees
+};

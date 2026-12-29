@@ -219,9 +219,14 @@ test('smart finish sees concurrent rejections before accepting or pushing a tree
   for (const clean of [true, false]) {
     const dir = gateDirectory(t);
     const duringReview = () => {
-      require('node:fs').mkdirSync(require('node:path').join(dir, 'guardex/rejected-trees/42', clean ? 'head-0' : 'head-1'));
+      require('node:fs').mkdirSync(
+        require('node:path').join(dir, 'guardex/rejected-trees/42', clean ? 'head-0' : 'head-1')
+      );
     };
-    assert.throws(() => gate(dir, { clean, duringReview }), clean ? /already blocked/ : /was not pushed/);
+    assert.throws(
+      () => gate(dir, { clean, duringReview }),
+      clean ? /already blocked/ : /was not pushed/
+    );
   }
 });
 
@@ -318,7 +323,8 @@ test('ordinary repairs update the card; the final review has no inline comments'
       return { url: 'https://example.test/card' };
     },
     run(cmd, args) {
-      if (cmd === 'git' && args.includes(head + '^{tree}')) return { status: 0, stdout: 'c'.repeat(40) };
+      if (cmd === 'git' && args.includes(head + '^{tree}'))
+        return { status: 0, stdout: 'c'.repeat(40) };
       if (cmd === 'git') return { status: 1 };
       if (args[0] === 'repo') return { status: 0, stdout: 'example/private' };
       if (args.includes('.url'))
@@ -362,7 +368,10 @@ test('ordinary repairs update the card; the final review has no inline comments'
   assert.throws(() => runPrReview(opts, { ...deps, publishEvidence: () => ({}) }), /publication/);
   assert.throws(() => gate(dir, { tree: 'c'.repeat(40), clean: true }), /already blocked/);
   const other = gateDirectory(t);
-  assert.throws(() => runPrReview({ ...opts, artifact: other }, { ...deps, commonGitDirectory: () => other }), /EISDIR|EPERM/);
+  assert.throws(
+    () => runPrReview({ ...opts, artifact: other }, { ...deps, commonGitDirectory: () => other }),
+    /EISDIR|EPERM/
+  );
   assert.throws(() => gate(other, { tree: 'c'.repeat(40), clean: true }), /already blocked/);
   const landingDiff = 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-old\n+new\n';
   assert.ok(

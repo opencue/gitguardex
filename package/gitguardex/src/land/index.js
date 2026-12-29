@@ -501,7 +501,8 @@ async function bringUpToDate(context) {
     const tree = git(root, ['rev-parse', 'HEAD^{tree}']).out;
     // An already pushed head may still be reviewed to obtain a repair.
     if (context.rejectedTrees.has(tree) ||
-        ((context.unresolved.has(tree) || context.sharedRejections?.has(tree)) &&
+        ((context.unresolved.has(tree) || context.sharedRejections?.has(tree) ||
+          (!existing && context.previousRejections?.has(tree))) &&
           existing?.headRefOid !== git(root, ['rev-parse', 'HEAD']).out))
       throw new Stop(NEEDS_WORK, 'Smart landing would repeat a rejected tree');
   }
@@ -593,6 +594,11 @@ async function mergePullRequest(context, checkedBase, head) {
         context.draft = false;
       }
       if (context.worker) openPullRequest(context);
+      if (options.smart) {
+        const latest = openPullRequest(context);
+        if (latest?.headRefOid !== head || latest.isDraft)
+          throw new Stop(NEEDS_WORK, 'The reviewed PR changed before merge');
+      }
       assertAccepted();
       merge = hub.merge(pr.number, head);
     }
@@ -1114,6 +1120,7 @@ async function landBranch(options, cwd = process.cwd()) {
       // after a failed fixer, but a later clean verdict alone cannot clear it.
       context.rejectedTrees = new Set();
       context.unresolved = new Set(trees);
+      if (saved.pr) context.previousRejections = require('../review/smart').rejectedTrees(common, saved.pr);
       context.bindRejections = (number) => {
         if (context.sharedRejections) {
           if (context.rejectionPr !== number) throw new Stop(NEEDS_WORK, 'The smart review PR changed');
@@ -1201,6 +1208,8 @@ async function landBranch(options, cwd = process.cwd()) {
         if (!pr || pr.headRefOid !== head || (context.smart && context.smart.pr !== pr.number))
           throw new Stop(NO_RESULT, 'Smart review needs the same open PR at the pushed head');
         context.bindRejections(pr.number);
+        // Keep the link even if review records a rejection but cannot publish its report.
+        writeRepairMarker(rejectionMarker, { pr: pr.number, trees: [...context.unresolved] });
         context.smart = { pr: pr.number, expectedHeadSha: head, expectedBaseSha: checkedBase,
           baseBranch: base, repairRound: used + 1 };
       }

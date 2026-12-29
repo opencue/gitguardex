@@ -73,7 +73,11 @@ if (all.liveHeads && args[1] === 'list') {
 }
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
 if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), isDraft: args.includes('--draft'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
-if (args[1] === 'ready') { pr.isDraft = false; save(); }
+if (args[1] === 'ready') {
+  pr.isDraft = false;
+  if (all.requestChangesOnReady) pr.reviewDecision = 'CHANGES_REQUESTED';
+  save();
+}
 if (args[1] === 'comment') { if (all.noComments) process.exit(1); pr.comment = value('--body'); save(); }
 if (args[1] === 'checks') { if (all.hold) { pr.body = 'guardex:merge-hold'; save(); } process.exit(all.pending ? 8 : 0); }
 if (args[1] === 'merge') {
@@ -1009,6 +1013,15 @@ test('smart land shares a check-only repair parent even after successful cleanup
   assert.ok(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree)));
 });
 
+test('smart land rechecks requested changes after promotion', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'changed' });
+  cleanSmartReview(f);
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], requestChangesOnReady: true }));
+  assert.match(f.land(work, '--smart', '--check', 'true').stderr, /Requested changes/);
+  assert.equal(f.github().prs[0].state, 'OPEN');
+});
+
 test('smart land blocks republication without a PR but isolates a replacement PR', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'a.txt': 'changed' });
@@ -1017,7 +1030,9 @@ test('smart land blocks republication without a PR but isolates a replacement PR
   const marker = path.join(f.repo, '.git/guardex/land', key, 'rejected.log');
   fs.mkdirSync(path.dirname(marker), { recursive: true });
   cleanSmartReview(f);
-  for (const saved of [[tree], { pr: 1, trees: [tree] }]) {
+  for (const saved of [[tree], { pr: 1, trees: [tree] }, { pr: 1, trees: [] }]) {
+    if (saved.trees?.length === 0)
+      fs.mkdirSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree), { recursive: true });
     fs.writeFileSync(marker, JSON.stringify(saved));
     assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
     assert.equal(f.main('branch', '--list', 'work'), '');
