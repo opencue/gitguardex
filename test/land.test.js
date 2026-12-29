@@ -14,7 +14,21 @@ const { MAX_BATCH_CHARS, reviewDiff } = require('../package/gitguardex/src/land/
 const GH = `#!/usr/bin/env node
 const fs = require('fs'); const { execFileSync } = require('child_process');
 const args = process.argv.slice(2); const file = process.env.FAKE_GH;
-const all = JSON.parse(fs.readFileSync(file, 'utf8')); all.calls ??= []; const save = () => fs.writeFileSync(file, JSON.stringify(all));
+const lock = file + '.lock';
+const delay = new Int32Array(new SharedArrayBuffer(4));
+for (let i = 0; ; i++) {
+  try { fs.mkdirSync(lock); break; }
+  catch (error) {
+    if (error.code !== 'EEXIST' || i >= 1000) throw error;
+    Atomics.wait(delay, 0, 0, 10);
+  }
+}
+process.on('exit', () => fs.rmdirSync(lock));
+const all = JSON.parse(fs.readFileSync(file, 'utf8')); all.calls ??= []; const save = () => {
+  const tmp = file + '.' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(all));
+  fs.renameSync(tmp, file);
+};
 const value = (name) => args[args.indexOf(name) + 1];
 const git = (...a) => execFileSync('git', ['-C', process.env.FAKE_ORIGIN, ...a], { encoding: 'utf8' }).trim();
 all.calls.push(args.join(' ')); save();
@@ -82,8 +96,13 @@ const prompt = fs.readFileSync(0, 'utf8') + process.argv.join(' ');
 if (prompt.includes('GX REPAIR REQUEST')) {
   if (fs.existsSync('.git') || !process.argv.includes('--tools') || !process.argv.includes('')) process.exit(1);
   const file = fs.existsSync(base + '.foreign') ? 'a.txt' : 'src/latest.js';
+  let suggestion = 'fixed';
+  if (fs.existsSync(base + '.steps')) {
+    fs.appendFileSync(base + '.steps', 'x');
+    suggestion = 'step' + fs.statSync(base + '.steps').size;
+  }
   process.stdout.write(JSON.stringify({ findings: [
-    { path: file, line: 1, severity: 'high', message: 'bug', suggestion: 'fixed' }
+    { path: file, line: 1, severity: 'high', message: 'bug', suggestion }
   ] }));
   process.exit(0);
 }
@@ -178,6 +197,18 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
     });
   return {
     at,
+    gx: (cwd, ...args) => run(cwd, process.execPath, [cli, ...args]),
+    dispatch: (cwd, gib, mode = '--dispatch') => {
+      const stub = at('memory.cjs');
+      fs.writeFileSync(stub, `const fs = require('node:fs');
+        const read = fs.readFileSync;
+        fs.readFileSync = (name, ...args) => name === '/proc/meminfo'
+          ? 'MemAvailable: ${gib * 2 ** 20} kB' : read(name, ...args);
+        require('node:os').freemem = () => ${gib * 2 ** 30};`);
+      return spawnSync(process.execPath, [cli, 'land', mode], {
+        cwd, encoding: 'utf8', env: { ...env, NODE_OPTIONS: '--require=' + stub }
+      });
+    },
     repo,
     git,
     branch,
@@ -191,7 +222,7 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
   };
 }
 
-function cloudFixture(t) {
+function cloudFixture(t, files = { 'b.txt': 'b' }) {
   const f = fixture(t);
   const server = f.at('server');
   f.git(f.repo, 'clone', '-q', f.at('origin.git'), server);
@@ -202,16 +233,18 @@ function cloudFixture(t) {
   f.git(f.repo, 'config', 'guardex.landCloud', 'worker:' + server);
   f.git(f.repo, 'config', 'guardex.landCheck', 'exit 1');
   fs.writeFileSync(f.at('bin/ssh'), '#!/bin/sh\n' +
-    '[ "$*" = "-T -o BatchMode=yes -o StrictHostKeyChecking=yes worker cd ' + server + ' && gx land --receive" ] || exit 1\n' +
-    'cd "' + server + '" || exit 1\nexec "' +
-    process.execPath + '" "' + cli + '" land --receive\n', { mode: 0o755 });
-  const work = f.branch('agent/cloud', { 'b.txt': 'b' });
+    '[ "$1 $2 $3 $4 $5 $6" = "-T -o BatchMode=yes -o StrictHostKeyChecking=yes worker" ] || exit 1\n' +
+    'cd "' + server + '" || exit 1\n' +
+    'case "$7" in "cd ' + server + ' && PATH="*" gx land --receive") set -- land --receive;;\n' +
+    '"cd ' + server + ' && PATH="*" gx jobs --local --json") set -- jobs --local --json;; *) exit 1;; esac\n' +
+    'exec "' + process.execPath + '" "' + cli + '" "$@"\n', { mode: 0o755 });
+  const work = f.branch('agent/cloud', files);
   const submit = () => f.land(work, '--cloud');
   const result = submit();
   assert.equal(result.status, 0, result.stderr + result.stdout);
   const queue = path.join(server, '.git/guardex/land/cloud');
   const record = () => path.join(queue, fs.readdirSync(queue).find((name) => name.endsWith('.json')));
-  return { ...f, submit, work, server, record, watch: () => f.land(server, '--watch') };
+  return { ...f, submit, work, server, record, watch: () => f.dispatch(server, 8, '--watch') };
 }
 
 for (const isDraft of [true, false]) {
@@ -451,6 +484,165 @@ test('a failed notification leaves a local receipt without blocking another subm
   const saved = JSON.parse(fs.readFileSync(path.join(path.dirname(file), receipt), 'utf8'));
   assert.equal(saved.notification, 'retries exhausted');
   assert.equal(f.submit().status, 0);
+});
+
+test('batch status preserves definitive failures, unknown results and temporary capacity', () => {
+  const { batchStatus } = require('../package/gitguardex/src/land/cloud');
+  assert.equal(batchStatus([]), 0);
+  assert.equal(batchStatus([0, 75]), 75);
+  assert.equal(batchStatus([75, 96]), 96);
+  assert.equal(batchStatus([96, 1, 0, 75]), 1);
+});
+
+test('cloud repair allowance survives discarded worktrees after inconclusive checks', (t) => {
+  const f = cloudFixture(t, { 'src/latest.js': 'b' });
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true }));
+  fs.writeFileSync(f.at('review.json.steps'), '');
+  f.git(f.server, 'config', 'guardex.landFixLimit', '2');
+  assert.equal(f.gx(f.work, 'ship', '--autofix', '--cloud').status, 0);
+  for (const count of [1, 2]) {
+    // The worker publishes each repair before its checks. On restart
+    // fail that published head, then simulate an outage on the next fix.
+    f.git(f.server, 'config', 'guardex.landCheck',
+      'if grep -q step' + count + ' src/latest.js; then exit 96; else exit 1; fi');
+    const result = f.watch();
+    assert.equal(result.status, 96, result.stderr + result.stdout);
+    assert.equal(JSON.parse(fs.readFileSync(f.record(), 'utf8')).repairs, count, result.stderr + result.stdout);
+  }
+  f.git(f.server, 'config', 'guardex.landCheck', 'false');
+  assert.equal(f.watch().status, 1);
+  assert.equal(fs.readFileSync(f.at('review.json.steps'), 'utf8'), 'xx');
+  assert.equal(f.github().prs[0].isDraft, true);
+});
+
+test('a completed receipt stays visible during cleanup even with all slots occupied', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = { ...JSON.parse(fs.readFileSync(file, 'utf8')), finished: true, outcome: 'merged' };
+  fs.writeFileSync(file, JSON.stringify(job));
+  fs.writeFileSync(file.slice(0, -5) + '.last', JSON.stringify(job));
+  const jobs = () => JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout);
+  const rows = jobs();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'cleanup');
+  assert.equal(rows[0].outcome, 'merged');
+  const occupied = takeTicket(path.join(path.dirname(file), 'slots'), 'other');
+  try {
+    assert.equal(f.dispatch(f.server, 8).status, 0);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(jobs()[0].state, 'merged');
+    assert.equal(f.reviews(), 0);
+  } finally {
+    occupied.release();
+  }
+});
+
+test('jobs ignores incomplete receipts and distinguishes cleanup locks from workers', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const key = file.slice(0, -5);
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const invalid of [{ id: undefined }, { repairs: -1 }, { repairs: '1' }, { finished: undefined }, { finished: false }]) {
+    fs.writeFileSync(key + '.last', JSON.stringify({ ...job, id: 'other', finished: true, outcome: 'merged', ...invalid }));
+    assert.equal(JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout).length, 1);
+  }
+  fs.copyFileSync(file, key + '.last');
+  const remote = f.gx(f.work, 'jobs', '--json');
+  assert.match(remote.stderr, /Skipping malformed cloud status/);
+  assert.equal(JSON.parse(remote.stdout).length, 1);
+  for (const [purpose, state] of [['cleanup', 'queued'], ['worker', 'running']]) {
+    const ticket = takeTicket(key, purpose);
+    try {
+      const rows = JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout);
+      assert.deepEqual(rows.map((row) => row.state), [state]);
+      assert.equal(f.dispatch(f.server, 1).status, 0);
+    } finally {
+      ticket.release();
+    }
+  }
+});
+
+test('low memory skips malformed jobs and finishes terminal cleanup without checks', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const bad = path.join(path.dirname(file), '0'.repeat(64) + '.json');
+  fs.writeFileSync(bad, '{');
+  fs.writeFileSync(bad.slice(0, -5) + '.last', JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), outcome: 'merged', id: {} }));
+  assert.equal(JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout).length, 1);
+  fs.utimesSync(bad, 1, 1);
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), finished: true }));
+  const result = f.dispatch(f.server, 1);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(fs.existsSync(bad), false);
+  assert.equal(fs.existsSync(file), false);
+  fs.writeFileSync(bad, '{');
+  assert.equal(f.dispatch(f.server, 1).status, 0);
+  assert.equal(fs.existsSync(bad), false);
+  assert.equal(f.reviews(), 0);
+});
+
+test('dispatch capacity leaves headroom and obeys the configured ceiling', () => {
+  const { capacity } = require('../package/gitguardex/src/land/cloud');
+  assert.equal(capacity(5, 2 ** 31), 0);
+  assert.equal(capacity(5, 5 * 2 ** 30), 2);
+  assert.equal(capacity(2, 16 * 2 ** 30), 2);
+});
+
+test('ship hands off a draft and jobs reports a hold, then the final result', (t) => {
+  const f = cloudFixture(t);
+  const ship = f.gx(f.work, 'ship', '--cloud');
+  assert.equal(ship.status, 0, ship.stderr + ship.stdout);
+  assert.equal(f.github().prs.length, 1);
+  assert.equal(f.reviews(), 0);
+  const jobs = () => JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout);
+  assert.equal(jobs()[0].state, 'queued');
+  assert.deepEqual(JSON.parse(f.gx(f.work, 'jobs', '--json').stdout), jobs());
+  const data = f.github();
+  data.prs[0].reviewDecision = 'CHANGES_REQUESTED';
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.watch().status, 0);
+  assert.equal(jobs()[0].state, 'held');
+  fs.writeFileSync(f.at('gh.json'), '{');
+  assert.notEqual(f.watch().status, 0);
+  assert.equal(jobs()[0].state, 'held');
+  assert.equal(jobs()[0].attempts, 0);
+  delete data.prs[0].reviewDecision;
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  f.git(f.server, 'config', 'guardex.landWorkers', '21');
+  assert.notEqual(f.land(f.server, '--dispatch').status, 0);
+  f.git(f.server, 'config', 'guardex.landWorkers', '2');
+  assert.equal(f.dispatch(f.server, 2).status, 96);
+  assert.equal(f.dispatch(f.server, 2, '--watch').status, 96);
+  assert.equal(jobs()[0].attempts, 0);
+  const occupied = takeTicket(path.join(path.dirname(f.record()), 'slots'), 'busy');
+  try {
+    assert.equal(f.dispatch(f.server, 3).status, 0);
+    assert.equal(jobs()[0].attempts, 0);
+  } finally {
+    occupied.release();
+  }
+  const result = f.dispatch(f.server, 8);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(jobs()[0].state, 'merged');
+  assert.equal(f.dispatch(f.server, 1).status, 0);
+  assert.equal(f.dispatch(f.server, 1, '--watch').status, 0);
+  assert.match(f.gx(f.server, 'dashboard', '--local').stdout, /merged/);
+});
+
+test('dispatch starts two distinct checks before either finishes', (t) => {
+  const f = cloudFixture(t);
+  const other = f.branch('agent/other', { 'c.txt': 'c' });
+  assert.equal(f.land(other, '--cloud').status, 0);
+  f.git(f.server, 'config', 'guardex.landWorkers', '2');
+  const barrier = f.at('barrier');
+  f.git(f.server, 'config', 'guardex.landCheck',
+    'if test -e c.txt; then a=c; b=b; else a=b; b=c; fi; touch ' + barrier + '.$a; ' +
+    'for i in $(seq 1 100); do if test -f ' + barrier + '.$b; then touch ' + barrier +
+    '.passed-$a; break; fi; sleep .1; done; exit 1');
+  const result = f.dispatch(f.server, 8);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  for (const suffix of ['b', 'c']) assert.ok(fs.existsSync(barrier + '.passed-' + suffix), result.stdout + result.stderr);
+  assert.ok(f.github().prs.every((pr) => pr.isDraft));
 });
 
 test('the watcher skips a claimed job and processes the next submitted draft', (t) => {
@@ -730,6 +922,54 @@ test('remote-only land never falls back to running the check locally', (t) => {
   assert.equal(result.status, 78, result.stdout + result.stderr);
   assert.equal(fs.existsSync(f.at('local')), false);
   assert.doesNotMatch(result.stdout, /requesting suggested repairs/);
+});
+
+test('three repairs each require another check and cannot be refilled by restarting', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'b' });
+  const other = f.branch('other', { 'old.txt': 'old' });
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  const unrelated = { fixed: f.git(other, 'rev-parse', 'HEAD'), retained: [], repairs: 3 };
+  fs.writeFileSync(marker, JSON.stringify(unrelated));
+  const shallow = path.join(f.repo, '.git/shallow');
+  // Keep the fork point visible so landing reaches the repair ancestry check.
+  fs.writeFileSync(shallow, f.git(work, 'rev-parse', 'HEAD^') + '\n');
+  assert.match(f.land(work, '--check', 'false').stderr, /fetch full history/);
+  fs.writeFileSync(shallow, unrelated.fixed + '\n');
+  fs.writeFileSync(f.at('review.json.steps'), '');
+  f.git(work, 'config', 'guardex.landFixLimit', '3');
+  const attempt = () => f.land(work, '--autofix', '--check', 'echo x >> ' + f.at('runs') + '; false');
+  const result = attempt();
+  fs.unlinkSync(shallow);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(f.at('runs'), 'utf8'), 'x\nx\nx\nx\n');
+  assert.equal(attempt().status, 1);
+  assert.equal(fs.readFileSync(f.at('review.json.steps'), 'utf8'), 'xxx');
+  const saved = JSON.parse(fs.readFileSync(marker, 'utf8'));
+  assert.equal(saved.previous.repairs, 2);
+  assert.equal(saved.previous.previous.repairs, 1);
+  assert.equal(saved.previous.previous.previous.fixed, f.git(other, 'rev-parse', 'HEAD'));
+  let full;
+  for (let i = 0; i < 64; i++) full = { ...unrelated, previous: full };
+  fs.writeFileSync(marker, JSON.stringify(full));
+  assert.match(attempt().stderr, /repair history full/);
+  // An interrupted fast-forward can leave an unreachable (even pruned)
+  // commit above the applied marker. It must not restore the fix budget.
+  const missing = { fixed: 'f'.repeat(40), retained: [], previous: saved };
+  fs.writeFileSync(marker, JSON.stringify({ ...missing, pendingAt: f.git(work, 'rev-parse', 'HEAD') }));
+  assert.equal(attempt().status, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')).previous, saved);
+  fs.writeFileSync(marker, JSON.stringify({ ...missing, pendingAt: f.git(work, 'rev-parse', 'HEAD^') }));
+  assert.equal(attempt().status, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')).previous, saved);
+  for (const invalid of [missing, null, false, 0, '']) {
+    fs.writeFileSync(marker, JSON.stringify(invalid));
+    assert.equal(attempt().status, 3);
+  }
+  assert.equal(fs.readFileSync(f.at('review.json.steps'), 'utf8'), 'xxx');
+  assert.deepEqual(f.github().prs, []);
 });
 
 for (const cause of ['check', 'review']) {

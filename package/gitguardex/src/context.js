@@ -371,6 +371,8 @@ const SUGGESTIBLE_COMMANDS = [
   'shell-init',
   'update',
   'ship',
+  'jobs',
+  'dashboard',
   'land',
   'locks',
   'overlap',
@@ -539,7 +541,8 @@ const CLI_COMMAND_HELP = {
       ['--cloud', 'Submit a pinned draft over SSH. Set guardex.landCloud to host:/absolute/clone. Uses server checks and reviewer. Push updates to existing drafts explicitly.'],
       ['--receive', 'Server SSH endpoint: accept a draft into this dedicated clone’s persistent queue. Only grant SSH access to trusted submitters.'],
       ['--watch', 'Server timer: process one queued PR per invocation. Schedule every minute in a dedicated clone with gh, guardex.landCheck and the reviewer installed.'],
-      ['--autofix', 'Allow one isolated repair by the configured provider on a failed check or review. Recheck and review the new commit before merging.'],
+      ['--dispatch', 'Server timer: independent PR workers up to guardex.landWorkers (1–20, default 1), limited by available memory.'],
+      ['--autofix', 'Allow isolated repairs. Server or clone guardex.landFixLimit: 1–3, default 1. Recheck and review every new commit.'],
       ['--dry-run', 'Print what would run'],
       ['--queue', 'Show who has the turn and who waits; with --json for scripts'],
     ],
@@ -651,11 +654,20 @@ const CLI_COMMAND_HELP = {
     notes: ['On a protected base, prefer `gx pivot` — it is one call and needs no bypass env var.'],
   },
 
+  jobs: {
+    usage: 'gx jobs [--json] [--local]',
+    summary: 'Show cloud jobs and the last outcome per branch. Use --local on the worker.',
+  },
+  dashboard: {
+    usage: 'gx dashboard [--json] [--local]',
+    summary: 'Refresh jobs every five seconds in a terminal; one snapshot for JSON or pipes.',
+  },
   ship: {
     usage: 'gx ship [options]',
     summary: 'Stage, commit, push, open a PR, wait for the merge, then clean up. Alias for '
       + '`finish --via-pr --wait-for-merge --cleanup --gate-review`.',
     flags: [
+      ['--cloud', 'Hand off the clean, committed current branch via gx land --cloud and return on acknowledgement. Optional --autofix.'],
       ['--branch <agent/...>', 'Ship one named lane instead of the current one'],
       ['--commit-message <msg>', 'Use this commit message instead of the generated one'],
       ['--base <branch>', 'Target this base branch'],
