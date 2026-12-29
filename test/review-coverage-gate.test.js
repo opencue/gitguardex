@@ -39,10 +39,12 @@ test('a minified line keeps every character, its path and its anchor, without a 
   for (const part of chunks.slice(2)) {
     assert.ok(part.length <= 180_000);
     assert.match(part, /^diff --git a\/last.js b\/last.js/);
-    assert.match(part, /@@ -1,0 \+1,1 @@ \[partial line at \d+\]\n\+/);
+    assert.match(part, /@@ -1,0 \+1,1 @@ \[partial line at \d+\] \[preceding context only: .*\]\n\+/);
     assert.equal(Buffer.from(part).toString(), part);
   }
   const data = chunks.slice(2).map((part) => part.slice(part.lastIndexOf('\n+') + 2));
+  assert.ok(chunks[2].includes(JSON.stringify('-old\n')));
+  assert.ok(chunks[3].includes(data[0].slice(-30)));
   assert.equal(data.join(''), body + '\n');
   const reviews = chunks.map(() => ({ findings: [] }));
   reviews.at(-1).findings.push({ path: 'last.js', line: 1, severity: 'high', suggestion: 'part' });
@@ -67,6 +69,13 @@ test('a complete review will not guess missing file or hunk headers', () => {
   assert.equal(splitDiffForReview(valid + '@@ -oops\n+more\n'.repeat(30), 200), null);
   const amplified = fileDiff('a', 'x'.repeat(300)).replace(' @@', ' @@' + 'x'.repeat(90));
   assert.equal(splitDiffForReview(amplified, 200), null);
+});
+
+test('a bare unchanged blank line advances both cursors', () => {
+  const diff = fileDiff('app.js', 'a'.repeat(300)).replace('@@ -1 +1 @@\n', '@@ -1,2 +1,2 @@\n\n');
+  const chunks = splitDiffForReview(diff, 200);
+  assert.match(chunks[0], /@@ -1,2 \+1,1 @@\n\n-old\n$/);
+  assert.match(chunks[1], /@@ -2,0 \+2,1 @@/);
 });
 
 test('a no-newline marker stays on the last fragment and labels cannot spoof partial lines', () => {

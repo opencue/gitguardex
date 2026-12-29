@@ -23,7 +23,9 @@ function splitLargeFile(section, maxChars, chunks, partial) {
     }
     const label = match[5];
     const split = header.length + hunk.length > maxChars;
-    const room = maxChars - header.length - 64 - label.length;
+    const available = maxChars - header.length - 64 - label.length;
+    const contextBudget = available >= 256 ? Math.min(1024, Math.floor(available / 4)) : 0;
+    const room = available - contextBudget;
     // Bound amplification when metadata is repeated in every request.
     if (split && room < Math.max(40, maxChars / 4)) return false;
     // A zero-count range points *before* the cursor.
@@ -34,6 +36,7 @@ function splitLargeFile(section, maxChars, chunks, partial) {
     let removed = 0;
     let added = 0;
     let body = '';
+    let context = '';
     function flush(offset, advance = true) {
       let title = label;
       if (offset !== undefined) {
@@ -43,7 +46,13 @@ function splitLargeFile(section, maxChars, chunks, partial) {
       const left = removed ? old : old - 1;
       const right = added ? next : next - 1;
       const range = '@@ -' + left + ',' + removed + ' +' + right + ',' + added + ' @@';
-      chunks.push(header + range + title + '\n' + body);
+      chunks.push(header + range + title + context + '\n' + body);
+      // The next reviewer sees both sides of the boundary. Keep this excerpt
+      // outside the diff body so it creates no competing anchors or edits.
+      if (contextBudget) {
+        const tail = body.slice(-Math.floor((contextBudget - 32) / 6));
+        context = ' [preceding context only: ' + JSON.stringify(tail) + ']';
+      }
       if (advance) {
         old += removed;
         next += added;
@@ -53,7 +62,8 @@ function splitLargeFile(section, maxChars, chunks, partial) {
       body = '';
     }
     // Consume the "no newline" marker together with its source line.
-    const rows = /([ +\-][^\n]*)(\n(?:\\ No newline at end of file(?:\n|$))?|$)/y;
+    // diff.suppressBlankEmpty emits a bare newline for an empty context row.
+    const rows = /([ +\-][^\n]*|(?=\n))(\n(?:\\ No newline at end of file(?:\n|$))?|$)/y;
     rows.lastIndex = match[0].length;
     while (rows.lastIndex < hunk.length) {
       const row = rows.exec(hunk);
