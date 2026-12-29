@@ -542,6 +542,7 @@ test('low memory skips malformed jobs and finishes terminal cleanup without chec
   const file = f.record();
   const bad = path.join(path.dirname(file), '0'.repeat(64) + '.json');
   fs.writeFileSync(bad, '{');
+  fs.writeFileSync(bad.slice(0, -5) + '.last', JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), id: {} }));
   assert.equal(JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout).length, 1);
   fs.utimesSync(bad, 1, 1);
   fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), finished: true }));
@@ -549,6 +550,9 @@ test('low memory skips malformed jobs and finishes terminal cleanup without chec
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(fs.existsSync(bad), false);
   assert.equal(fs.existsSync(file), false);
+  fs.writeFileSync(bad, '{');
+  assert.equal(f.dispatch(f.server, 1).status, 0);
+  assert.equal(fs.existsSync(bad), false);
   assert.equal(f.reviews(), 0);
 });
 

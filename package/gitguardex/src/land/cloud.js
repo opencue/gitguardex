@@ -180,6 +180,7 @@ function snapshotRecord(file) {
   try {
     const job = readJob(file);
     if (job === undefined || (typeof job?.branch === 'string' && typeof job.head === 'string' &&
+        (job.id === undefined || typeof job.id === 'string') &&
         Number.isSafeInteger(job.number) && Number.isSafeInteger(job.attempts))) return job;
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
@@ -198,11 +199,17 @@ function snapshot(dir) {
     let active;
     let last;
     let before;
+    let reads = 0;
     do {
+      reads++;
       before = snapshotRecord(file + '.last');
       active = snapshotRecord(file + '.json');
       last = snapshotRecord(file + '.last');
-    } while (before?.id !== last?.id);
+    } while (before?.id !== last?.id && reads < 4);
+    if (before?.id !== last?.id) {
+      console.error('Skipping changing cloud status: ' + id);
+      continue;
+    }
     for (const job of [active, last]) {
       if (!job || (job === last && active?.id && active.id === last.id)) continue;
       const state = job === last ? job.outcome : job.finished ? 'cleanup' :
@@ -264,7 +271,8 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupO
       if (!keep) ticket.release();
     }
   });
-  if (!next && cleanupOnly === 'low-memory') throw new Error('insufficient available memory; jobs remain queued');
+  if (!next && cleanupOnly === 'low-memory' && pending(dir).length)
+    throw new Error('insufficient available memory; jobs remain queued');
   if (!next) return;
   const { file } = next;
   try {
