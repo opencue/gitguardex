@@ -55,6 +55,19 @@ test('a minified line keeps every character, its path and its anchor, without a 
   assert.equal(evaluateReviewGate(findings).clean, false);
 });
 
+test('copied fragments and adjoining context cannot supply edits outside a whole reviewed range', () => {
+  const diff = fileDiff('app.js', 'x'.repeat(300) + '\n+next').replace('@@ -1 +1 @@', '@@ -1 +1,2 @@');
+  const chunks = splitDiffForReview(diff, 200);
+  const reviews = chunks.map(() => ({ findings: [] }));
+  const edit = { path: 'app.js', line: 1, side: 'RIGHT', suggestion: 'replace' };
+  reviews[1].findings.push(edit);
+  reviews.at(-1).findings.push(edit, { ...edit, line: 2, startLine: 1 }, { ...edit, line: 2 });
+  const { findings } = combineReviewBatches([...chunks], reviews, []);
+  assert.deepEqual(findings.map((item) => item.suggestion), ['', '', '', 'replace']);
+  const copy = splitDiffForReview(chunks[1], 500);
+  assert.equal(combineReviewBatches(copy, [reviews[1]], []).findings[0].suggestion, '');
+});
+
 test('replacement batches retain the entire deletion even beyond the trailing excerpt', () => {
   const deletion = '-if (!allowed) return;\n-' + 'x'.repeat(2_000) + '\n';
   const diff = fileDiff('app.js', 'y'.repeat(360_000))

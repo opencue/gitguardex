@@ -5,12 +5,12 @@ const {
   normalizeImpactFollowUp
 } = require('../pull-request/value-history');
 
-// Paths and labels come from the diff. Track synthetic fragments out of band:
-// a heading copied from source must never suppress unrelated suggestions.
-const fragments = new WeakMap();
+// An extended header survives copying or regrouping batches. Source rows
+// always carry a prefix, so neither a line nor a hunk label can forge it.
+const fragmentHeader = 'gx-fragment\n';
 
 // Prefer whole hunks. Only rewrite the counters where a hunk has to be split.
-function splitLargeFile(section, maxChars, chunks, partial) {
+function splitLargeFile(section, maxChars, chunks) {
   const [header, ...hunks] = section.split(/(?<=\n)(?=@@ -)/);
   if (!hunks.length || header.length > maxChars / 2) return false;
   let chunk = header;
@@ -44,18 +44,17 @@ function splitLargeFile(section, maxChars, chunks, partial) {
     function flush(offset, advance = true) {
       let title = label;
       if (offset !== undefined) {
-        partial.set(chunks.length, 'fragment');
         title = ' [partial line at ' + offset + ']' + label;
       }
       if (!added) {
-        partial.set(chunks.length, 'deleted');
         title += ' [LEFT only]';
       }
       const left = removed ? old : old - 1;
       const right = added ? next : next - 1;
       const range = '@@ -' + left + ',' + removed + ' +' + right + ',' + added + ' @@';
       const extra = replacement && added && !context.includes(replacement) ? replacement : '';
-      chunks.push(header + range + title + context + extra + opening + '\n' + body);
+      const marker = offset === undefined ? '' : fragmentHeader;
+      chunks.push(header + marker + range + title + context + extra + opening + '\n' + body);
       context = '';
       // The next reviewer sees both sides of the boundary. Keep this excerpt
       // outside the diff body so it creates no competing anchors or edits.
@@ -144,13 +143,11 @@ function splitDiffForReview(diff, maxChars) {
   if (!diff.startsWith('diff --git ')) return null;
   const sections = diff.split(/(?<=\n)(?=diff --git )/);
   const chunks = [];
-  const partial = new Map();
-  fragments.set(chunks, partial);
   let chunk = '';
   for (const section of sections) {
     if (section.length > maxChars) {
       if (chunk) chunks.push(chunk);
-      if (!splitLargeFile(section, maxChars, chunks, partial)) return null;
+      if (!splitLargeFile(section, maxChars, chunks)) return null;
       chunk = '';
       continue;
     }
@@ -185,6 +182,16 @@ function runReviewBatches(chunks, timeoutMs, review) {
   });
 }
 
+function coversRange(lineMap, finding) {
+  if (!isAnchored(lineMap, finding)) return false;
+  const { startLine, line } = finding;
+  if (!startLine) return true;
+  const lines = lineMap.get(finding.path);
+  if (startLine > line || line - startLine >= lines.size) return false;
+  for (let n = startLine + 1; n < line; n++) if (!lines.has(n)) return false;
+  return true;
+}
+
 function touchesDeletion(deleted, { line, startLine }) {
   if (!deleted) return false;
   if (deleted.has(line) || deleted.has(startLine)) return true;
@@ -208,27 +215,30 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
   const drivers = new Map();
   const improvements = new Map();
   const opportunities = new Map();
+  const deletedLines = new Map();
+  const maps = chunks.map((diff) => parseDiffLineMap(diff, deletedLines));
   for (const [index, diff] of chunks.entries()) {
     const review = reviews[index];
     // A replacement for a fragment would overwrite the entire original line.
-    const partial = fragments.get(chunks)?.get(index);
-    const deletedLines = new Map();
-    const lineMap = parseDiffLineMap(diff, deletedLines);
+    const partial = diff.includes('\n' + fragmentHeader);
+    const lineMap = maps[index];
     for (const finding of review.findings) {
       if (partial) {
-        const key = JSON.stringify([partial, finding.path, finding.side, finding.line, finding.severity,
+        const key = JSON.stringify([lineMap.has(finding.path), finding.path, finding.side,
+          finding.startLine, finding.line, finding.severity,
           finding.category, finding.message]);
         if (fragmentFindings.has(key)) continue;
         fragmentFindings.add(key);
       }
-      const right = finding.side === 'RIGHT' && isAnchored(lineMap, finding);
+      const anchored = coversRange(lineMap, finding);
+      const right = anchored && (finding.side === 'RIGHT' || partial);
       const deleted = right ? undefined : deletedLines.get(finding.path);
-      if (partial === 'deleted' || finding.side === 'LEFT' || touchesDeletion(deleted, finding)) {
+      if (finding.side === 'LEFT' || touchesDeletion(deleted, finding)) {
         // A left-side number must never attach to an unrelated RIGHT line.
         findings.push({ ...finding, line: 0, startLine: 0, suggestion: '',
           message: 'Deleted line ' + finding.line + ': ' + finding.message });
       } else {
-        findings.push(partial ? { ...finding, suggestion: '' } : finding);
+        findings.push(partial || !anchored ? { ...finding, suggestion: '' } : finding);
       }
     }
     for (const row of normalizeImpactFollowUp(previousImpact, review.followUp, lineMap)) {
