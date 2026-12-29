@@ -161,21 +161,27 @@ async function parallel(job, local = localReview, external = publicReview) {
     process.env.OPENROUTER_API_KEY
   )
     tasks.push(external(job));
-  const results = await Promise.allSettled(tasks.map(async (task) => {
-    const result = await task;
-    if (job.rejection) {
-      const { common, tree, blockSeverities } = job.rejection;
-      if (require('./pull-request').evaluateReviewGate(result.findings, { blockSeverities }).blocking.length)
-        rejectedTrees(common, job.pr).add(tree);
-    }
-    return result;
-  }));
-  const failed = results.findIndex((r) => r.status === 'rejected');
-  if (failed >= 0) throw new Error((providers[failed] || 'OpenRouter') + ' review incomplete');
-  return combine(
-    results.map((r) => r.value),
-    job
+  const persist = ({ findings }) => {
+    if (!job.rejection) return;
+    const { common, tree, blockSeverities } = job.rejection;
+    if (require('./pull-request').evaluateReviewGate(findings, { blockSeverities }).blocking.length)
+      rejectedTrees(common, job.pr).add(tree);
+  };
+  const results = await Promise.allSettled(
+    tasks.map(async (task) => {
+      const result = await task;
+      // A custom policy may block high but allow critical. Wait for duplicate
+      // severity resolution in that case; default blockers cannot be downgraded.
+      if (!job.rejection?.blockSeverities) persist(result);
+      return result;
+    })
   );
+  const failed = results.findIndex((r) => r.status === 'rejected');
+  const reviews = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  const report = reviews.length && combine(reviews, job);
+  if (report && job.rejection?.blockSeverities) persist(report);
+  if (failed >= 0) throw new Error((providers[failed] || 'OpenRouter') + ' review incomplete');
+  return report;
 }
 
 // The gate is synchronous. Keep blocking provider CLIs in separate workers.

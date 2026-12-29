@@ -87,16 +87,28 @@ test('a completed smart batch persists blockers before a later batch fails', asy
   const review = async () => ({ findings: [bug] });
   await parallel(job, review);
   assert.equal(store.has(tree), false);
+  job.rejection.blockSeverities = ['high'];
+  await parallel(job, async (_, provider) => ({
+    findings: [{ ...bug, severity: provider === 'claude' ? 'critical' : 'high' }]
+  }));
+  assert.equal(store.has(tree), false);
   delete job.rejection.blockSeverities;
   let release;
-  const pending = new Promise((resolve) => { release = resolve; });
-  const batch = parallel(job, (_, provider) => provider === 'claude' ? pending : review());
+  const pending = new Promise((resolve) => {
+    release = resolve;
+  });
+  const batch = parallel(job, (_, provider) => (provider === 'claude' ? pending : review()));
   await new Promise((resolve) => setImmediate(resolve));
   const persisted = store.has(tree);
   release({ findings: [] });
   await batch;
   assert.ok(persisted);
-  await assert.rejects(parallel(job, async () => { throw new Error('offline'); }), /incomplete/);
+  await assert.rejects(
+    parallel(job, async () => {
+      throw new Error('offline');
+    }),
+    /incomplete/
+  );
   assert.ok(store.has(tree));
 });
 
@@ -345,8 +357,7 @@ test('ordinary repairs update the card; the final review has no inline comments'
       return { url: 'https://example.test/card' };
     },
     run(cmd, args) {
-      if (cmd === 'git' && args.includes(head + '^{tree}'))
-        return { status: 0, stdout: tree };
+      if (cmd === 'git' && args.includes(head + '^{tree}')) return { status: 0, stdout: tree };
       if (cmd === 'git') return { status: 1 };
       if (args[0] === 'repo') return { status: 0, stdout: 'example/private' };
       if (args.includes('.url'))

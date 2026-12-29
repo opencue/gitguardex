@@ -28,7 +28,11 @@ test('PR review must be complete, published and pinned to the landing revisions'
       return { ...verified, ...patch };
     });
   assert.equal(run({}).clean, true);
-  assert.equal(run({ pendingImprovements: [{ label: 'Verify boundary' }] }).clean, false);
+  const required = run({ pendingImprovements: [{ label: 'Verify boundary' }] });
+  assert.equal(required.clean, false);
+  assert.deepEqual(required.findings, [
+    { improvement: true, severity: 'required', message: 'Verify boundary' }
+  ]);
   assert.equal(run({ findings: [{ severity: 'high', message: 'Bad boundary' }] }).clean, false);
   for (const patch of [
     { posted: false },

@@ -795,8 +795,8 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
       checkpoint();
     }
     try {
-      context.sharedRejections?.add(parentTree);
       git(root, ['merge', '--ff-only', fixed]);
+      context.sharedRejections?.add(parentTree);
       writeRepairMarker(marker, record);
       if (worker) {
         delete worker.repairPending;
@@ -1137,11 +1137,17 @@ async function landBranch(options, cwd = process.cwd()) {
         if (saved.pr && saved.pr !== number) context.unresolved.clear();
         for (const tree of context.unresolved) context.sharedRejections.add(tree);
         context.rejectedTrees.clear();
+        let boundLegacy = false;
         for (const parent of parents) {
-          if (parent.pr !== undefined && parent.pr !== number) continue;
+          if (parent.record.pr === undefined) {
+            parent.record.pr = saved.pr ?? number;
+            boundLegacy = true;
+          }
+          if (parent.record.pr !== number) continue;
           context.rejectedTrees.add(parent.tree);
           context.sharedRejections.add(parent.tree);
         }
+        if (boundLegacy) writeRepairMarker(marker, history);
       };
     }
     let historySize = 0;
@@ -1180,7 +1186,7 @@ async function landBranch(options, cwd = process.cwd()) {
       // parent. A rewind changes the budget, but not that rejection.
       if (context.rejectedTrees && (ancestry.ok || (ancestry.status === 1 && !record.pendingAt))) {
         const tree = git(root, ['rev-parse', fixed + '^1^{tree}']).out;
-        parents.push({ tree, pr: record.pr });
+        parents.push({ tree, record });
         context.rejectedTrees.add(tree);
       }
       if (ancestry.ok) {

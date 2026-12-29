@@ -44,6 +44,7 @@ function reviewPull(job, review = require('../review/pull-request').runPrReview)
       (job.bugHunter && !['findings','clean'].includes(result.bugHunter?.status)))
     throw new Error('Incomplete smart PR review');
   const verdict = evaluateReviewGate(result.findings, result);
+  // blocking already includes required improvements as findings with their label as message.
   return { clean: verdict.clean, findings: verdict.clean ? result.findings : verdict.blocking,
     hunter: result.bugHunter?.status };
 }
