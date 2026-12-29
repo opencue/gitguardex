@@ -9,6 +9,7 @@
 
 const { run } = require('../core/runtime');
 const { TOOL_NAME } = require('../context');
+const { commonGitDirectory } = require('../worktree/start');
 const pr = require('../pull-request/index');
 const prReview = require('../review/pull-request');
 const { bugHunterStatusLine } = require('../review/bug-hunter');
@@ -492,7 +493,7 @@ function enforceReviewGate(
   const readPending = deps.readPendingImprovements || ((head) =>
     deps.runPrReview ? [] : readPublishedImprovements(repoRoot, prNumber, run, { head, base: reviewedBaseSha })
   );
-  const reusable = opened.pr.headRefOid === initialHeadSha && readPending(initialHeadSha)?.length === 0
+  const reusable = !options.smart && opened.pr.headRefOid === initialHeadSha && readPending(initialHeadSha)?.length === 0
     ? getReceipt(initialHeadSha)?.read()
     : null;
 
@@ -529,7 +530,18 @@ function enforceReviewGate(
   // actually edited. A blocking finding that vanishes from a later round is only
   // treated as repaired when its file was touched — see resolveCarriedFindings.
   const blockedPaths = new Set();
-  const blockedTrees = new Set();
+  const blockedTrees = options.smart
+    ? require('../review/smart').rejectedTrees((deps.commonGitDirectory || commonGitDirectory)(repoRoot), prNumber)
+    : new Set();
+  function assertNotRejected(head, allowRepair = false) {
+    if (!options.smart) return;
+    const tree = treeSha(fixCwd, head);
+    if (!tree) throw new Error('Cannot track smart repair progress; refusing to continue.');
+    if (!allowRepair && blockedTrees.has(tree))
+      throw new Error('review gate: file content already blocked by review. Change the tree before retrying.');
+  }
+  // The published head can be reviewed again to obtain a repair, never accepted unchanged.
+  assertNotRejected(initialHeadSha, maxFixRounds > 0);
   const previousBugHunter = new Set();
   const findingIdentity = ({ path, line, message }) => JSON.stringify([path, line, message]);
   const repairedPaths = new Set();
@@ -553,7 +565,7 @@ function enforceReviewGate(
       progress,
       'start',
       'review',
-      `round ${round + 1}/${maxFixRounds + 1} via ${provider || 'codex (auto)'}`
+      options.smart ? `smart review round ${round + 1}, repair budget: ${Number.isFinite(maxFixRounds) ? maxFixRounds : 'until clean'}` : `round ${round + 1}/${maxFixRounds + 1} via ${provider || 'codex (auto)'}`
     );
     try {
       review = runPrReview({
@@ -561,6 +573,7 @@ function enforceReviewGate(
         pr: prNumber,
         provider,
         post: true,
+        ...(options.smart ? { smart: true, repairRound: round + 1, baseBranch } : {}),
         requireCompleteDiff: true,
         expectedBaseSha: reviewedBaseSha,
         expectedHeadSha: pushedHeadSha,
@@ -625,19 +638,21 @@ function enforceReviewGate(
         hasPathlessBlocker = true;
       }
     }
-    if (verdict.clean || round === maxFixRounds) break;
+    if (verdict.clean || (!options.smart && round === maxFixRounds)) break;
     const blockedTree = treeSha(fixCwd, pushedHeadSha);
+    if (options.smart && !blockedTree) throw new Error('Cannot track smart repair progress; refusing to continue.');
     if (blockedTree) blockedTrees.add(blockedTree);
+    if (round === maxFixRounds) break;
 
     logProgress(
-      `PR #${prNumber}: ${verdict.blocking.length} blocking finding(s) — auto-fix round ${round + 1}/${maxFixRounds}`
+      `PR #${prNumber}: ${verdict.blocking.length} blocking finding(s) — auto-fix round ${round + 1}${Number.isFinite(maxFixRounds) ? '/' + maxFixRounds : ''}`
     );
     autofixAttempted = true;
     reportProgress(
       progress,
       'start',
       'autofix',
-      `round ${round + 1}/${maxFixRounds}: ${verdict.blocking.length} blocking finding(s)`
+      `round ${round + 1}${Number.isFinite(maxFixRounds) ? '/' + maxFixRounds : ''}: ${verdict.blocking.length} blocking finding(s)`
     );
     let fix;
     try {
@@ -659,18 +674,19 @@ function enforceReviewGate(
       gateLog(`auto-fix changed nothing (${fix.reason || fix.status})`);
       break;
     }
+    for (const changed of fix.changedFiles) repairedPaths.add(changed);
+    logProgress(
+      `auto-fix committed ${fix.changedFiles.length} file(s): ${fix.changedFiles.slice(0, 5).join(', ')}`
+    );
     // A different commit SHA can still restore previously blocked file content.
     const fixedTree = treeSha(fixCwd, headSha(fixCwd));
+    if (options.smart && !fixedTree) throw new Error('Cannot verify smart repair progress; not pushing.');
     if (fixedTree && blockedTrees.has(fixedTree)) {
       const message = 'Auto-fix returned to file content already blocked by review; fix commit was not pushed.';
       reportProgress(progress, 'fail', 'autofix', message);
       reportProgress(progress, 'fail', 'review', message);
       throw new Error(`review gate: ${message} Resolve the remaining findings and rerun the gate.`);
     }
-    for (const changed of fix.changedFiles) repairedPaths.add(changed);
-    logProgress(
-      `auto-fix committed ${fix.changedFiles.length} file(s): ${fix.changedFiles.slice(0, 5).join(', ')}`
-    );
     const pushed = pushBranch(fixCwd, branch);
     if (!pushed.ok) {
       reportProgress(progress, 'fail', 'autofix', 'push failed');
@@ -784,6 +800,7 @@ function enforceReviewGate(
         `Re-run the review, fix the issue by hand, or bypass with --skip-review-gate.`
     );
   }
+  assertNotRejected(pushedHeadSha);
   const threadResolution = reusable
     ? { ok: true, resolved: 0 }
     : resolveThreads(prNumber, repoRoot, review.findings);
@@ -884,6 +901,7 @@ function enforceReviewGate(
   if (reusable && getReceipt(pushedHeadSha)?.read()?.id !== reusable.id) {
     throw new Error('review gate: the saved Codex review changed during CI. Rerun before merging.');
   }
+  assertNotRejected(pushedHeadSha);
   const mss = ci.pr && ci.pr.mergeStateStatus;
   const billingChecksWaived = Array.isArray(ci.billingWaivedNames) ? ci.billingWaivedNames : [];
   if (billingChecksWaived.length > 0) {

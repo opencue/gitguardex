@@ -5,7 +5,7 @@ const {
   envFlagIsTruthy,
 } = require('../context');
 const { DEFAULT_NESTED_REPO_MAX_DEPTH } = require('../git');
-const { applyGateFlagAt } = require('./shared/gate-flags');
+const { applyGateFlagAt, enableSmartReview } = require('./shared/gate-flags');
 
 function requireValue(rawArgs, index, flagName) {
   const value = rawArgs[index + 1];
@@ -1603,6 +1603,7 @@ function parseFinishArgs(rawArgs, defaults = {}) {
     options.gateAutofix = false;
   }
 
+  enableSmartReview(rawArgs, options);
   if (shouldHoldPr(rawArgs, options.gateReview)) options.holdPr = true;
   if (options.branch && !options.branch.startsWith('agent/')) {
     throw new Error(`--branch must reference an agent/* branch (received: ${options.branch})`);

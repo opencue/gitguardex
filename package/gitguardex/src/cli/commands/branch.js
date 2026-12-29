@@ -24,7 +24,7 @@ const { createFinishProgress, summarizeFinishRun } = require('../../finish/progr
 const { autoCommitWorktreeForFinish } = require('../../finish');
 const { finish, merge } = require('./finish');
 const { locks } = require('../shared-locks');
-const { applyGateFlagAt } = require('../shared/gate-flags');
+const { applyGateFlagAt, enableSmartReview } = require('../shared/gate-flags');
 const { shouldHoldPr } = require('../args');
 
 function printBranchFinishHelp() {
@@ -49,8 +49,9 @@ PUBLISH AND MERGE
 
 VERIFICATION
   --gate-review               Require AI review and green CI before merge
+  --smart                     Parallel reviews, one repair at a time until clean, one status card
   --gate-autofix              Repair blocking review findings and review again
-  --gate-autofix-rounds <n>   Limit repair rounds to 1-5 (default: 3)
+  --gate-autofix-rounds <n>   Limit repair rounds to 1-5 (default: 3, unlimited in smart mode)
   --gate-baseline             Ignore failures already present on the base branch
   --no-gate-abide             Skip abide's AGENTS.md rule verdicts in the review gate
   --review-provider <name>    Pin codex|claude (default: Codex, Claude if Codex cannot launch)
@@ -146,6 +147,7 @@ function splitGateReviewFlags(args) {
     }
   }
 
+  enableSmartReview(args, gateOpts);
   if (fastMode) {
     const incompatibleFlag = args.find((arg) => [
       '--gate-review',
@@ -337,6 +339,7 @@ function branch(rawArgs) {
     const repoRoot = resolveRepoRoot(target);
     const {
       gateReview,
+      smart,
       reviewProvider,
       reviewModel,
       reviewTimeoutMs,
@@ -412,6 +415,7 @@ function branch(rawArgs) {
         // which keeps a bare --gate-review behaving exactly as before.
         options: {
           reviewProvider,
+          smart,
           reviewModel,
           reviewTimeoutMs,
           gateAutofix,

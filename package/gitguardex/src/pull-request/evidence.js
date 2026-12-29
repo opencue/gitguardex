@@ -56,6 +56,7 @@ function mergeEvidence(
     expectedBase,
     expectedBaseBranch,
     gatePhase,
+    repair,
     checkingBody,
     retryOnChange = true
   } = {}
@@ -158,7 +159,7 @@ function mergeEvidence(
   // The receipt verifies its own review ID and body on GitHub; the display-only
   // report fetched earlier may be from a different observation.
   // Clear a stale in-progress status using current evidence without carrying over the gate result.
-  const body = evidenceCard(
+  let body = evidenceCard(
     pr,
     report,
     receipt,
@@ -166,6 +167,15 @@ function mergeEvidence(
     observed,
     revisionMismatch ? undefined : gatePhase
   );
+  if (gatePhase === 'repairing') {
+    if (revisionMismatch || !repair?.blockers?.length || pr.state !== 'OPEN')
+      throw new Error('Cannot publish a repair report for this PR revision.');
+    const items = repair.blockers.slice(0, 30).map(f =>
+      `- \`${(f.path + ':' + f.line + ' — ' + f.message).replace(/[\x00-\x1f`]/g, ' ').slice(0, 450).replace(/[\uD800-\uDBFF]$/, '')}\``);
+    body += `\n\n**Smart review · round ${repair.round}** — ${repair.total} findings · ${repair.blockers.length} blocking. Repair required for the revision above only.\n` + items.join('\n');
+    const hidden = repair.blockers.length - items.length;
+    if (hidden > 0) body += `\n- ${hidden} more blocking findings are in the local report.`;
+  }
   if (!post) return { body };
 
   // A failed lookup is not "no comment"; abort instead of creating a duplicate.
@@ -180,13 +190,15 @@ function mergeEvidence(
   if (comments.length && (!Number.isSafeInteger(comment) || comment <= 0)) {
     throw new Error('GitHub did not return a valid evidence comment ID.');
   }
-  const current = readPr(runner, repoRoot, number);
-  if (
+  const revisionChanged = (current) =>
     current.url !== pr.url ||
     current.headRefOid !== pr.headRefOid ||
     current.baseRefOid !== pr.baseRefOid ||
-    current.baseRefName !== pr.baseRefName
-  ) {
+    current.baseRefName !== pr.baseRefName ||
+    (gatePhase === 'repairing' && current.state !== 'OPEN');
+  const fields = gatePhase === 'repairing' ? `${REVISION_FIELDS},state` : REVISION_FIELDS;
+  const current = readPr(runner, repoRoot, number, fields);
+  if (revisionChanged(current)) {
     if (terminalRefresh && checkingBody && retryOnChange && current.url === pr.url) {
       return mergeEvidence(repoRoot, number, {
         post,
@@ -215,6 +227,13 @@ function mergeEvidence(
     '-f',
     `body=${body}`
   );
+  if (gatePhase === 'repairing') {
+    if (result.body !== body) throw new Error('GitHub did not confirm the repair evidence.');
+    if (revisionChanged(readPr(runner, repoRoot, number, fields))) {
+      // A withdrawal PATCH could overwrite newer evidence even after a body check.
+      throw new Error('The PR revision changed while posting repair evidence.');
+    }
+  }
   return { body, url: result.html_url };
 }
 

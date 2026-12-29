@@ -68,12 +68,27 @@ if (process.env.CLAUDE_CODE_REMOTE === 'true') {
 }
 if (value('--repo') !== 'acme/shop') { console.error('wrong repository'); process.exit(1); }
 const pr = all.prs.find((p) => String(p.number) === args[2]);
-if (all.liveHeads && args[1] === 'list') {
+if (all.headLag && args[1] === 'list' && all.prs.some((p) => p.state === 'OPEN' && p.headRefOid !== git('rev-parse', p.branch))) {
+  all.headLag -= 1;
+  save();
+} else if (all.liveHeads && args[1] === 'list') {
   for (const p of all.prs) if (p.state === 'OPEN') p.headRefOid = git('rev-parse', p.branch);
 }
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
+if (all.closeAfterLookup && args[1] === 'list' && value('--state') === 'open') {
+  all.prs[0].state = 'CLOSED';
+  save();
+}
 if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), isDraft: args.includes('--draft'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
-if (args[1] === 'ready') { pr.isDraft = false; save(); }
+if (args[1] === 'ready') {
+  pr.isDraft = false;
+  if (all.advanceBaseOnReady) {
+    const next = git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'advance');
+    git('update-ref', 'refs/heads/main', next);
+  }
+  if (all.requestChangesOnReady) pr.reviewDecision = 'CHANGES_REQUESTED';
+  save();
+}
 if (args[1] === 'comment') { if (all.noComments) process.exit(1); pr.comment = value('--body'); save(); }
 if (args[1] === 'checks') { if (all.hold) { pr.body = 'guardex:merge-hold'; save(); } process.exit(all.pending ? 8 : 0); }
 if (args[1] === 'merge') {
@@ -197,6 +212,7 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
     });
   return {
     at,
+    env,
     gx: (cwd, ...args) => run(cwd, process.execPath, [cli, ...args]),
     dispatch: (cwd, gib, mode = '--dispatch') => {
       const stub = at('memory.cjs');
@@ -924,6 +940,316 @@ test('remote-only land never falls back to running the check locally', (t) => {
   assert.doesNotMatch(result.stdout, /requesting suggested repairs/);
 });
 
+test('smart draft rechecks a repaired head before merging it', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'broken' });
+  const first = f.git(work, 'rev-parse', 'HEAD');
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true, headLag: 2 }));
+  const stub = f.at('smart-review.cjs');
+  const review = require.resolve('../package/gitguardex/src/review/pull-request');
+  fs.writeFileSync(stub, `
+    if (process.argv[2]?.endsWith('review-job.json') && process.argv[3] === 'smart') {
+      const fs = require('node:fs');
+      require(${JSON.stringify(review)}).runPrReview = opts => {
+        fs.appendFileSync(process.env.FAKE_REVIEW + '.heads', opts.expectedHeadSha + '\\n');
+        const fixed = fs.readFileSync('src/latest.js', 'utf8') === 'fixed';
+        return {posted:true, findings:fixed ? [] : [{path:'src/latest.js',line:1,severity:'high',message:'wrong text'}],
+          bugHunter:{status:'clean',findings:[]}};
+      };
+    }`);
+  f.env.NODE_OPTIONS = '--require=' + stub;
+  const result = f.land(work, '--smart', '--check', 'echo checked >> ' + f.at('checks'));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const fixed = f.git(work, 'rev-parse', 'HEAD');
+  assert.notEqual(first, fixed);
+  assert.equal(fs.readFileSync(f.at('review.json.heads'), 'utf8'), first + '\n' + fixed + '\n');
+  assert.equal(fs.readFileSync(f.at('checks'), 'utf8'), 'checked\nchecked\n');
+  assert.equal(f.github().prs[0].headRefOid, fixed);
+  const rejected = f.git(work, 'rev-parse', first + '^{tree}');
+  assert.ok(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', rejected)));
+  assert.equal(f.main('show', 'main:src/latest.js'), 'fixed');
+});
+
+function cleanSmartReview(f, setup = '') {
+  const stub = f.at('smart-clean.cjs');
+  const review = require.resolve('../package/gitguardex/src/review/pull-request');
+  fs.writeFileSync(stub, `
+    ${setup}
+    if (process.argv[3] === 'smart')
+      require(${JSON.stringify(review)}).runPrReview = () => ({ posted: true, findings: [], bugHunter: { status: 'clean' } });
+  `);
+  f.env.NODE_OPTIONS = '--require=' + stub;
+}
+
+test('smart land refuses a clean review of content rejected by finish', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'fixed' });
+  const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
+  fs.mkdirSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree), { recursive: true });
+  cleanSmartReview(f);
+  const result = f.land(work, '--smart', '--check', 'true');
+  assert.match(result.stderr, /previous review rejected this content/);
+  assert.equal(f.github().prs[0].state, 'OPEN');
+});
+
+test('smart land leaves the draft untouched when rejected during the merge wait', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'fixed' });
+  const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
+  const rejected = path.join(f.repo, '.git/guardex/rejected-trees/1', tree);
+  cleanSmartReview(f, `
+    const queue = require(${JSON.stringify(require.resolve('../package/gitguardex/src/land/queue'))});
+    const read = queue.readTickets;
+    let reads = 0;
+    queue.readTickets = dir => {
+      if (dir.endsWith('/merges/main') && ++reads === 2)
+        require('node:fs').mkdirSync(${JSON.stringify(rejected)}, { recursive: true });
+      return read(dir);
+    };
+  `);
+  const result = f.land(work, '--smart', '--check', 'true');
+  assert.match(result.stderr, /previous review rejected this content/);
+  assert.equal(f.github().prs[0].isDraft, true);
+  assert.equal(f.github().prs[0].state, 'OPEN');
+});
+
+test('smart land does not replace a PR closed after the first lookup', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'changed' });
+  f.git(work, 'push', '-q', 'origin', 'work');
+  const pr = { number: 1, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u',
+    headRefOid: f.git(work, 'rev-parse', 'HEAD'), isDraft: true };
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [pr], closeAfterLookup: true }));
+  const result = f.land(work, '--smart', '--check', 'true');
+  assert.match(result.stderr, /smart review PR closed or changed/);
+  assert.deepEqual(f.github().prs, [{ ...pr, state: 'CLOSED' }]);
+});
+
+for (const [change, expected] of [
+  [{ advanceBase: true }, /base changed before merge/],
+  [{ body: 'guardex:merge-hold' }, /on hold/],
+  [{ headRefOid: 'other' }, /head changed before merge/]
+]) {
+  test('smart land keeps the draft when the promotion wait changes ' + Object.keys(change)[0], (t) => {
+    const f = fixture(t);
+    const work = f.branch('work', { 'src/latest.js': 'fixed' });
+    cleanSmartReview(f, `
+      if (process.argv[1] === ${JSON.stringify(cli)}) {
+        const timers = require('node:timers/promises');
+        const sleep = timers.setTimeout;
+        let waits = 0;
+        timers.setTimeout = async (ms, ...args) => {
+          const result = await sleep(ms, ...args);
+          if (ms === 0 && ++waits === 2) {
+            const fs = require('node:fs');
+            const file = process.env.FAKE_GH;
+            const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+            const change = ${JSON.stringify(change)};
+            if (change.advanceBase) {
+              const git = (...args) => require('node:child_process').execFileSync(
+                'git', ['-C', process.env.FAKE_ORIGIN, ...args], { encoding: 'utf8' }).trim();
+              const next = git('commit-tree', 'main^{tree}', '-p', 'main', '-m', 'advance');
+              git('update-ref', 'refs/heads/main', next);
+            } else Object.assign(data.prs[0], change);
+            fs.writeFileSync(file, JSON.stringify(data));
+          }
+          return result;
+        };
+      }
+    `);
+    const result = f.land(work, '--smart', '--check', 'true');
+    assert.match(result.stderr, expected);
+    assert.equal(f.github().prs[0].isDraft, true);
+  });
+}
+
+for (const mode of ['--smart', '--autofix']) test(mode + ' does not reject content for a check-only repair', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'broken' });
+  const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true }));
+  const rejected = path.join(f.repo, '.git/guardex/rejected-trees/1', tree);
+  cleanSmartReview(f, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      const record = to.endsWith('/fix.log') && JSON.parse(fs.readFileSync(to));
+      if (record && !record.pendingAt)
+        fs.writeFileSync(${JSON.stringify(f.at('at-repair'))},
+          JSON.stringify([record.checksOnly, fs.existsSync(${JSON.stringify(rejected)})]));
+    };
+  `);
+  const result = f.land(work, mode, '--check', 'grep -q fixed src/latest.js');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(f.at('at-repair'), 'utf8'), '[true,false]');
+  assert.equal(fs.existsSync(rejected), false);
+});
+
+test('smart restart accepts a restored check-only parent but not a review-rejected one', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'original' });
+  const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
+  f.git(work, 'switch', '-q', '-c', 'repair');
+  f.commit(work, { 'src/latest.js': 'fixed' }, 'last repair');
+  const fixed = f.git(work, 'rev-parse', 'HEAD');
+  f.git(work, 'switch', '-q', 'work');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  cleanSmartReview(f);
+  const record = { fixed, retained: [], smart: true, pr: 1 };
+  fs.writeFileSync(marker, JSON.stringify(record));
+  assert.match(f.land(work, '--smart', '--check', 'true').stderr, /Smart landing would repeat a rejected tree/);
+  fs.writeFileSync(marker, JSON.stringify({ ...record, checksOnly: true }));
+  const result = f.land(work, '--smart', '--check', 'true');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree)), false);
+});
+
+test('smart land rechecks requested changes after promotion', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'changed' });
+  cleanSmartReview(f);
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], requestChangesOnReady: true }));
+  assert.match(f.land(work, '--smart', '--check', 'true').stderr, /Requested changes/);
+  assert.equal(f.github().prs[0].state, 'OPEN');
+});
+
+test('smart land refuses a base SHA change during promotion even without overlapping edits', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'changed' });
+  cleanSmartReview(f);
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], advanceBaseOnReady: true }));
+  assert.match(f.land(work, '--smart', '--check', 'true').stderr, /base changed before merge/);
+  assert.equal(f.github().prs[0].state, 'OPEN');
+});
+
+test('an existing PR cannot publish an unpublished legacy rejection', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'first' });
+  f.git(work, 'push', '-q', 'origin', 'work');
+  const headRefOid = f.git(work, 'rev-parse', 'HEAD');
+  f.commit(work, { 'a.txt': 'changed' }, 'rejected');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'rejected.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify([f.git(work, 'rev-parse', 'HEAD^{tree}')]));
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [
+    { number: 1, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u', headRefOid, isDraft: true }
+  ] }));
+  assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
+  assert.equal(f.main('rev-parse', 'work'), headRefOid);
+});
+
+test('smart land keeps all legacy rejections when retrying a published head', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'changed' });
+  f.git(work, 'push', '-q', 'origin', 'work');
+  const trees = [f.git(work, 'rev-parse', 'HEAD^{tree}'), 'e'.repeat(40)];
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'rejected.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify(trees));
+  const fixed = f.git(work, 'rev-parse', 'HEAD');
+  const parent = f.git(work, 'rev-parse', 'HEAD^1^{tree}');
+  fs.writeFileSync(path.join(path.dirname(marker), 'fix.log'), JSON.stringify({ fixed, retained: [] }));
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [
+    { number: 1, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u',
+      headRefOid: f.git(work, 'rev-parse', 'HEAD'), isDraft: true }
+  ] }));
+  cleanSmartReview(f);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.match(f.land(work, '--smart', '--check', 'true').stderr, /previous review rejected this content/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), { pr: 1, trees });
+    assert.ok(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', parent)));
+    for (const tree of trees)
+      assert.ok(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree)));
+  }
+});
+
+test('smart land blocks republication without a PR but isolates a replacement PR', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'changed' });
+  const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'rejected.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  cleanSmartReview(f);
+  for (const saved of [[tree], { pr: 1, trees: [tree] }, { pr: 1, trees: [] }]) {
+    if (saved.trees?.length === 0)
+      fs.mkdirSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree), { recursive: true });
+    fs.writeFileSync(marker, JSON.stringify(saved));
+    assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
+    assert.equal(f.main('branch', '--list', 'work'), '');
+    assert.equal(f.github().prs.length, 0);
+  }
+  f.git(work, 'push', '-q', 'origin', 'work');
+  const pr = { number: 2, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u',
+    headRefOid: f.git(work, 'rev-parse', 'HEAD'), isDraft: true };
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [{ ...pr, number: 1 }] }));
+  const retry = f.land(work, '--smart', '--check', 'true');
+  assert.match(retry.stderr, /previous review rejected this content/);
+  assert.ok(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree)));
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [pr] }));
+  const result = f.land(work, '--smart', '--check', 'true');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/2', tree)), false);
+});
+
+test('smart resume rejects a rewound repair parent but retries an unapplied pending repair', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'broken' });
+  f.git(work, 'switch', '-c', 'repair');
+  f.commit(work, { 'src/latest.js': 'fixed' }, 'last repair');
+  const fixed = f.git(work, 'rev-parse', 'HEAD');
+  f.git(work, 'switch', 'work');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify({ fixed, retained: [], smart: true }));
+  assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
+  assert.equal(f.github().prs.length, 0);
+
+  const pendingAt = f.git(work, 'rev-parse', 'HEAD');
+  fs.writeFileSync(marker, JSON.stringify({ fixed, retained: [], smart: true, pendingAt }));
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true }));
+  const command = 'echo retry > ' + f.at('retry') + '; exit 78';
+  f.git(work, 'config', 'guardex.landFocus', 'src/latest.js ' + command);
+  const result = f.land(work, '--smart', '--check', command);
+  assert.doesNotMatch(result.stderr, /Smart landing would repeat a rejected tree/);
+  assert.equal(fs.readFileSync(f.at('retry'), 'utf8').trim(), 'retry');
+});
+
+test('smart resume remembers rejected content; ordinary land can recover a long history', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'fixed' });
+  f.commit(work, { 'src/latest.js': 'broken' }, 'last repair');
+  const head = f.git(work, 'rev-parse', 'HEAD');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  f.git(work, 'config', 'guardex.landFocus', 'src/latest.js false');
+  const full = { fixed: head, retained: [], smart: true, repairs: 64 };
+  fs.writeFileSync(marker, JSON.stringify(full));
+  assert.match(f.land(work, '--smart').stderr, /repair history full/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), { ...full, pr: f.github().prs[0].number });
+  fs.writeFileSync(marker, JSON.stringify({ ...full, repairs: 4 }));
+  const smart = f.land(work, '--smart');
+  assert.match(smart.stderr, /repeat a rejected tree/);
+  assert.equal(f.git(work, 'rev-parse', 'HEAD'), head);
+  assert.equal(f.github().prs[0].isDraft, true);
+  // A failed focused check and rejected suggestion did not apply a repair.
+  // The same checkout is allowed to retry without a manual dummy edit.
+  assert.match(f.land(work, '--smart').stderr, /Repair would repeat a rejected tree/);
+  const manual = f.land(work);
+  assert.equal(manual.status, 1, manual.stderr);
+  assert.doesNotMatch(manual.stderr, /invalid repair marker/);
+  f.commit(work, { 'src/latest.js': 'fixed' }, 'manually restore rejected tree');
+  assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
+  assert.equal(f.main('rev-parse', 'work'), head);
+});
+
 test('three repairs each require another check and cannot be refilled by restarting', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'b' });
@@ -1095,6 +1421,10 @@ test('an open pull request cannot merge by itself what is not checked yet, and a
       })
     );
   open({ autoMergeRequest: { mergeMethod: 'SQUASH' } });
+  const smart = f.land(work, '--smart');
+  assert.equal(smart.status, 3, smart.stderr);
+  assert.match(smart.stderr, /Disable auto-merge before smart landing/);
+  assert.deepEqual(f.github().prs[0].autoMergeRequest, { mergeMethod: 'SQUASH' });
   assert.equal(f.land(work).status, 1);
   assert.equal(f.github().prs[0].autoMergeRequest, null);
   open({ body: '<!-- guardex:merge-hold -->' });
