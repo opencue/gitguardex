@@ -18,6 +18,21 @@ test('smart finish and ship keep the gate, opt into repairs, respect explicit li
   }
 });
 
+test('a per-run opt-out overrides the smart environment default', (t) => {
+  const previous = process.env.GUARDEX_SMART_REVIEW;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GUARDEX_SMART_REVIEW;
+    else process.env.GUARDEX_SMART_REVIEW = previous;
+  });
+  process.env.GUARDEX_SMART_REVIEW = '1';
+  for (const parse of [parseFinishArgs, splitGateReviewFlags]) {
+    assert.equal(parse([]).smart, true);
+    for (const flag of ['--no-gate-review', '--skip-review-gate', '--no-gate-autofix'])
+      assert.ok(!parse([flag]).smart, flag);
+    assert.throws(() => parse(['--smart', '--no-gate-review']), /requires review/);
+  }
+});
+
 test('both local reviewers start together; duplicates retain the highest severity', async () => {
   const started = [];
   let resume;
@@ -130,7 +145,7 @@ test('explicit policies retain confirmed blockers when another reviewer fails', 
         if (provider === 'claude') throw new Error('offline');
         return { findings: [{ ...bug, severity }] };
       }),
-      /claude review incomplete/
+      /claude review incomplete: offline/
     );
     assert.equal(store.has(tree), expected, tree);
   }

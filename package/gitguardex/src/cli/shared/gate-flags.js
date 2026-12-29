@@ -133,8 +133,10 @@ function applyGateFlagAt(rawArgs, index, opts) {
 }
 
 function enableSmartReview(args, opts) {
-  if (!opts.smart && process.env.GUARDEX_SMART_REVIEW !== '1') return;
-  if (args.some(arg => ['--fast', '--no-gate-review', '--skip-review-gate', '--no-gate-autofix'].includes(arg)))
+  const optedOut = args.some(arg => ['--fast', '--no-gate-review', '--skip-review-gate', '--no-gate-autofix'].includes(arg));
+  // An opt-out overrides the environment default, but contradicts an explicit --smart.
+  if (!opts.smart && (process.env.GUARDEX_SMART_REVIEW !== '1' || optedOut)) return;
+  if (optedOut)
     throw new Error('--smart requires review and auto-fix');
   opts.smart = opts.gateReview = opts.gateAutofix = true;
   if (!args.some(arg => arg.split('=')[0] === '--gate-autofix-rounds')) opts.gateAutofixRounds = Infinity;
