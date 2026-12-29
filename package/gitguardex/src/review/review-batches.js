@@ -7,7 +7,8 @@ const {
 
 // An extended header survives copying or regrouping batches. Source rows
 // always carry a prefix, so neither a line nor a hunk label can forge it.
-const fragmentHeader = 'gx-fragment\n';
+const fragmentHeader = 'gx-f\n';
+const continuationHeader = 'gx-c\n';
 
 // Prefer whole hunks. Only rewrite the counters where a hunk has to be split.
 function splitLargeFile(section, maxChars, chunks) {
@@ -41,6 +42,7 @@ function splitLargeFile(section, maxChars, chunks) {
     let deletionBatch = -1;
     let replacement = '';
     let opening = '';
+    let continuation = '';
     function flush(offset, advance = true) {
       let title = label;
       if (offset !== undefined) {
@@ -54,12 +56,13 @@ function splitLargeFile(section, maxChars, chunks) {
       const range = '@@ -' + left + ',' + removed + ' +' + right + ',' + added + ' @@';
       const extra = replacement && added && !context.includes(replacement) ? replacement : '';
       const marker = offset === undefined ? '' : fragmentHeader;
-      chunks.push(header + marker + range + title + context + extra + opening + '\n' + body);
+      chunks.push(header + continuation + marker + range + title + context + extra + opening + '\n' + body);
+      continuation = continuationHeader;
       context = '';
       // The next reviewer sees both sides of the boundary. Keep this excerpt
       // outside the diff body so it creates no competing anchors or edits.
       if (contextBudget) {
-        const tail = body.slice(-Math.floor((contextBudget / 2 - 32) / 6));
+        const tail = body.slice(-Math.max(1, Math.floor((contextBudget / 2 - 32) / 6)));
         context = ' [preceding context only: ' + JSON.stringify(tail) + ']';
       }
       if (advance) {
@@ -192,11 +195,11 @@ function coversRange(lineMap, finding) {
   return true;
 }
 
-function touchesDeletion(deleted, { line, startLine }) {
-  if (!deleted) return false;
-  if (deleted.has(line) || deleted.has(startLine)) return true;
+function intersects(lines, { line, startLine }) {
+  if (!lines) return false;
+  if (lines.has(line) || lines.has(startLine)) return true;
   if (startLine && startLine < line) {
-    for (const n of deleted) if (startLine < n && n < line) return true;
+    for (const n of lines) if (startLine < n && n < line) return true;
   }
   return false;
 }
@@ -216,24 +219,25 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
   const improvements = new Map();
   const opportunities = new Map();
   const deletedLines = new Map();
-  const maps = chunks.map((diff) => parseDiffLineMap(diff, deletedLines));
+  const batch = {};
   for (const [index, diff] of chunks.entries()) {
     const review = reviews[index];
     // A replacement for a fragment would overwrite the entire original line.
-    const partial = diff.includes('\n' + fragmentHeader);
-    const lineMap = maps[index];
+    batch.fragments = new Map();
+    const lineMap = parseDiffLineMap(diff, deletedLines, batch);
     for (const finding of review.findings) {
-      if (partial) {
-        const key = JSON.stringify([lineMap.has(finding.path), finding.path, finding.side,
+      const anchored = coversRange(lineMap, finding);
+      const partial = intersects(batch.fragments.get(finding.path), finding);
+      const deleted = !(anchored && finding.side === 'RIGHT') &&
+        intersects(deletedLines.get(finding.path), finding);
+      if (partial && anchored) {
+        const key = JSON.stringify([deleted, finding.path, finding.side,
           finding.startLine, finding.line, finding.severity,
           finding.category, finding.message]);
         if (fragmentFindings.has(key)) continue;
         fragmentFindings.add(key);
       }
-      const anchored = coversRange(lineMap, finding);
-      const right = anchored && (finding.side === 'RIGHT' || partial);
-      const deleted = right ? undefined : deletedLines.get(finding.path);
-      if (finding.side === 'LEFT' || touchesDeletion(deleted, finding)) {
+      if (finding.side === 'LEFT' || deleted) {
         // A left-side number must never attach to an unrelated RIGHT line.
         findings.push({ ...finding, line: 0, startLine: 0, suggestion: '',
           message: 'Deleted line ' + finding.line + ': ' + finding.message });

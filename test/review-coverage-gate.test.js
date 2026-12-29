@@ -68,6 +68,35 @@ test('copied fragments and adjoining context cannot supply edits outside a whole
   assert.equal(combineReviewBatches(copy, [reviews[1]], []).findings[0].suggestion, '');
 });
 
+test('only contiguous replacements cancel an old coordinate across batches', () => {
+  const header = 'diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n';
+  const chunks = splitDiffForReview(header + '@@ -1 +1 @@\n-' + 'a'.repeat(220) + '\n+new\n', 200);
+  const edit = { path: 'app.js', line: 1, suggestion: 'edit' };
+  const reports = chunks.map(() => ({ findings: [] }));
+  reports[0].findings.push(edit);
+  reports.at(-1).findings.push(edit);
+  assert.deepEqual(combineReviewBatches(chunks, reports, []).findings
+    .map(({ line, suggestion }) => [line, suggestion]), [[0, ''], [1, 'edit']]);
+  const kept = splitDiffForReview(header + '@@ -1,2 +1 @@\n-old\n ' + 'x'.repeat(300) + '\n', 200);
+  const reviews = kept.map(() => ({ findings: [] }));
+  reviews.at(-1).findings.push(edit);
+  assert.equal(combineReviewBatches(kept, reviews, []).findings[0].line, 0);
+});
+
+test('fragment protection and deduplication are local to the reported range', () => {
+  const parts = splitDiffForReview(fileDiff('app.js', 'a'.repeat(300)), 200);
+  const same = { path: 'app.js', line: 1, suggestion: 'edit' };
+  const other = { ...same, path: 'other.js' };
+  const group = fileDiff('other.js', 'whole') + parts.at(-1);
+  const combined = combineReviewBatches([group], [{ findings: [same, other] }], []);
+  assert.deepEqual(combined.findings.map((item) => item.suggestion), ['', 'edit']);
+  const reports = parts.map(() => ({ findings: [] }));
+  reports[0].findings.push(same);
+  reports[1].findings.push(same);
+  reports[2].findings.push(same);
+  assert.deepEqual(combineReviewBatches(parts, reports, []).findings.map((item) => item.line), [0, 1]);
+});
+
 test('replacement batches retain the entire deletion even beyond the trailing excerpt', () => {
   const deletion = '-if (!allowed) return;\n-' + 'x'.repeat(2_000) + '\n';
   const diff = fileDiff('app.js', 'y'.repeat(360_000))
