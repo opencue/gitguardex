@@ -68,6 +68,16 @@ test('replacement batches retain the entire deletion even beyond the trailing ex
   }
 });
 
+test('a trailing context row or deletion cannot clear a pending replacement excerpt', () => {
+  const header = 'diff --git a/app.js b/app.js\n@@ -1,2 +1,2 @@\n';
+  for (const tail of [' kept\n', '-before\n+after\n']) {
+    const diff = header + '-guard();' + 'x'.repeat(2000) + '\n+replacement\n' + tail;
+    const parts = splitDiffForReview(diff, 1024);
+    const replacement = parts.find((part) => part.includes('\n+replacement\n'));
+    assert.ok(replacement.includes('[removed start: "-guard();'));
+  }
+});
+
 test('large deletions are reviewed on the left, never attached as right-side suggestions', () => {
   const deletion = '-' + 'x'.repeat(180_000) + '\n';
   const header = 'diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n';
@@ -154,6 +164,14 @@ test('unsplit hunks protect deletions on either side of an unrelated insertion',
     assert.deepEqual(combineReviewBatches([diff], [{ findings }], []).findings
       .map(({ line, suggestion }) => [line, suggestion]), [[0, ''], [4, 'edit']]);
   }
+});
+
+test('an ambiguous range cannot edit through an interior deleted coordinate', () => {
+  const diff = 'diff --git a/app.js b/app.js\n@@ -1,4 +1,3 @@\n first\n-guard();\n second\n third\n';
+  const findings = [undefined, 'RIGHT'].map((side) =>
+    ({ path: 'app.js', startLine: 1, line: 3, side, suggestion: 'edit' }));
+  assert.deepEqual(combineReviewBatches([diff], [{ findings }], []).findings
+    .map(({ line, suggestion }) => [line, suggestion]), [[0, ''], [3, 'edit']]);
 });
 
 test('a shorter replacement cannot redirect a deletion onto surviving context', () => {

@@ -38,6 +38,7 @@ function splitLargeFile(section, maxChars, chunks, partial) {
     let body = '';
     let context = '';
     let deletionStart = -1;
+    let deletionBatch = -1;
     let replacement = '';
     let opening = '';
     function flush(offset, advance = true) {
@@ -82,9 +83,15 @@ function splitLargeFile(section, maxChars, chunks, partial) {
       const left = Number(prefix !== '+');
       const right = Number(prefix !== '-');
       if (split && prefix !== '+') {
+        // Only a replacement separated from its removal needs the excerpt.
+        // Emit it before the next change can overwrite that context.
+        if (replacement && body && deletionBatch !== chunks.length) flush();
         replacement = '';
         if (prefix !== '-') deletionStart = -1;
-        else if (deletionStart < 0) deletionStart = row.index;
+        else if (deletionStart < 0) {
+          deletionStart = row.index;
+          deletionBatch = chunks.length;
+        }
       } else if (split && deletionStart >= 0) {
         // Every deleted row is reviewed on the LEFT. Carry small deletions
         // into the replacement as well, but never replicate a huge old line.
@@ -178,6 +185,15 @@ function runReviewBatches(chunks, timeoutMs, review) {
   });
 }
 
+function touchesDeletion(deleted, { line, startLine }) {
+  if (!deleted) return false;
+  if (deleted.has(line) || deleted.has(startLine)) return true;
+  if (startLine && startLine < line) {
+    for (const n of deleted) if (startLine < n && n < line) return true;
+  }
+  return false;
+}
+
 // Normalize against what each reviewer actually saw. Use the strongest
 // evidence for each score, but never cap the merge-blocking findings at a
 // per-batch limit when collating them.
@@ -207,8 +223,7 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
       }
       const right = finding.side === 'RIGHT' && isAnchored(lineMap, finding);
       const deleted = right ? undefined : deletedLines.get(finding.path);
-      if (partial === 'deleted' || finding.side === 'LEFT' ||
-          deleted?.has(finding.line) || deleted?.has(finding.startLine)) {
+      if (partial === 'deleted' || finding.side === 'LEFT' || touchesDeletion(deleted, finding)) {
         // A left-side number must never attach to an unrelated RIGHT line.
         findings.push({ ...finding, line: 0, startLine: 0, suggestion: '',
           message: 'Deleted line ' + finding.line + ': ' + finding.message });
