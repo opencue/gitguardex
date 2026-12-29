@@ -209,6 +209,23 @@ function cloudFixture(t) {
   return { ...f, submit, work, server, record, watch: () => f.land(server, '--watch') };
 }
 
+for (const isDraft of [true, false]) {
+  test('a rejected cloud submission preserves the existing PR and remote head: draft=' + isDraft, (t) => {
+    const f = fixture(t);
+    const work = f.branch('agent/existing', { 'b.txt': 'b' });
+    f.git(work, 'config', 'guardex.landCloud', 'worker:/server');
+    f.git(work, 'push', '-q', 'origin', 'HEAD');
+    const head = f.main('rev-parse', 'agent/existing');
+    const pr = { number: 1, branch: 'agent/existing', state: 'OPEN', baseRefName: 'main',
+      headRefOid: head, isDraft, autoMergeRequest: isDraft ? {} : null };
+    fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [pr], calls: [] }));
+    f.commit(work, { 'b.txt': 'changed' }, 'new work');
+    assert.equal(f.land(work, '--cloud').status, 3);
+    assert.deepEqual(f.github().prs[0], pr);
+    assert.equal(f.main('rev-parse', 'agent/existing'), head);
+  });
+}
+
 test('a submitted draft survives the client, deduplicates and lands with server gates and BugHunter', (t) => {
   const f = cloudFixture(t);
   assert.equal(f.github().prs[0].isDraft, true);
@@ -237,6 +254,23 @@ test('a later submission replaces a dirty retry checkout even after a rebase', (
   const result = f.watch();
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(f.main('show', 'main:b.txt'), 'next');
+});
+
+test('retry removes generated files; locked terminal cleanup retries without merging twice', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const checkout = path.join(file.slice(0, -5), 'checkout');
+  f.git(f.server, 'config', 'guardex.landCheck', 'touch generated; exit 96');
+  assert.equal(f.watch().status, 96);
+  f.git(f.server, 'config', 'guardex.landCheck', 'test ! -e generated && git worktree lock "$PWD"');
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).finished, true);
+  f.git(f.server, 'worktree', 'unlock', checkout);
+  assert.equal(f.watch().status, 0);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(checkout), false);
 });
 
 test('a worker never re-promotes a draft withdrawn after readiness', (t) => {

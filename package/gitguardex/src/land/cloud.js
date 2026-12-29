@@ -47,7 +47,7 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
   const { repo, branch, number, head, base: target, autofix } = JSON.parse(fs.readFileSync(0, 'utf8'));
   if (repo !== slug || target !== base || !Number.isSafeInteger(number) || number < 1 ||
       typeof head !== 'string' || !/^[a-f0-9]{40}$/.test(head) || typeof branch !== 'string' ||
-      !/^[\w][\w./+-]*$/.test(branch) || branch === base || protectedBranches.includes(branch) ||
+      branch.startsWith('-') || branch === base || protectedBranches.includes(branch) ||
       !git(root, ['check-ref-format', 'refs/heads/' + branch], { allowFailure: true }).ok)
     throw new Error('invalid cloud request or wrong server repository/base');
   const ticket = lock(dir, key(branch));
@@ -123,7 +123,9 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       try {
         cleanup();
       } catch {
-        fs.renameSync(file, file + '.cleanup');
+        job.cleanupAttempts = (job.cleanupAttempts || 0) + 1;
+        save(file, job);
+        if (job.cleanupAttempts >= 3) fs.renameSync(file, file + '.cleanup');
         console.error('Cleanup pending: inspect ' + checkout);
         return;
       }

@@ -377,6 +377,8 @@ function openPullRequest(context) {
       pr.isDraft === Boolean(context.worker.promoted)))
     throw new Stop(NEEDS_WORK, 'cloud PR changed or changes requested; refusing to publish or merge');
   if (!pr) return undefined;
+  if (context.submitOnly && (!pr.isDraft || pr.autoMergeRequest || pr.reviewDecision === 'CHANGES_REQUESTED'))
+    throw new Stop(NEEDS_WORK, 'cloud handoff needs a draft without auto-merge or requested changes');
   if (pr.baseRefName !== base)
     throw new Stop(NEEDS_WORK, `${pr.url} goes to ${pr.baseRefName}, not to ${base}`);
   if (/guardex:merge-hold/.test(pr.body || ''))
