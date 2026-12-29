@@ -37,9 +37,12 @@ function addLine(map, filePath, line) {
  * comment anywhere inside a hunk, and being permissive here means fewer
  * legitimate findings get demoted out of the inline view.
  */
-function parseDiffLineMap(diff) {
+function parseDiffLineMap(diff, deletedLines) {
   const map = new Map();
   let currentPath = '';
+  let oldPath = '';
+  let oldEnd = 0;
+  let deletions = null;
   let newLine = 0;
   let oldRemaining = 0;
   let newRemaining = 0;
@@ -50,7 +53,12 @@ function parseDiffLineMap(diff) {
       // `+++` header still anchors; a real `+++` line overrides it.
       const gitHeader = GIT_HEADER_RE.exec(raw);
       if (gitHeader) {
+        oldPath = gitHeader[1].trim();
         currentPath = gitHeader[2].trim();
+        continue;
+      }
+      if (raw.startsWith('--- ')) {
+        oldPath = stripPathPrefix(raw.slice(4).split('\t')[0]);
         continue;
       }
       if (raw.startsWith('+++ ')) {
@@ -62,26 +70,27 @@ function parseDiffLineMap(diff) {
         newLine = Number.parseInt(hunk[3], 10);
         oldRemaining = hunk[2] === undefined ? 1 : Number.parseInt(hunk[2], 10);
         newRemaining = hunk[4] === undefined ? 1 : Number.parseInt(hunk[4], 10);
+        oldEnd = Number(hunk[1]) + oldRemaining;
+        deletions = deletedLines ? [] : null;
       }
       continue;
     }
 
     if (raw.startsWith('\\')) continue; // "\ No newline at end of file"
     if (raw.startsWith('-')) {
+      deletions?.push(oldEnd - oldRemaining);
       oldRemaining -= 1;
-      continue;
-    }
-    if (raw.startsWith('+')) {
+    } else {
+      // Only a real insertion makes this a replacement. Context advances both cursors.
+      if (raw.startsWith('+')) deletions = null;
+      else oldRemaining -= 1;
       if (currentPath) addLine(map, currentPath, newLine);
       newLine += 1;
       newRemaining -= 1;
-      continue;
     }
-    // Context line (leading space, or the bare empty line some emitters produce).
-    if (currentPath) addLine(map, currentPath, newLine);
-    newLine += 1;
-    oldRemaining -= 1;
-    newRemaining -= 1;
+    if (deletions && !oldRemaining && !newRemaining) {
+      for (const line of deletions) addLine(deletedLines, currentPath || oldPath, line);
+    }
   }
 
   return map;

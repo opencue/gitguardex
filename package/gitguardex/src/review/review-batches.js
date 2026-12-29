@@ -1,4 +1,4 @@
-const { partitionByAnchor } = require('./diff');
+const { parseDiffLineMap } = require('./diff');
 const { normalizeReviewValue } = require('../pull-request/value');
 const {
   MAX_IMPROVEMENTS_PER_REVIEW,
@@ -20,15 +20,6 @@ function splitLargeFile(section, maxChars, chunks, partial) {
     if (chunk.length + hunk.length > maxChars && chunk !== header) {
       chunks.push(chunk);
       chunk = header;
-    }
-    // Keep an intact, deletion-only hunk separate as well. Its old line
-    // numbers must not be used for edits in an adjacent file or later hunk.
-    if (match[4] === '0' && header.length + hunk.length <= maxChars) {
-      if (chunk !== header) chunks.push(chunk);
-      chunk = header;
-      partial.set(chunks.length, 'deleted');
-      chunks.push(header + hunk);
-      continue;
     }
     const label = match[5];
     const split = header.length + hunk.length > maxChars;
@@ -150,7 +141,7 @@ function splitDiffForReview(diff, maxChars) {
   fragments.set(chunks, partial);
   let chunk = '';
   for (const section of sections) {
-    if (section.length > maxChars || /^@@ -\d+(?:,\d+)? \+\d+,0 @@/m.test(section)) {
+    if (section.length > maxChars) {
       if (chunk) chunks.push(chunk);
       if (!splitLargeFile(section, maxChars, chunks, partial)) return null;
       chunk = '';
@@ -205,6 +196,8 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
     const review = reviews[index];
     // A replacement for a fragment would overwrite the entire original line.
     const partial = fragments.get(chunks)?.get(index);
+    const deletedLines = new Map();
+    const lineMap = parseDiffLineMap(diff, deletedLines);
     for (const finding of review.findings) {
       if (partial) {
         const key = JSON.stringify([partial, finding.path, finding.line, finding.severity,
@@ -212,7 +205,8 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
         if (fragmentFindings.has(key)) continue;
         fragmentFindings.add(key);
       }
-      if (partial === 'deleted') {
+      const deleted = deletedLines.get(finding.path);
+      if (partial === 'deleted' || deleted?.has(finding.line) || deleted?.has(finding.startLine)) {
         // A left-side number must never attach to an unrelated RIGHT line.
         findings.push({ ...finding, line: 0, startLine: 0, suggestion: '',
           message: 'Deleted line ' + finding.line + ': ' + finding.message });
@@ -220,7 +214,6 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
         findings.push(partial ? { ...finding, suggestion: '' } : finding);
       }
     }
-    const { lineMap } = partitionByAnchor([], diff);
     for (const row of normalizeImpactFollowUp(previousImpact, review.followUp, lineMap)) {
       const current = followUp.get(row.id);
       // Each batch saw only part of the diff. When verified rows disagree, no

@@ -88,6 +88,24 @@ test('large deletions are reviewed on the left, never attached as right-side sug
   assert.equal(left.suggestion, '');
 });
 
+test('small deletions pack together without suppressing adjacent suggestions', () => {
+  const header = 'diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n';
+  const removed = Array.from({ length: 100 }, (_, i) =>
+    `diff --git a/${i} b/${i}\n--- a/${i}\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n`).join('');
+  const app = header + '@@ -1 +0,0 @@\n-guard();\n@@ -5 +4 @@\n-old\n+new\n';
+  const diff = removed + app + fileDiff('other.js', 'ok');
+  const chunks = splitDiffForReview(diff, diff.length);
+  assert.deepEqual(chunks, [diff]);
+  const findings = [['0', 1], ['app.js', 1], ['app.js', 4], ['other.js', 1]]
+    .map(([path, line]) => ({ path, line, suggestion: 'edit' }));
+  assert.deepEqual(combineReviewBatches(chunks, [{ findings }], []).findings
+    .map(({ line, suggestion }) => [line, suggestion]), [[0, ''], [0, ''], [4, 'edit'], [1, 'edit']]);
+  const hunks = Array.from({ length: 20 }, (_, i) => `@@ -${2 * i + 1} +${i},0 @@\n-old\n`).join('');
+  const packed = splitDiffForReview(header + hunks, 200);
+  assert.ok(packed.length < 5);
+  assert.equal(packed.map((part) => part.slice(header.length)).join(''), hunks);
+});
+
 test('both sides of a minified search index replacement reach the reviewer intact', () => {
   const old = 'before' + 'x'.repeat(810_000);
   const next = 'after' + 'y'.repeat(830_000);
@@ -130,6 +148,12 @@ test('a split deletion needs context in its own batch when an unchanged row brea
   assert.match(separated[0], /\[LEFT only\]\n-guard/);
   const chunks = splitDiffForReview(header + '-guard();\n context\n' + addition, 200);
   assert.match(chunks[0], /@@ -1,2 \+1,1 @@\n-guard\(\);\n context\n$/);
+  for (const parts of [chunks, splitDiffForReview(chunks[0], 200)]) {
+    const reviews = parts.map(() => ({ findings: [] }));
+    reviews[0].findings.push({ path: 'app.js', line: 1, startLine: 1, suggestion: 'edit' });
+    const [finding] = combineReviewBatches(parts, reviews, []).findings;
+    assert.deepEqual([finding.line, finding.startLine, finding.suggestion], [0, 0, '']);
+  }
 });
 
 test('split hunks retain old and new counters, context, literal headers and later hunks', () => {
