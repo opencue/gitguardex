@@ -1,4 +1,6 @@
 """Per-user Linux admission control for foreground build and test commands."""
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import glob
@@ -968,6 +970,70 @@ def is_dev_server(command):
     return bool(DEV_SERVER.search(text)) and not BUILD_OR_TEST.search(text)
 
 
+def github_land_check(command: list[str], seconds: int | None) -> int | None:
+    """Observe GitHub CI only. Never hand a check string to a local shell."""
+    if len(command) != 3 or command[:2] != ["bash", "-c"]:
+        return None
+    match = re.fullmatch(r"gh pr checks ([1-9][0-9]*) --watch(?: --interval ([1-9][0-9]{0,2}))?", command[2])
+    if not match:
+        return None
+    number, interval = match.groups()
+    deadline = None if seconds is None else time.monotonic() + seconds
+
+    def remaining() -> float:
+        if deadline is None:
+            return float("inf")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(command, seconds)
+        return left
+
+    def output(*args: str) -> str:
+        return subprocess.check_output(args, stdin=subprocess.DEVNULL, text=True, timeout=min(30, remaining())).strip()
+
+    # Read the rollup on the commit itself. PR numbers can move to another
+    # head and back while a separate "gh pr checks --watch" is running.
+    query = """query($owner:String!, $name:String!, $number:Int!) {
+      repository(owner:$owner, name:$name) {
+        pullRequest(number:$number) {
+          state isCrossRepository headRefOid
+          commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:1) { totalCount } } } } }
+        }
+      }
+    }"""
+    try:
+        origin = output("git", "config", "--get", "remote.origin.url")
+        repo = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                            r"([a-zA-Z0-9_-]+)/([a-zA-Z0-9_.-]+?)(?:\.git)?/?", origin)
+        if not repo:
+            return LOCAL_OFF
+        revision = ("git", "rev-parse", "--verify", "HEAD")
+        head = output(*revision)
+        while True:
+            response = json.loads(output("gh", "api", "graphql", "--hostname", "github.com", "-f", "query=" + query,
+                                         "-f", "owner=" + repo[1], "-f", "name=" + repo[2], "-F", "number=" + number))
+            pr = response["data"]["repository"]["pullRequest"]
+            commit = pr["commits"]["nodes"][0]["commit"]
+            if (response.get("errors") or pr["state"] != "OPEN" or pr["isCrossRepository"] is not False
+                    or pr["headRefOid"] != head or commit["oid"] != head or output(*revision) != head):
+                print("[gx] GitHub PR does not match the checked commit.", file=sys.stderr)
+                return 1
+            rollup = commit["statusCheckRollup"]
+            if not rollup or not rollup["contexts"]["totalCount"]:
+                print("[gx] No CI checks reported for this commit.", file=sys.stderr)
+                return 1
+            state = rollup["state"]
+            print(f"[gx] GitHub CI #{number} {head[:12]}: {state}", file=sys.stderr)
+            if state not in ("PENDING", "EXPECTED"):
+                return 0 if state == "SUCCESS" else 1
+            time.sleep(min(int(interval or 10), remaining()))
+    except subprocess.TimeoutExpired:
+        return 124
+    except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as error:
+        print(f"[gx] Could not verify GitHub CI: {error}", file=sys.stderr)
+        return 1
+
+
 def run_elsewhere(command, seconds=None):
     """GUARDEX_HEAVY_LOCAL=0: builds and tests run on the repository's check server, never on this machine."""
     def tell(text):
@@ -1411,6 +1477,10 @@ def run(command, seconds=None, retried=False):
     if os.environ.get("GUARDEX_HEAVY_LOCAL") == "0" and (
         os.environ.get("GUARDEX_HEAVY_LAND_CHECK") == "1" or not is_dev_server(command)
     ):
+        if os.environ.get("GUARDEX_HEAVY_LAND_CHECK") == "1":
+            status = github_land_check(command, seconds)
+            if status is not None:
+                return status
         return run_elsewhere(command, seconds)
     if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
         return execute(command, seconds)

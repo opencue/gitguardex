@@ -188,6 +188,51 @@ assert ns["run"](["pnpm", "run", "deploy"]) == 137 and len(local) == 1, "never a
   }
 );
 
+test('remote-only land observes CI for this PR head without executing shell input', { skip: !linux }, (t) => {
+  python(
+    t,
+    `
+from unittest.mock import patch
+os.environ.update(GUARDEX_HEAVY_LOCAL="0", GUARDEX_HEAVY_LAND_CHECK="1")
+git("remote", "add", "origin", "git@github.com:acme/shop.git")
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+command = ["bash", "-c", "gh pr checks 85 --watch --interval 45"]
+check_output = subprocess.check_output
+seen = []
+def view(args, **kwargs):
+    if args[0] == "git":
+        return check_output(args, **kwargs)
+    assert args[:5] == ("gh", "api", "graphql", "--hostname", "github.com")
+    assert args[-6:] == ("-f", "owner=acme", "-f", "name=shop", "-F", "number=85")
+    assert 0 < kwargs["timeout"] <= 30
+    seen.append(args)
+    return json.dumps({"data": {"repository": {"pullRequest": pr}}})
+rollup = {"state": "SUCCESS", "contexts": {"totalCount": 2}}
+commit = {"oid": head, "statusCheckRollup": rollup}
+pr = {"state": "OPEN", "headRefOid": head, "isCrossRepository": False, "commits": {"nodes": [{"commit": commit}]}}
+with patch.object(subprocess, "check_output", view):
+    assert ns["run"](command) == 0
+    assert ns["run"](["bash", "-c", "gh pr checks 85 --watch"]) == 0
+    with patch.dict(rollup, state="FAILURE"):
+        assert ns["run"](command) == 1
+    with patch.dict(rollup, state="PENDING"), patch.object(time, "sleep", lambda _: rollup.update(state="SUCCESS")):
+        assert ns["run"](command) == 0
+    for target, change in [(commit, {"oid": "other"}), (commit, {"statusCheckRollup": None}),
+                           (pr, {"state": "CLOSED"}), (pr, {"isCrossRepository": True}),
+                           (pr, {"headRefOid": "other"}), (pr, {"commits": {}})]:
+        with patch.dict(target, change):
+            assert ns["run"](command) == 1
+    assert ns["run"](command, 0) == 124
+    git("remote", "set-url", "origin", "https://other.invalid/acme/shop")
+    assert ns["run"](command) == 78
+    assert len(seen) == 11
+    for suffix in ("; pnpm test", " && pnpm build", " --repo other/shop", "\\nwhoami", " >file"):
+        assert ns["run"](["bash", "-c", command[2] + suffix]) == 78
+    assert len(seen) == 11 and not local
+`
+  );
+});
+
 test('GUARDEX_HEAVY_LOCAL=0 runs builds and tests on the check server, never here', { skip: !linux }, (t) => {
   python(
     t,
