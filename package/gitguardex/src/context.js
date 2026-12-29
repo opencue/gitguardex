@@ -551,7 +551,7 @@ const CLI_COMMAND_HELP = {
     notes: [
       'Exit codes: 0 merged, 1 red check or review, 2 wrong use, 3 the branch needs work (conflict), 78 local checks disabled (do not retry), 96 no result, run it again.',
       'landFocus selects extra checks before the full gate. Format: <pathspec> <command>. Double-quote a pathspec containing spaces. Required landCheck commands are never replaced.',
-      'Remote-only scripts/remote-check.sh runs from the base snapshot with cwd at the checkout root. Use git rev-parse --show-toplevel, not the script location, to find the repository.',
+      'Remote-only scripts/remote-check.sh must match the executable on the base. It runs in a private checkout of the commit being checked.',
       'Worktrees share a final merge queue. On remote-only machines use guardex.heavyRemote or scripts/remote-check.sh with a quoted check.',
     ],
   },

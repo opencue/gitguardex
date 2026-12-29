@@ -352,7 +352,7 @@ test('remote-only land uses the checked base launcher and refuses chained wrappe
 test('a changed remote launcher cannot run again on retry', (t) => {
   const f = fixture(t, { remoteOnly: true });
   const launcher = 'scripts/remote-check.sh';
-  f.pushMain({ [launcher]: '#!/bin/bash\necho "exit 0" > scripts/remote-check.sh\nexit 75\n' });
+  f.pushMain({ [launcher]: '#!/bin/bash\necho "exit 0" > "' + f.at('work/scripts/remote-check.sh') + '"\nexit 75\n' });
   fs.chmodSync(path.join(f.repo, launcher), 0o755);
   f.commit(f.repo, {}, 'enable remote launcher');
   f.git(f.repo, 'push', '-q', 'origin', 'main');
@@ -400,6 +400,17 @@ for (const cause of ['check', 'review']) {
     assert.equal(f.main('show', 'main:src/latest.js'), 'fixed');
   });
 }
+
+test('focus must still pass after a repair restores a file to its base content', (t) => {
+  const f = fixture(t);
+  f.pushMain({ 'src/latest.js': 'fixed' });
+  const work = f.branch('work', { 'src/latest.js': 'b', 'other.txt': 'other' });
+  f.git(work, 'config', 'guardex.landFocus', 'src/latest.js echo x >> ' + f.at('runs') + '; false');
+  const result = f.land(work, '--autofix');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(f.at('runs'), 'utf8'), 'x\nx\n');
+  assert.deepEqual(f.github().prs, []);
+});
 
 test('--autofix rejects edits outside the PR without touching the original checkout', (t) => {
   const f = fixture(t);

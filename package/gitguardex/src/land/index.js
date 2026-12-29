@@ -180,13 +180,9 @@ function checkInvocation(root, base, command) {
         !fs.readFileSync(target, 'utf8').trim() ||
         !trusted.startsWith(`100755 blob ${git(root, ['hash-object', '--no-filters', script]).out}\t`))
       throw new Stop(78, `not merged. ${script} must be an unchanged executable from the base`);
-    // Execute only the immutable base blob, never reopen the mutable checkout after validation.
-    const blob = execFileSync('git', ['cat-file', 'blob', base + ':' + script], { cwd: root });
-    // Snapshot launchers must locate the checkout through cwd, not their temporary filename.
-    if (/dirname[^\n]*(?:BASH_SOURCE|\$0|\$\{0\})/.test(blob.toString()))
-      throw new Stop(78, 'remote-check.sh must resolve the root from cwd (git rev-parse --show-toplevel)');
-    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-remote-'));
-    return { command: path.join(temp, 'remote-check.sh'), blob, temp,
+    // A private checkout preserves both cwd and script-relative paths without
+    // executing a pathname another worker may replace in the source checkout.
+    return { command: script, snapshot: true,
       args: [...remote[1].split(' ').filter(Boolean), remote[2] ?? remote[3]] };
   }
   const cloud = /^fcc-worker test -d \. (?:'([^']+)'|"([^"\\$`]+)")$/.exec(command);
@@ -194,16 +190,24 @@ function checkInvocation(root, base, command) {
   return heavyInvocation('bash', ['-c', command]);
 }
 
-async function runCheck(root, base, command, log) {
+async function runCheck(root, base, head, command, log) {
   for (let attempt = 1; ; attempt += 1) {
     const call = checkInvocation(root, base, command);
     const env = call.queued ? { GUARDEX_HEAVY_LOCAL: '0', GUARDEX_HEAVY_LAND_CHECK: '1' } : {};
+    const tmp = call.snapshot && fs.mkdtempSync(path.join(os.tmpdir(), 'gx-remote-'));
+    const cwd = tmp ? path.join(tmp, 'checkout') : root;
     let code;
     try {
-      if (call.blob) fs.writeFileSync(call.command, call.blob, { flag: 'wx', mode: 0o700 });
-      code = await execute(call.command, call.args, { cwd: root, log, env });
+      if (tmp) {
+        git(root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', '--detach', cwd, head]);
+        checkInvocation(cwd, base, command);
+      }
+      code = await execute(call.command, call.args, { cwd, log, env });
     } finally {
-      if (call.temp) fs.rmSync(call.temp, { recursive: true, force: true });
+      if (tmp) {
+        if (fs.existsSync(cwd)) git(root, ['worktree', 'remove', '--force', cwd]);
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
     }
     if (stopping || code === 78 || !NOT_RUN.has(code) || attempt === CHECK_TRIES) return { command, code, log };
     say(`no result yet (exit ${code}), again: ${command}`);
@@ -542,13 +546,13 @@ async function settleAll(tasks) {
   return results.map((result) => result.value);
 }
 
-async function checkGroup({ root, state }, base, commands, prefix) {
+async function checkGroup({ root, state }, base, head, commands, prefix) {
   const jobs = commands.map((command, index) => {
     const log = path.join(state, `${prefix}-${index + 1}.log`);
     fs.rmSync(log, { force: true });
     return { command, log };
   });
-  return settleAll(jobs.map(({ command, log }) => runCheck(root, base, command, log)));
+  return settleAll(jobs.map(({ command, log }) => runCheck(root, base, head, command, log)));
 }
 
 // Use the review provider's read-only, no-tools mode. GX alone writes the
@@ -619,7 +623,7 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
     git(dir, ['add', '-u']);
     const tree = git(dir, ['write-tree']).out;
     const changes = lines(git(dir, ['-c', 'core.quotePath=false', 'diff', '--raw', '--no-renames', head, tree]).out);
-    if (!changes.length || changes.some((change) => {
+    if (changes.length !== expected.size || changes.some((change) => {
       const match = /^:100644 100644 \w+ \w+ M\t(.+)$/.exec(change);
       return !match || !expected.has(match[1]) ||
         execFileSync('git', ['cat-file', 'blob', tree + ':' + match[1]], { cwd: dir, encoding: 'utf8' }) !== expected.get(match[1]);
@@ -746,7 +750,9 @@ async function landBranch(options) {
   const land = path.join(common, 'guardex', 'land');
   const turns = path.join(land, 'turns');
   const base = resolveBaseBranch(root, options.base);
-  const merges = path.join(land, 'merges', encodeURIComponent(base));
+  const key = encodeURIComponent(base);
+  const merges = path.join(land, 'merges', key.length <= 240 ? key :
+    '%' + crypto.createHash('sha256').update(base).digest('hex'));
   if (options.queue) {
     const queued = new Map();
     for (const [lane, dir] of [['serial', turns], ['merge', merges]]) {
@@ -884,6 +890,7 @@ async function landBranch(options) {
     };
     const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks };
     let canFix = options.autofix && process.env.GUARDEX_LAND_FIX_USED !== '1';
+    const requiredFocus = new Set();
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);
       // Not origin/main as it is now: another session may have fetched a newer one since the merge.
@@ -891,14 +898,14 @@ async function landBranch(options) {
       say(
         `${branch} ${head.slice(0, 12)}: ${config.checks.length} check(s) and the review by ${config.reviewer}, logs in ${state}`
       );
-      const focus = focusedChecks(context, checkedBase, head);
-      let checks = await checkGroup(context, checkedBase, focus, 'focus');
+      for (const command of focusedChecks(context, checkedBase, head)) requiredFocus.add(command);
+      let checks = await checkGroup(context, checkedBase, head, [...requiredFocus], 'focus');
       let review = { skipped: true, findings: [] };
       if (checks.every(({ code }) => code === 0)) {
         assertUntouched(root, branch, head);
         [review, checks] = await settleAll([
           runReview({ ...context, baseRef: checkedBase, head }),
-          checkGroup(context, checkedBase, config.checks, 'check')
+          checkGroup(context, checkedBase, head, config.checks, 'check')
         ]);
       }
       try {
