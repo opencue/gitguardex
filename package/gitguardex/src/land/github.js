@@ -34,7 +34,7 @@ function porcelain(root, slug) {
           ...['list', '--head', branch, '--state', state],
           ...[
             '--json',
-            'number,headRefOid,baseRefName,url,isDraft,body,autoMergeRequest,isCrossRepository'
+            'number,headRefOid,baseRefName,url,isDraft,body,autoMergeRequest,isCrossRepository,reviewDecision'
           ]
         ]).out || '[]'
       ),

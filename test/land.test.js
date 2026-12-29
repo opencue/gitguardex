@@ -111,6 +111,7 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
   fs.writeFileSync(at('review.json.calls'), '');
   const env = {
     ...process.env,
+    PATH: at('bin') + path.delimiter + process.env.PATH,
     FAKE_GH: at('gh.json'),
     XDG_CONFIG_HOME: at('config'),
     GUARDEX_HEAVY_LOCAL: remoteOnly ? '0' : '1',
@@ -186,6 +187,52 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
     main: (...args) => git(origin, ...args)
   };
 }
+
+function cloudFixture(t) {
+  const f = fixture(t);
+  const server = f.at('server');
+  f.git(f.repo, 'clone', '-q', f.at('origin.git'), server);
+  f.git(server, 'config', 'remote.origin.url', 'https://github.com/acme/shop.git');
+  f.git(server, 'config', 'url.' + f.at('origin.git') + '.insteadOf', 'https://github.com/acme/shop.git');
+  f.git(server, 'config', 'guardex.landReviewer', 'claude');
+  f.git(server, 'config', 'guardex.landCheck', 'echo checked >> ' + f.at('cloud-runs'));
+  f.git(f.repo, 'config', 'guardex.landCloud', 'worker:' + server);
+  f.git(f.repo, 'config', 'guardex.landCheck', 'exit 1');
+  fs.writeFileSync(f.at('bin/ssh'), '#!/bin/sh\ncd "' + server + '" || exit 1\nexec "' +
+    process.execPath + '" "' + cli + '" land --receive\n', { mode: 0o755 });
+  const work = f.branch('agent/cloud', { 'b.txt': 'b' });
+  const submit = () => f.land(work, '--cloud');
+  const result = submit();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  return { ...f, submit, work, watch: () => f.land(server, '--watch') };
+}
+
+test('a submitted draft survives the client, deduplicates and lands with server gates and BugHunter', (t) => {
+  const f = cloudFixture(t);
+  assert.equal(f.github().prs[0].isDraft, true);
+  assert.equal(f.submit().status, 0);
+  assert.equal(f.reviews(), 0);
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+  assert.equal(f.watch().status, 0);
+  assert.equal(f.reviews(), 2);
+  assert.equal(fs.readFileSync(f.at('cloud-runs'), 'utf8'), 'checked\n');
+});
+
+test('a worker waits on requested changes and refuses a different PR head', (t) => {
+  const f = cloudFixture(t);
+  const data = f.github();
+  data.prs[0].reviewDecision = 'CHANGES_REQUESTED';
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.watch().status, 0);
+  delete data.prs[0].reviewDecision;
+  data.prs[0].headRefOid = 'a'.repeat(40);
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.watch().status, 3);
+  assert.equal(f.reviews(), 0);
+  assert.equal(f.github().prs[0].state, 'OPEN');
+});
 
 test('a green branch is merged on top of the newest main, and only its own pull request is opened', (t) => {
   const f = fixture(t);
