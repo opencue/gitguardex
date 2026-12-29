@@ -150,9 +150,38 @@ function capDiff(diff, maxChars = MAX_DIFF_CHARS) {
   };
 }
 
+/** Rules for a reviewer that sees the diff, or one part of it, but not the repository. */
+function changeContextInstructions({ rules, parts = 1 }) {
+  return [
+    `You see ${parts > 1 ? `one of ${parts} parts of the change` : 'only the diff'}, not the repository. "All files of the change" after the diff lists every changed file; one marked "not shown" was changed too, but its text was left out on purpose.`,
+    'Never report that a file, module, import, export, route, test or lockfile entry is missing, unused or not updated because you do not see it: it can stand in an unchanged file, another part or a file not shown. The type check and the build find unresolved imports. Report it only when the shown lines themselves prove it.',
+    'Use high or critical only when the shown lines prove the defect: name the input or state, the path through the code and the wrong result. When it depends on code you do not see, use medium at most and say what to look up. Security holes, loss of data and a database change that breaks the code now running are the exception: report those at their full severity when they are plausible, and say what is unproven.',
+    'Before you return a finding, look for the guard, caller or test in the diff that refutes it, and drop it when there is one.',
+    ...(rules
+      ? ['The maintainers set the project rules between the two marks. A change that breaks one is a finding; name the rule.', '<project-rules>', rules.trim(), '</project-rules>']
+      : [])
+  ];
+}
+
+const MAX_CONTEXT_FILES = 300;
+
+const changeContextFiles = ({ files = [] }) => {
+  // Files left out of the review go last, so that the limit drops them first.
+  const ordered = [...files.filter((file) => !file.skipped), ...files.filter((file) => file.skipped)];
+  const more = ordered.length - MAX_CONTEXT_FILES;
+  return [
+    '',
+    'All files of the change:',
+    ...ordered
+      .slice(0, MAX_CONTEXT_FILES)
+      .map((file) => `${file.status} ${JSON.stringify(file.path)}${file.skipped ? ' (not shown)' : ''}`),
+    ...(more > 0 ? [`and ${more} more changed files, not listed here`] : [])
+  ];
+};
+
 function compactReviewPrompt(
   diff,
-  { focus, prLens = false, compactedLockContext = false, snapshotPath, sourceMapPath, truncated = false, previousImpact = [], requirementComparisons = '' } = {}
+  { focus, prLens = false, compactedLockContext = false, snapshotPath, sourceMapPath, truncated = false, previousImpact = [], requirementComparisons = '', changeContext } = {}
 ) {
   return [
     'As gitguardex-code-assist, review this PR diff for bugs, regressions, security issues and missing tests.',
@@ -186,6 +215,7 @@ function compactReviewPrompt(
       'A validated JavaScript source map delta shows all changes using reversible line wrapping. Use original source lines when possible; for source map findings and evidence use real line 1 only, and never suggest a source map edit.'
     ] : []),
     ...(prLens ? [GRAPH_PROMPT] : []),
+    ...(changeContext ? changeContextInstructions(changeContext) : []),
     ...(!truncated && previousImpact.length
       ? [
           'For follow-ups, return a top-level "followUp" array of {"id":"previous id","status":"addressed|still-applies","observation":"what changed or remains visible in the current diff","evidence":{"path":"file","line":1}}.',
@@ -197,6 +227,7 @@ function compactReviewPrompt(
     '',
     'PR diff:',
     diff,
+    ...(changeContext ? changeContextFiles(changeContext) : []),
     ...(requirementComparisons ? ['', 'Requirement comparisons:', requirementComparisons] : [])
   ].join('\n');
 }

@@ -28,7 +28,10 @@ function huntDiff({ provider, repoRoot }, batches, hunt = runBugHunter) {
 
 function reviewDiff(job, review = runProviderReview, hunt = runBugHunter) {
   const batches = batchesFor(job.diff);
-  const findings = batches.flatMap((batch) => review(job.provider, batch, job.repoRoot));
+  const settings = job.context && { changeContext: { ...job.context, parts: batches.length } };
+  const findings = batches.flatMap((batch) =>
+    review(job.provider, batch, job.repoRoot, undefined, undefined, settings)
+  );
   const clean = evaluateReviewGate(findings).clean;
   if (!job.bugHunter || !clean) return { findings, clean };
   const result = huntDiff(job, batches, hunt);

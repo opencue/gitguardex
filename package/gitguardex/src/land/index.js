@@ -11,6 +11,7 @@
 //   guardex.landPrepare     runs in the turn, before the checks, when such a path changed (renumbering)
 //   guardex.landReviewer    codex or claude (without it codex, in a Claude Code cloud session claude)
 //   guardex.landReviewSkip  generated files the review leaves out
+//   guardex.landReviewRules a file of the base with the project's rules for the reviewer
 
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
@@ -137,6 +138,7 @@ function settings(root, options) {
     serial: configList(root, 'landSerial'),
     prepare: configList(root, 'landPrepare').at(-1),
     skip: configList(root, 'landReviewSkip'),
+    rules: configList(root, 'landReviewRules').at(-1),
     reviewer:
       options.reviewer ||
       configList(root, 'landReviewer').at(-1) ||
@@ -288,6 +290,36 @@ function reviewText(root, baseRef, head, skip) {
   return `${parts.filter(Boolean).join('\n')}\n`;
 }
 
+const MAX_RULES_CHARS = 12_000;
+
+/**
+ * What the diff alone does not tell: every file of the change, also those left out of the review, and the
+ * project's rules. The rules come from the base, so that a branch cannot change what it is measured by.
+ */
+function reviewContext(root, baseRef, head, { skip, rules }) {
+  const list = (paths = []) =>
+    git(root, ['diff', '-z', '--name-status', '--no-renames', `${baseRef}...${head}`, '--', ...paths])
+      .out.split('\0')
+      .filter(Boolean);
+  const shown = new Set(list(['.', ...skip.map((spec) => `:(top,exclude)${spec}`)]).filter((_, i) => i % 2));
+  const all = list();
+  const files = [];
+  for (let i = 0; i < all.length; i += 2)
+    files.push({ status: all[i], path: all[i + 1], ...(!shown.has(all[i + 1]) && { skipped: true }) });
+  if (!rules) return { files };
+  const text = git(root, ['show', `${baseRef}:${rules}`], { allowFailure: true });
+  const next = git(root, ['show', `${head}:${rules}`], { allowFailure: true });
+  if (next.ok && next.out.length > MAX_RULES_CHARS && next.out !== text.out)
+    throw new Stop(NEEDS_WORK, `guardex.landReviewRules: ${rules} is longer than ${MAX_RULES_CHARS} characters`);
+  if (!text.ok) {
+    say(`guardex.landReviewRules: ${rules} is not on the base, so the review goes on without it`);
+    return { files };
+  }
+  if (text.out.length > MAX_RULES_CHARS)
+    say(`guardex.landReviewRules: only the first ${MAX_RULES_CHARS} characters of ${rules} are used`);
+  return { files, rules: text.out.slice(0, MAX_RULES_CHARS) };
+}
+
 const reviewSettings = () =>
   Object.entries(process.env)
     .filter(([name]) => name.startsWith('GUARDEX_REVIEW_'))
@@ -303,9 +335,10 @@ async function runReview({ root, state, head, baseRef, config, draft, worker, sm
   if (!smart && !diff.trim()) return bugHunter
     ? { clean: false, findings: [], hunter: 'no reviewable diff; check guardex.landReviewSkip', log }
     : { clean: true, findings: [], log };
+  const context = smart ? undefined : reviewContext(root, baseRef, head, config);
   const key = crypto
     .createHash('sha256')
-    .update(JSON.stringify([config.reviewer, reviewSettings(), bugHunter, bugHunter && head, diff]))
+    .update(JSON.stringify([config.reviewer, reviewSettings(), bugHunter, bugHunter && head, diff, context]))
     .digest('hex');
   const kept = path.join(state, `review-${key.slice(0, 24)}.json`);
   if (!smart && fs.existsSync(kept)) {
@@ -313,7 +346,7 @@ async function runReview({ root, state, head, baseRef, config, draft, worker, sm
     return { ...JSON.parse(fs.readFileSync(kept, 'utf8')), log };
   }
   const job = path.join(state, 'review-job.json');
-  fs.writeFileSync(job, JSON.stringify({ repoRoot: root, diff, provider: config.reviewer, smart, bugHunter: smart && bugHunter }));
+  fs.writeFileSync(job, JSON.stringify({ repoRoot: root, diff, context, provider: config.reviewer, smart, bugHunter: smart && bugHunter }));
   // Both provider calls block. Give each its own tracked process and output, but the same input.
   const pass = async (name) => {
     const out = path.join(state, `${name}-result.json`);
