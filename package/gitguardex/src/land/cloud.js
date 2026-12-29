@@ -233,16 +233,17 @@ async function dashboard(dir, options, remote) {
   const live = options.live && process.stdout.isTTY && !options.json;
   do {
     let rows;
+    if (live) console.clear();
     if (remote) {
       const [host, clone] = remote;
       const result = spawnSync('ssh', sshArgs(host, clone, 'jobs --local --json'), {
         encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024
       });
+      if (result.stderr) console.error(result.stderr.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '').trimEnd());
       if (result.status !== 0) throw new Error('cloud job lookup failed');
       rows = JSON.parse(result.stdout);
     } else rows = snapshot(dir);
     if (options.json) return console.log(JSON.stringify(rows));
-    if (live) console.clear();
     console.log('PR  STATE  ATTEMPTS  REPAIRS  HEAD  BRANCH');
     for (const row of rows) {
       const state = row.state === 'cleanup' && row.outcome ? row.outcome + '/cleanup' : row.state;
@@ -255,6 +256,7 @@ async function dashboard(dir, options, remote) {
 
 async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupOnly) {
   let ticket;
+  let needsSlot = false;
   const next = pending(dir).find(({ file }) => {
     if (process.env.GUARDEX_LAND_ITEM && path.basename(file) !== process.env.GUARDEX_LAND_ITEM) return false;
     ticket = lock(dir, path.basename(file, '.json'), cleanupOnly ? 'cleanup' : 'worker');
@@ -267,6 +269,7 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupO
         if (job !== undefined && (!job || typeof job.branch !== 'string' || !Number.isSafeInteger(job.attempts)))
           throw new SyntaxError('invalid queue record');
         keep = job?.finished === true;
+        if (job && !keep) needsSlot = true;
       }
       return keep;
     } catch (error) {
@@ -278,7 +281,7 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupO
       if (!keep) ticket.release();
     }
   });
-  if (!next && cleanupOnly === 'low-memory' && pending(dir).length)
+  if (!next && cleanupOnly === 'low-memory' && needsSlot)
     throw new Error('insufficient available memory; jobs remain queued');
   if (!next) return;
   const { file } = next;

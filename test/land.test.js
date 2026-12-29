@@ -547,11 +547,15 @@ test('jobs ignores incomplete receipts and distinguishes cleanup locks from work
     assert.equal(JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout).length, 1);
   }
   fs.copyFileSync(file, key + '.last');
+  const remote = f.gx(f.work, 'jobs', '--json');
+  assert.match(remote.stderr, /Skipping malformed cloud status/);
+  assert.equal(JSON.parse(remote.stdout).length, 1);
   for (const [purpose, state] of [['cleanup', 'queued'], ['worker', 'running']]) {
     const ticket = takeTicket(key, purpose);
     try {
       const rows = JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout);
       assert.deepEqual(rows.map((row) => row.state), [state]);
+      assert.equal(f.dispatch(f.server, 1).status, 0);
     } finally {
       ticket.release();
     }
