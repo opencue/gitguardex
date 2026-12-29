@@ -954,10 +954,10 @@ test('three repairs each require another check and cannot be refilled by restart
   const missing = { fixed: 'f'.repeat(40), retained: [], previous: saved };
   fs.writeFileSync(marker, JSON.stringify({ ...missing, pendingAt: f.git(work, 'rev-parse', 'HEAD') }));
   assert.equal(attempt().status, 1);
-  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), saved);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')).previous, saved);
   fs.writeFileSync(marker, JSON.stringify({ ...missing, pendingAt: f.git(work, 'rev-parse', 'HEAD^') }));
   assert.equal(attempt().status, 1);
-  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), saved);
+  assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')).previous, saved);
   for (const invalid of [missing, null, false, 0, '']) {
     fs.writeFileSync(marker, JSON.stringify(invalid));
     assert.equal(attempt().status, 3);
