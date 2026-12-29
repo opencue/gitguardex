@@ -38,11 +38,14 @@ function porcelain(root, slug) {
           ]
         ]).out || '[]'
       ),
-    create({ base, branch, title, bodyFile }) {
+    create({ base, branch, title, bodyFile, draft }) {
       const body = bodyFile ? ['--body-file', bodyFile] : ['--body', ''];
       const text = title ? ['--title', title, ...body] : ['--fill'];
-      pr(['create', '--base', base, '--head', branch, ...text]);
+      pr(['create', '--base', base, '--head', branch, ...(draft ? ['--draft'] : []), ...text]);
     },
+    // Not over REST: only GraphQL takes a pull request out of draft.
+    ready: (number) => pr(['ready', String(number)]),
+    comment: (number, body) => pr(['comment', String(number), '--body', body]),
     disableAutoMerge: (number) => pr(['merge', String(number), '--disable-auto']),
     merge: (number, head) =>
       pr(['merge', String(number), '--squash', '--match-head-commit', head], {
