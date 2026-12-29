@@ -730,7 +730,7 @@ function repair({ root, branch, config, state, worker, checkpoint }, base, head,
     const marker = path.join(state, 'fix.log');
     // Keep the prior marker until HEAD proves the new repair was applied.
     const record = { fixed, repairs, retained: [...requiredFocus].map(focusKey), previous };
-    writeRepairMarker(marker, { ...record, pendingAt: head });
+    writeRepairMarker(marker, { ...record, pendingAt: head, jobId: worker?.id, priorCount: worker?.repairs ?? 0 });
     // Charge a validated repair commit before applying it to the disposable
     // checkout. A crash must not give the next worker a fresh allowance.
     if (worker) {
@@ -1056,14 +1056,26 @@ async function landBranch(options, cwd = process.cwd()) {
       // that an interrupted fast-forward did not apply this repair.
       if (record === history && record.pendingAt) {
         if (record.pendingAt === git(root, ['rev-parse', 'HEAD']).out) {
+          if (options.worker && record.jobId === options.worker.id && options.worker.repairs === repairs &&
+              Number.isInteger(record.priorCount) && record.priorCount >= 0 && record.priorCount < repairs) {
+            used = options.worker.repairs = record.priorCount;
+            options.checkpoint();
+          }
           record = history = record.previous;
           writeRepairMarker(marker, history);
           continue;
         }
       }
       const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
-      if (!ancestry.ok && ancestry.status !== 1)
-        throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
+      if (!ancestry.ok && ancestry.status !== 1) {
+        // A superseded repair on a rewritten branch may have been pruned.
+        // Only tolerate it after a verified match and a complete, unshallow
+        // walk proving that every commit reachable from HEAD is present.
+        if (!ancestors.size || git(root, ['rev-parse', '--is-shallow-repository']).out !== 'false' ||
+            !git(root, ['rev-list', '--quiet', 'HEAD'], { allowFailure: true }).ok ||
+            git(root, ['cat-file', '-e', fixed], { allowFailure: true }).ok)
+          throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
+      }
       if (ancestry.ok) {
         if (record === history && record.pendingAt) {
           delete record.pendingAt;

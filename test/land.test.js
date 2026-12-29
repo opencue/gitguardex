@@ -514,6 +514,20 @@ test('cloud repair allowance survives discarded worktrees after inconclusive che
   assert.equal(f.github().prs[0].isDraft, true);
 });
 
+test('low memory skips malformed jobs and finishes terminal cleanup without checks', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const bad = path.join(path.dirname(file), '0'.repeat(64) + '.json');
+  fs.writeFileSync(bad, '{');
+  fs.utimesSync(bad, 1, 1);
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), finished: true }));
+  const result = f.dispatch(f.server, 1);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(fs.existsSync(bad), false);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(f.reviews(), 0);
+});
+
 test('dispatch capacity leaves headroom and obeys the configured ceiling', () => {
   const { capacity } = require('../package/gitguardex/src/land/cloud');
   assert.equal(capacity(5, 2 ** 31), 0);

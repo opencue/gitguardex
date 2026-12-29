@@ -228,13 +228,27 @@ async function dashboard(dir, options, remote) {
 async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupOnly) {
   let ticket;
   const next = pending(dir).find(({ file }) => {
-    if (cleanupOnly && readJob(file)?.finished !== true) return false;
     if (process.env.GUARDEX_LAND_ITEM && path.basename(file) !== process.env.GUARDEX_LAND_ITEM) return false;
     ticket = lock(dir, path.basename(file, '.json'));
     if (!ticket) return false;
-    if (fs.existsSync(file)) return true;
-    ticket.release();
-    return false;
+    let keep = false;
+    try {
+      if (!cleanupOnly) keep = fs.existsSync(file);
+      else {
+        const job = readJob(file);
+        if (job !== undefined && (!job || typeof job.branch !== 'string' || !Number.isSafeInteger(job.attempts)))
+          throw new SyntaxError('invalid queue record');
+        keep = job?.finished === true;
+      }
+      return keep;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      fs.renameSync(file, file + '.invalid-' + Date.now());
+      console.error('Quarantined malformed cloud job: ' + path.basename(file));
+      return false;
+    } finally {
+      if (!keep) ticket.release();
+    }
   });
   if (!next && cleanupOnly) throw new Error('insufficient available memory; jobs remain queued');
   if (!next) return;
