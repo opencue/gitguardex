@@ -175,6 +175,8 @@ function checkInvocation(root, base, command) {
     const script = 'scripts/remote-check.sh';
     const target = path.join(root, script);
     const trusted = git(root, ['ls-tree', base, '--', script]).out;
+    if (changedFiles(root, base, 'HEAD', ['scripts']).length)
+      throw new Stop(78, 'remote launcher helpers under scripts/ changed; use a configured external runner');
     if (!trusted.startsWith('100755 blob ') || !fs.existsSync(target) ||
         fs.realpathSync(target) !== target || !(fs.statSync(target).mode & 0o100) ||
         !fs.readFileSync(target, 'utf8').trim() ||
@@ -585,7 +587,6 @@ function repair({ root, branch, config, state }, base, head, checks, review, req
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-land-fix-')));
   const dir = path.join(tmp, 'checkout');
   try {
-    fs.writeFileSync(path.join(state, 'fix.log'), JSON.stringify([...requiredFocus].map(focusKey)));
     say('requesting suggested repairs');
     let edits;
     try {
@@ -597,7 +598,7 @@ function repair({ root, branch, config, state }, base, head, checks, review, req
     if (!edits.length || edits.length > 20) return false;
     const seen = new Set();
     const expected = new Map();
-    git(root, ['worktree', 'add', '-q', '--detach', dir, head]);
+    git(root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', '--detach', dir, head]);
     for (const edit of edits) {
       const { path: file, line, startLine, suggestion } = edit;
       const key = file + ':' + line;
@@ -623,17 +624,20 @@ function repair({ root, branch, config, state }, base, head, checks, review, req
     for (const [file, text] of expected) fs.writeFileSync(path.join(dir, file), text);
     git(dir, ['add', '-u']);
     const tree = git(dir, ['write-tree']).out;
-    const changes = lines(git(dir, ['-c', 'core.quotePath=false', 'diff', '--raw', '--no-renames', head, tree]).out);
-    if (changes.length !== expected.size || changes.some((change) => {
-      const match = /^:100644 100644 \w+ \w+ M\t(.+)$/.exec(change);
-      return !match || !expected.has(match[1]) ||
-        Number(git(dir, ['cat-file', '-s', tree + ':' + match[1]]).out) > 1024 * 1024 ||
-        execFileSync('git', ['cat-file', 'blob', tree + ':' + match[1]], { cwd: dir, encoding: 'utf8' }) !== expected.get(match[1]);
-    })) return false;
-    git(dir, ['commit', '-qm', 'Fix issues found by the landing gate']);
+    const changes = git(dir, ['diff', '-z', '--raw', '--no-renames', head, tree]).out.split('\0');
+    if (changes.length !== 2 * expected.size + 1) return false;
+    for (let i = 0; i < changes.length - 1; i += 2) {
+      const file = changes[i + 1];
+      if (!/^:100644 100644 \w+ \w+ M$/.test(changes[i]) || !expected.has(file) ||
+          Number(git(dir, ['cat-file', '-s', tree + ':' + file]).out) > 1024 * 1024 ||
+          execFileSync('git', ['cat-file', 'blob', tree + ':' + file], { cwd: dir, encoding: 'utf8' }) !== expected.get(file))
+        return false;
+    }
+    git(dir, ['-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Fix issues found by the landing gate']);
     const fixed = git(dir, ['rev-parse', 'HEAD']).out;
     if (git(dir, ['show', '-s', '--format=%T %P', fixed]).out !== `${tree} ${head}`) return false;
     assertUntouched(root, branch, head);
+    fs.writeFileSync(path.join(state, 'fix.log'), JSON.stringify({ fixed, retained: [...requiredFocus].map(focusKey) }));
     git(root, ['merge', '--ff-only', fixed]);
     return true;
   } finally {
@@ -710,14 +714,12 @@ async function landInBackground({ root, common, branch, base, state, hub, args }
   const ticket = takeTicket(path.join(state, 'background'), branch);
   try {
     const log = path.join(state, 'background.log');
-    const repairLog = path.join(state, 'fix.log');
-    fs.rmSync(repairLog, { force: true });
     let code;
     let from;
     for (let attempt = 1; ; attempt += 1) {
       from = fs.statSync(log).size;
       code = await execute(process.execPath, [process.argv[1], 'land', ...args], {
-        cwd: root, log, env: { GUARDEX_LAND_FIX_USED: fs.existsSync(repairLog) ? '1' : '0' }
+        cwd: root, log
       });
       if (code !== NO_RESULT || attempt === BACKGROUND_TRIES) break;
       await wait(300_000);
@@ -893,14 +895,19 @@ async function landBranch(options) {
       await enterMerge(head);
     };
     const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks };
-    let canFix = options.autofix && process.env.GUARDEX_LAND_FIX_USED !== '1';
+    let canFix = options.autofix;
     const requiredFocus = new Set();
-    // Never execute command text from a log. Resolve only configured commands.
-    if (process.env.GUARDEX_LAND_FIX_USED === '1') {
-      const retained = JSON.parse(fs.readFileSync(path.join(state, 'fix.log'), 'utf8'));
-      for (const { command } of config.focus) if (retained.includes(focusKey(command))) requiredFocus.add(command);
-      if (requiredFocus.size !== retained.length)
-        throw new Stop(NEEDS_WORK, 'focused checks changed after repair; restart the landing');
+    // Bind the repair budget and checks to the repaired lineage across both
+    // foreground and background retries. Never execute commands from a log.
+    const marker = path.join(state, 'fix.log');
+    if (fs.existsSync(marker)) {
+      const { fixed, retained } = JSON.parse(fs.readFileSync(marker, 'utf8'));
+      if (git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true }).ok) {
+        canFix = false;
+        for (const { command } of config.focus) if (retained.includes(focusKey(command))) requiredFocus.add(command);
+        if (requiredFocus.size !== retained.length)
+          throw new Stop(NEEDS_WORK, 'restore the configured focused checks required by the repair');
+      }
     }
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);

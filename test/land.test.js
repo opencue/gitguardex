@@ -745,20 +745,21 @@ test('pending GitHub checks yield the merge turn and need it back before merging
   const f = fixture(t, { poll: '350' });
   const dir = path.join(f.repo, '.git/guardex/land/merges/main');
   fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], calls: [], pending: 2 }));
-  const result = f.start(f.branch('work', { 'b.txt': 'b' }));
+  f.pushMain({ 'list.txt': '1\n2\n3\n4\n5\n6\n7\n8\n9\n' });
+  const result = f.start(f.branch('work', { 'list.txt': 'one\n2\n3\n4\n5\n6\n7\n8\n9\n' }));
   await until(() => f.github().pending === 1 && readTickets(dir).length === 0);
   const ticket = takeTicket(dir, 'sibling');
   try {
     await until(() => readTickets(dir).some(({ branch }) => branch === 'work'));
     assert.equal(f.github().prs[0].state, 'OPEN');
-    f.pushMain({ 'sibling.txt': 'landed' });
+    f.pushMain({ 'list.txt': '1\n2\n3\n4\n5\n6\n7\n8\nnine\n' });
   } finally {
     ticket.release();
   }
   const done = await result;
   assert.equal(done.status, 0, done.out);
   assert.match(done.out, /ahead: sibling/);
-  assert.equal(f.main('show', 'main:sibling.txt'), 'landed');
+  assert.equal(f.main('show', 'main:list.txt'), 'one\n2\n3\n4\n5\n6\n7\n8\nnine');
   assert.equal(f.reviews(), 2);
 });
 
