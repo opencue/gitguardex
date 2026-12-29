@@ -381,8 +381,11 @@ function openPullRequest(context) {
     delete worker.promoting;
     context.checkpoint();
   }
-  if (worker && pr && (pr.reviewDecision === 'CHANGES_REQUESTED' || /guardex:merge-hold/.test(pr.body || '')))
+  if (worker && pr && (pr.reviewDecision === 'CHANGES_REQUESTED' || /guardex:merge-hold/.test(pr.body || ''))) {
+    worker.attempts--;
+    context.checkpoint();
     throw new Stop(NO_RESULT, 'cloud PR is paused until the hold or change request is resolved');
+  }
   if (context.worker && (!pr || pr.number !== context.worker.number || pr.headRefOid !== context.worker.head ||
       pr.autoMergeRequest ||
       pr.isDraft === Boolean(context.worker.promoted)))

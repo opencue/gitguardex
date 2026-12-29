@@ -315,6 +315,30 @@ test('explicit draft resubmission reconciles an unconfirmed push without resetti
   const renewed = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.equal(renewed.promoting, undefined);
   assert.equal(renewed.attempts, 4);
+  fs.writeFileSync(file, JSON.stringify({ ...renewed, pushing: 'a'.repeat(40), autofix: true }));
+  assert.equal(f.submit().status, 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), renewed);
+});
+
+test('a change request during the last attempt pauses without consuming that attempt', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, attempts: 11 }));
+  const hold = f.at('pause.js');
+  fs.writeFileSync(hold, "const fs = require('fs'); const file = process.env.FAKE_GH; " +
+    "const data = JSON.parse(fs.readFileSync(file)); data.prs[0].reviewDecision = 'CHANGES_REQUESTED'; " +
+    "fs.writeFileSync(file, JSON.stringify(data));");
+  f.git(f.server, 'config', 'guardex.landCheck', 'node ' + hold);
+  assert.equal(f.watch().status, 96);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).attempts, 11);
+  const data = f.github();
+  delete data.prs[0].reviewDecision;
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  f.git(f.server, 'config', 'guardex.landCheck', 'true');
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.github().prs[0].state, 'MERGED');
 });
 
 test('a stale PR after a worker push waits for the Git ref and PR to agree', (t) => {

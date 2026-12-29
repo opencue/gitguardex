@@ -64,12 +64,12 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
     const same = previous && previous.repo === repo && previous.base === base && previous.number === number &&
       (previous.head === head || previous.pushing === head) && !previous.promoted;
     if (!same) save(file, { repo, branch, number, head, base, autofix: autofix === true, attempts: 0 });
-    else if (previous.autofix !== (autofix === true) || previous.promoting || previous.pushing === head) {
+    else if (previous.autofix !== (autofix === true) || previous.promoting || previous.pushing) {
       const time = fs.statSync(file).mtime;
       // Only a new, explicit submission of a verified draft can reauthorize
       // promotion. Reconcile a published head without refilling its budget.
       delete previous.promoting;
-      if (previous.pushing === head) delete previous.pushing;
+      delete previous.pushing;
       save(file, { ...previous, head, autofix: autofix === true });
       fs.utimesSync(file, time, time);
     }
@@ -129,18 +129,20 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
         throw new Error('not a private detached checkout: ' + checkout);
       git(root, ['worktree', 'remove', '--force', checkout]);
     };
-    const finish = (message = job.notification) => {
+    const finish = (message) => {
       job.finished = true;
-      job.notification = message;
       save(file, job);
       if (message) {
+        // Comment delivery is at most once: an acknowledgement may be lost.
+        // Keep a local receipt for the operator without blocking new drafts.
+        const receipt = file + '.notice-' + Date.now();
+        save(receipt, { number: job.number, head: job.head, message });
         try {
           hub.comment(job.number, 'GX cloud stopped: ' + message +
             '. Check worker logs. To resubmit, convert the PR back to draft if ready and run gx land --cloud.');
-          delete job.notification;
-          save(file, job);
+          fs.rmSync(receipt);
         } catch {
-          console.error('Cannot notify PR #' + job.number);
+          console.error('Unconfirmed notification for PR #' + job.number + ': ' + receipt);
         }
       }
       try {
