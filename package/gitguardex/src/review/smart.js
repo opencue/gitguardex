@@ -18,7 +18,7 @@ function combine(reviews, job) {
   const unique = new Map();
   for (const { findings } of reviews) {
     for (const item of findings) {
-      const key = JSON.stringify([item.path, item.line, item.message.trim().replace(/\s+/g, ' ')]);
+      const key = JSON.stringify([item.path, item.startLine, item.line, item.message]);
       const prior = unique.get(key);
       if (!prior || rank[item.severity] > rank[prior.severity]) unique.set(key, item);
     }
@@ -33,18 +33,21 @@ async function publicReview({ pr, head, base, diff, timeout }, request = fetch) 
   const url = 'https://api.github.com/repos/' + PUBLIC_REPO + '/pulls/' + pr;
   const signal = AbortSignal.timeout(timeout);
   const headers = { 'User-Agent': 'GitGuardex' };
-  const meta = await request(url, { signal, redirect: 'error', headers });
-  if (!meta.ok) throw new Error('Cannot verify public PR');
-  const data = await meta.json();
-  if (
-    data.base?.repo?.full_name !== PUBLIC_REPO ||
-    data.base.repo.private !== false ||
-    !head ||
-    !base ||
-    data.head?.sha !== head ||
-    data.base.sha !== base
-  )
-    throw new Error('Public PR changed or unavailable');
+  async function verifyRevision() {
+    const meta = await request(url, { signal, redirect: 'error', headers });
+    if (!meta.ok) throw new Error('Cannot verify public PR');
+    const data = await meta.json();
+    if (
+      data.base?.repo?.full_name !== PUBLIC_REPO ||
+      data.base.repo.private !== false ||
+      !head ||
+      !base ||
+      data.head?.sha !== head ||
+      data.base.sha !== base
+    )
+      throw new Error('Public PR changed or unavailable');
+  }
+  await verifyRevision();
   const res = await request(url, {
     signal,
     redirect: 'error',
@@ -61,6 +64,7 @@ async function publicReview({ pr, head, base, diff, timeout }, request = fetch) 
     (end < published.length && published[end] !== '\n' && published[end - 1] !== '\n')
   )
     throw new Error('Diff not verified public');
+  await verifyRevision();
   const response = await request('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     signal,
@@ -151,7 +155,7 @@ if (!isMainThread && workerData?.job && workerData.provider && require.main === 
   const { runProviderReviewPayload } = require('./pull-request');
   const { run } = require('../core/runtime');
   const primary = provider === job.provider;
-  const settings = primary ? job.settings : { ...job.settings, model: undefined };
+  const settings = primary ? job.settings : { ...job.settings, model: null };
   const result = runProviderReviewPayload(provider, job.diff, job.repoRoot, job.timeout, run, {
     ...settings,
     agentQuiet: true,

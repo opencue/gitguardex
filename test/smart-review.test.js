@@ -28,6 +28,7 @@ test('both local reviewers start together; duplicates retain the highest severit
     {
       provider: 'codex',
       repo: 'other/private',
+      settings: { previousImpact: [{ id: 'improvement-1', label: 'Keep retries' }] },
       pr: 1,
       diff: 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-old\n+new\n'
     },
@@ -39,6 +40,14 @@ test('both local reviewers start together; duplicates retain the highest severit
       }
       return {
         findings: [bug, { ...bug, message: 'another defect' }],
+        followUp: [
+          {
+            id: 'improvement-1',
+            status: 'still-applies',
+            observation: 'Missing retry',
+            evidence: { path: 'a.js', line: 1 }
+          }
+        ],
         value: {
           drivers: [
             {
@@ -59,6 +68,7 @@ test('both local reviewers start together; duplicates retain the highest severit
   resume();
   const report = await result;
   assert.equal(report.graph, 'primary');
+  assert.equal(report.followUp[0].status, 'still-applies');
   assert.deepEqual(report.value.improvements, ['Verify new text']);
   assert.deepEqual(report.findings, [bug, { ...bug, message: 'another defect' }]);
   await assert.rejects(

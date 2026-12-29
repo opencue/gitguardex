@@ -167,7 +167,9 @@ function mergeEvidence(
     observed,
     revisionMismatch ? undefined : gatePhase
   );
-  if (repair && gatePhase === 'repairing' && !revisionMismatch) {
+  if (gatePhase === 'repairing') {
+    if (revisionMismatch || !repair?.blockers?.length || pr.state !== 'OPEN')
+      throw new Error('Cannot publish a repair report for this PR revision.');
     const items = repair.blockers.slice(0, 30).map(f =>
       `- \`${(f.path + ':' + f.line + ' — ' + f.message).replace(/[\x00-\x1f`]/g, ' ').slice(0, 450)}\``);
     body += `\n\n**Smart review · round ${repair.round}** — ${repair.total} findings · ${repair.blockers.length} blocking. Repair required before merge.\n` + items.join('\n');
@@ -221,6 +223,8 @@ function mergeEvidence(
     '-f',
     `body=${body}`
   );
+  if (gatePhase === 'repairing' && result.body !== body)
+    throw new Error('GitHub did not confirm the repair evidence.');
   return { body, url: result.html_url };
 }
 
