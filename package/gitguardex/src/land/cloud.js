@@ -33,12 +33,12 @@ function save(file, job) {
   fs.renameSync(tmp, file);
 }
 
-function lock(dir, branch) {
-  const tickets = path.join(dir, key(branch));
-  const ticket = takeTicket(tickets, branch);
+function lock(dir, id) {
+  const tickets = path.join(dir, id);
+  const ticket = takeTicket(tickets, id);
   if (readTickets(tickets).length !== 1) {
     ticket.release();
-    throw new Error('another cloud worker owns this branch');
+    return null;
   }
   return ticket;
 }
@@ -50,7 +50,8 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
       !/^[\w][\w./+-]*$/.test(branch) || branch === base || protectedBranches.includes(branch) ||
       !git(root, ['check-ref-format', 'refs/heads/' + branch], { allowFailure: true }).ok)
     throw new Error('invalid cloud request or wrong server repository/base');
-  const ticket = lock(dir, branch);
+  const ticket = lock(dir, key(branch));
+  if (!ticket) throw new Error('another cloud worker owns this branch');
   try {
     const pr = hub.list(branch, 'open').find((item) => item.number === number && !item.isCrossRepository);
     if (!pr?.isDraft || pr.headRefOid !== head || pr.baseRefName !== base || pr.autoMergeRequest ||
@@ -58,8 +59,13 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
       throw new Error('expected an unheld draft at the submitted commit');
     const file = path.join(dir, key(branch) + '.json');
     const previous = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8'));
-    const same = previous && previous.head === head && previous.number === number && !previous.finished;
-    save(file, { repo, branch, number, head, base, autofix: autofix === true, attempts: same ? previous.attempts : 0 });
+    const same = previous && previous.head === head && previous.number === number && !previous.finished && !previous.promoted;
+    if (!same) save(file, { repo, branch, number, head, base, autofix: autofix === true, attempts: 0 });
+    else if (previous.autofix !== (autofix === true)) {
+      const time = fs.statSync(file).mtime;
+      save(file, { ...previous, autofix: autofix === true });
+      fs.utimesSync(file, time, time);
+    }
     console.log('queued ' + head);
   } finally {
     ticket.release();
@@ -71,17 +77,26 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
 async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
   fs.mkdirSync(dir, { recursive: true });
   const jobs = fs.readdirSync(dir).filter((name) => /^[a-f0-9]{64}\.json$/.test(name))
-    .map((name) => path.join(dir, name)).map((file) => ({ file, time: fs.statSync(file).mtimeMs }));
-  if (!jobs.length) return;
-  const { file } = jobs.sort((a, b) => a.time - b.time)[0];
-  const { branch } = JSON.parse(fs.readFileSync(file, 'utf8'));
-  const ticket = lock(dir, branch);
+    .map((name) => path.join(dir, name))
+    .map((file) => ({ file, time: fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs }))
+    .filter(({ time }) => time !== undefined).sort((a, b) => a.time - b.time);
+  let ticket;
+  const next = jobs.find(({ file }) => {
+    ticket = lock(dir, path.basename(file, '.json'));
+    if (!ticket) return false;
+    if (fs.existsSync(file)) return true;
+    ticket.release();
+    return false;
+  });
+  if (!next) return;
+  const { file } = next;
   try {
     const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const { branch } = job;
     // Rotate before any network call. A missing credential for one job must
     // not starve other PRs. Terminal records only retry worktree cleanup.
     save(file, job);
-    if (job.repo !== slug || job.base !== base || job.branch !== branch || file !== path.join(dir, key(branch) + '.json'))
+    if (job.repo !== slug || job.base !== base || file !== path.join(dir, key(branch) + '.json'))
       throw new Error('worker target changed; check the queue');
     const checkout = path.join(dir, key(branch), 'checkout');
     const finish = (message) => {
@@ -109,8 +124,11 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
     job.attempts++;
     save(file, job);
     const pr = hub.list(branch, 'open').find((item) => item.number === job.number && !item.isCrossRepository);
+    if (job.pushing && pr?.headRefOid === job.pushing) job.head = job.pushing;
+    delete job.pushing;
+    save(file, job);
     if (!pr || pr.baseRefName !== base || pr.headRefOid !== job.head || pr.autoMergeRequest ||
-        (!pr.isDraft && !job.promoted)) {
+        pr.isDraft === Boolean(job.promoted)) {
       finish(pr && 'PR state or head changed');
       throw blocked('cloud job stopped: PR closed, replaced or changed; submit the new head explicitly');
     }
@@ -123,24 +141,11 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       const ref = 'refs/remotes/origin/' + branch;
       git(root, ['fetch', '-q', 'origin', '+refs/heads/' + branch + ':' + ref]);
       if (git(root, ['rev-parse', ref]).out !== job.head) throw blocked('cloud branch moved');
-      const safe = ['-c', 'core.hooksPath=/dev/null'];
-      if (!fs.existsSync(checkout)) {
-        const exists = git(root, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branch], { allowFailure: true }).ok;
-        const args = exists ? [checkout, branch] : ['-b', branch, checkout, job.head];
-        git(root, [...safe, 'worktree', 'add', '-q', ...args]);
-      }
-      if (git(checkout, ['symbolic-ref', 'HEAD']).out !== 'refs/heads/' + branch ||
-          git(checkout, ['status', '--porcelain']).out) throw blocked('inspect the changed worker checkout');
-      // A retry can find the previous submitted head. Never reset a divergent branch.
-      if (git(checkout, ['rev-parse', 'HEAD']).out !== job.head) {
-        if (!git(checkout, ['merge-base', '--is-ancestor', 'HEAD', job.head], { allowFailure: true }).ok)
-          throw blocked('worker branch diverged');
-        git(checkout, [...safe, 'merge', '--ff-only', job.head]);
-      }
-      await run(checkout, job, (head) => {
-        job.head = head;
-        save(file, job);
-      });
+      // Only a private detached checkout belongs to the job. A fresh
+      // submission may be a rebase; never reset or delete a named branch.
+      if (fs.existsSync(checkout)) git(root, ['worktree', 'remove', checkout]);
+      git(root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', '--detach', checkout, job.head]);
+      await run(checkout, job, () => save(file, job));
     } catch (error) {
       if ([1, 2, 3, 78].includes(error.code)) finish('exit ' + error.code);
       throw error;

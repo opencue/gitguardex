@@ -204,7 +204,9 @@ function cloudFixture(t) {
   const submit = () => f.land(work, '--cloud');
   const result = submit();
   assert.equal(result.status, 0, result.stderr + result.stdout);
-  return { ...f, submit, work, server, watch: () => f.land(server, '--watch') };
+  const queue = path.join(server, '.git/guardex/land/cloud');
+  const record = () => path.join(queue, fs.readdirSync(queue).find((name) => name.endsWith('.json')));
+  return { ...f, submit, work, server, record, watch: () => f.land(server, '--watch') };
 }
 
 test('a submitted draft survives the client, deduplicates and lands with server gates and BugHunter', (t) => {
@@ -220,7 +222,7 @@ test('a submitted draft survives the client, deduplicates and lands with server 
   assert.equal(fs.readFileSync(f.at('cloud-runs'), 'utf8'), 'checked\n');
 });
 
-test('a later submission fast-forwards the checkout left by a retryable check', (t) => {
+test('a later submission replaces the private checkout left by a retryable check', (t) => {
   const f = cloudFixture(t);
   f.git(f.server, 'config', 'guardex.landCheck', 'exit 96');
   assert.equal(f.watch().status, 96);
@@ -233,6 +235,42 @@ test('a later submission fast-forwards the checkout left by a retryable check', 
   const result = f.watch();
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(f.main('show', 'main:b.txt'), 'next');
+});
+
+test('a worker never re-promotes a draft withdrawn after readiness', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, promoted: true }));
+  assert.equal(f.watch().status, 3);
+  assert.equal(f.github().prs[0].isDraft, true);
+  assert.equal(f.reviews(), 0);
+});
+
+test('a duplicate preserves the retry budget and exhaustion notifies the PR', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, autofix: true, attempts: 12 }));
+  assert.equal(f.submit().status, 0);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).autofix, false);
+  assert.equal(f.watch().status, 3);
+  assert.match(f.github().prs[0].comment, /retries exhausted/);
+  assert.equal(f.reviews(), 0);
+});
+
+test('the watcher skips a claimed job and processes the next submitted draft', (t) => {
+  const f = cloudFixture(t);
+  const ticket = takeTicket(f.record().slice(0, -5), 'busy');
+  try {
+    const other = f.branch('agent/other', { 'c.txt': 'c' });
+    assert.equal(f.land(other, '--cloud').status, 0);
+    const result = f.watch();
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.deepEqual(f.github().prs.map((pr) => pr.state), ['OPEN', 'MERGED']);
+  } finally {
+    ticket.release();
+  }
 });
 
 test('a worker waits on requested changes and refuses a different PR head', (t) => {
