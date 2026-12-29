@@ -57,7 +57,7 @@ const pr = all.prs.find((p) => String(p.number) === args[2]);
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
 if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), isDraft: args.includes('--draft'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
 if (args[1] === 'ready') { pr.isDraft = false; save(); }
-if (args[1] === 'comment') { pr.comment = value('--body'); save(); }
+if (args[1] === 'comment') { if (all.noComments) process.exit(1); pr.comment = value('--body'); save(); }
 if (args[1] === 'checks') { if (all.hold) { pr.body = 'guardex:merge-hold'; save(); } process.exit(all.pending ? 8 : 0); }
 if (args[1] === 'merge') {
   if (all.pending) { all.pending -= 1; save(); console.error('the base branch policy prohibits the merge'); process.exit(1); }
@@ -385,6 +385,19 @@ test('a duplicate preserves the retry budget and exhaustion notifies the PR', (t
   assert.equal(f.watch().status, 3);
   assert.match(f.github().prs[0].comment, /retries exhausted/);
   assert.equal(f.reviews(), 0);
+});
+
+test('a failed notification leaves a local receipt without blocking another submission', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, attempts: 12 }));
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), noComments: true }));
+  assert.equal(f.watch().status, 3);
+  const receipt = fs.readdirSync(path.dirname(file)).find((name) => name.includes('.notice-'));
+  const saved = JSON.parse(fs.readFileSync(path.join(path.dirname(file), receipt), 'utf8'));
+  assert.equal(saved.notification, 'retries exhausted');
+  assert.equal(f.submit().status, 0);
 });
 
 test('the watcher skips a claimed job and processes the next submitted draft', (t) => {

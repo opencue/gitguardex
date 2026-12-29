@@ -131,18 +131,17 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
     };
     const finish = (message) => {
       job.finished = true;
+      if (message) job.notification = message;
       save(file, job);
       if (message) {
         // Comment delivery is at most once: an acknowledgement may be lost.
-        // Keep a local receipt for the operator without blocking new drafts.
-        const receipt = file + '.notice-' + Date.now();
-        save(receipt, { number: job.number, head: job.head, message });
         try {
           hub.comment(job.number, 'GX cloud stopped: ' + message +
             '. Check worker logs. To resubmit, convert the PR back to draft if ready and run gx land --cloud.');
-          fs.rmSync(receipt);
+          delete job.notification;
+          save(file, job);
         } catch {
-          console.error('Unconfirmed notification for PR #' + job.number + ': ' + receipt);
+          console.error('Unconfirmed notification for PR #' + job.number);
         }
       }
       try {
@@ -151,8 +150,8 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
         console.error('Cleanup pending: inspect ' + checkout);
         return;
       }
-      if (job.notification) return;
-      fs.rmSync(file);
+      if (job.notification) fs.renameSync(file, file + '.notice-' + Date.now());
+      else fs.rmSync(file);
     };
     if (job.finished) return finish();
     job.attempts++;

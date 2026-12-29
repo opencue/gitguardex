@@ -373,18 +373,19 @@ function openPullRequest(context) {
   const pr = hub.list(branch, 'open').find((one) => !one.isCrossRepository &&
     (!context.worker || one.number === context.worker.number));
   const worker = context.worker;
-  if (worker && pr && (worker.pushing || worker.promoting)) {
-    if (pr.headRefOid !== worker.head || (worker.promoting && pr.isDraft))
-      throw new Stop(NO_RESULT, 'waiting for GitHub to confirm the published head and readiness');
-    delete worker.pushing;
-    if (worker.promoting) worker.promoted = true;
-    delete worker.promoting;
-    context.checkpoint();
-  }
   if (worker && pr && (pr.reviewDecision === 'CHANGES_REQUESTED' || /guardex:merge-hold/.test(pr.body || ''))) {
     worker.attempts--;
     context.checkpoint();
     throw new Stop(NO_RESULT, 'cloud PR is paused until the hold or change request is resolved');
+  }
+  if (worker && pr && (worker.pushing || worker.promoting)) {
+    if (pr.headRefOid !== (worker.pushing || worker.head) || (worker.promoting && pr.isDraft))
+      throw new Stop(NO_RESULT, 'waiting for GitHub to confirm the published head and readiness');
+    worker.head = pr.headRefOid;
+    delete worker.pushing;
+    if (worker.promoting) worker.promoted = true;
+    delete worker.promoting;
+    context.checkpoint();
   }
   if (context.worker && (!pr || pr.number !== context.worker.number || pr.headRefOid !== context.worker.head ||
       pr.autoMergeRequest ||
@@ -467,10 +468,8 @@ async function bringUpToDate(context) {
     context.worker.pushing = git(root, ['rev-parse', 'HEAD']).out;
     context.checkpoint();
   }
-  const pushed = pushBranch(root, branch);
   // Keep the old head plus push intent on disk until GitHub confirms it.
-  if (context.worker) context.worker.head = pushed;
-  return pushed;
+  return pushBranch(root, branch);
 }
 
 /** Gives the commit that was pushed. */
