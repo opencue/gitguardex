@@ -839,6 +839,11 @@ test('three repairs each require another check and cannot be refilled by restart
   const saved = JSON.parse(fs.readFileSync(marker, 'utf8'));
   assert.equal(saved.previous.repairs, 2);
   assert.equal(saved.previous.previous.repairs, 1);
+  // An interrupted fast-forward can leave an unreachable (even pruned)
+  // commit above the applied marker. It must not restore the fix budget.
+  fs.writeFileSync(marker, JSON.stringify({ fixed: 'f'.repeat(40), retained: [], previous: saved }));
+  assert.equal(attempt().status, 1);
+  assert.equal(fs.readFileSync(f.at('review.json.steps'), 'utf8'), 'xxx');
   assert.deepEqual(f.github().prs, []);
 });
 

@@ -74,7 +74,7 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
       throw new Error('worker target changed; inspect the existing queue before submitting');
     if (previous?.finished) throw new Error('worker notification or cleanup still pending');
     const same = previous && previous.number === number && (previous.head === head || previous.pushing === head);
-    if (!same) save(file, { repo, branch, number, head, base, autofix: autofix === true, attempts: 0 });
+    if (!same) save(file, { id: crypto.randomUUID(), repo, branch, number, head, base, autofix: autofix === true, attempts: 0 });
     else if (previous.autofix !== (autofix === true) || previous.promoted || previous.promoting || previous.pushing) {
       const time = fs.statSync(file).mtime;
       // Only a new, explicit submission of a verified draft can reauthorize
@@ -146,7 +146,7 @@ async function dispatch(server, raw = '1', single) {
     child.once('error', () => resolve(96));
     child.once('close', (code) => resolve(code ?? 96));
   })));
-  if (codes.some(Boolean)) process.exitCode = Math.max(...codes);
+  if (codes.some(Boolean)) process.exitCode = codes.find((code) => code && ![75, 96].includes(code)) || 96;
 }
 
 function snapshot(dir) {
@@ -155,6 +155,7 @@ function snapshot(dir) {
   const ids = new Set(fs.readdirSync(dir).filter((s) => /^[a-f0-9]{64}\.(last|json)$/.test(s)).map((s) => s.slice(0, 64)));
   for (const id of ids) {
     const file = path.join(dir, id);
+    let active;
     for (const suffix of ['.json', '.last']) {
       let job;
       try {
@@ -163,6 +164,8 @@ function snapshot(dir) {
         if (error.code === 'ENOENT') continue;
         throw error;
       }
+      if (suffix === '.json') active = job;
+      else if (active && (active.id ? job.id === active.id : job.number === active.number)) rows.pop();
       const state = suffix === '.last' ? job.outcome : job.finished ? 'cleanup' :
         readTickets(file).length ? 'running' : job.held ? 'held' : job.attempts ? 'retry' : 'queued';
       rows.push({ number: job.number, branch: job.branch, head: job.head, state,
@@ -178,7 +181,9 @@ async function dashboard(dir, options, remote) {
     let rows;
     if (remote) {
       const [host, clone] = remote;
-      const result = spawnSync('ssh', sshArgs(host, clone, 'jobs --local --json'), { encoding: 'utf8', timeout: 15000 });
+      const result = spawnSync('ssh', sshArgs(host, clone, 'jobs --local --json'), {
+        encoding: 'utf8', timeout: 15000, maxBuffer: 64 * 1024 * 1024
+      });
       if (result.status !== 0) throw new Error('cloud job lookup failed');
       rows = JSON.parse(result.stdout);
     } else rows = snapshot(dir);

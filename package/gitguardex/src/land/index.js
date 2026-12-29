@@ -726,7 +726,17 @@ function repair({ root, branch, config, state, worker }, base, head, checks, rev
     const record = { fixed, repairs, retained: [...requiredFocus].map(focusKey), previous };
     fs.writeFileSync(tmpMarker, JSON.stringify(record));
     fs.renameSync(tmpMarker, marker);
-    git(root, ['merge', '--ff-only', fixed]);
+    try {
+      git(root, ['merge', '--ff-only', fixed]);
+    } catch (error) {
+      if (git(root, ['rev-parse', 'HEAD']).out === head) {
+        if (previous) {
+          fs.writeFileSync(tmpMarker, JSON.stringify(previous));
+          fs.renameSync(tmpMarker, marker);
+        } else fs.rmSync(marker, { force: true });
+      }
+      throw error;
+    }
     return record;
   } finally {
     try {
@@ -1025,9 +1035,11 @@ async function landBranch(options, cwd = process.cwd()) {
     while (record) {
       const { fixed, retained, repairs = 1 } = record;
       const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
-      if (!ancestry.ok && ancestry.status !== 1)
-        throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
-      if (ancestry.ok) {
+      if (!/^[a-f0-9]{40,64}$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > 3)
+        throw new Stop(NEEDS_WORK, 'invalid repair marker');
+      // An interrupted repair may have been pruned. Require a successful
+      // history walk before treating an unresolvable hash as unapplied.
+      if (ancestry.ok || (ancestry.status !== 1 && git(root, ['rev-list', 'HEAD']).out.split('\n').includes(fixed))) {
         applied = record;
         used = Math.max(used, repairs);
         const remaining = new Set(retained);
