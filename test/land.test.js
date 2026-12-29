@@ -365,7 +365,13 @@ test('a draft is landed, one that becomes a draft during the checks is not', (t)
   assert.equal(f.land(work).status, 96);
   assert.equal(f.github().prs[0].isDraft, true);
   assert.equal(f.reviews(), 3); // the ordinary review above cannot approve a draft
-  fs.writeFileSync(f.at('review.json'), '{"findings":[{"path":"b.txt","line":1,"severity":"high","message":"bug"}]}');
+  const high = '{"findings":[{"path":"b.txt","line":1,"severity":"high","message":"bug"}]}';
+  fs.writeFileSync(f.at('review.json'), high);
+  assert.equal(f.land(work).status, 1); // blocking primary, unavailable hunter
+  fs.writeFileSync(f.at('review.json.hunter'), high);
+  fs.writeFileSync(f.at('review.json'), 'not JSON');
+  assert.equal(f.land(work).status, 1); // unavailable primary, blocking hunter
+  fs.writeFileSync(f.at('review.json'), high);
   fs.writeFileSync(f.at('review.json.hunter'), '{"findings":[]}');
   assert.equal(f.land(work).status, 1);
   assert.equal(f.github().prs[0].isDraft, true);
@@ -610,7 +616,15 @@ test('the ticket of a dead process does not hold the turn', (t) => {
   assert.deepEqual(readTickets(dir), []);
 });
 
-test('a large diff is reviewed in whole files, and a file that is too large is refused', () => {
+test('a direct combined review never discards a blocking primary finding', () => {
+  const findings = [{ path: 'a', line: 1, severity: 'high', message: 'bug' }];
+  const job = { provider: 'claude', diff: '+a', bugHunter: true };
+  assert.deepEqual(reviewDiff(job, () => findings, () => assert.fail('already blocked')), {
+    findings, clean: false
+  });
+});
+
+test('a large diff is reviewed in whole files, and a file that is too large is refused', (t) => {
   const file = (name, size) => `diff --git a/${name} b/${name}\n+${'x'.repeat(size)}\n`;
   const seen = [];
   const review = (_provider, diff) => {
@@ -623,6 +637,20 @@ test('a large diff is reviewed in whole files, and a file that is too large is r
     true
   );
   assert.equal(seen.length, 2);
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const budgets = [];
+  const expired = reviewDiff(
+    { provider: 'claude', diff: seen.join('') + file('c', half), bugHunter: true },
+    () => [],
+    (_provider, _diff, _root, remaining) => {
+      budgets.push(remaining);
+      now += budgets.length === 1 ? 1 : remaining;
+      return { status: 'clean', findings: [] };
+    }
+  );
+  assert.deepEqual(budgets, [budgets[0], budgets[0] - 1]);
+  assert.equal(expired.hunter, 'unavailable');
   const hunted = [];
   const result = reviewDiff(
     { provider: 'claude', diff: seen.join(''), bugHunter: true },
