@@ -194,7 +194,7 @@ async function runCheck(root, base, head, command, log) {
   for (let attempt = 1; ; attempt += 1) {
     const call = checkInvocation(root, base, command);
     const env = call.queued ? { GUARDEX_HEAVY_LOCAL: '0', GUARDEX_HEAVY_LAND_CHECK: '1' } : {};
-    const tmp = call.snapshot && fs.mkdtempSync(path.join(os.tmpdir(), 'gx-remote-'));
+    const tmp = call.snapshot && fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-remote-')));
     const cwd = tmp ? path.join(tmp, 'checkout') : root;
     let code;
     try {
@@ -557,7 +557,7 @@ async function checkGroup({ root, state }, base, head, commands, prefix) {
 
 // Use the review provider's read-only, no-tools mode. GX alone writes the
 // proposed replacements, on a detached head, and validates the resulting tree.
-function repair({ root, branch, config, state }, base, head, checks, review) {
+function repair({ root, branch, config, state }, base, head, checks, review, requiredFocus) {
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
@@ -585,7 +585,7 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-land-fix-')));
   const dir = path.join(tmp, 'checkout');
   try {
-    fs.writeFileSync(path.join(state, 'fix.log'), head);
+    fs.writeFileSync(path.join(state, 'fix.log'), JSON.stringify([...requiredFocus].map(focusKey)));
     say('requesting suggested repairs');
     let edits;
     try {
@@ -611,6 +611,7 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
       const source = path.join(dir, file);
       if (!fs.existsSync(source) || fs.realpathSync(source) !== source || !fs.statSync(source).isFile())
         return false;
+      if (Number(git(root, ['cat-file', '-s', head + ':' + file]).out) > 1024 * 1024) return false;
       const text = expected.get(file) ?? execFileSync('git', ['cat-file', 'blob', head + ':' + file],
         { cwd: root, encoding: 'utf8' });
       if (/[\0\uFFFD]|(?<![\w$.])(?:describe|test|it)\s*[.(]/.test(text)) return false;
@@ -626,6 +627,7 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
     if (changes.length !== expected.size || changes.some((change) => {
       const match = /^:100644 100644 \w+ \w+ M\t(.+)$/.exec(change);
       return !match || !expected.has(match[1]) ||
+        Number(git(dir, ['cat-file', '-s', tree + ':' + match[1]]).out) > 1024 * 1024 ||
         execFileSync('git', ['cat-file', 'blob', tree + ':' + match[1]], { cwd: dir, encoding: 'utf8' }) !== expected.get(match[1]);
     })) return false;
     git(dir, ['commit', '-qm', 'Fix issues found by the landing gate']);
@@ -741,6 +743,8 @@ async function landInBackground({ root, common, branch, base, state, hub, args }
     ticket.release();
   }
 }
+
+const focusKey = (command) => crypto.createHash('sha256').update(command).digest('hex');
 
 async function landBranch(options) {
   const top = git(process.cwd(), ['rev-parse', '--show-toplevel'], { allowFailure: true });
@@ -891,6 +895,13 @@ async function landBranch(options) {
     const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks };
     let canFix = options.autofix && process.env.GUARDEX_LAND_FIX_USED !== '1';
     const requiredFocus = new Set();
+    // Never execute command text from a log. Resolve only configured commands.
+    if (process.env.GUARDEX_LAND_FIX_USED === '1') {
+      const retained = JSON.parse(fs.readFileSync(path.join(state, 'fix.log'), 'utf8'));
+      for (const { command } of config.focus) if (retained.includes(focusKey(command))) requiredFocus.add(command);
+      if (requiredFocus.size !== retained.length)
+        throw new Stop(NEEDS_WORK, 'focused checks changed after repair; restart the landing');
+    }
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);
       // Not origin/main as it is now: another session may have fetched a newer one since the merge.
@@ -916,7 +927,7 @@ async function landBranch(options) {
         assertUntouched(root, branch, head);
         openPullRequest(context); // Look up an existing PR for holds; never creates a PR.
         canFix = false;
-        if (!repair(context, checkedBase, head, checks, review)) throw error;
+        if (!repair(context, checkedBase, head, checks, review, requiredFocus)) throw error;
         say('agent repaired the branch; checking the new commit from the start');
         continue;
       }

@@ -573,6 +573,21 @@ const ended = (f) =>
     return fs.readdirSync(land).every((dir) => !readTickets(path.join(land, dir, 'background')).length);
   });
 
+test('a background retry retains a repaired focus check and cannot repair twice', async (t) => {
+  const f = fixture(t);
+  f.pushMain({ 'src/latest.js': 'fixed' });
+  const work = f.branch('work', { 'src/latest.js': 'b', 'src/other.js': 'other' });
+  const mark = f.at('focus-runs');
+  f.git(work, 'config', 'guardex.landFocus', 'src/latest.js echo x >> ' + mark +
+    '; case $(wc -l < ' + mark + ') in 2|3|4) exit 96;; *) exit 1;; esac');
+  assert.equal(f.land(work, '--draft', '--autofix').status, 0);
+  await until(() => f.github().prs[0].comment);
+  await ended(f);
+  assert.equal(f.github().prs[0].isDraft, true);
+  assert.equal(fs.readFileSync(mark, 'utf8').trim().split('\n').length, 5);
+  assert.doesNotMatch(f.github().prs[0].comment, /requesting suggested repairs/);
+});
+
 test('--draft returns before the checks end, and the merge follows', async (t) => {
   const f = fixture(t);
   // Neither provider can finish until both have started.
@@ -736,12 +751,15 @@ test('pending GitHub checks yield the merge turn and need it back before merging
   try {
     await until(() => readTickets(dir).some(({ branch }) => branch === 'work'));
     assert.equal(f.github().prs[0].state, 'OPEN');
+    f.pushMain({ 'sibling.txt': 'landed' });
   } finally {
     ticket.release();
   }
   const done = await result;
   assert.equal(done.status, 0, done.out);
   assert.match(done.out, /ahead: sibling/);
+  assert.equal(f.main('show', 'main:sibling.txt'), 'landed');
+  assert.equal(f.reviews(), 2);
 });
 
 test('checks that the base requires on GitHub are waited for', (t) => {
