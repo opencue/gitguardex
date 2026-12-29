@@ -19,9 +19,12 @@ function submit([host, dir], job) {
     host, 'cd ' + dir + ' && gx land --receive'], {
     input: JSON.stringify(job), encoding: 'utf8', timeout: 60000
   });
-  if (result.status !== 0 || !result.stdout.trim().endsWith('queued ' + job.head))
-    throw new Error('cloud handoff unconfirmed; the job may still merge. Inspect the server queue and PR #' + job.number +
+  if (result.status !== 0 || !result.stdout.trim().endsWith('queued ' + job.head)) {
+    const reason = result.status === 255 ? 'SSH transport failed' :
+      result.error?.code || (result.stderr || '').match(/another cloud worker owns this branch|invalid cloud request or wrong server repository\/base|expected an unheld draft at the submitted commit|worker notification or cleanup still pending|worker target changed|use a dedicated GitHub worker clone/)?.[0] || 'no acknowledgement';
+    throw new Error('cloud handoff unconfirmed (' + reason + '); the job may still merge. Inspect the server queue and PR #' + job.number +
       ' before resubmitting the same draft');
+  }
 }
 
 function key(branch) {
@@ -60,15 +63,17 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
       throw new Error('expected an unheld draft at the submitted commit');
     const file = path.join(dir, key(branch) + '.json');
     const previous = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (previous && (previous.repo !== repo || previous.base !== base || previous.branch !== branch))
+      throw new Error('worker target changed; inspect the existing queue before submitting');
     if (previous?.finished) throw new Error('worker notification or cleanup still pending');
-    const same = previous && previous.repo === repo && previous.base === base && previous.number === number &&
-      (previous.head === head || previous.pushing === head) && !previous.promoted;
+    const same = previous && previous.number === number && (previous.head === head || previous.pushing === head);
     if (!same) save(file, { repo, branch, number, head, base, autofix: autofix === true, attempts: 0 });
-    else if (previous.autofix !== (autofix === true) || previous.promoting || previous.pushing) {
+    else if (previous.autofix !== (autofix === true) || previous.promoted || previous.promoting || previous.pushing) {
       const time = fs.statSync(file).mtime;
       // Only a new, explicit submission of a verified draft can reauthorize
       // promotion. Reconcile a published head without refilling its budget.
       delete previous.promoting;
+      delete previous.promoted;
       delete previous.pushing;
       save(file, { ...previous, head, autofix: autofix === true });
       fs.utimesSync(file, time, time);
@@ -118,9 +123,11 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
     // removal of a named branch, a linked path or a foreign checkout.
     const cleanup = () => {
       if (!fs.existsSync(checkout)) {
-        const registered = git(root, ['worktree', 'list', '--porcelain', '-z']).out.split('\0');
-        if (registered.includes('worktree ' + checkout))
-          git(root, ['worktree', 'remove', '--force', checkout]);
+        const registered = git(root, ['worktree', 'list', '--porcelain', '-z']).out.split('\0\0')
+          .map((record) => record.split('\0')).find(([name]) => name === 'worktree ' + checkout);
+        if (!registered) return;
+        if (!registered.includes('detached')) throw new Error('not a detached registration: ' + checkout);
+        git(root, ['worktree', 'remove', '--force', checkout]);
         return;
       }
       if (fs.realpathSync(checkout) !== checkout ||
