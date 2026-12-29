@@ -173,16 +173,20 @@ function checkInvocation(root, base, command) {
   const remote = /^(?:\.\/)?scripts\/remote-check\.sh((?: --(?:ready|db))*) (?:'([^']+)'|"([^"\\$`]+)")$/.exec(command);
   if (remote) {
     const script = 'scripts/remote-check.sh';
-    const body = git(root, ['show', `${base}:${script}`]).out;
-    return { command: 'bash', args: ['-c', body, script, ...remote[1].split(' ').filter(Boolean), remote[2] ?? remote[3]] };
+    const target = path.join(root, script);
+    const trusted = git(root, ['ls-tree', base, '--', script]).out;
+    if (!trusted.startsWith('100755 blob ') || !fs.existsSync(target) ||
+        fs.realpathSync(target) !== target || !fs.readFileSync(target, 'utf8').trim() ||
+        !trusted.startsWith(`100755 blob ${git(root, ['hash-object', '--no-filters', script]).out}\t`))
+      throw new Stop(78, `not merged. ${script} must be an unchanged executable from the base`);
+    return { command: target, args: [...remote[1].split(' ').filter(Boolean), remote[2] ?? remote[3]] };
   }
   const cloud = /^fcc-worker test -d \. (?:'([^']+)'|"([^"\\$`]+)")$/.exec(command);
   if (cloud) return { command: 'fcc-worker', args: ['test', '-d', root, cloud[1] ?? cloud[2]] };
   return heavyInvocation('bash', ['-c', command]);
 }
 
-async function runCheck(root, base, command, log) {
-  const call = checkInvocation(root, base, command);
+async function runCheck(root, call, command, log) {
   for (let attempt = 1; ; attempt += 1) {
     const env = call.queued ? { GUARDEX_HEAVY_LOCAL: '0', GUARDEX_HEAVY_LAND_CHECK: '1' } : {};
     const code = await execute(call.command, call.args, { cwd: root, log, env });
@@ -517,11 +521,12 @@ function focusedChecks({ root, config }, base, head) {
 }
 
 async function checkGroup({ root, state }, base, commands, prefix) {
-  return Promise.all(commands.map((command, index) => {
+  const jobs = commands.map((command, index) => {
     const log = path.join(state, `${prefix}-${index + 1}.log`);
     fs.rmSync(log, { force: true });
-    return runCheck(root, base, command, log);
-  }));
+    return { command, log, call: checkInvocation(root, base, command) };
+  });
+  return Promise.all(jobs.map(({ call, command, log }) => runCheck(root, call, command, log)));
 }
 
 // Keep the agent off the user's checkout. Only a scoped change on the checked
@@ -535,30 +540,54 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
   }
   if (!findings.length) return false;
   const allowed = new Set(changedFiles(root, base, head).filter((file) =>
-    /\.(?:[cm]?[jt]sx?|py|go|rs|java|rb|php|css|vue|svelte|txt)$/.test(file) &&
-    !/(?:^|[\/._-])(?:__tests__|tests?|specs?|scripts?|ci|gates?|preflight|config|fixtures?|migrations|workflows)(?:[\/._-]|$)/i.test(file) &&
-    !file.startsWith('.')
+    /\.(?:[cm]?[jt]sx?|py|css|vue|svelte|txt)$/.test(file) &&
+    !/test|spec|script|gate|preflight|config|fixture|migration|workflow|(?:^|\/)\.|(?:^|\/)ci\//i.test(file)
   ));
   if (!allowed.size) return false;
   const prompt = fixPrompt(findings) +
     '\nEdit only existing source files changed by this PR. Do not run checks or alter tests or gates. GX will verify the result.\n' +
     JSON.stringify([...allowed]);
   const call = commandForFix(config.reviewer, prompt, { bin: resolveProviderBin(config.reviewer) });
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-land-fix-'));
+  if (config.reviewer === 'claude') call.args.push('--tools', 'Read,Edit,Glob,Grep');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-land-fix-'));
+  const dir = path.join(tmp, 'checkout');
+  const workspace = path.join(tmp, 'files');
   try {
+    fs.mkdirSync(workspace);
     git(root, ['worktree', 'add', '-q', '--detach', dir, head]);
+    // The provider sees only copies of eligible files, never a linked .git directory.
+    for (const file of allowed) {
+      const source = path.join(dir, file);
+      if (!fs.existsSync(source) || fs.realpathSync(source) !== source ||
+          !fs.statSync(source).isFile() || /\b(?:describe|test|it)\s*\(/.test(fs.readFileSync(source, 'utf8'))) {
+        allowed.delete(file);
+        continue;
+      }
+      const target = path.join(workspace, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(source, target);
+    }
+    if (!allowed.size) return false;
     const log = fs.openSync(path.join(state, 'fix.log'), 'w', 0o600);
     let result;
     try {
       result = spawnSync(call.cmd, call.args, {
-        cwd: dir, input: call.input, stdio: ['pipe', log, log], timeout: DEFAULT_FIX_TIMEOUT_MS
+        cwd: workspace, input: call.input, stdio: ['pipe', log, log], timeout: DEFAULT_FIX_TIMEOUT_MS
       });
     } finally {
       fs.closeSync(log);
     }
-    if (result.status !== 0 || git(dir, ['rev-parse', 'HEAD']).out !== head ||
-        git(dir, ['branch', '--show-current']).out || git(dir, ['ls-files', '--others', '--exclude-standard']).out)
-      return false;
+    if (result.status !== 0) return false;
+    const outputs = new Set(fs.readdirSync(workspace, { recursive: true }));
+    for (const file of allowed) if (!outputs.has(file)) return false;
+    for (const file of outputs) {
+      const source = path.join(workspace, file);
+      const stat = fs.lstatSync(source);
+      if (stat.isDirectory()) continue;
+      if (!allowed.has(file) || !stat.isFile() || stat.nlink !== 1 || fs.realpathSync(source) !== source)
+        return false;
+      fs.copyFileSync(source, path.join(dir, file));
+    }
     git(dir, ['add', '-u']);
     const tree = git(dir, ['write-tree']).out;
     const changes = lines(git(dir, ['diff', '--raw', '--no-renames', head, tree]).out);
@@ -573,8 +602,12 @@ function repair({ root, branch, config, state }, base, head, checks, review) {
     git(root, ['merge', '--ff-only', fixed]);
     return true;
   } finally {
-    const removed = git(root, ['worktree', 'remove', '--force', dir], { allowFailure: true });
-    if (!removed.ok && fs.existsSync(dir)) fs.rmdirSync(dir);
+    try {
+      git(root, ['worktree', 'remove', '--force', dir], { allowFailure: true });
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      console.error(`Could not clean temporary repair files: ${tmp}`);
+    }
   }
 }
 
@@ -833,10 +866,12 @@ async function landBranch(options) {
       let review = { skipped: true, findings: [] };
       if (checks.every(({ code }) => code === 0)) {
         assertUntouched(root, branch, head);
-        [review, checks] = await Promise.all([
+        const results = await Promise.allSettled([
           runReview({ ...context, baseRef: checkedBase, head }),
           checkGroup(context, checkedBase, config.checks, 'check')
         ]);
+        for (const result of results) if (result.status === 'rejected') throw result.reason;
+        [review, checks] = results.map((result) => result.value);
       }
       try {
         report(checks, review);

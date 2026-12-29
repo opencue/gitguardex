@@ -77,6 +77,7 @@ const fs = require('fs');
 const base = process.env.FAKE_REVIEW;
 const prompt = fs.readFileSync(0, 'utf8') + process.argv.join(' ');
 if (prompt.includes('gitguardex-code-assist in FIX mode')) {
+  if (fs.existsSync('.git')) process.exit(1);
   fs.appendFileSync(base + '.fixes', 'x');
   fs.writeFileSync(fs.existsSync(base + '.foreign') ? 'a.txt' : 'b.txt', 'fixed');
   fs.writeFileSync(base, '{"findings":[]}');
@@ -326,12 +327,17 @@ test('a failed focus stops the full gate and never approves a review', (t) => {
 test('remote-only land uses the checked base launcher and refuses chained wrappers', (t) => {
   const f = fixture(t, { remoteOnly: true });
   const launcher = 'scripts/remote-check.sh';
-  f.pushMain({ [launcher]: 'test "$1" = --ready && test "$2" = "npm test"\n' });
-  const work = f.branch('work', { [launcher]: 'exit 42\n', 'b.txt': 'b' });
+  f.pushMain({ [launcher]: '#!/bin/bash\ntest -f "${BASH_SOURCE[0]}" && test "$1" = --ready && test "$2" = "npm test"\n' });
+  fs.chmodSync(path.join(f.repo, launcher), 0o755);
+  f.commit(f.repo, {}, 'enable remote launcher');
+  f.git(f.repo, 'push', '-q', 'origin', 'main');
+  const work = f.branch('work', { 'b.txt': 'b' });
   const check = 'scripts/remote-check.sh --ready "npm test"';
   f.git(work, 'config', 'guardex.landCheck', check + ' && ' + check);
   assert.equal(f.land(work).status, 78);
   f.git(work, 'config', 'guardex.landCheck', check);
+  const other = f.branch('other', { [launcher]: '#!/bin/bash\nexit 0\n' });
+  assert.equal(f.land(other).status, 78);
   const result = f.land(work);
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
@@ -370,6 +376,13 @@ test('--autofix rejects edits outside the PR without touching the original check
   assert.equal(f.land(work, '--autofix', '--check', 'false').status, 1);
   assert.equal(f.git(work, 'rev-parse', 'HEAD'), before);
   assert.equal(f.git(work, 'status', '--porcelain'), '');
+});
+
+test('a change confined to tests cannot be auto-repaired', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'widget.test.js': 'a', 'LoginTest.java': 'b' });
+  assert.equal(f.land(work, '--autofix', '--check', 'false').status, 1);
+  assert.equal(fs.existsSync(f.at('review.json.fixes')), false);
 });
 
 test('a persistent failure gets a single repair and cannot merge', (t) => {
