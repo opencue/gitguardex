@@ -198,13 +198,14 @@ function coversRange({ lineMap, hunks }, finding) {
     hunk.path === finding.path && hunk.start <= startLine && line < hunk.end);
 }
 
-function intersects(lines, { line, startLine }) {
-  if (!lines) return false;
-  if (lines.has(line) || lines.has(startLine)) return true;
+function intersectingLine(lines, { line, startLine }) {
+  if (!lines) return 0;
+  if (lines.has(line)) return line;
+  if (lines.has(startLine)) return startLine;
   if (startLine && startLine < line) {
-    for (const n of lines) if (startLine < n && n < line) return true;
+    for (const n of lines) if (startLine < n && n < line) return n;
   }
-  return false;
+  return 0;
 }
 
 // Normalize against what each reviewer actually saw. Use the strongest
@@ -247,10 +248,11 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
         finding = mapped;
       }
       const anchored = coversRange(batch, finding);
-      const deleted = finding.side === 'LEFT' || (finding.side !== 'RIGHT' &&
-        ((!anchored && intersects(removed, finding)) || intersects(deletedLines.get(finding.path), finding)));
+      const deletedLine = finding.side === 'LEFT' ? finding.line : finding.side !== 'RIGHT' &&
+        ((!anchored && intersectingLine(removed, finding)) || intersectingLine(deletedLines.get(finding.path), finding));
+      const deleted = Boolean(deletedLine);
       const fragments = deleted ? batch.leftFragments : batch.fragments;
-      const partial = intersects(fragments.get(finding.path), finding);
+      const partial = intersectingLine(fragments.get(finding.path), finding);
       if (partial && (deleted || anchored)) {
         const key = JSON.stringify([deleted, anchored, finding.path, finding.side,
           finding.startLine, finding.line, finding.severity,
@@ -261,7 +263,7 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
       if (deleted) {
         // A left-side number must never attach to an unrelated RIGHT line.
         findings.push({ ...finding, line: 0, startLine: 0, suggestion: '',
-          message: 'Deleted line ' + finding.line + ': ' + finding.message });
+          message: 'Deleted line ' + deletedLine + ': ' + finding.message });
       } else {
         findings.push(partial || !anchored ? { ...finding, suggestion: '' } : finding);
       }

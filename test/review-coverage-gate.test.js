@@ -246,10 +246,11 @@ test('unsplit hunks protect deletions on either side of an unrelated insertion',
 
 test('an ambiguous range cannot edit through an interior deleted coordinate', () => {
   const diff = 'diff --git a/app.js b/app.js\n@@ -1,4 +1,3 @@\n first\n-guard();\n second\n third\n';
-  const findings = [undefined, 'RIGHT'].map((side) =>
-    ({ path: 'app.js', startLine: 1, line: 3, side, suggestion: 'edit' }));
+  const findings = [[1, undefined], [2, undefined], [1, 'RIGHT']].map(([startLine, side]) =>
+    ({ path: 'app.js', startLine, line: 3, side, message: 'range', suggestion: 'edit' }));
   assert.deepEqual(combineReviewBatches([diff], [{ findings }], []).findings
-    .map(({ line, suggestion }) => [line, suggestion]), [[0, ''], [3, 'edit']]);
+    .map(({ startLine, line, message, suggestion }) => [startLine, line, message, suggestion]),
+    [[0, 0, 'Deleted line 2: range', ''], [0, 0, 'Deleted line 2: range', ''], [1, 3, 'range', 'edit']]);
 });
 
 test('a later deletion protects earlier ambiguous suggestions but not explicit RIGHT edits', () => {
