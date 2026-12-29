@@ -53,6 +53,26 @@ test('a minified line keeps every character, its path and its anchor, without a 
   assert.equal(evaluateReviewGate(findings).clean, false);
 });
 
+test('replacement batches retain the entire deletion even beyond the trailing excerpt', () => {
+  const deletion = '-if (!allowed) return;\n-' + 'x'.repeat(2_000) + '\n';
+  const diff = fileDiff('app.js', 'y'.repeat(360_000))
+    .replace('@@ -1 +1 @@\n-old\n', '@@ -1,2 +1 @@\n' + deletion);
+  const chunks = splitDiffForReview(diff, 180_000);
+  assert.ok(chunks.length > 2);
+  for (const part of chunks.slice(1)) {
+    assert.ok(part.length <= 180_000);
+    assert.ok(part.includes(JSON.stringify(deletion)));
+    assert.match(part, /@@ -2,0 \+1,1 @@/);
+  }
+});
+
+test('an unrepresentable replacement fails closed while a pure deletion can still split', () => {
+  const deletion = '-' + 'x'.repeat(180_000) + '\n';
+  const header = 'diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n';
+  assert.equal(splitDiffForReview(header + '@@ -1 +1 @@\n' + deletion + '+new\n', 180_000), null);
+  assert.ok(splitDiffForReview(header + '@@ -1 +0,0 @@\n' + deletion, 180_000).length > 1);
+});
+
 test('split hunks retain old and new counters, context, literal headers and later hunks', () => {
   const first = fileDiff('app.js', 'first').replace('@@ -1 +1 @@', '@@ -4,2 +9,4 @@');
   const diff = first + ' context\n+++ b/literal\n+' + 'a'.repeat(350) + '\n@@ -21 +42 @@\n-a\n+b\n';

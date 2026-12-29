@@ -25,7 +25,7 @@ function splitLargeFile(section, maxChars, chunks, partial) {
     const split = header.length + hunk.length > maxChars;
     const available = maxChars - header.length - 64 - label.length;
     const contextBudget = available >= 256 ? Math.min(1024, Math.floor(available / 4)) : 0;
-    const room = available - contextBudget;
+    let room = available - contextBudget;
     // Bound amplification when metadata is repeated in every request.
     if (split && room < Math.max(40, maxChars / 4)) return false;
     // A zero-count range points *before* the cursor.
@@ -37,6 +37,14 @@ function splitLargeFile(section, maxChars, chunks, partial) {
     let added = 0;
     let body = '';
     let context = '';
+    let deletionStart = -1;
+    let replacement = '';
+    function includeDeletion() {
+      if (!replacement || body) return true;
+      if (context !== replacement) context = replacement + context;
+      room = available - Math.max(contextBudget, context.length);
+      return room >= Math.max(40, maxChars / 4);
+    }
     function flush(offset, advance = true) {
       let title = label;
       if (offset !== undefined) {
@@ -47,6 +55,8 @@ function splitLargeFile(section, maxChars, chunks, partial) {
       const right = added ? next : next - 1;
       const range = '@@ -' + left + ',' + removed + ' +' + right + ',' + added + ' @@';
       chunks.push(header + range + title + context + '\n' + body);
+      room = available - contextBudget;
+      context = '';
       // The next reviewer sees both sides of the boundary. Keep this excerpt
       // outside the diff body so it creates no competing anchors or edits.
       if (contextBudget) {
@@ -72,10 +82,24 @@ function splitLargeFile(section, maxChars, chunks, partial) {
       const prefix = text[0];
       const left = Number(prefix !== '+');
       const right = Number(prefix !== '-');
+      if (split && prefix !== '+') {
+        replacement = '';
+        if (prefix !== '-') deletionStart = -1;
+        else if (deletionStart < 0) deletionStart = row.index;
+      } else if (split && deletionStart >= 0) {
+        // A trailing excerpt cannot establish what a replacement removed.
+        const deletion = hunk.slice(deletionStart, row.index);
+        if (body && deletion.length > body.length) flush();
+        const tag = contextBudget ? ' [preceding context only: ' : ' [removed: ';
+        replacement = tag + JSON.stringify(deletion) + ']';
+        deletionStart = -1;
+      }
       if (split && body && body.length + line.length > room) flush();
+      if (!includeDeletion()) return false;
       if (split && line.length > room) {
         // A minified line may span many requests. Keep one real line number.
         for (let start = 1; start < text.length;) {
+          if (start > 1 && !includeDeletion()) return false;
           let end = Math.min(text.length, start + room - suffix.length - 1);
           if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
           body = prefix + text.slice(start, end) + (end === text.length ? suffix : '');
