@@ -61,12 +61,16 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
     const file = path.join(dir, key(branch) + '.json');
     const previous = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8'));
     if (previous?.finished) throw new Error('worker notification or cleanup still pending');
-    const same = previous && previous.repo === repo && previous.base === base && previous.head === head &&
-      previous.number === number && !previous.finished && !previous.promoted;
+    const same = previous && previous.repo === repo && previous.base === base && previous.number === number &&
+      (previous.head === head || previous.pushing === head) && !previous.promoted;
     if (!same) save(file, { repo, branch, number, head, base, autofix: autofix === true, attempts: 0 });
-    else if (previous.autofix !== (autofix === true)) {
+    else if (previous.autofix !== (autofix === true) || previous.promoting || previous.pushing === head) {
       const time = fs.statSync(file).mtime;
-      save(file, { ...previous, autofix: autofix === true });
+      // Only a new, explicit submission of a verified draft can reauthorize
+      // promotion. Reconcile a published head without refilling its budget.
+      delete previous.promoting;
+      if (previous.pushing === head) delete previous.pushing;
+      save(file, { ...previous, head, autofix: autofix === true });
       fs.utimesSync(file, time, time);
     }
     console.log('queued ' + head);

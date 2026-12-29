@@ -299,6 +299,42 @@ test('a stale draft response after promotion waits for confirmation without prom
   assert.equal(f.github().prs[0].state, 'MERGED');
 });
 
+test('explicit draft resubmission reconciles an unconfirmed push without resetting attempts', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...job, head: f.main('rev-parse', 'main'),
+    pushing: job.head, attempts: 4 }));
+  assert.equal(f.submit().status, 0);
+  const confirmed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(confirmed.head, job.head);
+  assert.equal(confirmed.attempts, 4);
+  assert.equal(confirmed.pushing, undefined);
+  fs.writeFileSync(file, JSON.stringify({ ...confirmed, promoting: true }));
+  assert.equal(f.submit().status, 0);
+  const renewed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(renewed.promoting, undefined);
+  assert.equal(renewed.attempts, 4);
+});
+
+test('a stale PR after a worker push waits for the Git ref and PR to agree', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const prior = f.main('rev-parse', 'main');
+  fs.writeFileSync(file, JSON.stringify({ ...job, head: prior, pushing: job.head }));
+  const data = f.github();
+  data.prs[0].headRefOid = prior;
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.watch().status, 96);
+  assert.equal(f.reviews(), 0);
+  data.prs[0].headRefOid = job.head;
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+});
+
 test('a worker never re-promotes a draft withdrawn after readiness', (t) => {
   const f = cloudFixture(t);
   const file = f.record();
