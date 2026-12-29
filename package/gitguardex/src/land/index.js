@@ -1053,6 +1053,7 @@ async function landBranch(options, cwd = process.cwd()) {
     let record = fs.existsSync(marker) ? JSON.parse(fs.readFileSync(marker, 'utf8')) : undefined;
     let history = record;
     const ancestors = new Set();
+    const lineage = [];
     while (record !== undefined) {
       if (!record || typeof record !== 'object' || !Array.isArray(record.retained))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
@@ -1087,6 +1088,7 @@ async function landBranch(options, cwd = process.cwd()) {
           delete record.pendingAt;
           writeRepairMarker(marker, history);
         }
+        if (!ancestors.has(fixed)) lineage.push(record);
         ancestors.add(fixed);
         used = Math.max(used, repairs, ancestors.size);
         const remaining = new Set(retained);
@@ -1097,6 +1099,9 @@ async function landBranch(options, cwd = process.cwd()) {
       }
       record = record.previous;
     }
+    // A rewritten branch starts a different lineage. Carry only reachable
+    // repairs into the next marker, newest first, not every prior rewrite.
+    history = lineage.reduceRight((previous, entry) => ({ ...entry, previous }), undefined);
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);
       // Not origin/main as it is now: another session may have fetched a newer one since the merge.

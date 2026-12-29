@@ -923,6 +923,11 @@ test('remote-only land never falls back to running the check locally', (t) => {
 test('three repairs each require another check and cannot be refilled by restarting', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'b' });
+  const other = f.branch('other', { 'old.txt': 'old' });
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify({ fixed: f.git(other, 'rev-parse', 'HEAD'), retained: [], repairs: 3 }));
   fs.writeFileSync(f.at('review.json.steps'), '');
   f.git(work, 'config', 'guardex.landFixLimit', '3');
   const attempt = () => f.land(work, '--autofix', '--check', 'echo x >> ' + f.at('runs') + '; false');
@@ -931,11 +936,10 @@ test('three repairs each require another check and cannot be refilled by restart
   assert.equal(fs.readFileSync(f.at('runs'), 'utf8'), 'x\nx\nx\nx\n');
   assert.equal(attempt().status, 1);
   assert.equal(fs.readFileSync(f.at('review.json.steps'), 'utf8'), 'xxx');
-  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
-  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
   const saved = JSON.parse(fs.readFileSync(marker, 'utf8'));
   assert.equal(saved.previous.repairs, 2);
   assert.equal(saved.previous.previous.repairs, 1);
+  assert.equal(saved.previous.previous.previous, undefined);
   // An interrupted fast-forward can leave an unreachable (even pruned)
   // commit above the applied marker. It must not restore the fix budget.
   const missing = { fixed: 'f'.repeat(40), retained: [], previous: saved };
