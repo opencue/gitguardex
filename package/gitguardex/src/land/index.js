@@ -572,11 +572,11 @@ async function mergePullRequest(context, checkedBase, head) {
     if (!merge.ok) {
       moved = movedUnder(context, checkedBase, head);
       if (moved) return { moved };
+      await assertGoing();
       // Also after an hour of waiting: somebody may have put it on hold or sent it elsewhere.
       const now = openPullRequest(context);
       if (options.smart && now?.headRefOid !== head)
         throw new Stop(NEEDS_WORK, 'The reviewed PR head changed before merge');
-      await assertGoing();
       if (now?.isDraft) {
         if (context.worker) {
           context.worker.promoting = true;

@@ -177,10 +177,9 @@ async function parallel(job, local = localReview, external = publicReview) {
     })
   );
   const failed = results.findIndex((r) => r.status === 'rejected');
-  const reviews = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
-  const report = reviews.length && combine(reviews, job);
-  if (report && job.rejection?.blockSeverities) persist(report);
   if (failed >= 0) throw new Error((providers[failed] || 'OpenRouter') + ' review incomplete');
+  const report = combine(results.map((r) => r.value), job);
+  if (job.rejection?.blockSeverities) persist(report);
   return report;
 }
 

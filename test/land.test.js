@@ -1006,6 +1006,37 @@ test('smart land leaves the draft untouched when rejected during the merge wait'
   assert.equal(f.github().prs[0].state, 'OPEN');
 });
 
+for (const [change, expected] of [
+  [{ body: 'guardex:merge-hold' }, /on hold/],
+  [{ headRefOid: 'other' }, /head changed before merge/]
+]) {
+  test('smart land keeps the draft when the promotion wait changes ' + Object.keys(change)[0], (t) => {
+    const f = fixture(t);
+    const work = f.branch('work', { 'src/latest.js': 'fixed' });
+    cleanSmartReview(f, `
+      if (process.argv[1] === ${JSON.stringify(cli)}) {
+        const timers = require('node:timers/promises');
+        const sleep = timers.setTimeout;
+        let waits = 0;
+        timers.setTimeout = async (ms, ...args) => {
+          const result = await sleep(ms, ...args);
+          if (ms === 0 && ++waits === 2) {
+            const fs = require('node:fs');
+            const file = process.env.FAKE_GH;
+            const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+            Object.assign(data.prs[0], ${JSON.stringify(change)});
+            fs.writeFileSync(file, JSON.stringify(data));
+          }
+          return result;
+        };
+      }
+    `);
+    const result = f.land(work, '--smart', '--check', 'true');
+    assert.match(result.stderr, expected);
+    assert.equal(f.github().prs[0].isDraft, true);
+  });
+}
+
 test('smart land shares a check-only repair parent even after successful cleanup', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'broken' });

@@ -88,6 +88,11 @@ test('a completed smart batch persists blockers before a later batch fails', asy
   await parallel(job, review);
   assert.equal(store.has(tree), false);
   job.rejection.blockSeverities = ['high'];
+  await assert.rejects(parallel(job, async (_, provider) => {
+    if (provider === 'claude') throw new Error('offline');
+    return review();
+  }), /incomplete/);
+  assert.equal(store.has(tree), false);
   await parallel(job, async (_, provider) => ({
     findings: [{ ...bug, severity: provider === 'claude' ? 'critical' : 'high' }]
   }));
@@ -238,6 +243,17 @@ function gate(commonDir, { tree, flags = [], clean = false, duringReview } = {})
 test('fresh heads continue past five repairs; repeated trees never merge', (t) => {
   assert.equal(gate(gateDirectory(t)).reviewedHeadSha, 'head-6');
   assert.throws(() => gate(gateDirectory(t), { tree: 'unchanged' }), /already blocked/);
+});
+
+test('smart finish retries a published blocker after evidence publication fails', (t) => {
+  const dir = gateDirectory(t);
+  const store = require('../package/gitguardex/src/review/smart').rejectedTrees(dir, 42);
+  assert.throws(() => gate(dir, { duringReview() {
+    store.add('head-0');
+    throw new Error('publication failed');
+  } }), /publication failed/);
+  assert.throws(() => gate(dir, { clean: true }), /already blocked/);
+  assert.equal(gate(dir).reviewedHeadSha, 'head-6');
 });
 
 test('smart finish remembers rejected trees across restarts including the last allowed round', (t) => {

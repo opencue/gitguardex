@@ -533,14 +533,15 @@ function enforceReviewGate(
   const blockedTrees = options.smart
     ? require('../review/smart').rejectedTrees((deps.commonGitDirectory || commonGitDirectory)(repoRoot), prNumber)
     : new Set();
-  function assertNotRejected(head) {
+  function assertNotRejected(head, allowRepair = false) {
     if (!options.smart) return;
     const tree = treeSha(fixCwd, head);
     if (!tree) throw new Error('Cannot track smart repair progress; refusing to continue.');
-    if (blockedTrees.has(tree))
+    if (!allowRepair && blockedTrees.has(tree))
       throw new Error('review gate: file content already blocked by review. Change the tree before retrying.');
   }
-  assertNotRejected(initialHeadSha);
+  // The published head can be reviewed again to obtain a repair, never accepted unchanged.
+  assertNotRejected(initialHeadSha, maxFixRounds > 0);
   const previousBugHunter = new Set();
   const findingIdentity = ({ path, line, message }) => JSON.stringify([path, line, message]);
   const repairedPaths = new Set();
