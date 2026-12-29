@@ -269,6 +269,27 @@ test('a later submission replaces a dirty retry checkout even after a rebase', (
   assert.equal(f.main('show', 'main:b.txt'), 'next');
 });
 
+for (const mode of ['named', 'detached', 'unregistered']) {
+  test('missing worker checkout cleanup: ' + mode, (t) => {
+    const f = cloudFixture(t);
+    const file = f.record();
+    const checkout = path.join(file.slice(0, -5), 'checkout');
+    const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({ ...job, finished: true }));
+    if (mode !== 'unregistered') {
+      const args = mode === 'named' ? ['-b', 'user-kept'] : ['--detach'];
+      f.git(f.server, 'worktree', 'add', '-q', ...args, checkout, 'HEAD');
+      fs.renameSync(checkout, f.at('removed-checkout'));
+    }
+    const result = f.watch();
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    const listed = f.git(f.server, 'worktree', 'list', '--porcelain', '-z').split('\0');
+    assert.equal(listed.includes('worktree ' + checkout), mode === 'named');
+    assert.equal(fs.existsSync(file), mode === 'named');
+    assert.equal(f.reviews(), 0);
+  });
+}
+
 test('retry removes generated files; locked terminal cleanup retries without merging twice', (t) => {
   const f = cloudFixture(t);
   const file = f.record();
