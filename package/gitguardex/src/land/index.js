@@ -701,6 +701,8 @@ function writeRepairMarker(marker, value) {
 
 function repair(context, base, head, checks, review, requiredFocus, repairs, previous, parentTree) {
   const { root, branch, config, state, worker, checkpoint, rejectedTrees } = context;
+  // Failed checks can be transient. Only a review verdict rejects content for good.
+  const reviewRejected = review.primaryBlocked || (review.hunter && review.hunter !== 'clean');
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
@@ -789,6 +791,7 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
     if (context.smart) {
       record.smart = true;
       record.pr = context.smart.pr;
+      if (!reviewRejected) record.checksOnly = true;
     }
     writeRepairMarker(marker, { ...record, pendingAt: head });
     const priorCount = worker?.repairs ?? 0;
@@ -801,7 +804,7 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
     }
     try {
       git(root, ['merge', '--ff-only', fixed]);
-      context.sharedRejections?.add(parentTree);
+      if (reviewRejected) context.sharedRejections?.add(parentTree);
       writeRepairMarker(marker, record);
       if (worker) {
         delete worker.repairPending;
@@ -1189,7 +1192,7 @@ async function landBranch(options, cwd = process.cwd()) {
       }
       // Older markers only identify the rejected tree through the repair's
       // parent. A rewind changes the budget, but not that rejection.
-      if (context.rejectedTrees && (ancestry.ok || (ancestry.status === 1 && !record.pendingAt))) {
+      if (context.rejectedTrees && record.checksOnly !== true && (ancestry.ok || (ancestry.status === 1 && !record.pendingAt))) {
         const tree = git(root, ['rev-parse', fixed + '^1^{tree}']).out;
         parents.push({ tree, record });
         context.rejectedTrees.add(tree);
@@ -1264,7 +1267,7 @@ async function landBranch(options, cwd = process.cwd()) {
         history = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, history, tree);
         historySize++;
         if (!history) throw error;
-        context.rejectedTrees?.add(tree);
+        context.rejectedTrees?.add(tree); // Stops a repair cycle in this run only.
         used++;
         if (options.smart) round--; // A repair is not a base-movement retry.
         say('agent repaired the branch; checking the new commit from the start');

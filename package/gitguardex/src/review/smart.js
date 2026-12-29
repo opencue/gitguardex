@@ -112,7 +112,9 @@ async function publicReview({ pr, head, base, diff, timeout }, request = fetch) 
   if (choice?.finish_reason !== 'stop') throw new Error('Incomplete OpenRouter review');
   const raw = JSON.parse(choice.message.content);
   const { normalizeFindings } = require('./pull-request');
+  const { parseDiffLineMap, isAnchored } = require('./diff');
   const findings = normalizeFindings(choice.message.content);
+  const lineMap = parseDiffLineMap(verified.join(''));
   if (
     !Array.isArray(raw?.findings) ||
     raw.findings.length !== findings.length ||
@@ -123,7 +125,9 @@ async function publicReview({ pr, head, base, diff, timeout }, request = fetch) 
         typeof f.message !== 'string' ||
         !Number.isSafeInteger(f.line) ||
         f.line <= 0
-    )
+    ) ||
+    // A location outside the reviewed diff is no evidence for a lasting rejection.
+    findings.some((f) => !isAnchored(lineMap, f))
   )
     throw new Error('Invalid OpenRouter review');
   return { findings };

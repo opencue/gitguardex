@@ -174,6 +174,7 @@ test('external review uses only anonymously verified published source and a free
     timeout: 5000
   };
   let published = job.diff;
+  let content = '{"findings":[]}';
   const request = async (url, opts) => {
     if (url.startsWith('https://api.github.com/')) {
       assert.equal(opts.headers.Authorization, undefined);
@@ -193,7 +194,7 @@ test('external review uses only anonymously verified published source and a free
     return {
       ok: true,
       json: async () => ({
-        choices: [{ finish_reason: 'stop', message: { content: '{"findings":[]}' } }]
+        choices: [{ finish_reason: 'stop', message: { content } }]
       })
     };
   };
@@ -213,6 +214,18 @@ test('external review uses only anonymously verified published source and a free
   );
   assert.deepEqual(await publicReview(job, request), { findings: [] });
   assert.equal(sent, 2);
+  published = 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-old\n+new\n';
+  job.diff = published;
+  for (const [path, line, valid] of [
+    ['a.js', 1, true],
+    ['a.js', 2, false],
+    ['missing.js', 1, false]
+  ]) {
+    content = JSON.stringify({ findings: [{ ...bug, path, line }] });
+    const review = publicReview(job, request);
+    if (valid) assert.equal((await review).findings[0].message, bug.message);
+    else await assert.rejects(review, /Invalid OpenRouter review/);
+  }
 });
 
 function gateDirectory(t) {
@@ -267,10 +280,16 @@ test('fresh heads continue past five repairs; repeated trees never merge', (t) =
 test('smart finish retries a published blocker after evidence publication fails', (t) => {
   const dir = gateDirectory(t);
   const store = require('../package/gitguardex/src/review/smart').rejectedTrees(dir, 42);
-  assert.throws(() => gate(dir, { duringReview() {
-    store.add('head-0');
-    throw new Error('publication failed');
-  } }), /publication failed/);
+  assert.throws(
+    () =>
+      gate(dir, {
+        duringReview() {
+          store.add('head-0');
+          throw new Error('publication failed');
+        }
+      }),
+    /publication failed/
+  );
   assert.throws(() => gate(dir, { clean: true }), /already blocked/);
   assert.equal(gate(dir).reviewedHeadSha, 'head-6');
 });

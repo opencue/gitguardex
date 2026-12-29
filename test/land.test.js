@@ -1060,7 +1060,7 @@ for (const [change, expected] of [
   });
 }
 
-test('smart land shares a check-only repair parent even after successful cleanup', (t) => {
+test('smart land does not reject content for a check-only repair', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'broken' });
   const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
@@ -1077,8 +1077,29 @@ test('smart land shares a check-only repair parent even after successful cleanup
   `);
   const result = f.land(work, '--smart', '--check', 'grep -q fixed src/latest.js');
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.equal(fs.readFileSync(f.at('at-repair'), 'utf8'), 'true');
-  assert.ok(fs.existsSync(rejected));
+  assert.equal(fs.readFileSync(f.at('at-repair'), 'utf8'), 'false');
+  assert.equal(fs.existsSync(rejected), false);
+});
+
+test('smart restart accepts a restored check-only parent but not a review-rejected one', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'original' });
+  const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
+  f.git(work, 'switch', '-q', '-c', 'repair');
+  f.commit(work, { 'src/latest.js': 'fixed' }, 'last repair');
+  const fixed = f.git(work, 'rev-parse', 'HEAD');
+  f.git(work, 'switch', '-q', 'work');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  cleanSmartReview(f);
+  const record = { fixed, retained: [], smart: true, pr: 1 };
+  fs.writeFileSync(marker, JSON.stringify(record));
+  assert.match(f.land(work, '--smart', '--check', 'true').stderr, /Smart landing would repeat a rejected tree/);
+  fs.writeFileSync(marker, JSON.stringify({ ...record, checksOnly: true }));
+  const result = f.land(work, '--smart', '--check', 'true');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree)), false);
 });
 
 test('smart land rechecks requested changes after promotion', (t) => {
