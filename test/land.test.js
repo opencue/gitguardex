@@ -1816,6 +1816,7 @@ test('the reviewer is told of every changed file and measured by the rules of th
 test('missing rules do not stop a landing, too long ones do not reach the base', (t) => {
   const f = fixture(t);
   f.git(f.repo, 'config', 'guardex.landReviewRules', 'rules.md');
+  assert.equal(f.land(f.branch('huge', { 'rules.md': 'x'.repeat(12_001) })).status, 3);
   const first = f.land(f.branch('first', { 'rules.md': 'One rule.\n' }));
   assert.equal(first.status, 0);
   assert.match(first.stdout + first.stderr, /rules\.md is not on the base/);
@@ -1823,6 +1824,7 @@ test('missing rules do not stop a landing, too long ones do not reach the base',
   assert.equal(long.status, 3);
   assert.match(long.stdout + long.stderr, /longer than 12000 characters/);
   f.pushMain({ 'rules.md': 'x'.repeat(12_001) });
+  assert.equal(f.land(f.branch('other', { 'b.txt': 'b\n' })).status, 0);
   assert.equal(f.land(f.branch('short', { 'rules.md': 'Short.\n' })).status, 0);
 });
 
