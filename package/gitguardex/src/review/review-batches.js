@@ -5,32 +5,45 @@ const {
   normalizeImpactFollowUp
 } = require('../pull-request/value-history');
 
-// Prefer whole files. For an oversized file repeat its metadata, then keep
-// complete hunks together whenever possible. Never guess where a hunk starts.
-function splitLargeFile(section, maxChars) {
+// Paths and labels come from the diff. Track synthetic fragments out of band:
+// a heading copied from source must never suppress unrelated suggestions.
+const fragments = new WeakMap();
+
+// Prefer whole hunks. Only rewrite the counters where a hunk has to be split.
+function splitLargeFile(section, maxChars, chunks, partial) {
   const [header, ...hunks] = section.split(/(?<=\n)(?=@@ -)/);
-  if (!hunks.length || header.length >= maxChars) return null;
-  const chunks = [];
+  if (!hunks.length || header.length > maxChars / 2) return false;
   let chunk = header;
   for (const hunk of hunks) {
+    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@([^\n]*)\n/.exec(hunk);
+    if (!match) return false;
     if (chunk.length + hunk.length > maxChars && chunk !== header) {
       chunks.push(chunk);
       chunk = header;
     }
-    if (header.length + hunk.length <= maxChars) {
-      chunk += hunk;
-      continue;
-    }
-    const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@([^\n]*)\n/.exec(hunk);
-    if (!match) return null;
-    let old = Number(match[1]);
-    let next = Number(match[2]);
+    const label = match[5];
+    const split = header.length + hunk.length > maxChars;
+    const room = maxChars - header.length - 64 - label.length;
+    // Bound amplification when metadata is repeated in every request.
+    if (split && room < Math.max(40, maxChars / 4)) return false;
+    // A zero-count range points *before* the cursor.
+    const firstOld = Number(match[1]) + Number(match[2] === '0');
+    const firstNew = Number(match[3]) + Number(match[4] === '0');
+    let old = firstOld;
+    let next = firstNew;
     let removed = 0;
     let added = 0;
     let body = '';
-    const flush = (label = match[3], advance = true) => {
-      const range = `@@ -${old},${removed} +${next},${added} @@${label}\n`;
-      chunks.push(header + range + body);
+    function flush(offset, advance = true) {
+      let title = label;
+      if (offset !== undefined) {
+        partial.add(chunks.length);
+        title = ' [partial line at ' + offset + ']' + label;
+      }
+      const left = removed ? old : old - 1;
+      const right = added ? next : next - 1;
+      const range = '@@ -' + left + ',' + removed + ' +' + right + ',' + added + ' @@';
+      chunks.push(header + range + title + '\n' + body);
       if (advance) {
         old += removed;
         next += added;
@@ -38,38 +51,42 @@ function splitLargeFile(section, maxChars) {
       removed = 0;
       added = 0;
       body = '';
-    };
-    // Reserve room for four counters and a label. A minified line may be
-    // larger than the entire prompt. Its fragments share one real line number.
-    const room = maxChars - header.length - 64 - match[3].length;
-    if (room < 4) return null;
-    for (const row of hunk.slice(match[0].length).matchAll(/[^\n]*\n|[^\n]+$/g)) {
-      const line = row[0];
-      if (body && body.length + line.length > room) flush();
-      const prefix = line[0];
-      if (!['+', '-', ' ', '\\'].includes(prefix)) return null;
-      if (line.length > room) {
-        let start = 1;
-        while (start < line.length) {
-          let end = Math.min(line.length, start + room - 1);
-          if (end === line.length - 1 && line.endsWith('\n')) end--;
-          if (end < line.length && /[\uD800-\uDBFF]/.test(line[end - 1])) end--;
-          body = prefix + line.slice(start, end);
-          removed = Number(prefix === '-' || prefix === ' ');
-          added = Number(prefix === '+' || prefix === ' ');
-          flush(` [partial line at ${start - 1}]${match[3]}`, end === line.length);
+    }
+    // Consume the "no newline" marker together with its source line.
+    const rows = /([ +\-][^\n]*)(\n(?:\\ No newline at end of file(?:\n|$))?|$)/y;
+    rows.lastIndex = match[0].length;
+    while (rows.lastIndex < hunk.length) {
+      const row = rows.exec(hunk);
+      if (!row) return false;
+      const [line, text, suffix] = row;
+      const prefix = text[0];
+      const left = Number(prefix !== '+');
+      const right = Number(prefix !== '-');
+      if (split && body && body.length + line.length > room) flush();
+      if (split && line.length > room) {
+        // A minified line may span many requests. Keep one real line number.
+        for (let start = 1; start < text.length;) {
+          let end = Math.min(text.length, start + room - suffix.length - 1);
+          if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+          body = prefix + text.slice(start, end) + (end === text.length ? suffix : '');
+          removed = left;
+          added = right;
+          flush(start - 1, end === text.length);
           start = end;
         }
       } else {
-        body += line;
-        if (prefix === '-' || prefix === ' ') removed++;
-        if (prefix === '+' || prefix === ' ') added++;
+        if (split) body += line;
+        removed += left;
+        added += right;
       }
     }
     if (body) flush();
+    if (old + removed - firstOld !== Number(match[2] ?? 1) ||
+        next + added - firstNew !== Number(match[4] ?? 1)) return false;
+    if (!split) chunk += hunk;
   }
   if (chunk !== header) chunks.push(chunk);
-  return chunks.length && chunks.every((part) => part.length <= maxChars) ? chunks : null;
+  return true;
 }
 
 // Git adds a prefix to every hunk body line, so only an unprefixed Git header
@@ -78,13 +95,13 @@ function splitDiffForReview(diff, maxChars) {
   if (!diff.startsWith('diff --git ')) return null;
   const sections = diff.split(/(?<=\n)(?=diff --git )/);
   const chunks = [];
+  const partial = new Set();
+  fragments.set(chunks, partial);
   let chunk = '';
   for (const section of sections) {
     if (section.length > maxChars) {
-      const parts = splitLargeFile(section, maxChars);
-      if (!parts) return null;
       if (chunk) chunks.push(chunk);
-      for (const part of parts) chunks.push(part);
+      if (!splitLargeFile(section, maxChars, chunks, partial)) return null;
       chunk = '';
       continue;
     }
@@ -95,7 +112,7 @@ function splitDiffForReview(diff, maxChars) {
     chunk += section;
   }
   if (chunk) chunks.push(chunk);
-  return chunks;
+  return chunks.every((part) => part.length <= maxChars) ? chunks : null;
 }
 
 // Keep one time budget for the complete review, not one full timeout per file
@@ -135,7 +152,7 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
   for (const [index, diff] of chunks.entries()) {
     const review = reviews[index];
     // A replacement for a fragment would overwrite the entire original line.
-    const partial = /^@@ .*? @@ \[partial line at /m.test(diff);
+    const partial = fragments.get(chunks)?.has(index);
     for (const finding of review.findings) {
       findings.push(partial ? { ...finding, suggestion: '' } : finding);
     }

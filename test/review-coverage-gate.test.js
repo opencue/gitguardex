@@ -33,16 +33,17 @@ test('a minified line keeps every character, its path and its anchor, without a 
   const body = 'a😀'.repeat(540_000) + 'last';
   const oversized = fileDiff('last.js', body);
   const chunks = splitDiffForReview(valid + oversized, 180_000);
-  assert.equal(chunks.shift(), valid);
-  assert.match(chunks.shift(), /@@ -1,1 \+1,0 @@\n-old\n$/);
+  assert.equal(chunks[0], valid);
+  assert.match(chunks[1], /@@ -1,1 \+0,0 @@\n-old\n$/);
   assert.ok(chunks.length > 8);
-  for (const part of chunks) {
+  for (const part of chunks.slice(2)) {
     assert.ok(part.length <= 180_000);
     assert.match(part, /^diff --git a\/last.js b\/last.js/);
-    assert.match(part, /@@ -2,0 \+1,1 @@ \[partial line at \d+\]\n\+/);
+    assert.match(part, /@@ -1,0 \+1,1 @@ \[partial line at \d+\]\n\+/);
     assert.equal(Buffer.from(part).toString(), part);
   }
-  assert.equal(chunks.map((part) => part.slice(part.lastIndexOf('\n+') + 2)).join(''), body + '\n');
+  const data = chunks.slice(2).map((part) => part.slice(part.lastIndexOf('\n+') + 2));
+  assert.equal(data.join(''), body + '\n');
   const reviews = chunks.map(() => ({ findings: [] }));
   reviews.at(-1).findings.push({ path: 'last.js', line: 1, severity: 'high', suggestion: 'part' });
   const { findings } = combineReviewBatches(chunks, reviews, []);
@@ -55,7 +56,7 @@ test('split hunks retain old and new counters, context, literal headers and late
   const diff = first + ' context\n+++ b/literal\n+' + 'a'.repeat(350) + '\n@@ -21 +42 @@\n-a\n+b\n';
   const chunks = splitDiffForReview(diff, 200);
   assert.match(chunks[0], /@@ -4,2 \+9,3 @@\n-old\n\+first\n context\n\+\+\+ b\/literal/);
-  assert.ok(chunks.slice(1, -1).every((part) => part.includes('@@ -6,0 +12,1 @@')));
+  assert.ok(chunks.slice(1, -1).every((part) => part.includes('@@ -5,0 +12,1 @@')));
   assert.match(chunks.at(-1), /@@ -21 \+42 @@\n-a\n\+b\n$/);
 });
 
@@ -63,6 +64,20 @@ test('a complete review will not guess missing file or hunk headers', () => {
   const valid = fileDiff('first.js', 'ok');
   assert.equal(splitDiffForReview('diff --git a/a b/a\n+' + 'a'.repeat(300), 200), null);
   assert.equal(splitDiffForReview('partial diff\n' + valid, 200), null);
+  assert.equal(splitDiffForReview(valid + '@@ -oops\n+more\n'.repeat(30), 200), null);
+  const amplified = fileDiff('a', 'x'.repeat(300)).replace(' @@', ' @@' + 'x'.repeat(90));
+  assert.equal(splitDiffForReview(amplified, 200), null);
+});
+
+test('a no-newline marker stays on the last fragment and labels cannot spoof partial lines', () => {
+  const marker = '\\ No newline at end of file\n';
+  const file = fileDiff('big', 'x'.repeat(400)) + marker;
+  const spoof = fileDiff('small', 'ok').replace(' @@', ' @@ [partial line at 0]');
+  const chunks = splitDiffForReview(spoof + file, 200);
+  assert.match(chunks.at(-1), /\n\+x+\n\\ No newline at end of file\n$/);
+  const reviews = chunks.map(() => ({ findings: [] }));
+  reviews[0].findings.push({ path: 'small', line: 1, suggestion: 'kept' });
+  assert.equal(combineReviewBatches(chunks, reviews, []).findings[0].suggestion, 'kept');
 });
 
 test('batch execution returns every verdict, including findings from the last batch', () => {
@@ -322,7 +337,20 @@ test('the merge gate rejects an oversized diff before launching the provider or 
   ]);
 });
 
-test('a standalone review still labels a truncated diff as partial', (t) => {
+test('standalone CLI reviews request complete coverage even without a gate', (t) => {
+  const review = require('../package/gitguardex/src/review/pull-request');
+  const { prReview } = require('../package/gitguardex/src/cli/commands/review');
+  const exitCode = process.exitCode;
+  t.after(() => { process.exitCode = exitCode; });
+  t.mock.method(review, 'printPrReviewResult', () => {});
+  const run = t.mock.method(review, 'runPrReview', () => ({ findings: [] }));
+  prReview(['--pr', '42']);
+  prReview(['--pr', '42', '--fix']);
+  assert.equal(run.mock.callCount(), 2);
+  for (const call of run.mock.calls) assert.equal(call.arguments[0].requireCompleteDiff, true);
+});
+
+test('a caller explicitly allowing a partial review still labels a truncated diff as partial', (t) => {
   const target = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-review-coverage-'));
   t.after(() => fs.rmSync(target, { recursive: true, force: true }));
   const result = runPrReview(
