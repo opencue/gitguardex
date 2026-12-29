@@ -231,22 +231,24 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
     if (review.findings.some((item) => item.side === 'LEFT')) batch.context = new Map();
     batch.lineMap = parseDiffLineMap(diff, new Map(), batch);
     const { lineMap } = batch;
-    for (const finding of review.findings) {
-      const removed = intersects(batch.removed.get(finding.path), finding);
-      if (finding.side === 'LEFT' && !removed) {
+    for (let finding of review.findings) {
+      const removed = batch.removed.get(finding.path);
+      if (finding.side === 'LEFT' && !removed?.has(finding.line)) {
         // An unchanged LEFT row survives, possibly at a different RIGHT
         // coordinate. Never replay a replacement against translated context.
         const context = batch.context.get(finding.path);
         const line = context?.get(finding.line);
         const startLine = finding.startLine ? context?.get(finding.startLine) : 0;
         const mapped = { ...finding, side: 'RIGHT', line, startLine, suggestion: '' };
-        findings.push(line && (!finding.startLine || startLine) && coversRange(batch, mapped)
-          ? mapped : { ...finding, line: 0, startLine: 0, suggestion: '' });
-        continue;
+        if (!line || (finding.startLine && !startLine) || !coversRange(batch, mapped)) {
+          findings.push({ ...finding, line: 0, startLine: 0, suggestion: '' });
+          continue;
+        }
+        finding = mapped;
       }
       const anchored = coversRange(batch, finding);
-      const deleted = finding.side === 'LEFT' || (!anchored && removed) ||
-        (!(anchored && finding.side === 'RIGHT') && intersects(deletedLines.get(finding.path), finding));
+      const deleted = finding.side === 'LEFT' || (finding.side !== 'RIGHT' &&
+        ((!anchored && intersects(removed, finding)) || intersects(deletedLines.get(finding.path), finding)));
       const fragments = deleted ? batch.leftFragments : batch.fragments;
       const partial = intersects(fragments.get(finding.path), finding);
       if (partial && (deleted || anchored)) {

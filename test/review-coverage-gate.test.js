@@ -133,6 +133,27 @@ test('a surviving LEFT context line is not a deletion', () => {
   assert.deepEqual([context.side, context.line, context.message, context.suggestion], ['RIGHT', 2, 'context', '']);
 });
 
+test('repeated LEFT context fragments deduplicate after translation', () => {
+  const chunks = splitDiffForReview('diff --git a/a b/a\n@@ -1 +1,2 @@\n+added\n ' + 'x'.repeat(500) + '\n', 200);
+  const context = { path: 'a', side: 'LEFT', line: 1, message: 'context', suggestion: 'edit' };
+  const reviews = chunks.map(() => ({ findings: [context] }));
+  reviews[0].findings = [];
+  reviews.at(-1).findings.push({ ...context, message: 'distinct' });
+  assert.ok(chunks.length > 2);
+  assert.deepEqual(combineReviewBatches(chunks, reviews, []).findings
+    .map(({ side, line, message, suggestion }) => [side, line, message, suggestion]),
+    [['RIGHT', 2, 'context', ''], ['RIGHT', 2, 'distinct', '']]);
+});
+
+test('only a removed LEFT endpoint is labelled as deleted', () => {
+  const diff = 'diff --git a/a b/a\n@@ -1,3 +1,2 @@\n first\n-old\n last\n';
+  const findings = [3, 2].map((line) =>
+    ({ path: 'a', side: 'LEFT', startLine: 1, line, message: 'range', suggestion: 'edit' }));
+  assert.deepEqual(combineReviewBatches([diff], [{ findings }], []).findings
+    .map(({ startLine, line, message, suggestion }) => [startLine, line, message, suggestion]),
+    [[1, 2, 'range', ''], [0, 0, 'Deleted line 2: range', '']]);
+});
+
 test('large deletions are reviewed on the left, never attached as right-side suggestions', () => {
   const deletion = '-' + 'x'.repeat(180_000) + '\n';
   const header = 'diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n';
@@ -243,6 +264,18 @@ test('consecutive coordinates from separate hunks are not a single replacement r
   const diff = 'diff --git a/app.js b/app.js\n@@ -1 +1 @@\n one\n@@ -3 +2 @@\n two\n';
   const findings = [{ path: 'app.js', line: 2, startLine: 1, side: 'RIGHT', suggestion: 'edit' }];
   assert.equal(combineReviewBatches([diff], [{ findings }], []).findings[0].suggestion, '');
+});
+
+test('RIGHT ranges crossing hunks or batches keep their coordinates despite old removals', () => {
+  const header = 'diff --git a/a b/a\n';
+  const first = '@@ -1,2 +1 @@\n first\n-old\n';
+  const last = '@@ -5 +4 @@\n last\n';
+  const range = { path: 'a', side: 'RIGHT', startLine: 1, line: 4, message: 'range', suggestion: 'edit' };
+  for (const chunks of [[header + first + last], [header + first, header + last]]) {
+    const reviews = chunks.map(() => ({ findings: [] }));
+    reviews.at(-1).findings.push(range);
+    assert.deepEqual(combineReviewBatches(chunks, reviews, []).findings, [{ ...range, suggestion: '' }]);
+  }
 });
 
 test('a shorter replacement cannot redirect a deletion onto surviving context', () => {
