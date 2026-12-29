@@ -1490,6 +1490,14 @@ function runPrReview(options, deps = {}) {
     ...evaluateReviewGate(findings, { blockSeverities: options.blockSeverities, bugHunter, pendingImprovements }),
     blockSeverities: options.blockSeverities || ['high', 'critical']
   };
+  // Persist the verdict before any artifact or GitHub publication can fail.
+  if (options.smart && options.post && gate.blocking.length && prHeadSha) {
+    const common = (deps.commonGitDirectory || require('../worktree/start').commonGitDirectory)(repoRoot);
+    const tree = runner('git', ['rev-parse', '--verify', `${prHeadSha}^{tree}`], { cwd: repoRoot });
+    if (tree.status !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree.stdout.trim()))
+      throw new Error('Cannot track smart review rejection.');
+    require('./smart').rejectedTrees(common, pr).add(tree.stdout.trim());
+  }
   const payload = {
     pr,
     provider,

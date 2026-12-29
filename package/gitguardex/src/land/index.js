@@ -440,7 +440,8 @@ async function bringUpToDate(context) {
   const { root, branch, baseRef, base, config, serial, state } = context;
   const checkoutBranch = context.worker ? '' : branch;
   assertUntouched(root, checkoutBranch);
-  openPullRequest(context);
+  const existing = openPullRequest(context);
+  if (existing) context.bindRejections?.(existing.number);
   fetchBase(root, base);
   assertUntouched(root, checkoutBranch);
   if (serial && config.prepare) {
@@ -496,8 +497,13 @@ async function bringUpToDate(context) {
     context.worker.pushing = git(root, ['rev-parse', 'HEAD']).out;
     context.checkpoint();
   }
-  if (context.rejectedTrees?.size && context.rejectedTrees.has(git(root, ['rev-parse', 'HEAD^{tree}']).out))
-    throw new Stop(NEEDS_WORK, 'Smart landing would repeat a rejected tree');
+  if (context.rejectedTrees) {
+    const tree = git(root, ['rev-parse', 'HEAD^{tree}']).out;
+    // An already pushed head may still be reviewed to obtain a repair.
+    if (context.rejectedTrees.has(tree) ||
+        (context.sharedRejections?.has(tree) && existing.headRefOid !== git(root, ['rev-parse', 'HEAD']).out))
+      throw new Stop(NEEDS_WORK, 'Smart landing would repeat a rejected tree');
+  }
   // Keep the old head plus push intent on disk until GitHub confirms it.
   return pushBranch(root, branch);
 }
@@ -580,6 +586,8 @@ async function mergePullRequest(context, checkedBase, head) {
         context.draft = false;
       }
       if (context.worker) openPullRequest(context);
+      if (context.sharedRejections?.has(git(root, ['rev-parse', head + '^{tree}']).out))
+        throw new Stop(NEEDS_WORK, 'A previous review rejected this content; a matching change is required');
       merge = hub.merge(pr.number, head);
     }
     const now = hub.view(pr.number);
@@ -737,7 +745,7 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
     for (const [file, text] of expected) fs.writeFileSync(path.join(dir, file), text);
     git(dir, ['add', '-u']);
     const tree = git(dir, ['write-tree']).out;
-    if (rejectedTrees?.has(tree) || context.unresolved?.has(tree))
+    if (rejectedTrees?.has(tree) || context.unresolved?.has(tree) || context.sharedRejections?.has(tree))
       throw new Stop(NEEDS_WORK, 'Repair would repeat a rejected tree');
     const changes = git(dir, ['diff', '-z', '--raw', '--no-renames', head, tree]).out.split('\0');
     if (changes.length !== 2 * expected.size + 1) return false;
@@ -1093,6 +1101,16 @@ async function landBranch(options, cwd = process.cwd()) {
       // after a failed fixer, but a later clean verdict alone cannot clear it.
       context.rejectedTrees = new Set();
       context.unresolved = new Set(trees);
+      context.bindRejections = (number) => {
+        if (context.sharedRejections) {
+          if (context.rejectionPr !== number) throw new Stop(NEEDS_WORK, 'The smart review PR changed');
+          return;
+        }
+        context.rejectionPr = number;
+        context.sharedRejections = require('../review/smart').rejectedTrees(common, number);
+        for (const tree of context.unresolved) context.sharedRejections.add(tree);
+        for (const tree of context.rejectedTrees) context.sharedRejections.add(tree);
+      };
     }
     let historySize = 0;
     while (record !== undefined) {
@@ -1159,6 +1177,7 @@ async function landBranch(options, cwd = process.cwd()) {
         }
         if (!pr || pr.headRefOid !== head || (context.smart && context.smart.pr !== pr.number))
           throw new Stop(NO_RESULT, 'Smart review needs the same open PR at the pushed head');
+        context.bindRejections(pr.number);
         context.smart = { pr: pr.number, expectedHeadSha: head, expectedBaseSha: checkedBase,
           baseBranch: base, repairRound: used + 1 };
       }
@@ -1177,6 +1196,7 @@ async function landBranch(options, cwd = process.cwd()) {
       }
       const tree = options.smart && git(root, ['rev-parse', head + '^{tree}']).out;
       if (options.smart && review.primaryBlocked) {
+        context.sharedRejections.add(tree);
         context.unresolved.add(tree);
         writeRepairMarker(rejectionMarker, [...context.unresolved]);
       }
@@ -1202,7 +1222,7 @@ async function landBranch(options, cwd = process.cwd()) {
         say('agent repaired the branch; checking the new commit from the start');
         continue;
       }
-      if (context.unresolved?.has(tree))
+      if (context.sharedRejections?.has(tree))
         throw new Stop(NEEDS_WORK, 'A previous review rejected this content; a matching change is required');
       // What was checked is what gets merged, also when somebody went on in the worktree.
       assertUntouched(root, checkoutBranch, head);

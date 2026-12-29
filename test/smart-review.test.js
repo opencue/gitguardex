@@ -165,7 +165,7 @@ function gateDirectory(t) {
   return dir;
 }
 
-function gate(commonDir, { tree, flags = [], clean = false } = {}) {
+function gate(commonDir, { tree, flags = [], clean = false, duringReview } = {}) {
   let n = 0;
   const head = () => 'head-' + n;
   return runReviewGate(
@@ -186,6 +186,7 @@ function gate(commonDir, { tree, flags = [], clean = false } = {}) {
       runPrReview: (opts) => {
         assert.equal(opts.expectedHeadSha, head());
         assert.equal(opts.repairRound, n + 1);
+        duringReview?.();
         return { posted: true, findings: !clean && n < 6 ? [bug] : [] };
       },
       runReviewFix: ({ findings }) => {
@@ -212,6 +213,16 @@ test('smart finish remembers rejected trees across restarts including the last a
   for (const tree of ['head-0', 'head-2'])
     assert.throws(() => gate(commonDir, { tree, clean: true }), /already blocked/);
   assert.equal(gate(commonDir, { tree: 'changed', clean: true }).reviewedHeadSha, 'head-0');
+});
+
+test('smart finish sees concurrent rejections before accepting or pushing a tree', (t) => {
+  for (const clean of [true, false]) {
+    const dir = gateDirectory(t);
+    const duringReview = () => {
+      require('node:fs').mkdirSync(require('node:path').join(dir, 'guardex/rejected-trees/42', clean ? 'head-0' : 'head-1'));
+    };
+    assert.throws(() => gate(dir, { clean, duringReview }), clean ? /already blocked/ : /was not pushed/);
+  }
 });
 
 test('repair publication requires the same open revision after the comment write', () => {
@@ -294,6 +305,7 @@ test('ordinary repairs update the card; the final review has no inline comments'
     repairRound: 1
   };
   const deps = {
+    commonGitDirectory: () => dir,
     env: { GUARDEX_REVIEW_BUG_HUNTER: '0' },
     smartReview: (job) => {
       assert.equal(job.prUrl, 'https://github.example/example/private/pull/42');
@@ -306,6 +318,7 @@ test('ordinary repairs update the card; the final review has no inline comments'
       return { url: 'https://example.test/card' };
     },
     run(cmd, args) {
+      if (cmd === 'git' && args.includes(head + '^{tree}')) return { status: 0, stdout: 'c'.repeat(40) };
       if (cmd === 'git') return { status: 1 };
       if (args[0] === 'repo') return { status: 0, stdout: 'example/private' };
       if (args.includes('.url'))
@@ -347,6 +360,10 @@ test('ordinary repairs update the card; the final review has no inline comments'
     assert.throws(() => runPrReview(opts, { ...deps, run }), /Cannot verify PR URL/);
   }
   assert.throws(() => runPrReview(opts, { ...deps, publishEvidence: () => ({}) }), /publication/);
+  assert.throws(() => gate(dir, { tree: 'c'.repeat(40), clean: true }), /already blocked/);
+  const other = gateDirectory(t);
+  assert.throws(() => runPrReview({ ...opts, artifact: other }, { ...deps, commonGitDirectory: () => other }), /EISDIR|EPERM/);
+  assert.throws(() => gate(other, { tree: 'c'.repeat(40), clean: true }), /already blocked/);
   const landingDiff = 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-old\n+new\n';
   assert.ok(
     runPrReview(opts, {
