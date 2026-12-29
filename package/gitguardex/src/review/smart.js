@@ -5,6 +5,7 @@ const { Worker, isMainThread, parentPort, workerData } = require('node:worker_th
 const { readFileSync } = require('node:fs');
 
 const PUBLIC_REPO = 'opencue/gitguardex';
+const isPublicRepo = (name) => typeof name === 'string' && name.toLowerCase() === PUBLIC_REPO;
 const rank = { low: 0, medium: 1, high: 2, critical: 3 };
 
 // Never collapse unrelated reports just because they share a line.
@@ -38,7 +39,7 @@ async function publicReview({ pr, head, base, diff, timeout }, request = fetch) 
     if (!meta.ok) throw new Error('Cannot verify public PR');
     const data = await meta.json();
     if (
-      data.base?.repo?.full_name !== PUBLIC_REPO ||
+      !isPublicRepo(data.base?.repo?.full_name) ||
       data.base.repo.private !== false ||
       !head ||
       !base ||
@@ -126,7 +127,7 @@ function localReview(job, provider) {
 async function parallel(job, local = localReview, external = publicReview) {
   const providers = job.provider === 'claude' ? ['claude', 'codex'] : ['codex', 'claude'];
   const tasks = providers.map((provider) => local(job, provider));
-  if (job.repo === PUBLIC_REPO && process.env.OPENROUTER_API_KEY) tasks.push(external(job));
+  if (isPublicRepo(job.repo) && process.env.OPENROUTER_API_KEY) tasks.push(external(job));
   const results = await Promise.allSettled(tasks);
   const failed = results.findIndex((r) => r.status === 'rejected');
   if (failed >= 0) throw new Error((providers[failed] || 'OpenRouter') + ' review incomplete');

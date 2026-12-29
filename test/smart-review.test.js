@@ -79,6 +79,23 @@ test('both local reviewers start together; duplicates retain the highest severit
   );
 });
 
+test('external review matches only the eligible repository regardless of case', async (t) => {
+  const key = process.env.OPENROUTER_API_KEY;
+  t.after(() => {
+    if (key === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = key;
+  });
+  process.env.OPENROUTER_API_KEY = 'test';
+  const calls = [];
+  for (const repo of ['OpenCue/GitGuardEx', 'other/GitGuardEx']) {
+    await parallel({ repo, diff: '' }, async () => ({ findings: [] }), async () => {
+      calls.push(repo);
+      return { findings: [] };
+    });
+  }
+  assert.deepEqual(calls, ['OpenCue/GitGuardEx']);
+});
+
 test('external review uses only anonymously verified published source and a free route', async () => {
   let sent = 0;
   const job = {
@@ -96,7 +113,7 @@ test('external review uses only anonymously verified published source and a free
         ok: true,
         text: async () => 'public diff',
         json: async () => ({
-          base: { sha: 'b', repo: { private: false, full_name: PUBLIC_REPO } },
+          base: { sha: 'b', repo: { private: false, full_name: PUBLIC_REPO.toUpperCase() } },
           head: { sha: 'h' }
         })
       };
@@ -159,6 +176,38 @@ function gate(repeat = false) {
 test('fresh heads continue past five repairs; repeated trees never merge', () => {
   assert.equal(gate().reviewedHeadSha, 'head-6');
   assert.throws(() => gate(true), /already blocked/);
+});
+
+test('repair publication requires the same open revision after the comment write', () => {
+  const { mergeEvidence } = require('../package/gitguardex/src/pull-request/evidence');
+  const pr = {
+    number: 42, url: 'https://github.com/opencue/example/pull/42', state: 'OPEN',
+    headRefOid: 'a'.repeat(40), baseRefOid: 'b'.repeat(40), baseRefName: 'main',
+    statusCheckRollup: []
+  };
+  function publish(change) {
+    let written = false;
+    const json = (value) => ({ status: 0, stdout: JSON.stringify(value) });
+    return mergeEvidence('/repo', '42', {
+      post: true, gatePhase: 'repairing', expectedHead: pr.headRefOid,
+      expectedBase: pr.baseRefOid, expectedBaseBranch: pr.baseRefName,
+      repair: { round: 1, total: 1, blockers: [bug] },
+      runner(_, args) {
+        if (args[0] === 'rev-parse') return { status: 1 };
+        if (args[0] === 'pr') return json(written ? { ...pr, ...change } : pr);
+        if (args.includes('--paginate')) return { status: 0, stdout: '' };
+        if (args.includes('user')) return json('gx-owner');
+        assert.ok(args.includes('--method'));
+        written = true;
+        return json({ body: args.at(-1).slice(5), html_url: pr.url + '#issuecomment-1' });
+      }
+    });
+  }
+  assert.equal(publish({}).url, pr.url + '#issuecomment-1');
+  for (const change of [
+    { headRefOid: 'c'.repeat(40) }, { baseRefOid: 'd'.repeat(40) },
+    { baseRefName: 'dev' }, { state: 'CLOSED' }
+  ]) assert.throws(() => publish(change), /revision changed while posting/);
 });
 
 test('ordinary repairs update the card; the final review has no inline comments', (t) => {
