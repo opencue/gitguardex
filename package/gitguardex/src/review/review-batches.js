@@ -21,10 +21,19 @@ function splitLargeFile(section, maxChars, chunks, partial) {
       chunks.push(chunk);
       chunk = header;
     }
+    // Keep an intact, deletion-only hunk separate as well. Its old line
+    // numbers must not be used for edits in an adjacent file or later hunk.
+    if (match[4] === '0' && header.length + hunk.length <= maxChars) {
+      if (chunk !== header) chunks.push(chunk);
+      chunk = header;
+      partial.set(chunks.length, 'deleted');
+      chunks.push(header + hunk);
+      continue;
+    }
     const label = match[5];
     const split = header.length + hunk.length > maxChars;
     const available = maxChars - header.length - 64 - label.length;
-    const contextBudget = available >= 512 ? Math.min(4096, Math.floor(available / 4)) : 0;
+    const contextBudget = available >= 512 ? Math.min(8192, Math.floor(available / 4)) : 0;
     const room = available - contextBudget;
     // Bound amplification when metadata is repeated in every request.
     if (split && room < Math.max(40, maxChars / 4)) return false;
@@ -141,7 +150,7 @@ function splitDiffForReview(diff, maxChars) {
   fragments.set(chunks, partial);
   let chunk = '';
   for (const section of sections) {
-    if (section.length > maxChars) {
+    if (section.length > maxChars || /^@@ -\d+(?:,\d+)? \+\d+,0 @@/m.test(section)) {
       if (chunk) chunks.push(chunk);
       if (!splitLargeFile(section, maxChars, chunks, partial)) return null;
       chunk = '';

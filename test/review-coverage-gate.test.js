@@ -79,7 +79,13 @@ test('large deletions are reviewed on the left, never attached as right-side sug
   assert.equal(findings[0].line, 0);
   assert.equal(evaluateReviewGate(findings).clean, false);
   const removed = header + '@@ -1 +0,0 @@\n-guard();\n';
-  assert.equal(splitDiffForReview(removed + fileDiff('other.js', 'a'.repeat(100)), 200)[0], removed);
+  const mixed = splitDiffForReview(removed + fileDiff('other.js', 'a'.repeat(100)), 200);
+  assert.equal(mixed[0], removed);
+  const reports = mixed.map(() => ({ findings: [] }));
+  reports[0].findings.push({ path: 'app.js', line: 1, severity: 'high', suggestion: 'edit' });
+  const [left] = combineReviewBatches(mixed, reports, []).findings;
+  assert.equal(left.line, 0);
+  assert.equal(left.suggestion, '');
 });
 
 test('both sides of a minified search index replacement reach the reviewer intact', () => {
