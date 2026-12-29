@@ -204,7 +204,7 @@ function cloudFixture(t) {
   const submit = () => f.land(work, '--cloud');
   const result = submit();
   assert.equal(result.status, 0, result.stderr + result.stdout);
-  return { ...f, submit, work, watch: () => f.land(server, '--watch') };
+  return { ...f, submit, work, server, watch: () => f.land(server, '--watch') };
 }
 
 test('a submitted draft survives the client, deduplicates and lands with server gates and BugHunter', (t) => {
@@ -218,6 +218,21 @@ test('a submitted draft survives the client, deduplicates and lands with server 
   assert.equal(f.watch().status, 0);
   assert.equal(f.reviews(), 2);
   assert.equal(fs.readFileSync(f.at('cloud-runs'), 'utf8'), 'checked\n');
+});
+
+test('a later submission fast-forwards the checkout left by a retryable check', (t) => {
+  const f = cloudFixture(t);
+  f.git(f.server, 'config', 'guardex.landCheck', 'exit 96');
+  assert.equal(f.watch().status, 96);
+  f.commit(f.work, { 'b.txt': 'next' }, 'update draft');
+  const data = f.github();
+  data.prs[0].headRefOid = f.git(f.work, 'rev-parse', 'HEAD');
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.submit().status, 0);
+  f.git(f.server, 'config', 'guardex.landCheck', 'grep next b.txt');
+  const result = f.watch();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(f.main('show', 'main:b.txt'), 'next');
 });
 
 test('a worker waits on requested changes and refuses a different PR head', (t) => {

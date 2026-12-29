@@ -58,8 +58,8 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
       throw new Error('expected an unheld draft at the submitted commit');
     const file = path.join(dir, key(branch) + '.json');
     const previous = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!previous || previous.head !== head || previous.number !== number)
-      save(file, { repo, branch, number, head, base, autofix: autofix === true, attempts: 0 });
+    const same = previous && previous.head === head && previous.number === number && !previous.finished;
+    save(file, { repo, branch, number, head, base, autofix: autofix === true, attempts: same ? previous.attempts : 0 });
     console.log('queued ' + head);
   } finally {
     ticket.release();
@@ -78,49 +78,74 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
   const ticket = lock(dir, branch);
   try {
     const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // Rotate before any network call. A missing credential for one job must
+    // not starve other PRs. Terminal records only retry worktree cleanup.
+    save(file, job);
     if (job.repo !== slug || job.base !== base || job.branch !== branch || file !== path.join(dir, key(branch) + '.json'))
       throw new Error('worker target changed; check the queue');
     const checkout = path.join(dir, key(branch), 'checkout');
-    const done = () => {
+    const finish = (message) => {
+      job.finished = true;
+      save(file, job);
+      if (message) {
+        try {
+          hub.comment(job.number, 'GX cloud stopped: ' + message + '. Check worker logs and resubmit the draft.');
+        } catch {
+          console.error('Cannot notify PR #' + job.number);
+        }
+      }
+      // Never force removal, delete user branches or retry a completed merge.
+      if (fs.existsSync(checkout) && !git(root, ['worktree', 'remove', checkout], { allowFailure: true }).ok) {
+        console.error('Cleanup pending: inspect ' + checkout);
+        return;
+      }
       fs.rmSync(file);
-      if (fs.existsSync(checkout) && git(root, ['worktree', 'remove', checkout], { allowFailure: true }).ok)
-        git(root, ['update-ref', '-d', 'refs/heads/' + branch, job.head], { allowFailure: true });
     };
-    const pr = hub.list(branch, 'open').find((item) => item.number === job.number && !item.isCrossRepository);
-    if (!pr || pr.baseRefName !== base || pr.headRefOid !== job.head) {
-      done();
-      throw blocked('cloud job stopped: PR closed, replaced or changed; submit the new head explicitly');
-    }
-    if (/guardex:merge-hold/.test(pr.body || '') || pr.reviewDecision === 'CHANGES_REQUESTED') {
-      fs.utimesSync(file, new Date(), new Date());
-      return;
+    if (job.finished) return finish();
+    if (job.attempts >= 12) {
+      finish('retries exhausted');
+      throw blocked('cloud retries exhausted; resubmit the draft');
     }
     job.attempts++;
     save(file, job);
-    if (job.attempts > 12) {
-      done();
-      throw blocked('cloud retries exhausted; resubmit the draft');
+    const pr = hub.list(branch, 'open').find((item) => item.number === job.number && !item.isCrossRepository);
+    if (!pr || pr.baseRefName !== base || pr.headRefOid !== job.head || pr.autoMergeRequest ||
+        (!pr.isDraft && !job.promoted)) {
+      finish(pr && 'PR state or head changed');
+      throw blocked('cloud job stopped: PR closed, replaced or changed; submit the new head explicitly');
     }
-    if (!fs.existsSync(checkout)) {
+    if (/guardex:merge-hold/.test(pr.body || '') || pr.reviewDecision === 'CHANGES_REQUESTED') {
+      job.attempts--;
+      save(file, job);
+      return;
+    }
+    try {
       const ref = 'refs/remotes/origin/' + branch;
       git(root, ['fetch', '-q', 'origin', '+refs/heads/' + branch + ':' + ref]);
       if (git(root, ['rev-parse', ref]).out !== job.head) throw blocked('cloud branch moved');
-      git(root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', '-b', branch, checkout, job.head]);
-    }
-    if (git(checkout, ['rev-parse', 'HEAD']).out !== job.head) throw blocked('worker checkout changed');
-    try {
+      const safe = ['-c', 'core.hooksPath=/dev/null'];
+      if (!fs.existsSync(checkout)) {
+        const exists = git(root, ['show-ref', '--verify', '--quiet', 'refs/heads/' + branch], { allowFailure: true }).ok;
+        const args = exists ? [checkout, branch] : ['-b', branch, checkout, job.head];
+        git(root, [...safe, 'worktree', 'add', '-q', ...args]);
+      }
+      if (git(checkout, ['symbolic-ref', 'HEAD']).out !== 'refs/heads/' + branch ||
+          git(checkout, ['status', '--porcelain']).out) throw blocked('inspect the changed worker checkout');
+      // A retry can find the previous submitted head. Never reset a divergent branch.
+      if (git(checkout, ['rev-parse', 'HEAD']).out !== job.head) {
+        if (!git(checkout, ['merge-base', '--is-ancestor', 'HEAD', job.head], { allowFailure: true }).ok)
+          throw blocked('worker branch diverged');
+        git(checkout, [...safe, 'merge', '--ff-only', job.head]);
+      }
       await run(checkout, job, (head) => {
         job.head = head;
         save(file, job);
       });
     } catch (error) {
-      if ([1, 2, 3, 78].includes(error.code)) {
-        done();
-        hub.comment(job.number, 'GX cloud stopped (exit ' + error.code + '). Inspect the worker logs and resubmit the draft.');
-      }
+      if ([1, 2, 3, 78].includes(error.code)) finish('exit ' + error.code);
       throw error;
     }
-    done();
+    finish();
   } finally {
     ticket.release();
   }

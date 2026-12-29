@@ -370,9 +370,11 @@ function assertUntouched(root, branch, head) {
 function openPullRequest(context) {
   const { hub, branch, base } = context;
   // A fork can have a branch of the same name.
-  const [pr] = hub.list(branch, 'open').filter((one) => !one.isCrossRepository);
+  const pr = hub.list(branch, 'open').find((one) => !one.isCrossRepository &&
+    (!context.worker || one.number === context.worker.number));
   if (context.worker && (!pr || pr.number !== context.worker.number || pr.headRefOid !== context.worker.head ||
-      pr.reviewDecision === 'CHANGES_REQUESTED'))
+      pr.reviewDecision === 'CHANGES_REQUESTED' || pr.autoMergeRequest ||
+      (!pr.isDraft && !context.worker.promoted)))
     throw new Stop(NEEDS_WORK, 'cloud PR changed or changes requested; refusing to publish or merge');
   if (!pr) return undefined;
   if (pr.baseRefName !== base)
@@ -511,6 +513,10 @@ async function mergePullRequest(context, checkedBase, head) {
       await assertGoing();
       if (now?.isDraft) {
         hub.ready(pr.number);
+        if (context.worker) {
+          context.worker.promoted = true;
+          context.checkpoint(head);
+        }
         context.draft = false;
       }
       merge = hub.merge(pr.number, head);
