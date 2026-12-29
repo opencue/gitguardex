@@ -32,7 +32,7 @@ function combine(reviews, job) {
 async function publicReview({ pr, head, base, diff, timeout }, request = fetch) {
   if (!/^[1-9]\d*$/.test(pr)) throw new Error('Invalid public PR');
   const url = 'https://api.github.com/repos/' + PUBLIC_REPO + '/pulls/' + pr;
-  const signal = AbortSignal.timeout(timeout);
+  const signal = AbortSignal.timeout(Math.min(timeout, 180000));
   const headers = { 'User-Agent': 'GitGuardex' };
   async function verifyRevision() {
     const meta = await request(url, { signal, redirect: 'error', headers });
@@ -88,6 +88,7 @@ async function publicReview({ pr, head, base, diff, timeout }, request = fetch) 
   });
   if (!response.ok) throw new Error('OpenRouter review unavailable');
   const choice = (await response.json()).choices?.[0];
+  signal.throwIfAborted();
   if (choice?.finish_reason !== 'stop') throw new Error('Incomplete OpenRouter review');
   const raw = JSON.parse(choice.message.content);
   const { normalizeFindings } = require('./pull-request');
@@ -131,7 +132,8 @@ async function parallel(job, local = localReview, external = publicReview) {
     isPublicRepo(job.repo) &&
     job.prUrl?.toLowerCase() === `https://github.com/${PUBLIC_REPO}/pull/${job.pr}` &&
     process.env.OPENROUTER_API_KEY
-  ) tasks.push(external(job));
+  )
+    tasks.push(external(job));
   const results = await Promise.allSettled(tasks);
   const failed = results.findIndex((r) => r.status === 'rejected');
   if (failed >= 0) throw new Error((providers[failed] || 'OpenRouter') + ' review incomplete');

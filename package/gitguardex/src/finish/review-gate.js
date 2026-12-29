@@ -553,7 +553,7 @@ function enforceReviewGate(
       progress,
       'start',
       'review',
-      options.smart ? `smart review round ${round + 1}` : `round ${round + 1}/${maxFixRounds + 1} via ${provider || 'codex (auto)'}`
+      options.smart ? `smart review round ${round + 1}, repair budget: ${Number.isFinite(maxFixRounds) ? maxFixRounds : 'until clean'}` : `round ${round + 1}/${maxFixRounds + 1} via ${provider || 'codex (auto)'}`
     );
     try {
       review = runPrReview({

@@ -88,14 +88,20 @@ test('external review matches only the eligible repository regardless of case', 
   process.env.OPENROUTER_API_KEY = 'test';
   const calls = [];
   for (const [repo, host] of [
-    ['OpenCue/GitGuardEx', 'github.com'], ['other/GitGuardEx', 'github.com'],
-    [PUBLIC_REPO, 'github.example'], [PUBLIC_REPO, undefined]
+    ['OpenCue/GitGuardEx', 'github.com'],
+    ['other/GitGuardEx', 'github.com'],
+    [PUBLIC_REPO, 'github.example'],
+    [PUBLIC_REPO, undefined]
   ]) {
     const prUrl = host && `https://${host}/${repo}/pull/12`;
-    await parallel({ repo, pr: 12, prUrl, diff: '' }, async () => ({ findings: [] }), async () => {
-      calls.push(repo);
-      return { findings: [] };
-    });
+    await parallel(
+      { repo, pr: 12, prUrl, diff: '' },
+      async () => ({ findings: [] }),
+      async () => {
+        calls.push(repo);
+        return { findings: [] };
+      }
+    );
   }
   assert.deepEqual(calls, ['OpenCue/GitGuardEx']);
 });
@@ -142,7 +148,7 @@ test('external review uses only anonymously verified published source and a free
   assert.equal(sent, 1);
 });
 
-function gate(repeat = false) {
+function gate(repeat = false, ...flags) {
   let n = 0;
   const head = () => 'head-' + n;
   return runReviewGate(
@@ -151,7 +157,7 @@ function gate(repeat = false) {
       worktreePath: '/r',
       branch: 'agent/x/y',
       baseBranch: 'main',
-      options: parseFinishArgs(['--smart'])
+      options: parseFinishArgs(['--smart', ...flags])
     },
     {
       openPullRequest: () => ({ pr: { number: 42 } }),
@@ -180,13 +186,18 @@ function gate(repeat = false) {
 test('fresh heads continue past five repairs; repeated trees never merge', () => {
   assert.equal(gate().reviewedHeadSha, 'head-6');
   assert.throws(() => gate(true), /already blocked/);
+  assert.throws(() => gate(false, '--gate-autofix-rounds=2'), /blocking/);
 });
 
 test('repair publication requires the same open revision after the comment write', () => {
   const { mergeEvidence } = require('../package/gitguardex/src/pull-request/evidence');
   const pr = {
-    number: 42, url: 'https://github.com/opencue/example/pull/42', state: 'OPEN',
-    headRefOid: 'a'.repeat(40), baseRefOid: 'b'.repeat(40), baseRefName: 'main',
+    number: 42,
+    url: 'https://github.com/opencue/example/pull/42',
+    state: 'OPEN',
+    headRefOid: 'a'.repeat(40),
+    baseRefOid: 'b'.repeat(40),
+    baseRefName: 'main',
     statusCheckRollup: []
   };
   const writes = [];
@@ -194,13 +205,16 @@ test('repair publication requires the same open revision after the comment write
     writes.length = 0;
     const json = (value) => ({ status: 0, stdout: JSON.stringify(value) });
     return mergeEvidence('/repo', '42', {
-      post: true, gatePhase: 'repairing', expectedHead: pr.headRefOid,
-      expectedBase: pr.baseRefOid, expectedBaseBranch: pr.baseRefName,
+      post: true,
+      gatePhase: 'repairing',
+      expectedHead: pr.headRefOid,
+      expectedBase: pr.baseRefOid,
+      expectedBaseBranch: pr.baseRefName,
       repair: { round: 1, total: 1, blockers: [{ ...bug, message }] },
       runner(_, args) {
         if (args[0] === 'rev-parse') return { status: 1 };
         if (args[0] === 'pr') return json(writes.length ? { ...pr, ...change } : pr);
-        if (existing && args.some(arg => arg.includes('/42/comments?'))) return json(1);
+        if (existing && args.some((arg) => arg.includes('/42/comments?'))) return json(1);
         if (args.includes('--paginate')) return { status: 0, stdout: '' };
         if (args.includes('user')) return json('gx-owner');
         assert.ok(args.includes(existing ? 'PATCH' : 'POST'));
@@ -217,8 +231,10 @@ test('repair publication requires the same open revision after the comment write
     assert.equal(publish({}, { message }).body.includes('😀'), length === 448);
   }
   for (const change of [
-    { headRefOid: 'c'.repeat(40) }, { baseRefOid: 'd'.repeat(40) },
-    { baseRefName: 'dev' }, { state: 'CLOSED' }
+    { headRefOid: 'c'.repeat(40) },
+    { baseRefOid: 'd'.repeat(40) },
+    { baseRefName: 'dev' },
+    { state: 'CLOSED' }
   ]) {
     for (const existing of [false, true]) {
       assert.throws(() => publish(change, { existing }), /revision changed while posting/);
@@ -267,7 +283,8 @@ test('ordinary repairs update the card; the final review has no inline comments'
     run(cmd, args) {
       if (cmd === 'git') return { status: 1 };
       if (args[0] === 'repo') return { status: 0, stdout: 'example/private' };
-      if (args.includes('.url')) return { status: 0, stdout: 'https://github.example/example/private/pull/42' };
+      if (args.includes('.url'))
+        return { status: 0, stdout: 'https://github.example/example/private/pull/42' };
       if (args[0] === 'auth' || args.includes('--paginate')) return { status: 0, stdout: '' };
       if (args[1] === 'view')
         return {
@@ -292,7 +309,11 @@ test('ordinary repairs update the card; the final review has no inline comments'
     else process.env.OPENROUTER_API_KEY = key;
   });
   process.env.OPENROUTER_API_KEY = 'test';
-  for (const lookup of [{ status: 1, stdout: 'partial' }, { status: 0, stdout: '  ' }]) {
+  for (const lookup of [
+    { status: 1, stdout: 'partial' },
+    { status: 0, stdout: '  ' },
+    { status: 0, stdout: 'https://github.com/opencue/gitguardex/pull/999' }
+  ]) {
     const run = (cmd, args) => {
       if (args[0] === 'repo') return { status: 0, stdout: PUBLIC_REPO.toUpperCase() };
       if (args.includes('.url')) return lookup;

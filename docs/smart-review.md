@@ -5,6 +5,14 @@ Run `gx ship --smart` on your task branch. For repeat use, set
 This opts into using both local CLI accounts, editing, committing, pushing
 and re-reviewing the branch. It does not lift an existing merge hold.
 
+With the existing land check configuration, use `gx land --smart` (or
+`gx land --draft --smart` in the background). This opens a draft for the
+review and runs the normal land checks on each repair. The restricted
+land fixer still cannot change tests, workflows, scripts or files outside
+its allowlist. Explicit `guardex.landFixLimit` settings still apply, and
+the 64-record safety bound on land repair history remains. Cloud dispatch
+is a different trust boundary and rejects this local-only flag.
+
 GX sends the same complete review batches to Codex and Claude concurrently.
 One repair call receives all blockers, preserving distinct defects even on
 the same line. Exact duplicates keep the highest severity. Smart mode

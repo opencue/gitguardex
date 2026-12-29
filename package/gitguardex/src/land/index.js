@@ -26,7 +26,7 @@ const { readTickets, takeTicket } = require('./queue');
 const { heavyInvocation, remoteOnly } = require('../heavy');
 
 const USAGE =
-  'Usage: gx land [--title <text>] [--body-file <file>] [--check <command>]... [--reviewer codex|claude] [--base <branch>] [--draft] [--autofix] [--dry-run] | gx land --queue [--json]';
+  'Usage: gx land [--title <text>] [--body-file <file>] [--check <command>]... [--reviewer codex|claude] [--base <branch>] [--draft] [--autofix|--smart] [--dry-run] | gx land --queue [--json]';
 /** Exit codes: what the caller has to do next. */
 const RED = 1;
 const USAGE_ERROR = 2;
@@ -72,6 +72,7 @@ function parseArgs(args) {
     '--live': 'live',
     '--local': 'local',
     '--autofix': 'autofix',
+    '--smart': 'smart',
     // The process that --draft leaves behind.
     '--background': 'background'
   };
@@ -95,6 +96,9 @@ function parseArgs(args) {
     throw new Stop(USAGE_ERROR, 'use gx jobs or gx dashboard');
   if (options.cloud && (options.checks.length || options.reviewer || options.background || options.queue))
     throw new Stop(USAGE_ERROR, '--cloud uses the server checks and reviewer; do not pass local commands');
+  if (options.smart && (options.cloud || options.queue))
+    throw new Stop(USAGE_ERROR, '--smart requires a local landing session, not a cloud handoff or queue query');
+  if (options.smart) options.autofix = true;
   return options;
 }
 
@@ -289,12 +293,12 @@ const reviewSettings = () =>
     .sort();
 
 /** The review of this diff by this reviewer. A clean one is kept, so a new round does not pay again. */
-async function runReview({ root, state, head, baseRef, config, draft, worker }) {
+async function runReview({ root, state, head, baseRef, config, draft, worker, smart }) {
   const bugHunter = Boolean(worker) || draft || bugHunterEnabled();
   const diff = reviewText(root, baseRef, head, config.skip);
   const log = path.join(state, 'review.log');
   fs.rmSync(log, { force: true });
-  if (!diff.trim()) return bugHunter
+  if (!diff.trim()) return bugHunter || smart
     ? { clean: false, findings: [], hunter: 'no reviewable diff; check guardex.landReviewSkip', log }
     : { clean: true, findings: [], log };
   const key = crypto
@@ -302,12 +306,12 @@ async function runReview({ root, state, head, baseRef, config, draft, worker }) 
     .update(JSON.stringify([config.reviewer, reviewSettings(), bugHunter, bugHunter && head, diff]))
     .digest('hex');
   const kept = path.join(state, `review-${key.slice(0, 24)}.json`);
-  if (fs.existsSync(kept)) {
+  if (!smart && fs.existsSync(kept)) {
     say('the review of the same diff was clean already');
     return { ...JSON.parse(fs.readFileSync(kept, 'utf8')), log };
   }
   const job = path.join(state, 'review-job.json');
-  fs.writeFileSync(job, JSON.stringify({ repoRoot: root, diff, provider: config.reviewer }));
+  fs.writeFileSync(job, JSON.stringify({ repoRoot: root, diff, provider: config.reviewer, smart, bugHunter: smart && bugHunter }));
   // Both provider calls block. Give each its own tracked process and output, but the same input.
   const pass = async (name) => {
     const out = path.join(state, `${name}-result.json`);
@@ -317,6 +321,12 @@ async function runReview({ root, state, head, baseRef, config, draft, worker }) 
     if (code !== 0 || !fs.existsSync(out)) return null;
     return JSON.parse(fs.readFileSync(out, 'utf8'));
   };
+  if (smart) {
+    const result = await pass('smart');
+    if (!result || typeof result.clean !== 'boolean' || !Array.isArray(result.findings))
+      return { failed: true, clean: false, findings: [], log };
+    return { ...result, primaryBlocked: !result.clean, log };
+  }
   const [primary, hunter] = await Promise.all([pass('review'), bugHunter && pass('hunter')]);
   const result = {
     clean: primary?.clean === true && (!bugHunter || hunter?.hunter === 'clean'),
@@ -401,7 +411,11 @@ function openPullRequest(context) {
       pr.autoMergeRequest ||
       pr.isDraft === Boolean(context.worker.promoted)))
     throw new Stop(NEEDS_WORK, 'cloud PR changed; refusing to publish or merge');
+  if (context.smart && pr?.number !== context.smart.pr)
+    throw new Stop(NEEDS_WORK, 'The smart review PR closed or changed');
   if (!pr) return undefined;
+  if (context.options?.smart && pr.reviewDecision === 'CHANGES_REQUESTED')
+    throw new Stop(NEEDS_WORK, 'Requested changes must be resolved before smart landing');
   if (context.submitOnly && (!pr.isDraft || pr.autoMergeRequest || pr.reviewDecision === 'CHANGES_REQUESTED'))
     throw new Stop(NEEDS_WORK, 'cloud handoff needs a draft without auto-merge or requested changes');
   if (pr.baseRefName !== base)
@@ -541,6 +555,8 @@ async function mergePullRequest(context, checkedBase, head) {
       if (moved) return { moved };
       // Also after an hour of waiting: somebody may have put it on hold or sent it elsewhere.
       const now = openPullRequest(context);
+      if (options.smart && now?.headRefOid !== head)
+        throw new Stop(NEEDS_WORK, 'The reviewed PR head changed before merge');
       await assertGoing();
       if (now?.isDraft) {
         if (context.worker) {
@@ -649,7 +665,7 @@ function writeRepairMarker(marker, value) {
   fs.renameSync(tmp, marker);
 }
 
-function repair({ root, branch, config, state, worker, checkpoint }, base, head, checks, review, requiredFocus, repairs, previous) {
+function repair({ root, branch, config, state, worker, checkpoint, rejectedTrees }, base, head, checks, review, requiredFocus, repairs, previous) {
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
@@ -714,6 +730,7 @@ function repair({ root, branch, config, state, worker, checkpoint }, base, head,
     for (const [file, text] of expected) fs.writeFileSync(path.join(dir, file), text);
     git(dir, ['add', '-u']);
     const tree = git(dir, ['write-tree']).out;
+    if (rejectedTrees?.has(tree)) throw new Stop(NEEDS_WORK, 'Repair would repeat a rejected tree');
     const changes = git(dir, ['diff', '-z', '--raw', '--no-renames', head, tree]).out.split('\0');
     if (changes.length !== 2 * expected.size + 1) return false;
     for (let i = 0; i < changes.length - 1; i += 2) {
@@ -822,6 +839,7 @@ function handOver({ root, branch, base, baseRef, state, hub, options, slug }) {
   const args = [
     ...options.checks.flatMap((check) => ['--check', check]),
     ...(options.autofix ? ['--autofix'] : []),
+    ...(options.smart ? ['--smart'] : []),
     ...(options.reviewer ? ['--reviewer', options.reviewer] : []),
     ...(options.base ? ['--base', options.base] : [])
   ];
@@ -972,7 +990,7 @@ async function landBranch(options, cwd = process.cwd()) {
       );
     for (const check of focusedChecks({ root, config }, fork(), 'HEAD')) say(`focus: ${check}`);
     for (const check of config.checks) say(`check: ${check}`);
-    say(`review: ${config.reviewer}`);
+    say(options.smart ? 'review: smart (parallel PR review with automatic repair)' : `review: ${config.reviewer}`);
     return;
   }
   // New commits on a branch that was merged before never reach the base by themselves.
@@ -1042,8 +1060,9 @@ async function landBranch(options, cwd = process.cwd()) {
     };
     const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks,
       worker: options.worker, checkpoint: options.checkpoint };
-    const limit = configList(root, 'landFixLimit').at(-1) ?? '1';
-    if (options.autofix && !/^[123]$/.test(limit))
+    const configuredLimit = configList(root, 'landFixLimit').at(-1);
+    const limit = configuredLimit ?? (options.smart ? Infinity : 1);
+    if (options.autofix && configuredLimit !== undefined && !/^[123]$/.test(configuredLimit))
       throw new Stop(USAGE_ERROR, 'guardex.landFixLimit must be 1, 2 or 3');
     let used = options.worker?.repairs ?? 0;
     const requiredFocus = new Set();
@@ -1059,7 +1078,7 @@ async function landBranch(options, cwd = process.cwd()) {
       if (!record || typeof record !== 'object' || !Array.isArray(record.retained))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
       const { fixed, retained, repairs = 1 } = record;
-      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > 3)
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > (options.smart ? 64 : 3))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
       // HEAD can have been rewound after applying a pending repair. Keep
       // its marker for a later restore, but only charge reachable commits.
@@ -1102,10 +1121,23 @@ async function landBranch(options, cwd = process.cwd()) {
       historySize++;
       record = record.previous;
     }
+    if (options.smart) context.rejectedTrees = new Set();
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);
       // Not origin/main as it is now: another session may have fetched a newer one since the merge.
       const checkedBase = git(root, ['merge-base', baseRef, head]).out;
+      if (options.smart) {
+        let pr = openPullRequest(context);
+        if (!pr && !context.smart) {
+          hub.create({ base, branch, title: options.title, bodyFile: options.bodyFile,
+            fill: () => textOfCommits(root, baseRef, branch), draft: true });
+          pr = openPullRequest(context);
+        }
+        if (!pr || pr.headRefOid !== head || (context.smart && context.smart.pr !== pr.number))
+          throw new Stop(NO_RESULT, 'Smart review needs the same open PR at the pushed head');
+        context.smart = { pr: pr.number, expectedHeadSha: head, expectedBaseSha: checkedBase,
+          baseBranch: base, repairRound: used + 1 };
+      }
       say(
         `${branch} ${head.slice(0, 12)}: ${config.checks.length} check(s) and the review by ${config.reviewer}, logs in ${state}`
       );
@@ -1122,7 +1154,7 @@ async function landBranch(options, cwd = process.cwd()) {
       try {
         report(checks, review);
       } catch (error) {
-        if (!options.autofix || !(used < Number(limit)) || round === ROUNDS || error.code !== RED || review.failed ||
+        if (!options.autofix || !(used < Number(limit)) || (!options.smart && round === ROUNDS) || error.code !== RED || review.failed ||
             review.hunter === 'unavailable' || checks.some(({ code }) => NOT_RUN.has(code))) throw error;
         assertUntouched(root, checkoutBranch, head);
         openPullRequest(context); // Look up an existing PR for holds; never creates a PR.
@@ -1130,10 +1162,12 @@ async function landBranch(options, cwd = process.cwd()) {
         // across rewrites without evicting any lineage or blocking manual fixes.
         if (historySize >= 64)
           throw new Stop(NEEDS_WORK, 'repair history full; fix manually and land without --autofix');
+        context.rejectedTrees?.add(git(root, ['rev-parse', head + '^{tree}']).out);
         history = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, history);
         historySize++;
         if (!history) throw error;
         used++;
+        if (options.smart) round--; // A repair is not a base-movement retry.
         say('agent repaired the branch; checking the new commit from the start');
         continue;
       }

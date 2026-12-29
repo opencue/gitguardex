@@ -1326,8 +1326,9 @@ function runPrReview(options, deps = {}) {
     { cwd: repoRoot, timeout: 60_000, allowFailure: true }
   );
   const prUrl = urlResult?.status === 0 ? urlResult.stdout?.trim() : undefined;
-  if (options.smart && !prUrl && process.env.OPENROUTER_API_KEY &&
-      smartRepo.toLowerCase() === require('./smart').PUBLIC_REPO) {
+  if (options.smart && process.env.OPENROUTER_API_KEY &&
+      smartRepo.toLowerCase() === require('./smart').PUBLIC_REPO &&
+      prUrl?.toLowerCase() !== `https://github.com/${require('./smart').PUBLIC_REPO}/pull/${pr}`) {
     throw new Error('Cannot verify PR URL for configured OpenRouter review.');
   }
   if (prBaseSha && options.expectedBaseSha && prBaseSha !== options.expectedBaseSha) {

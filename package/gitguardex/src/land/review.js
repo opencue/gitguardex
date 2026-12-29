@@ -35,11 +35,24 @@ function reviewDiff(job, review = runProviderReview, hunt = runBugHunter) {
   return { ...result, findings: findings.concat(result.findings) };
 }
 
+function reviewPull(job, review = require('../review/pull-request').runPrReview) {
+  const result = review({ ...job.smart, target: job.repoRoot, smart: true, post: true,
+    requireCompleteDiff: true, provider: job.provider }, {
+    env: { ...process.env, GUARDEX_REVIEW_BUG_HUNTER: job.bugHunter ? '1' : '0' }
+  });
+  if (!result.posted || result.truncated || !Array.isArray(result.findings) ||
+      (job.bugHunter && !['findings','clean'].includes(result.bugHunter?.status)))
+    throw new Error('Incomplete smart PR review');
+  const verdict = evaluateReviewGate(result.findings, result);
+  return { clean: verdict.clean, findings: verdict.clean ? result.findings : verdict.blocking,
+    hunter: result.bugHunter?.status };
+}
+
 if (require.main === module) {
   const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
   const [, , , pass, out] = process.argv;
-  const result = pass === 'hunter' ? huntDiff(job, batchesFor(job.diff)) : reviewDiff(job);
+  const result = pass === 'smart' ? reviewPull(job) : pass === 'hunter' ? huntDiff(job, batchesFor(job.diff)) : reviewDiff(job);
   fs.writeFileSync(out, JSON.stringify(result));
 }
 
-module.exports = { MAX_BATCH_CHARS, reviewDiff };
+module.exports = { MAX_BATCH_CHARS, reviewDiff, reviewPull };
