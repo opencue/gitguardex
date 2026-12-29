@@ -317,6 +317,19 @@ test('focus checks select matching paths once, before the mandatory gate', (t) =
   assert.equal(fs.readFileSync(mark, 'utf8'), 'focus\ngate\n');
 });
 
+test('a mandatory check selected for focus runs early and only once', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b' });
+  const mark = f.at('count');
+  const command = 'echo x >> ' + mark + '; exit 78';
+  f.git(work, 'config', 'guardex.landFocus', 'b.txt ' + command);
+  f.git(work, 'config', 'guardex.landCheck', command);
+  const result = f.land(work);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.equal(f.reviews(), 0);
+  assert.equal(fs.readFileSync(mark, 'utf8'), 'x\n');
+});
+
 test('a failed focus stops the full gate and never approves a review', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'b.txt': 'b' });

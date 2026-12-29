@@ -32,7 +32,7 @@ const USAGE_ERROR = 2;
 const NEEDS_WORK = 3;
 const NO_RESULT = 96;
 /** A check that ends with one of these did not run to its end. */
-const NOT_RUN = new Set([75, 78, NO_RESULT]);
+const NOT_RUN = new Set([75, NO_RESULT]);
 const ROUNDS = 5;
 const CHECK_TRIES = 3;
 const BACKGROUND_TRIES = 12;
@@ -233,7 +233,8 @@ async function runCheck(root, base, head, command, log) {
         }
       }
     }
-    if (stopping || code === 78 || !NOT_RUN.has(code) || attempt === CHECK_TRIES) return { command, code, log };
+    if (stopping || !NOT_RUN.has(code) || attempt === CHECK_TRIES)
+      return { command, code, log, remote: call.command !== 'bash' };
     say(`no result yet (exit ${code}), again: ${command}`);
     await wait(30_000);
   }
@@ -547,7 +548,8 @@ function report(checks, review) {
   if (review.primaryBlocked) problems.push('the review found a critical or high problem');
   if (review.hunter && review.hunter !== 'clean') problems.push(`BugHunter: ${review.hunter}`);
   if (!problems.length) return;
-  if (checks.some(({ code }) => code === 78)) throw new Stop(78, `not merged.\n${problems.join('\n')}`);
+  if (checks.some(({ code, remote }) => remote && code === 78))
+    throw new Stop(78, `not merged.\n${problems.join('\n')}`);
   const hunterBlocked = review.hunter && !['clean', 'unavailable'].includes(review.hunter);
   const red = checks.some(({ code }) => code !== 0 && !NOT_RUN.has(code));
   const code = red || review.primaryBlocked || hunterBlocked ? RED : NO_RESULT;
@@ -557,7 +559,7 @@ function report(checks, review) {
 function focusedChecks({ root, config }, base, head) {
   const selected = new Set();
   for (const { pathspec, command } of config.focus) {
-    if (!config.checks.includes(command) && changedFiles(root, base, head, [pathspec]).length)
+    if (changedFiles(root, base, head, [pathspec]).length)
       selected.add(command);
   }
   return [...selected];
@@ -660,7 +662,12 @@ function repair({ root, branch, config, state }, base, head, checks, review, req
     if (git(dir, ['show', '-s', '--format=%T %P', fixed]).out !== `${tree} ${head}`) return false;
     assertUntouched(root, branch, head);
     fs.writeFileSync(path.join(state, 'fix.log'), JSON.stringify({ fixed, retained: [...requiredFocus].map(focusKey) }));
-    git(root, ['merge', '--ff-only', fixed]);
+    try {
+      git(root, ['merge', '--ff-only', fixed]);
+    } catch (error) {
+      if (git(root, ['rev-parse', 'HEAD']).out === head) fs.rmSync(path.join(state, 'fix.log'), { force: true });
+      throw error;
+    }
     return true;
   } finally {
     try {
@@ -930,8 +937,8 @@ async function landBranch(options) {
       if (ancestry.ok) {
         canFix = false;
         const remaining = new Set(retained);
-        for (const command of config.checks) remaining.delete(focusKey(command));
-        for (const { command } of config.focus) if (remaining.delete(focusKey(command))) requiredFocus.add(command);
+        for (const command of [...config.checks, ...config.focus.map((rule) => rule.command)])
+          if (remaining.delete(focusKey(command))) requiredFocus.add(command);
         if (remaining.size)
           throw new Stop(NEEDS_WORK, 'restore the configured focused checks required by the repair');
       }
@@ -950,7 +957,7 @@ async function landBranch(options) {
         assertUntouched(root, branch, head);
         [review, checks] = await settleAll([
           runReview({ ...context, baseRef: checkedBase, head }),
-          checkGroup(context, checkedBase, head, config.checks, 'check')
+          checkGroup(context, checkedBase, head, config.checks.filter((command) => !requiredFocus.has(command)), 'check')
         ]);
       }
       try {
@@ -972,6 +979,7 @@ async function landBranch(options) {
       mergeTurn.release();
       mergeTurn = undefined;
       if (!moved) {
+        fs.rmSync(marker, { force: true });
         say(
           `merged: ${url} as ${commit.slice(0, 12)} on ${base}. gx cleanup removes the worktree.`
         );

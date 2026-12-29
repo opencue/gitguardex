@@ -681,7 +681,7 @@ function remoteOnly() {
   try {
     const bytes = fs.readFileSync(path.join(config, 'gitguardex', 'heavy.env'));
     const settings = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    return /^\s*GUARDEX_HEAVY_LOCAL=0\s*$/m.test(settings);
+    return settings.split(/[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]/).some((line) => line.trim() === 'GUARDEX_HEAVY_LOCAL=0');
   } catch (error) {
     return error.code !== 'ENOENT';
   }
