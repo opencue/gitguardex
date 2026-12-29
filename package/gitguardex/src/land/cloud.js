@@ -124,7 +124,7 @@ async function dispatch(server, raw = '1', single) {
   if (!count) {
     // Terminal cleanup does not start checks. Re-read under the job lock
     // before acting: a new submission could replace a finished record.
-    return watch(server, true);
+    return watch(server, 'low-memory');
   }
   if (single) {
     // Serialize only the reservation. Every child keeps its own durable
@@ -138,11 +138,11 @@ async function dispatch(server, raw = '1', single) {
     if (!admission) throw new Error('worker admission busy; jobs remain queued');
     let slot;
     try {
-      if (readTickets(slots).length >= capacity(Number(raw), available())) return;
-      slot = takeTicket(slots, 'worker');
+      if (readTickets(slots).length < capacity(Number(raw), available())) slot = takeTicket(slots, 'worker');
     } finally {
       admission.release();
     }
+    if (!slot) return watch(server, 'busy');
     try {
       return await watch(server);
     } finally {
@@ -150,7 +150,7 @@ async function dispatch(server, raw = '1', single) {
     }
   }
   const free = count - readTickets(path.join(dir, 'slots')).length;
-  if (free <= 0) return;
+  if (free <= 0) return watch(server, 'busy');
   const jobs = pendingJobs.filter(({ file }) => !readTickets(file.slice(0, -5)).length).slice(0, free);
   const codes = await Promise.all(jobs.map(({ file }) => new Promise((resolve) => {
     const child = spawn(process.execPath, [process.argv[1], 'land', '--watch'], {
@@ -208,6 +208,7 @@ function snapshot(dir) {
       const state = job === last ? job.outcome : job.finished ? 'cleanup' :
         readTickets(file).length ? 'running' : job.held ? 'held' : job.attempts ? 'retry' : 'queued';
       rows.push({ number: job.number, branch: job.branch, head: job.head, state,
+        outcome: job.outcome ?? (active?.id && active.id === last?.id ? last.outcome : undefined),
         attempts: job.attempts, repairs: job.repairs || 0 });
     }
   }
@@ -229,9 +230,11 @@ async function dashboard(dir, options, remote) {
     if (options.json) return console.log(JSON.stringify(rows));
     if (live) console.clear();
     console.log('PR  STATE  ATTEMPTS  REPAIRS  HEAD  BRANCH');
-    for (const row of rows)
-      console.log(('#' + row.number + '  ' + row.state + '  ' + row.attempts + '  ' + row.repairs +
+    for (const row of rows) {
+      const state = row.state === 'cleanup' && row.outcome ? row.outcome + '/cleanup' : row.state;
+      console.log(('#' + row.number + '  ' + state + '  ' + row.attempts + '  ' + row.repairs +
         '  ' + row.head.slice(0, 12) + '  ' + row.branch).replace(/[\x00-\x1f\x7f-\x9f]/g, ''));
+    }
     if (live) await new Promise((resolve) => setTimeout(resolve, 5000));
   } while (live);
 }
@@ -261,7 +264,7 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupO
       if (!keep) ticket.release();
     }
   });
-  if (!next && cleanupOnly) throw new Error('insufficient available memory; jobs remain queued');
+  if (!next && cleanupOnly === 'low-memory') throw new Error('insufficient available memory; jobs remain queued');
   if (!next) return;
   const { file } = next;
   try {

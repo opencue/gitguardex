@@ -515,6 +515,28 @@ test('cloud repair allowance survives discarded worktrees after inconclusive che
   assert.equal(f.github().prs[0].isDraft, true);
 });
 
+test('a completed receipt stays visible during cleanup even with all slots occupied', (t) => {
+  const f = cloudFixture(t);
+  const file = f.record();
+  const job = { ...JSON.parse(fs.readFileSync(file, 'utf8')), finished: true, outcome: 'merged' };
+  fs.writeFileSync(file, JSON.stringify(job));
+  fs.writeFileSync(file.slice(0, -5) + '.last', JSON.stringify(job));
+  const jobs = () => JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout);
+  const rows = jobs();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].state, 'cleanup');
+  assert.equal(rows[0].outcome, 'merged');
+  const occupied = takeTicket(path.join(path.dirname(file), 'slots'), 'other');
+  try {
+    assert.equal(f.dispatch(f.server, 8).status, 0);
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(jobs()[0].state, 'merged');
+    assert.equal(f.reviews(), 0);
+  } finally {
+    occupied.release();
+  }
+});
+
 test('low memory skips malformed jobs and finishes terminal cleanup without checks', (t) => {
   const f = cloudFixture(t);
   const file = f.record();
