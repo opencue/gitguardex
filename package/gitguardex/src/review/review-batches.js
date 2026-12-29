@@ -106,10 +106,14 @@ function splitLargeFile(section, maxChars, chunks) {
         if (body && deletion.length > body.length) flush();
         const budget = Math.floor(contextBudget / 3);
         if (budget) {
-          const full = deletion.length <= budget ? JSON.stringify(deletion) : '';
-          const excerpt = full && full.length + 20 <= budget
-            ? full : JSON.stringify(deletion.slice(0, Math.floor((budget - 32) / 6)));
-          replacement = ' [removed start: ' + excerpt + ']';
+          const prefix = ' [removed start: ';
+          const room = budget - prefix.length - 3; // JSON quotes and closing bracket
+          const plain = JSON.stringify(deletion.slice(0, room));
+          // Use the available space for ordinary source. Only reserve six
+          // characters per code unit when JSON escaping actually needs it.
+          const excerpt = plain.length <= room + 2
+            ? plain : JSON.stringify(deletion.slice(0, Math.floor(room / 6)));
+          replacement = prefix + excerpt + ']';
         }
         deletionStart = -1;
       }
