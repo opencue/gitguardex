@@ -124,9 +124,7 @@ async function dispatch(server, raw = '1', single) {
   if (!count) {
     // Terminal cleanup does not start checks. Re-read under the job lock
     // before acting: a new submission could replace a finished record.
-    const done = pendingJobs.find(({ file }) => readJob(file)?.finished === true);
-    if (done) return watch(server, done.file);
-    throw new Error('insufficient available memory; jobs remain queued');
+    return watch(server, true);
   }
   if (single) {
     // Serialize only the reservation. Every child keeps its own durable
@@ -186,7 +184,9 @@ function snapshot(dir) {
     const file = path.join(dir, id);
     // A job publishes its receipt before retiring its queue file. Read
     // around that file so both rows correspond to one submission boundary.
-    let active, last, before;
+    let active;
+    let last;
+    let before;
     do {
       before = readJob(file + '.last');
       active = readJob(file + '.json');
@@ -228,7 +228,7 @@ async function dashboard(dir, options, remote) {
 async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupOnly) {
   let ticket;
   const next = pending(dir).find(({ file }) => {
-    if (cleanupOnly && file !== cleanupOnly) return false;
+    if (cleanupOnly && readJob(file)?.finished !== true) return false;
     if (process.env.GUARDEX_LAND_ITEM && path.basename(file) !== process.env.GUARDEX_LAND_ITEM) return false;
     ticket = lock(dir, path.basename(file, '.json'));
     if (!ticket) return false;
@@ -236,6 +236,7 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }, cleanupO
     ticket.release();
     return false;
   });
+  if (!next && cleanupOnly) throw new Error('insufficient available memory; jobs remain queued');
   if (!next) return;
   const { file } = next;
   try {

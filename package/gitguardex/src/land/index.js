@@ -1045,6 +1045,7 @@ async function landBranch(options, cwd = process.cwd()) {
     const marker = path.join(state, 'fix.log');
     let record = fs.existsSync(marker) ? JSON.parse(fs.readFileSync(marker, 'utf8')) : undefined;
     let history = record;
+    const ancestors = new Set();
     while (record !== undefined) {
       if (!record || typeof record !== 'object' || !Array.isArray(record.retained))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
@@ -1068,13 +1069,13 @@ async function landBranch(options, cwd = process.cwd()) {
           delete record.pendingAt;
           writeRepairMarker(marker, history);
         }
-        used = Math.max(used, repairs);
+        ancestors.add(fixed);
+        used = Math.max(used, repairs, ancestors.size);
         const remaining = new Set(retained);
         for (const command of [...config.checks, ...config.focus.map((rule) => rule.command)])
           if (remaining.delete(focusKey(command))) requiredFocus.add(command);
         if (remaining.size)
           throw new Stop(NEEDS_WORK, 'restore the configured focused checks required by the repair');
-        break;
       }
       record = record.previous;
     }
