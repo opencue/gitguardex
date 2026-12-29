@@ -1,11 +1,9 @@
 'use strict';
 
-// The independent review of `gx land`: the diff of a commit against its base, before a pull request
-// exists. A process of its own, because the provider call blocks and the checks run beside it.
-//   node review.js <file with {repoRoot, diff, provider, out}>
+// One blocking pass over the shared input: node review.js <job> review|hunter <output>
 
 const fs = require('node:fs');
-const { evaluateReviewGate, runProviderReview, runBugHunter } = require('../review/pull-request');
+const { evaluateReviewGate, runProviderReview, runBugHunter, huntBatches, resolveReviewTimeoutMs } = require('../review/pull-request');
 const { splitDiffForReview } = require('../review/review-batches');
 
 const MAX_BATCH_CHARS = 180_000;
@@ -18,20 +16,20 @@ function reviewDiff({ repoRoot, diff, provider, bugHunter }, review = runProvide
     throw new Error(
       `one file changes more than ${MAX_BATCH_CHARS} characters; leave generated files out with git config --add guardex.landReviewSkip "<path>"`
     );
-  const findings = batches.flatMap((batch) => review(provider, batch, repoRoot));
-  const clean = evaluateReviewGate(findings).clean;
-  if (!bugHunter || !clean) return { findings, clean };
-  for (const batch of batches) {
-    const result = hunt(provider, batch, repoRoot);
-    if (result.status !== 'clean')
-      return { findings: findings.concat(result.findings), clean: false, hunter: result.status };
+  if (bugHunter) {
+    const result = huntBatches(batches, undefined, resolveReviewTimeoutMs(), (batch, remaining) =>
+      hunt(provider, batch, repoRoot, remaining)
+    );
+    return { findings: result.findings, clean: result.status === 'clean', hunter: result.status };
   }
-  return { findings, clean, hunter: 'clean' };
+  const findings = batches.flatMap((batch) => review(provider, batch, repoRoot));
+  return { findings, clean: evaluateReviewGate(findings).clean };
 }
 
 if (require.main === module) {
   const job = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-  fs.writeFileSync(job.out, JSON.stringify(reviewDiff(job)));
+  const [, , , pass, out] = process.argv;
+  fs.writeFileSync(out, JSON.stringify(reviewDiff({ ...job, bugHunter: pass === 'hunter' })));
 }
 
 module.exports = { MAX_BATCH_CHARS, reviewDiff };

@@ -73,8 +73,18 @@ if (args[1] === 'view') console.log(JSON.stringify(pr));
 `;
 // The reviewer answers with what the test wrote for it.
 const CLAUDE = `#!/usr/bin/env node
-const fs = require('fs'); fs.writeFileSync(process.env.FAKE_REVIEW + '.prompt', fs.readFileSync(0, 'utf8') + process.argv.join(' ')); fs.appendFileSync(process.env.FAKE_REVIEW + '.calls', 'x');
-const hunter = fs.readFileSync(process.env.FAKE_REVIEW + '.prompt', 'utf8').includes('independent GitGuardex BugHunter');
+const fs = require('fs');
+const base = process.env.FAKE_REVIEW;
+const prompt = fs.readFileSync(0, 'utf8') + process.argv.join(' ');
+const hunter = prompt.includes('independent GitGuardex BugHunter');
+fs.writeFileSync(base + (hunter ? '.hunter-prompt' : '.prompt'), prompt);
+fs.appendFileSync(base + '.calls', 'x');
+if (fs.existsSync(base + '.overlap')) {
+  const peer = base + (hunter ? '.prompt' : '.hunter-prompt');
+  const lock = new Int32Array(new SharedArrayBuffer(4));
+  for (let i = 0; i < 500 && !fs.existsSync(peer); i++) Atomics.wait(lock, 0, 0, 10);
+  if (!fs.existsSync(peer)) process.exit(1);
+}
 const extra = process.env.FAKE_REVIEW + '.hunter';
 process.stdout.write(fs.readFileSync(hunter && fs.existsSync(extra) ? extra : process.env.FAKE_REVIEW, 'utf8'));
 `;
@@ -355,6 +365,11 @@ test('a draft is landed, one that becomes a draft during the checks is not', (t)
   assert.equal(f.land(work).status, 96);
   assert.equal(f.github().prs[0].isDraft, true);
   assert.equal(f.reviews(), 3); // the ordinary review above cannot approve a draft
+  fs.writeFileSync(f.at('review.json'), '{"findings":[{"path":"b.txt","line":1,"severity":"high","message":"bug"}]}');
+  fs.writeFileSync(f.at('review.json.hunter'), '{"findings":[]}');
+  assert.equal(f.land(work).status, 1);
+  assert.equal(f.github().prs[0].isDraft, true);
+  fs.writeFileSync(f.at('review.json'), '{"findings":[]}');
   fs.unlinkSync(f.at('review.json.hunter'));
   const result = f.land(work);
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -383,6 +398,8 @@ const ended = (f) =>
 
 test('--draft returns before the checks end, and the merge follows', async (t) => {
   const f = fixture(t);
+  // Neither provider can finish until both have started.
+  fs.writeFileSync(f.at('review.json.overlap'), '');
   const work = f.branch('work', { 'b.txt': 'b\n' });
   const go = f.at('go');
   const wait = `for i in $(seq 300); do test -e ${go} && exit 0; sleep 0.1; done; exit 1`;
@@ -391,7 +408,7 @@ test('--draft returns before the checks end, and the merge follows', async (t) =
   assert.match(result.stdout, /pull\/1 is open/);
   assert.equal(f.github().prs[0].isDraft, true);
   await until(() => f.reviews() === 2);
-  assert.match(fs.readFileSync(f.at('review.json.prompt'), 'utf8'), /independent GitGuardex BugHunter/);
+  assert.match(fs.readFileSync(f.at('review.json.hunter-prompt'), 'utf8'), /independent GitGuardex BugHunter/);
   assert.equal(f.land(work, '--draft').status, 96);
   assert.equal(f.github().prs[0].state, 'OPEN');
   fs.writeFileSync(go, '');
@@ -610,7 +627,8 @@ test('a large diff is reviewed in whole files, and a file that is too large is r
   const result = reviewDiff(
     { provider: 'claude', diff: seen.join(''), bugHunter: true },
     () => [],
-    (_provider, diff) => {
+    (_provider, diff, _root, remaining) => {
+      assert.ok(remaining > 0);
       hunted.push(diff);
       return { status: hunted.length === 1 ? 'clean' : 'partial', findings: [] };
     }

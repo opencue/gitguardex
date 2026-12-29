@@ -1033,8 +1033,8 @@ function huntBatches(batches, configuredMs, budgetMs, hunt) {
   }));
 }
 
-function runBugHunter(provider, diff, repoRoot) {
-  return runProviderReviewPayload(provider, diff, repoRoot, undefined, run, { bugHunter: true });
+function runBugHunter(provider, diff, repoRoot, timeoutMs) {
+  return runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, run, { bugHunter: true });
 }
 
 function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, settings) {
@@ -1653,6 +1653,7 @@ function printPrReviewResult(result) {
 
 module.exports = {
   huntBatches,
+  resolveReviewTimeoutMs,
   MARKER,
   abideReviewEnabled,
   collectAbideFindings,
