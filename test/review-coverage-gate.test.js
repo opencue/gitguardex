@@ -48,7 +48,9 @@ test('a minified line keeps every character, its path and its anchor, without a 
   assert.equal(data.join(''), body + '\n');
   const reviews = chunks.map(() => ({ findings: [] }));
   reviews.at(-1).findings.push({ path: 'last.js', line: 1, severity: 'high', suggestion: 'part' });
+  reviews.at(-2).findings.push({ ...reviews.at(-1).findings[0] });
   const { findings } = combineReviewBatches(chunks, reviews, []);
+  assert.equal(findings.length, 1);
   assert.equal(findings[0].suggestion, '');
   assert.equal(evaluateReviewGate(findings).clean, false);
 });
@@ -91,6 +93,28 @@ test('both sides of a minified search index replacement reach the reviewer intac
   assert.equal(side('+'), next + '\n');
   assert.match(chunks.at(-1), /\[line start: "after/);
   assert.match(chunks.at(-1), /\[removed start: "-before/);
+});
+
+test('land and BugHunter review the same whole replacement, including the final fragment', () => {
+  const { reviewDiff } = require('../package/gitguardex/src/land/review');
+  const diff = fileDiff('search.json', 'y'.repeat(780_000) + 'TAIL').replace('-old', '-' + 'x'.repeat(740_000));
+  const seen = [];
+  const hunted = [];
+  const result = reviewDiff(
+    { diff, provider: 'codex', bugHunter: true },
+    (_provider, part) => { seen.push(part); return []; },
+    (_provider, part) => {
+      hunted.push(part);
+      if (part.includes('TAIL')) {
+        return { status: 'findings', findings: [{ severity: 'high', message: 'tail hazard' }] };
+      }
+      return { status: 'clean', findings: [] };
+    }
+  );
+  assert.ok(seen.length > 8);
+  assert.deepEqual(hunted, seen);
+  assert.equal(result.clean, false);
+  assert.equal(result.findings.at(-1).message, 'tail hazard');
 });
 
 test('a split deletion needs context in its own batch when an unchanged row breaks the replacement', () => {

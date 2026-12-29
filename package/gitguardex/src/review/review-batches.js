@@ -186,6 +186,7 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
     throw new Error('complete review requires a verdict for every diff batch');
   }
   const findings = [];
+  const fragmentFindings = new Set();
   const followUp = new Map();
   const conflicted = new Set();
   const drivers = new Map();
@@ -196,6 +197,12 @@ function combineReviewBatches(chunks, reviews, previousImpact) {
     // A replacement for a fragment would overwrite the entire original line.
     const partial = fragments.get(chunks)?.get(index);
     for (const finding of review.findings) {
+      if (partial) {
+        const key = JSON.stringify([partial, finding.path, finding.line, finding.severity,
+          finding.category, finding.message]);
+        if (fragmentFindings.has(key)) continue;
+        fragmentFindings.add(key);
+      }
       if (partial === 'deleted') {
         // A left-side number must never attach to an unrelated RIGHT line.
         findings.push({ ...finding, line: 0, startLine: 0, suggestion: '',
