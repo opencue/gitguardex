@@ -72,6 +72,10 @@ if (all.liveHeads && args[1] === 'list') {
   for (const p of all.prs) if (p.state === 'OPEN') p.headRefOid = git('rev-parse', p.branch);
 }
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === value('--state').toUpperCase())));
+if (all.closeAfterLookup && args[1] === 'list' && value('--state') === 'open') {
+  all.prs[0].state = 'CLOSED';
+  save();
+}
 if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), isDraft: args.includes('--draft'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
 if (args[1] === 'ready') {
   pr.isDraft = false;
@@ -1006,7 +1010,20 @@ test('smart land leaves the draft untouched when rejected during the merge wait'
   assert.equal(f.github().prs[0].state, 'OPEN');
 });
 
+test('smart land does not replace a PR closed after the first lookup', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'changed' });
+  f.git(work, 'push', '-q', 'origin', 'work');
+  const pr = { number: 1, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u',
+    headRefOid: f.git(work, 'rev-parse', 'HEAD'), isDraft: true };
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [pr], closeAfterLookup: true }));
+  const result = f.land(work, '--smart', '--check', 'true');
+  assert.match(result.stderr, /smart review PR closed or changed/);
+  assert.deepEqual(f.github().prs, [{ ...pr, state: 'CLOSED' }]);
+});
+
 for (const [change, expected] of [
+  [{ advanceBase: true }, /base changed before merge/],
   [{ body: 'guardex:merge-hold' }, /on hold/],
   [{ headRefOid: 'other' }, /head changed before merge/]
 ]) {
@@ -1024,7 +1041,13 @@ for (const [change, expected] of [
             const fs = require('node:fs');
             const file = process.env.FAKE_GH;
             const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-            Object.assign(data.prs[0], ${JSON.stringify(change)});
+            const change = ${JSON.stringify(change)};
+            if (change.advanceBase) {
+              const git = (...args) => require('node:child_process').execFileSync(
+                'git', ['-C', process.env.FAKE_ORIGIN, ...args], { encoding: 'utf8' }).trim();
+              const next = git('commit-tree', 'main^{tree}', '-p', 'main', '-m', 'advance');
+              git('update-ref', 'refs/heads/main', next);
+            } else Object.assign(data.prs[0], change);
             fs.writeFileSync(file, JSON.stringify(data));
           }
           return result;

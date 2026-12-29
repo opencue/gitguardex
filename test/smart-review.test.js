@@ -88,11 +88,6 @@ test('a completed smart batch persists blockers before a later batch fails', asy
   await parallel(job, review);
   assert.equal(store.has(tree), false);
   job.rejection.blockSeverities = ['high'];
-  await assert.rejects(parallel(job, async (_, provider) => {
-    if (provider === 'claude') throw new Error('offline');
-    return review();
-  }), /incomplete/);
-  assert.equal(store.has(tree), false);
   await parallel(job, async (_, provider) => ({
     findings: [{ ...bug, severity: provider === 'claude' ? 'critical' : 'high' }]
   }));
@@ -121,13 +116,15 @@ test('explicit policies retain confirmed blockers when another reviewer fails', 
   const common = gateDirectory(t);
   const store = require('../package/gitguardex/src/review/smart').rejectedTrees(common, 42);
   for (const [severity, blockSeverities, expected] of [
+    ['high', ['high'], true],
+    ['critical', ['high'], false],
     ['high', ['high', 'critical'], true],
     ['critical', ['high', 'critical'], true],
     ['critical', ['medium', 'critical'], true],
-    ['medium', ['medium', 'critical'], false]
+    ['medium', ['medium', 'critical'], true]
   ]) {
     const tree = [severity, ...blockSeverities].join('-');
-    const job = { pr: 42, rejection: { common, tree, blockSeverities } };
+    const job = { pr: 42, diff: 'diff', rejection: { common, tree, blockSeverities } };
     await assert.rejects(
       parallel(job, async (_, provider) => {
         if (provider === 'claude') throw new Error('offline');

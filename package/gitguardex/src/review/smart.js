@@ -180,9 +180,10 @@ async function parallel(job, local = localReview, external = publicReview) {
     })
   );
   const failed = results.findIndex((r) => r.status === 'rejected');
+  const completed = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  const report = completed.length ? combine(completed, job) : null;
+  if (report && policy && immediate.length !== policy.length) persist(report, policy);
   if (failed >= 0) throw new Error((providers[failed] || 'OpenRouter') + ' review incomplete');
-  const report = combine(results.map((r) => r.value), job);
-  if (policy && immediate.length !== policy.length) persist(report, policy);
   return report;
 }
 

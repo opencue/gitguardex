@@ -413,7 +413,8 @@ function openPullRequest(context) {
       pr.autoMergeRequest ||
       pr.isDraft === Boolean(context.worker.promoted)))
     throw new Stop(NEEDS_WORK, 'cloud PR changed; refusing to publish or merge');
-  if (context.smart && pr?.number !== context.smart.pr)
+  const boundPr = context.smart?.pr ?? context.rejectionPr;
+  if (boundPr && pr?.number !== boundPr)
     throw new Stop(NEEDS_WORK, 'The smart review PR closed or changed');
   if (!pr) return undefined;
   if (context.options?.smart && pr.autoMergeRequest)
@@ -563,6 +564,11 @@ async function mergePullRequest(context, checkedBase, head) {
   }
   let merge = { ok: false };
   const tree = context.sharedRejections && git(root, ['rev-parse', head + '^{tree}']).out;
+  const assertReviewedBase = () => {
+    fetchBase(root, base);
+    if (git(root, ['rev-parse', baseRef]).out !== checkedBase)
+      throw new Stop(NEEDS_WORK, 'The reviewed PR base changed before merge');
+  };
   const assertAccepted = () => {
     if (context.sharedRejections?.has(tree))
       throw new Stop(NEEDS_WORK, 'A previous review rejected this content; a matching change is required');
@@ -578,6 +584,7 @@ async function mergePullRequest(context, checkedBase, head) {
       if (options.smart && now?.headRefOid !== head)
         throw new Stop(NEEDS_WORK, 'The reviewed PR head changed before merge');
       if (now?.isDraft) {
+        if (options.smart) assertReviewedBase();
         if (context.worker) {
           context.worker.promoting = true;
           context.checkpoint();
@@ -598,9 +605,7 @@ async function mergePullRequest(context, checkedBase, head) {
         const latest = openPullRequest(context);
         if (latest?.headRefOid !== head || latest.isDraft)
           throw new Stop(NEEDS_WORK, 'The reviewed PR changed before merge');
-        fetchBase(root, base);
-        if (git(root, ['rev-parse', baseRef]).out !== checkedBase)
-          throw new Stop(NEEDS_WORK, 'The reviewed PR base changed before merge');
+        assertReviewedBase();
       }
       assertAccepted();
       merge = hub.merge(pr.number, head);
