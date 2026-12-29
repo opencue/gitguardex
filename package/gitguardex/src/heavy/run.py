@@ -1408,10 +1408,12 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
 
 def run(command, seconds=None, retried=False):
     strict = require_scope()
+    if os.environ.get("GUARDEX_HEAVY_LOCAL") == "0" and (
+        os.environ.get("GUARDEX_HEAVY_LAND_CHECK") == "1" or not is_dev_server(command)
+    ):
+        return run_elsewhere(command, seconds)
     if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
         return execute(command, seconds)
-    if os.environ.get("GUARDEX_HEAVY_LOCAL") == "0" and not is_dev_server(command):
-        return run_elsewhere(command, seconds)
     if os.environ.get("GUARDEX_HEAVY_QUEUE") == "0":
         return scope_unavailable() if strict else execute(command, seconds)
     if strict and os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1":
@@ -1804,14 +1806,26 @@ def load_host_settings():
             return
         config = os.path.join(home, ".config")
     path = os.path.join(config, "gitguardex", "heavy.env")
-    for number, line in enumerate(read(path).splitlines(), 1):
+    try:
+        settings = Path(path).read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeError):
+        os.environ["GUARDEX_HEAVY_LOCAL"] = "0"
+        print("[gx] Cannot read heavy.env; local execution disabled.", file=sys.stderr)
+        return
+    for number, line in enumerate(settings.splitlines(), 1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         name, found, value = line.partition("=")
         # GUARDEX_HEAVY_ACTIVE marks a running job: that is no setting.
         if found and "\0" not in value and SETTING.fullmatch(name) and name != "GUARDEX_HEAVY_ACTIVE":
-            os.environ.setdefault(name, value)
+            # A nested launcher may inherit a local opt-in. The machine's veto still wins.
+            if name == "GUARDEX_HEAVY_LOCAL" and value == "0":
+                os.environ[name] = value
+            else:
+                os.environ.setdefault(name, value)
         else:  # without the text: it may be a secret that does not belong here
             print(f"[gx] Ignoring line {number} of {path}: expected GUARDEX_HEAVY_…=value.", file=sys.stderr)
 

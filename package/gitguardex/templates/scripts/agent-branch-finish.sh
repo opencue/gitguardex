@@ -30,10 +30,22 @@ PREFLIGHT_REQUIRED_RAW="${GUARDEX_FINISH_REQUIRE_PREFLIGHT:-false}"
 
 # GUARDEX_HEAVY_LOCAL=0, from the environment or this machine's heavy.env (src/heavy/run.py reads the same file).
 heavy_local_off() {
-  local config="${XDG_CONFIG_HOME:-}"
-  [[ "$config" == /* ]] || config="${HOME:-}/.config"
-  if [[ -n "${GUARDEX_HEAVY_LOCAL:-}" ]]; then [[ "$GUARDEX_HEAVY_LOCAL" == 0 ]]; return; fi
-  grep -qE '^[[:space:]]*GUARDEX_HEAVY_LOCAL=0[[:space:]]*$' "$config/gitguardex/heavy.env" 2>/dev/null
+  [[ "${GUARDEX_HEAVY_LOCAL:-}" != 0 ]] || return 0
+  # Only an absent policy or a readable non-veto permits local execution.
+  local status=0
+  "${NODE_BIN:-node}" -e '
+    const path = require("node:path");
+    const xdg = process.env.XDG_CONFIG_HOME || "";
+    const config = path.isAbsolute(xdg) ? xdg : path.join(require("node:os").homedir(), ".config");
+    try {
+      const file = path.join(config, "gitguardex", "heavy.env");
+      const data = new TextDecoder("utf-8", { fatal: true }).decode(require("node:fs").readFileSync(file));
+      if (!/^\s*GUARDEX_HEAVY_LOCAL=0\s*$/m.test(data)) process.exit(42);
+    } catch (error) {
+      if (error.code === "ENOENT") process.exit(42);
+    }
+  ' || status=$?
+  [[ "$status" != 42 ]]
 }
 PREFLIGHT_CACHE_ENABLED_RAW="${GUARDEX_FINISH_PREFLIGHT_CACHE:-true}"
 PREFLIGHT_LOCK_TIMEOUT_S="${GUARDEX_FINISH_PREFLIGHT_LOCK_TIMEOUT_S:-1800}"
@@ -1072,6 +1084,18 @@ run_preflight_checks() (
     finish_progress skipped preflight "no executable pre-flight script"
     echo "[agent-branch-finish] No executable pre-flight script at ${PREFLIGHT_SCRIPT_RAW} (in ${worktree}); skipping pre-flight." >&2
     return 0
+  fi
+  # Never launch a script (including a cache probe) on a remote-only host.
+  # This must also hold when the CLI runner is missing or already in a heavy scope.
+  if declare -F heavy_local_off >/dev/null && heavy_local_off; then
+    if [[ "${MERGE_MODE:-}" == pr && "${PREFLIGHT_REQUIRED:-0}" != 1 ]]; then
+      finish_progress skipped preflight "builds and tests are off on this machine"
+      echo "[agent-branch-finish] Pre-flight NOT RUN: GUARDEX_HEAVY_LOCAL=0. The pull request's CI decides." >&2
+      return 0
+    fi
+    finish_progress failed preflight "builds and tests are off on this machine"
+    echo "[agent-branch-finish] Pre-flight NOT RUN: GUARDEX_HEAVY_LOCAL=0. Use --via-pr with CI; required local pre-flight cannot run." >&2
+    return 1
   fi
   local preflight_cwd="$worktree"
   local trusted_tree=""

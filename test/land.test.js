@@ -76,6 +76,14 @@ const CLAUDE = `#!/usr/bin/env node
 const fs = require('fs');
 const base = process.env.FAKE_REVIEW;
 const prompt = fs.readFileSync(0, 'utf8') + process.argv.join(' ');
+if (prompt.includes('GX REPAIR REQUEST')) {
+  if (fs.existsSync('.git') || !process.argv.includes('--tools') || !process.argv.includes('')) process.exit(1);
+  const file = fs.existsSync(base + '.foreign') ? 'a.txt' : 'src/latest.js';
+  process.stdout.write(JSON.stringify({ findings: [
+    { path: file, line: 1, severity: 'high', message: 'bug', suggestion: 'fixed' }
+  ] }));
+  process.exit(0);
+}
 const hunter = prompt.includes('independent GitGuardex BugHunter');
 fs.writeFileSync(base + (hunter ? '.hunter-prompt' : '.prompt'), prompt);
 fs.appendFileSync(base + '.calls', 'x');
@@ -86,10 +94,11 @@ if (fs.existsSync(base + '.overlap')) {
   if (!fs.existsSync(peer)) process.exit(1);
 }
 const extra = process.env.FAKE_REVIEW + '.hunter';
-process.stdout.write(fs.readFileSync(hunter && fs.existsSync(extra) ? extra : process.env.FAKE_REVIEW, 'utf8'));
+if (prompt.includes('src/latest.js') && prompt.includes('+fixed')) process.stdout.write('{"findings":[]}');
+else process.stdout.write(fs.readFileSync(hunter && fs.existsSync(extra) ? extra : process.env.FAKE_REVIEW, 'utf8'));
 `;
 
-function fixture(t, { cloud = false } = {}) {
+function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-land-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const at = (...parts) => path.join(dir, ...parts);
@@ -103,12 +112,14 @@ function fixture(t, { cloud = false } = {}) {
   const env = {
     ...process.env,
     FAKE_GH: at('gh.json'),
+    XDG_CONFIG_HOME: at('config'),
+    GUARDEX_HEAVY_LOCAL: remoteOnly ? '0' : '1',
     FAKE_ORIGIN: origin,
     FAKE_REVIEW: at('review.json'),
     GUARDEX_REVIEW_BUG_HUNTER: '0',
     GUARDEX_GH_BIN: at('bin/gh'),
     GUARDEX_REVIEW_CLAUDE_BIN: at('bin/claude'),
-    GUARDEX_LAND_POLL_MS: '50',
+    GUARDEX_LAND_POLL_MS: poll,
     CLAUDE_CODE_REMOTE: cloud ? 'true' : '',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_SYSTEM: '/dev/null',
@@ -293,6 +304,166 @@ git merge -q --no-commit --no-ff origin/main && git mv "$new" "db/2_\${new#db/1_
   assert.match(f.land(f.repo, '--queue').stdout, /nobody holds the turn/);
 });
 
+test('focus checks select matching paths once, before the mandatory gate', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'web app/a.js': 'a' });
+  const mark = f.at('order');
+  for (const spec of ['"web app"', '"web app/*.js"'])
+    f.git(work, 'config', '--add', 'guardex.landFocus', spec + ' echo focus >> ' + mark);
+  f.git(work, 'config', '--add', 'guardex.landFocus', 'api exit 12');
+  f.git(work, 'config', 'guardex.landCheck', 'echo gate >> ' + mark);
+  const result = f.land(work);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readFileSync(mark, 'utf8'), 'focus\ngate\n');
+});
+
+test('a failed focus stops the full gate and never approves a review', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b' });
+  f.git(work, 'config', 'guardex.landFocus', 'b.txt exit 12');
+  assert.equal(f.land(work, '--check', 'touch ' + f.at('ran')).status, 1);
+  assert.equal(fs.existsSync(f.at('ran')), false);
+  assert.equal(f.reviews(), 0);
+});
+
+test('remote-only land uses the checked base launcher and refuses chained wrappers', (t) => {
+  const f = fixture(t, { remoteOnly: true });
+  const launcher = 'scripts/remote-check.sh';
+  f.pushMain({ [launcher]: '#!/bin/bash\ntest -f "${BASH_SOURCE[0]}" && test "$1" = --ready && test "$2" = "npm test"\n' });
+  fs.chmodSync(path.join(f.repo, launcher), 0o755);
+  f.commit(f.repo, {}, 'enable remote launcher');
+  f.git(f.repo, 'push', '-q', 'origin', 'main');
+  const work = f.branch('work', { 'b.txt': 'b' });
+  const check = 'scripts/remote-check.sh --ready "npm test"';
+  f.git(work, 'config', 'guardex.landCheck', check + ' && ' + check);
+  assert.equal(f.land(work).status, 78);
+  f.git(work, 'config', 'guardex.landCheck', check);
+  fs.chmodSync(path.join(work, launcher), 0o644);
+  f.commit(work, {}, 'drop executable mode');
+  assert.equal(f.land(work).status, 78);
+  fs.chmodSync(path.join(work, launcher), 0o755);
+  f.commit(work, {}, 'restore executable mode');
+  const other = f.branch('other', { [launcher]: '#!/bin/bash\nexit 0\n' });
+  assert.equal(f.land(other).status, 78);
+  const result = f.land(work);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+test('a changed remote launcher cannot run again on retry', (t) => {
+  const f = fixture(t, { remoteOnly: true });
+  const launcher = 'scripts/remote-check.sh';
+  f.pushMain({ [launcher]: '#!/bin/bash\necho "exit 0" > "' + f.at('work/scripts/remote-check.sh') + '"\nexit 75\n' });
+  fs.chmodSync(path.join(f.repo, launcher), 0o755);
+  f.commit(f.repo, {}, 'enable remote launcher');
+  f.git(f.repo, 'push', '-q', 'origin', 'main');
+  const work = f.branch('work', { 'b.txt': 'b' });
+  assert.equal(f.land(work, '--check', 'scripts/remote-check.sh "npm test"').status, 78);
+});
+
+for (const mode of ['unchanged line', 'skipped file']) {
+  test('--autofix refuses a suggestion on a ' + mode, (t) => {
+    const f = fixture(t);
+    f.pushMain({ 'src/latest.js': 'unchanged\nold\n' });
+    const work = f.branch('work', { 'src/latest.js': mode === 'skipped file' ? 'new' : 'unchanged\nnew\n',
+      'src/other.js': 'other' });
+    if (mode === 'skipped file') f.git(work, 'config', 'guardex.landReviewSkip', 'src/latest.js');
+    const before = f.git(work, 'rev-parse', 'HEAD');
+    const result = f.land(work, '--autofix', '--check', 'false');
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /requesting suggested repairs/);
+    assert.equal(f.git(work, 'rev-parse', 'HEAD'), before);
+  });
+}
+
+test('remote-only land never falls back to running the check locally', (t) => {
+  const f = fixture(t, { remoteOnly: true });
+  const work = f.branch('work', { 'src/latest.js': 'b' });
+  f.git(work, 'config', 'guardex.landCheck', 'touch ' + f.at('local'));
+  const result = f.land(work, '--autofix');
+  assert.equal(result.status, 78, result.stdout + result.stderr);
+  assert.equal(fs.existsSync(f.at('local')), false);
+  assert.doesNotMatch(result.stdout, /requesting suggested repairs/);
+});
+
+for (const cause of ['check', 'review']) {
+  test('--autofix repairs a failed ' + cause + ' once and rechecks the new head', (t) => {
+    const f = fixture(t);
+    const work = f.branch('work', { 'src/latest.js': 'b' });
+    if (cause === 'review')
+      fs.writeFileSync(f.at('review.json'), '{"findings":[{"path":"src/latest.js","line":1,"severity":"high","message":"bug"}]}');
+    const check = cause === 'check' ? 'grep -q fixed src/latest.js' : 'true';
+    const result = f.land(work, '--autofix', '--check', 'echo x >> ' + f.at('runs') + '; ' + check);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(f.reviews(), 2);
+    assert.equal(fs.readFileSync(f.at('runs'), 'utf8'), 'x\nx\n');
+    assert.equal(result.stdout.match(/requesting suggested repairs/g)?.length, 1);
+    assert.equal(f.main('show', 'main:src/latest.js'), 'fixed');
+  });
+}
+
+test('focus must still pass after a repair restores a file to its base content', (t) => {
+  const f = fixture(t);
+  f.pushMain({ 'src/latest.js': 'fixed' });
+  const work = f.branch('work', { 'src/latest.js': 'b', 'other.txt': 'other' });
+  f.git(work, 'config', 'guardex.landFocus', 'src/latest.js echo x >> ' + f.at('runs') + '; false');
+  const result = f.land(work, '--autofix');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(f.at('runs'), 'utf8'), 'x\nx\n');
+  assert.deepEqual(f.github().prs, []);
+});
+
+test('--autofix rejects edits outside the PR without touching the original checkout', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'b' });
+  fs.writeFileSync(f.at('review.json.foreign'), '');
+  const before = f.git(work, 'rev-parse', 'HEAD');
+  const result = f.land(work, '--autofix', '--check', 'false');
+  assert.equal(result.status, 1);
+  assert.equal(f.git(work, 'rev-parse', 'HEAD'), before);
+  assert.equal(f.git(work, 'status', '--porcelain'), '');
+});
+
+test('a change confined to tests cannot be auto-repaired', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/widget.test.js': 'a', 'src/conftest.py': 'b', 'src/setup.js': 'c',
+    'src/widget.cy.ts': 'it.only("case", () => {})' });
+  const result = f.land(work, '--autofix', '--check', 'false');
+  assert.equal(result.status, 1);
+  assert.doesNotMatch(result.stdout, /requesting suggested repairs/);
+});
+
+test('a persistent failure gets a single repair and cannot merge', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'b' });
+  const result = f.land(work, '--autofix', '--check', 'false');
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout.match(/requesting suggested repairs/g)?.length, 1);
+  assert.equal(f.reviews(), 2);
+  assert.deepEqual(f.github().prs, []);
+});
+
+test('a merge ticket delays only the final merge, not checks or review', async (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b' });
+  const ticket = takeTicket(path.join(f.repo, '.git/guardex/land/merges/main'), 'earlier');
+  const serial = takeTicket(path.join(f.repo, '.git/guardex/land/turns'), 'earlier');
+  const landing = f.start(work);
+  try {
+    await until(() => f.reviews() === 1);
+    assert.match(f.land(f.repo, '--queue').stdout, /earlier/);
+    const rows = JSON.parse(f.land(f.repo, '--queue', '--json').stdout);
+    assert.equal(rows.filter(({ branch }) => branch === 'earlier').length, 1);
+    assert.equal(rows[0].merge, 1);
+    assert.equal(rows[0].serial, 1);
+    assert.equal(f.github().prs.length, 0);
+  } finally {
+    ticket.release();
+    serial.release();
+  }
+  const result = await landing;
+  assert.equal(result.status, 0, result.out);
+});
+
 test('wrong use is refused before anything runs', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'b.txt': 'b\n' });
@@ -401,6 +572,21 @@ const ended = (f) =>
     const land = path.join(f.repo, '.git/guardex/land');
     return fs.readdirSync(land).every((dir) => !readTickets(path.join(land, dir, 'background')).length);
   });
+
+test('a background retry retains a repaired focus check and cannot repair twice', async (t) => {
+  const f = fixture(t);
+  f.pushMain({ 'src/latest.js': 'fixed' });
+  const work = f.branch('work', { 'src/latest.js': 'b', 'src/other.js': 'other' });
+  const mark = f.at('focus-runs');
+  f.git(work, 'config', 'guardex.landFocus', 'src/latest.js echo x >> ' + mark +
+    '; case $(wc -l < ' + mark + ') in 2|3|4) exit 96;; *) exit 1;; esac');
+  assert.equal(f.land(work, '--draft', '--autofix').status, 0);
+  await until(() => f.github().prs[0].comment);
+  await ended(f);
+  assert.equal(f.github().prs[0].isDraft, true);
+  assert.equal(fs.readFileSync(mark, 'utf8').trim().split('\n').length, 5);
+  assert.doesNotMatch(f.github().prs[0].comment, /requesting suggested repairs/);
+});
 
 test('--draft returns before the checks end, and the merge follows', async (t) => {
   const f = fixture(t);
@@ -553,6 +739,28 @@ test('what the session stages during the preparation is not committed, what the 
   const landed = f.land(work);
   assert.equal(landed.status, 0, landed.stderr);
   assert.equal(f.main('show', 'main:c.txt'), 'c');
+});
+
+test('pending GitHub checks yield the merge turn and need it back before merging', async (t) => {
+  const f = fixture(t, { poll: '350' });
+  const dir = path.join(f.repo, '.git/guardex/land/merges/main');
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], calls: [], pending: 2 }));
+  f.pushMain({ 'list.txt': '1\n2\n3\n4\n5\n6\n7\n8\n9\n' });
+  const result = f.start(f.branch('work', { 'list.txt': 'one\n2\n3\n4\n5\n6\n7\n8\n9\n' }));
+  await until(() => f.github().pending === 1 && readTickets(dir).length === 0);
+  const ticket = takeTicket(dir, 'sibling');
+  try {
+    await until(() => readTickets(dir).some(({ branch }) => branch === 'work'));
+    assert.equal(f.github().prs[0].state, 'OPEN');
+    f.pushMain({ 'list.txt': '1\n2\n3\n4\n5\n6\n7\n8\nnine\n' });
+  } finally {
+    ticket.release();
+  }
+  const done = await result;
+  assert.equal(done.status, 0, done.out);
+  assert.match(done.out, /ahead: sibling/);
+  assert.equal(f.main('show', 'main:list.txt'), 'one\n2\n3\n4\n5\n6\n7\n8\nnine');
+  assert.equal(f.reviews(), 2);
 });
 
 test('checks that the base requires on GitHub are waited for', (t) => {

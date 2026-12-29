@@ -12,7 +12,7 @@
 //   guardex.landReviewer    codex or claude (without it codex, in a Claude Code cloud session claude)
 //   guardex.landReviewSkip  generated files the review leaves out
 
-const { spawn, spawnSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -22,16 +22,17 @@ const { bugHunterEnabled } = require('../review/bug-hunter');
 const { currentBranchName, readProtectedBranches, resolveBaseBranch } = require('../git');
 const { github, inCloudSession } = require('./github');
 const { readTickets, takeTicket } = require('./queue');
+const { heavyInvocation, remoteOnly } = require('../heavy');
 
 const USAGE =
-  'Usage: gx land [--title <text>] [--body-file <file>] [--check <command>]... [--reviewer codex|claude] [--base <branch>] [--draft] [--dry-run] | gx land --queue [--json]';
+  'Usage: gx land [--title <text>] [--body-file <file>] [--check <command>]... [--reviewer codex|claude] [--base <branch>] [--draft] [--autofix] [--dry-run] | gx land --queue [--json]';
 /** Exit codes: what the caller has to do next. */
 const RED = 1;
 const USAGE_ERROR = 2;
 const NEEDS_WORK = 3;
 const NO_RESULT = 96;
 /** A check that ends with one of these did not run to its end. */
-const NOT_RUN = new Set([75, NO_RESULT]);
+const NOT_RUN = new Set([75, 78, NO_RESULT]);
 const ROUNDS = 5;
 const CHECK_TRIES = 3;
 const BACKGROUND_TRIES = 12;
@@ -62,6 +63,7 @@ function parseArgs(args) {
     '--queue': 'queue',
     '--json': 'json',
     '--draft': 'draft',
+    '--autofix': 'autofix',
     // The process that --draft leaves behind.
     '--background': 'background'
   };
@@ -98,7 +100,7 @@ function git(cwd, args, { allowFailure = false } = {}) {
   if (result.error) throw result.error;
   if (result.status !== 0 && !allowFailure)
     throw new Error(`git ${args[0]} failed: ${(result.stderr || result.stdout).trim()}`);
-  return { ok: result.status === 0, out: result.stdout.trimEnd(), err: result.stderr.trim() };
+  return { ok: result.status === 0, status: result.status, out: result.stdout.trimEnd(), err: result.stderr.trim() };
 }
 
 const lines = (text) => text.split('\n').filter(Boolean);
@@ -108,6 +110,11 @@ const configList = (root, key) =>
 function settings(root, options) {
   return {
     checks: [...configList(root, 'landCheck'), ...options.checks],
+    focus: configList(root, 'landFocus').map((rule) => {
+      const match = /^(?:"([^"]+)"|([^"\s]\S*))\s+(.+)$/.exec(rule);
+      if (!match) throw new Stop(USAGE_ERROR, 'guardex.landFocus needs a git pathspec and a command');
+      return { pathspec: match[1] ?? match[2], command: match[3] };
+    }),
     serial: configList(root, 'landSerial'),
     prepare: configList(root, 'landPrepare').at(-1),
     skip: configList(root, 'landReviewSkip'),
@@ -160,10 +167,73 @@ function tail(log, count = 15) {
   return fs.readFileSync(log, 'utf8').trimEnd().split('\n').slice(-count).join('\n');
 }
 
-async function runCheck(root, command, log) {
+function checkInvocation(root, base, command) {
+  if (!remoteOnly()) return { command: 'bash', args: ['-c', command] };
+  // Only the base may supply the launcher. Pass one literal argument, never a shell suffix.
+  const remote = /^(?:\.\/)?scripts\/remote-check\.sh((?: --(?:ready|db))*) (?:'([^']+)'|"([^"\\$`]+)")$/.exec(command);
+  if (remote) {
+    const script = 'scripts/remote-check.sh';
+    const target = path.join(root, script);
+    const trusted = git(root, ['ls-tree', base, '--', script]).out;
+    // scripts/ is a single trust boundary: shell helpers can load each other
+    // dynamically. Never infer a partial dependency list by parsing Bash.
+    if (git(root, ['ls-tree', base, '--', 'scripts']).out !== git(root, ['ls-tree', 'HEAD', '--', 'scripts']).out)
+      throw new Stop(78, 'remote launcher helpers under scripts/ changed; use a configured external runner');
+    if (!trusted.startsWith('100755 blob ') || !fs.existsSync(target) ||
+        fs.realpathSync(target) !== target || !(fs.statSync(target).mode & 0o100) ||
+        !fs.readFileSync(target, 'utf8').trim() ||
+        !trusted.startsWith(`100755 blob ${git(root, ['hash-object', '--no-filters', script]).out}\t`))
+      throw new Stop(78, `not merged. ${script} must be an unchanged executable from the base`);
+    // A private checkout preserves both cwd and script-relative paths without
+    // executing a pathname another worker may replace in the source checkout.
+    return { command: script, snapshot: true,
+      args: [...remote[1].split(' ').filter(Boolean), remote[2] ?? remote[3]] };
+  }
+  const cloud = /^fcc-worker test -d \. (?:'([^']+)'|"([^"\\$`]+)")$/.exec(command);
+  if (cloud) return { command: 'fcc-worker', args: ['test', '-d', root, cloud[1] ?? cloud[2]] };
+  return heavyInvocation('bash', ['-c', command]);
+}
+
+function verifyHelpers(cwd, base) {
+  const entries = git(cwd, ['ls-tree', '-rz', base, '--', 'scripts']).out.split('\0').filter(Boolean);
+  const files = entries.map((entry) => {
+    const match = /^100(?:644|755) blob ([a-f0-9]+)\t(.+)$/s.exec(entry);
+    if (!match) throw new Stop(78, 'remote launcher helpers must be regular files');
+    return { oid: match[1], file: match[2] };
+  });
+  for (let i = 0; i < files.length; i += 100) {
+    const group = files.slice(i, i + 100);
+    const hashes = lines(git(cwd, ['hash-object', '--no-filters', '--', ...group.map(({ file }) => file)]).out);
+    if (group.some(({ oid }, index) => oid !== hashes[index]))
+      throw new Stop(78, 'remote launcher helpers were transformed during checkout');
+  }
+}
+
+async function runCheck(root, base, head, command, log) {
   for (let attempt = 1; ; attempt += 1) {
-    const code = await execute('bash', ['-c', command], { cwd: root, log });
-    if (stopping || !NOT_RUN.has(code) || attempt === CHECK_TRIES) return { command, code, log };
+    const call = checkInvocation(root, base, command);
+    const env = call.queued ? { GUARDEX_HEAVY_LOCAL: '0', GUARDEX_HEAVY_LAND_CHECK: '1' } : {};
+    const tmp = call.snapshot && fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-remote-')));
+    const cwd = tmp ? path.join(tmp, 'checkout') : root;
+    let code;
+    try {
+      if (tmp) {
+        git(root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', '--detach', cwd, head]);
+        checkInvocation(cwd, base, command);
+        verifyHelpers(cwd, base);
+      }
+      code = await execute(call.command, call.args, { cwd, log, env });
+    } finally {
+      if (tmp) {
+        try {
+          if (fs.existsSync(cwd)) git(root, ['worktree', 'remove', '--force', cwd]);
+          fs.rmSync(tmp, { recursive: true, force: true });
+        } catch {
+          console.error(`Could not clean temporary remote checkout: ${tmp}`);
+        }
+      }
+    }
+    if (stopping || code === 78 || !NOT_RUN.has(code) || attempt === CHECK_TRIES) return { command, code, log };
     say(`no result yet (exit ${code}), again: ${command}`);
     await wait(30_000);
   }
@@ -249,11 +319,19 @@ async function runReview({ root, state, head, baseRef, config, draft }) {
 }
 
 function changedFiles(root, from, to, paths = []) {
-  return lines(git(root, ['diff', '--name-only', '--no-renames', from, to, '--', ...paths]).out);
+  return git(root, ['diff', '-z', '--name-only', '--no-renames', from, to, '--', ...paths]).out.split('\0').filter(Boolean);
 }
 
-const fetchBase = (root, base) =>
-  git(root, ['fetch', '-q', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`]);
+function fetchBase(root, base) {
+  const args = ['fetch', '-q', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`];
+  const first = git(root, args, { allowFailure: true });
+  if (first.ok) return;
+  if (/incorrect old value provided|is at [a-f0-9]+ but expected/.test(first.err)) {
+    git(root, args);
+    return;
+  }
+  throw new Error(`git fetch failed: ${first.err}`);
+}
 
 /**
  * The worktree belongs to the session, and it may have gone on in it: during the wait for the turn or
@@ -441,7 +519,8 @@ async function mergePullRequest(context, checkedBase, head) {
       pending += 1;
       if (pending === 240)
         throw new Stop(NO_RESULT, `the checks of ${pr.url} still run; run gx land again`);
-      await wait(15_000);
+      // Other checked branches can land while this PR waits on GitHub.
+      await context.waitForChecks(head);
       continue;
     }
     if (merge.ok) asked += 1;
@@ -459,7 +538,8 @@ function report(checks, review) {
     say(`${code === 0 ? 'green' : `exit ${code}`}: ${command}`);
     if (code !== 0) problems.push(`${command} (exit ${code}, ${log}):\n${tail(log)}`);
   }
-  if (review.failed) problems.push(`the review did not run (${review.log}):\n${tail(review.log)}`);
+  if (review.skipped) say('review not started: focused checks did not pass');
+  else if (review.failed) problems.push(`the review did not run (${review.log}):\n${tail(review.log)}`);
   else say(`review: ${review.clean ? 'clean' : 'blocked'}, ${review.findings.length} finding(s)`);
   for (const { severity, path: file, line, message } of review.findings)
     console.log(`  ${severity} ${file}:${line} ${message}`);
@@ -467,13 +547,132 @@ function report(checks, review) {
   if (review.primaryBlocked) problems.push('the review found a critical or high problem');
   if (review.hunter && review.hunter !== 'clean') problems.push(`BugHunter: ${review.hunter}`);
   if (!problems.length) return;
+  if (checks.some(({ code }) => code === 78)) throw new Stop(78, `not merged.\n${problems.join('\n')}`);
   const hunterBlocked = review.hunter && !['clean', 'unavailable'].includes(review.hunter);
   const red = checks.some(({ code }) => code !== 0 && !NOT_RUN.has(code));
   const code = red || review.primaryBlocked || hunterBlocked ? RED : NO_RESULT;
   throw new Stop(code, `not merged.\n${problems.join('\n')}`);
 }
 
-async function waitForTurn(dir, ticket) {
+function focusedChecks({ root, config }, base, head) {
+  const selected = new Set();
+  for (const { pathspec, command } of config.focus) {
+    if (!config.checks.includes(command) && changedFiles(root, base, head, [pathspec]).length)
+      selected.add(command);
+  }
+  return [...selected];
+}
+
+// A rejected launcher must not let us release the worktree while its peers run.
+async function settleAll(tasks) {
+  const results = await Promise.allSettled(tasks);
+  for (const result of results) if (result.status === 'rejected') throw result.reason;
+  return results.map((result) => result.value);
+}
+
+async function checkGroup({ root, state }, base, head, commands, prefix) {
+  const jobs = commands.map((command, index) => {
+    const log = path.join(state, `${prefix}-${index + 1}.log`);
+    fs.rmSync(log, { force: true });
+    return { command, log };
+  });
+  return settleAll(jobs.map(({ command, log }) => runCheck(root, base, head, command, log)));
+}
+
+// Use the review provider's read-only, no-tools mode. GX alone writes the
+// proposed replacements, on a detached head, and validates the resulting tree.
+function repair({ root, branch, config, state }, base, head, checks, review, requiredFocus) {
+  const { runProviderReview } = require('../review/pull-request');
+  const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
+  const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
+  const candidates = new Set(git(root, ['diff', '-z', '--name-only', '--find-renames', '--diff-filter=AM',
+    base, head]).out.split('\0'));
+  const allowed = new Set(changedFiles(root, base, head, paths).filter((file) => candidates.has(file) &&
+    /(?:^|\/)src\/.+\.(?:[cm]?[jt]sx?|css|vue|svelte)$/.test(file) &&
+    !/(?:^|\/)\.|(?:^|[\/._-])(?:cy|e2e|cypress|setup|conftest|makefile|tools?|tests?|specs?|scripts?|gates?|preflight|config|fixtures?|migrations?|workflows?|ci)(?:[\/._-]|$)/i.test(file) &&
+    !/(?:Tests?|Spec|Config|Gate)\.[^.]+$/.test(file)
+  ));
+  if (!allowed.size) return false;
+  const failures = checks.filter(({ code }) => code).map(({ code, log }) => {
+    // Don't forward arbitrary log lines (they may contain credentials).
+    const matches = tail(log, 100).matchAll(/([\w./-]+\.\w+)[:(](\d+)\b/g);
+    const locations = [...matches].filter(([, file]) => allowed.has(file))
+      .slice(0, 20).map(([, file, line]) => ({ file, line: Number(line) }));
+    return { code, locations };
+  });
+  const diff = reviewText(root, base, head, config.skip);
+  if (!diff.trim() || diff.length > 180_000) return false;
+  const prompt = [
+    'GX REPAIR REQUEST: supply single-line replacement suggestions only for the reported failures.',
+    JSON.stringify({ eligible: [...allowed], failures, findings: review.findings }), diff
+  ].join('\n');
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-land-fix-')));
+  const dir = path.join(tmp, 'checkout');
+  try {
+    say('requesting suggested repairs');
+    let edits;
+    try {
+      edits = runProviderReview(config.reviewer, prompt, root, DEFAULT_FIX_TIMEOUT_MS, undefined,
+        { agentQuiet: true }).filter((finding) => finding.suggestion);
+    } catch {
+      return false;
+    }
+    if (!edits.length || edits.length > 20) return false;
+    const seen = new Set();
+    const expected = new Map();
+    git(root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', '--detach', dir, head]);
+    for (const edit of edits) {
+      const { path: file, line, startLine, suggestion } = edit;
+      const key = file + ':' + line;
+      if (!allowed.has(file) || startLine || /[\r\n\0\u2028\u2029]/.test(suggestion) || seen.has(key)) return false;
+      seen.add(key);
+      const patch = git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
+        '--unified=0', '--inter-hunk-context=0', base, head, '--', `:(top,literal)${file}`]).out;
+      const hunks = patch.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm);
+      if (![...hunks].some(([, first, count = 1]) =>
+        line >= Number(first) && line < Number(first) + Number(count))) return false;
+      const source = path.join(dir, file);
+      if (!fs.existsSync(source) || fs.realpathSync(source) !== source || !fs.statSync(source).isFile())
+        return false;
+      if (Number(git(root, ['cat-file', '-s', head + ':' + file]).out) > 1024 * 1024) return false;
+      const text = expected.get(file) ?? execFileSync('git', ['cat-file', 'blob', head + ':' + file],
+        { cwd: root, encoding: 'utf8' });
+      if (/[\0\uFFFD]|(?<![\w$.])(?:describe|test|it)\s*[.(]/.test(text)) return false;
+      const contents = text.split('\n');
+      if (line > contents.length) return false;
+      contents[line - 1] = suggestion + (contents[line - 1].endsWith('\r') ? '\r' : '');
+      expected.set(file, contents.join('\n'));
+    }
+    for (const [file, text] of expected) fs.writeFileSync(path.join(dir, file), text);
+    git(dir, ['add', '-u']);
+    const tree = git(dir, ['write-tree']).out;
+    const changes = git(dir, ['diff', '-z', '--raw', '--no-renames', head, tree]).out.split('\0');
+    if (changes.length !== 2 * expected.size + 1) return false;
+    for (let i = 0; i < changes.length - 1; i += 2) {
+      const file = changes[i + 1];
+      if (!/^:100644 100644 \w+ \w+ M$/.test(changes[i]) || !expected.has(file) ||
+          Number(git(dir, ['cat-file', '-s', tree + ':' + file]).out) > 1024 * 1024 ||
+          execFileSync('git', ['cat-file', 'blob', tree + ':' + file], { cwd: dir, encoding: 'utf8' }) !== expected.get(file))
+        return false;
+    }
+    git(dir, ['-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Fix issues found by the landing gate']);
+    const fixed = git(dir, ['rev-parse', 'HEAD']).out;
+    if (git(dir, ['show', '-s', '--format=%T %P', fixed]).out !== `${tree} ${head}`) return false;
+    assertUntouched(root, branch, head);
+    fs.writeFileSync(path.join(state, 'fix.log'), JSON.stringify({ fixed, retained: [...requiredFocus].map(focusKey) }));
+    git(root, ['merge', '--ff-only', fixed]);
+    return true;
+  } finally {
+    try {
+      if (fs.existsSync(dir)) git(root, ['worktree', 'remove', '--force', dir]);
+      fs.rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      console.error(`Could not clean temporary repair files: ${tmp}`);
+    }
+  }
+}
+
+async function waitForTurn(dir, ticket, settle = 1_000) {
   let before = '';
   let first = false;
   for (;;) {
@@ -482,7 +681,7 @@ async function waitForTurn(dir, ticket) {
       // A second look: an earlier ticket may be written a moment later than this one.
       if (first) return;
       first = true;
-      await wait(1_000);
+      await wait(settle);
       continue;
     }
     first = false;
@@ -517,6 +716,7 @@ function handOver({ root, branch, base, baseRef, state, hub, options }) {
   const file = fs.openSync(log, 'a');
   const args = [
     ...options.checks.flatMap((check) => ['--check', check]),
+    ...(options.autofix ? ['--autofix'] : []),
     ...(options.reviewer ? ['--reviewer', options.reviewer] : []),
     ...(options.base ? ['--base', options.base] : [])
   ];
@@ -540,7 +740,9 @@ async function landInBackground({ root, common, branch, base, state, hub, args }
     let from;
     for (let attempt = 1; ; attempt += 1) {
       from = fs.statSync(log).size;
-      code = await execute(process.execPath, [process.argv[1], 'land', ...args], { cwd: root, log });
+      code = await execute(process.execPath, [process.argv[1], 'land', ...args], {
+        cwd: root, log
+      });
       if (code !== NO_RESULT || attempt === BACKGROUND_TRIES) break;
       await wait(300_000);
     }
@@ -566,6 +768,8 @@ async function landInBackground({ root, common, branch, base, state, hub, args }
   }
 }
 
+const focusKey = (command) => crypto.createHash('sha256').update(command).digest('hex');
+
 async function landBranch(options) {
   const top = git(process.cwd(), ['rev-parse', '--show-toplevel'], { allowFailure: true });
   if (!top.ok) throw new Stop(USAGE_ERROR, 'gx land needs a git repository.');
@@ -573,21 +777,31 @@ async function landBranch(options) {
   const common = git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).out;
   const land = path.join(common, 'guardex', 'land');
   const turns = path.join(land, 'turns');
+  const base = resolveBaseBranch(root, options.base);
+  const key = encodeURIComponent(base);
+  const merges = path.join(land, 'merges', key.length <= 240 ? key :
+    '%' + crypto.createHash('sha256').update(base).digest('hex'));
   if (options.queue) {
-    const tickets = readTickets(turns).map(({ branch, at }) => ({ branch, at }));
+    const queued = new Map();
+    for (const [lane, dir] of [['serial', turns], ['merge', merges]]) {
+      readTickets(dir).forEach(({ branch, at }, index) => {
+        const row = queued.get(branch) ?? { branch, at };
+        row[lane] = index + 1;
+        queued.set(branch, row);
+      });
+    }
+    const tickets = [...queued.values()];
     if (options.json) console.log(JSON.stringify(tickets));
     else if (!tickets.length) say('nobody holds the turn');
     else
-      tickets.forEach(({ branch, at }, index) =>
-        say(
-          `${index ? 'waits' : 'has the turn'}: ${branch}, ${Math.round((Date.now() - at) / 60_000)} min`
-        )
-      );
+      tickets.forEach(({ branch, at, serial, merge }) => {
+        const positions = [serial && `serial #${serial}`, merge && `merge into ${base} #${merge}`];
+        say(`${positions.filter(Boolean).join(', ')}: ${branch}, ${Math.round((Date.now() - at) / 60_000)} min`);
+      });
     return;
   }
 
   const branch = currentBranchName(root);
-  const base = resolveBaseBranch(root, options.base);
   const baseRef = `refs/remotes/origin/${base}`;
   if (branch === base || readProtectedBranches(root).includes(branch))
     throw new Stop(USAGE_ERROR, `${branch} is a protected branch; land a branch of its own.`);
@@ -632,6 +846,7 @@ async function landBranch(options) {
       say(
         `takes the turn for ${config.serial.join(', ')}${config.prepare ? `, then: ${config.prepare}` : ''}`
       );
+    for (const check of focusedChecks({ root, config }, fork(), 'HEAD')) say(`focus: ${check}`);
     for (const check of config.checks) say(`check: ${check}`);
     say(`review: ${config.reviewer}`);
     return;
@@ -663,7 +878,9 @@ async function landBranch(options) {
   // One gx land per branch: two would write into the same worktree.
   const mine = takeTicket(path.join(state, 'runs'), branch);
   let turn;
+  let mergeTurn;
   const release = () => {
+    mergeTurn?.release();
     turn?.release();
     mine.release();
   };
@@ -689,7 +906,36 @@ async function landBranch(options) {
       turn = takeTicket(turns, branch);
       await waitForTurn(turns, turn);
     }
-    const context = { root, branch, base, baseRef, config, serial, state, hub, options };
+    const enterMerge = async (head) => {
+      mergeTurn = takeTicket(merges, branch);
+      await waitForTurn(merges, mergeTurn, 50);
+      assertUntouched(root, branch, head);
+    };
+    const waitForChecks = async (head) => {
+      mergeTurn.release();
+      await wait(15_000);
+      await enterMerge(head);
+    };
+    const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks };
+    let canFix = options.autofix;
+    const requiredFocus = new Set();
+    // Bind the repair budget and checks to the repaired lineage across both
+    // foreground and background retries. Never execute commands from a log.
+    const marker = path.join(state, 'fix.log');
+    if (fs.existsSync(marker)) {
+      const { fixed, retained } = JSON.parse(fs.readFileSync(marker, 'utf8'));
+      const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
+      if (!ancestry.ok && ancestry.status !== 1)
+        throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
+      if (ancestry.ok) {
+        canFix = false;
+        const remaining = new Set(retained);
+        for (const command of config.checks) remaining.delete(focusKey(command));
+        for (const { command } of config.focus) if (remaining.delete(focusKey(command))) requiredFocus.add(command);
+        if (remaining.size)
+          throw new Stop(NEEDS_WORK, 'restore the configured focused checks required by the repair');
+      }
+    }
     for (let round = 1; round <= ROUNDS; round += 1) {
       const head = await bringUpToDate(context);
       // Not origin/main as it is now: another session may have fetched a newer one since the merge.
@@ -697,18 +943,34 @@ async function landBranch(options) {
       say(
         `${branch} ${head.slice(0, 12)}: ${config.checks.length} check(s) and the review by ${config.reviewer}, logs in ${state}`
       );
-      const [review, ...checks] = await Promise.all([
-        runReview({ ...context, head }),
-        ...config.checks.map((command, index) => {
-          const log = path.join(state, `check-${index + 1}.log`);
-          fs.rmSync(log, { force: true });
-          return runCheck(root, command, log);
-        })
-      ]);
-      report(checks, review);
+      for (const command of focusedChecks(context, checkedBase, head)) requiredFocus.add(command);
+      let checks = await checkGroup(context, checkedBase, head, [...requiredFocus], 'focus');
+      let review = { skipped: true, findings: [] };
+      if (checks.every(({ code }) => code === 0)) {
+        assertUntouched(root, branch, head);
+        [review, checks] = await settleAll([
+          runReview({ ...context, baseRef: checkedBase, head }),
+          checkGroup(context, checkedBase, head, config.checks, 'check')
+        ]);
+      }
+      try {
+        report(checks, review);
+      } catch (error) {
+        if (!canFix || round === ROUNDS || error.code !== RED || review.failed ||
+            review.hunter === 'unavailable' || checks.some(({ code }) => NOT_RUN.has(code))) throw error;
+        assertUntouched(root, branch, head);
+        openPullRequest(context); // Look up an existing PR for holds; never creates a PR.
+        canFix = false;
+        if (!repair(context, checkedBase, head, checks, review, requiredFocus)) throw error;
+        say('agent repaired the branch; checking the new commit from the start');
+        continue;
+      }
       // What was checked is what gets merged, also when somebody went on in the worktree.
       assertUntouched(root, branch, head);
+      await enterMerge(head);
       const { moved, url, commit } = await mergePullRequest(context, checkedBase, head);
+      mergeTurn.release();
+      mergeTurn = undefined;
       if (!moved) {
         say(
           `merged: ${url} as ${commit.slice(0, 12)} on ${base}. gx cleanup removes the worktree.`

@@ -1595,7 +1595,7 @@ test('with builds off on the machine only a pull-request finish goes on without 
     script.slice(switchStart, script.indexOf('\n}\n', switchStart) + 2),
     extractPreflightFunctions(),
     'finish_progress() { :; }',
-    'run_guardex_cli() { return 78; }',
+    'run_guardex_cli() { echo RUNNER_STARTED >&2; return 78; }',
     'CLI_ENTRY=stub',
     'PREFLIGHT_ENABLED=1',
     'PREFLIGHT_REQUIRED=0',
@@ -1605,17 +1605,20 @@ test('with builds off on the machine only a pull-request finish goes on without 
     'run_preflight "$1"',
   ].join('\n'), 'preflight-off-test', repoDir], {
     encoding: 'utf8',
-    env: { ...process.env, GUARDEX_HEAVY_LOCAL: local },
+    env: { ...process.env, XDG_CONFIG_HOME: repoDir, GUARDEX_HEAVY_LOCAL: local },
   });
   const viaPr = finish('pr', '0');
   assert.equal(viaPr.status, 0, viaPr.stderr);
   assert.match(viaPr.stderr, /NOT RUN/);
+  assert.doesNotMatch(viaPr.stderr, /RUNNER_STARTED/);
   for (const mode of ['auto', 'direct']) {
     const direct = finish(mode, '0');
     assert.notEqual(direct.status, 0);
     assert.match(direct.stderr, /--via-pr/);
   }
   assert.notEqual(finish('pr', '1').status, 0, 'a 78 without the switch is an ordinary failure');
+  fs.mkdirSync(path.join(repoDir, 'gitguardex/heavy.env'), { recursive: true });
+  assert.match(finish('pr', '1').stderr, /NOT RUN/);
 });
 
 test('a mandatory preflight rejects a script that only mentions the target variable', () => {
