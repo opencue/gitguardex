@@ -694,7 +694,7 @@ function writeRepairMarker(marker, value) {
   fs.renameSync(tmp, marker);
 }
 
-function repair(context, base, head, checks, review, requiredFocus, repairs, previous) {
+function repair(context, base, head, checks, review, requiredFocus, repairs, previous, parentTree) {
   const { root, branch, config, state, worker, checkpoint, rejectedTrees } = context;
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
@@ -795,6 +795,7 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
       checkpoint();
     }
     try {
+      context.sharedRejections?.add(parentTree);
       git(root, ['merge', '--ff-only', fixed]);
       writeRepairMarker(marker, record);
       if (worker) {
@@ -1137,8 +1138,9 @@ async function landBranch(options, cwd = process.cwd()) {
         for (const tree of context.unresolved) context.sharedRejections.add(tree);
         context.rejectedTrees.clear();
         for (const parent of parents) {
-          if (parent.pr === undefined || parent.pr === number) context.rejectedTrees.add(parent.tree);
-          if (parent.pr === number) context.sharedRejections.add(parent.tree);
+          if (parent.pr !== undefined && parent.pr !== number) continue;
+          context.rejectedTrees.add(parent.tree);
+          context.sharedRejections.add(parent.tree);
         }
       };
     }
@@ -1248,11 +1250,10 @@ async function landBranch(options, cwd = process.cwd()) {
         // across rewrites without evicting any lineage or blocking manual fixes.
         if (historySize >= MAX_SMART_REPAIRS || used >= MAX_SMART_REPAIRS)
           throw new Stop(NEEDS_WORK, 'repair history full; fix manually and land without --autofix');
-        history = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, history);
+        history = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, history, tree);
         historySize++;
         if (!history) throw error;
         context.rejectedTrees?.add(tree);
-        context.sharedRejections?.add(tree);
         used++;
         if (options.smart) round--; // A repair is not a base-movement retry.
         say('agent repaired the branch; checking the new commit from the start');

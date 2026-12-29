@@ -88,8 +88,14 @@ test('a completed smart batch persists blockers before a later batch fails', asy
   await parallel(job, review);
   assert.equal(store.has(tree), false);
   delete job.rejection.blockSeverities;
-  await parallel(job, review);
-  assert.ok(store.has(tree));
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const batch = parallel(job, (_, provider) => provider === 'claude' ? pending : review());
+  await new Promise((resolve) => setImmediate(resolve));
+  const persisted = store.has(tree);
+  release({ findings: [] });
+  await batch;
+  assert.ok(persisted);
   await assert.rejects(parallel(job, async () => { throw new Error('offline'); }), /incomplete/);
   assert.ok(store.has(tree));
 });

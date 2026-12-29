@@ -1011,10 +1011,20 @@ test('smart land shares a check-only repair parent even after successful cleanup
   const work = f.branch('work', { 'src/latest.js': 'broken' });
   const tree = f.git(work, 'rev-parse', 'HEAD^{tree}');
   fs.writeFileSync(f.at('gh.json'), JSON.stringify({ ...f.github(), liveHeads: true }));
-  cleanSmartReview(f);
+  const rejected = path.join(f.repo, '.git/guardex/rejected-trees/1', tree);
+  cleanSmartReview(f, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (to.endsWith('/fix.log') && !JSON.parse(fs.readFileSync(to)).pendingAt)
+        fs.writeFileSync(${JSON.stringify(f.at('at-repair'))}, String(fs.existsSync(${JSON.stringify(rejected)})));
+    };
+  `);
   const result = f.land(work, '--smart', '--check', 'grep -q fixed src/latest.js');
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.ok(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree)));
+  assert.equal(fs.readFileSync(f.at('at-repair'), 'utf8'), 'true');
+  assert.ok(fs.existsSync(rejected));
 });
 
 test('smart land rechecks requested changes after promotion', (t) => {
@@ -1061,6 +1071,9 @@ test('smart land keeps all legacy rejections when retrying a published head', (t
   const marker = path.join(f.repo, '.git/guardex/land', key, 'rejected.log');
   fs.mkdirSync(path.dirname(marker), { recursive: true });
   fs.writeFileSync(marker, JSON.stringify(trees));
+  const fixed = f.git(work, 'rev-parse', 'HEAD');
+  const parent = f.git(work, 'rev-parse', 'HEAD^1^{tree}');
+  fs.writeFileSync(path.join(path.dirname(marker), 'fix.log'), JSON.stringify({ fixed, retained: [] }));
   fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [
     { number: 1, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u',
       headRefOid: f.git(work, 'rev-parse', 'HEAD'), isDraft: true }
@@ -1069,6 +1082,7 @@ test('smart land keeps all legacy rejections when retrying a published head', (t
   for (let attempt = 0; attempt < 2; attempt++) {
     assert.match(f.land(work, '--smart', '--check', 'true').stderr, /previous review rejected this content/);
     assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), { pr: 1, trees });
+    assert.ok(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', parent)));
     for (const tree of trees)
       assert.ok(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree)));
   }

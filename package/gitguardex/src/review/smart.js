@@ -161,15 +161,16 @@ async function parallel(job, local = localReview, external = publicReview) {
     process.env.OPENROUTER_API_KEY
   )
     tasks.push(external(job));
-  const results = await Promise.allSettled(tasks);
+  const results = await Promise.allSettled(tasks.map(async (task) => {
+    const result = await task;
+    if (job.rejection) {
+      const { common, tree, blockSeverities } = job.rejection;
+      if (require('./pull-request').evaluateReviewGate(result.findings, { blockSeverities }).blocking.length)
+        rejectedTrees(common, job.pr).add(tree);
+    }
+    return result;
+  }));
   const failed = results.findIndex((r) => r.status === 'rejected');
-  // A later batch can fail before the aggregate gate sees these findings.
-  if (job.rejection) {
-    const { common, tree, blockSeverities } = job.rejection;
-    const findings = results.flatMap((r) => r.status === 'fulfilled' ? r.value.findings : []);
-    if (require('./pull-request').evaluateReviewGate(findings, { blockSeverities }).blocking.length)
-      rejectedTrees(common, job.pr).add(tree);
-  }
   if (failed >= 0) throw new Error((providers[failed] || 'OpenRouter') + ' review incomplete');
   return combine(
     results.map((r) => r.value),
