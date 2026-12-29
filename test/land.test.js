@@ -323,12 +323,25 @@ test('a failed focus stops the full gate and never approves a review', (t) => {
   assert.equal(f.reviews(), 0);
 });
 
+test('remote-only land uses the checked base launcher and refuses chained wrappers', (t) => {
+  const f = fixture(t, { remoteOnly: true });
+  const launcher = 'scripts/remote-check.sh';
+  f.pushMain({ [launcher]: 'test "$1" = --ready && test "$2" = "npm test"\n' });
+  const work = f.branch('work', { [launcher]: 'exit 42\n', 'b.txt': 'b' });
+  const check = 'scripts/remote-check.sh --ready "npm test"';
+  f.git(work, 'config', 'guardex.landCheck', check + ' && ' + check);
+  assert.equal(f.land(work).status, 78);
+  f.git(work, 'config', 'guardex.landCheck', check);
+  const result = f.land(work);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
 test('remote-only land never falls back to running the check locally', (t) => {
   const f = fixture(t, { remoteOnly: true });
   const work = f.branch('work', { 'b.txt': 'b' });
   f.git(work, 'config', 'guardex.landCheck', 'touch ' + f.at('local'));
   const result = f.land(work, '--autofix');
-  assert.equal(result.status, 96, result.stdout + result.stderr);
+  assert.equal(result.status, 78, result.stdout + result.stderr);
   assert.equal(fs.existsSync(f.at('local')), false);
   assert.equal(fs.existsSync(f.at('review.json.fixes')), false);
 });
@@ -359,17 +372,32 @@ test('--autofix rejects edits outside the PR without touching the original check
   assert.equal(f.git(work, 'status', '--porcelain'), '');
 });
 
+test('a persistent failure gets a single repair and cannot merge', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'b.txt': 'b' });
+  assert.equal(f.land(work, '--autofix', '--check', 'false').status, 1);
+  assert.equal(fs.readFileSync(f.at('review.json.fixes'), 'utf8'), 'x');
+  assert.equal(f.reviews(), 2);
+  assert.deepEqual(f.github().prs, []);
+});
+
 test('a merge ticket delays only the final merge, not checks or review', async (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'b.txt': 'b' });
-  const ticket = takeTicket(path.join(f.repo, '.git/guardex/land/merges'), 'earlier');
+  const ticket = takeTicket(path.join(f.repo, '.git/guardex/land/merges/main'), 'earlier');
+  const serial = takeTicket(path.join(f.repo, '.git/guardex/land/turns'), 'earlier');
   const landing = f.start(work);
   try {
     await until(() => f.reviews() === 1);
     assert.match(f.land(f.repo, '--queue').stdout, /earlier/);
+    const rows = JSON.parse(f.land(f.repo, '--queue', '--json').stdout);
+    assert.equal(rows.filter(({ branch }) => branch === 'earlier').length, 1);
+    assert.equal(rows[0].merge, 1);
+    assert.equal(rows[0].serial, 1);
     assert.equal(f.github().prs.length, 0);
   } finally {
     ticket.release();
+    serial.release();
   }
   const result = await landing;
   assert.equal(result.status, 0, result.out);

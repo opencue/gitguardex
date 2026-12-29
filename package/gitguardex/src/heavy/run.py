@@ -1408,7 +1408,9 @@ def execute(command, seconds, scope=None, high=None, slot_fd=None, *, strict=Fal
 
 def run(command, seconds=None, retried=False):
     strict = require_scope()
-    if os.environ.get("GUARDEX_HEAVY_LOCAL") == "0" and not is_dev_server(command):
+    if os.environ.get("GUARDEX_HEAVY_LOCAL") == "0" and (
+        os.environ.get("GUARDEX_HEAVY_LAND_CHECK") == "1" or not is_dev_server(command)
+    ):
         return run_elsewhere(command, seconds)
     if os.environ.get("GUARDEX_HEAVY_ACTIVE") == "1" and (not strict or in_heavy_scope()):
         return execute(command, seconds)

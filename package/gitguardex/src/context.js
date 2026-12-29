@@ -549,7 +549,7 @@ const CLI_COMMAND_HELP = {
       'git config guardex.landPrepare "node scripts/renumber-migration.mjs"',
     ],
     notes: [
-      'Exit codes: 0 merged, 1 red check or review, 2 wrong use, 3 the branch needs work (conflict), 96 no result, run it again.',
+      'Exit codes: 0 merged, 1 red check or review, 2 wrong use, 3 the branch needs work (conflict), 78 local checks disabled (do not retry), 96 no result, run it again.',
       'landFocus selects extra checks by git pathspec before the full gate. Format: <pathspec> <command>. The required landCheck commands are never replaced.',
       'Worktrees share a final merge queue. On remote-only machines use guardex.heavyRemote or scripts/remote-check.sh with a quoted check.',
     ],
