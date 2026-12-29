@@ -642,7 +642,7 @@ async function checkGroup({ root, state }, base, head, commands, prefix) {
 
 // Use the review provider's read-only, no-tools mode. GX alone writes the
 // proposed replacements, on a detached head, and validates the resulting tree.
-function repair({ root, branch, config, state, worker }, base, head, checks, review, requiredFocus, repairs, previous) {
+function repair({ root, branch, config, state, worker, checkpoint }, base, head, checks, review, requiredFocus, repairs, previous) {
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
@@ -729,6 +729,12 @@ function repair({ root, branch, config, state, worker }, base, head, checks, rev
       fs.renameSync(tmpMarker, marker);
     };
     write({ ...record, pendingAt: head });
+    // Charge a validated repair commit before applying it to the disposable
+    // checkout. A crash must not give the next worker a fresh allowance.
+    if (worker) {
+      worker.repairs = repairs;
+      checkpoint();
+    }
     try {
       git(root, ['merge', '--ff-only', fixed]);
       write(record);
@@ -736,6 +742,10 @@ function repair({ root, branch, config, state, worker }, base, head, checks, rev
       if (git(root, ['rev-parse', 'HEAD']).out === head) {
         if (previous) write(previous);
         else fs.rmSync(marker, { force: true });
+        if (worker) {
+          worker.repairs = repairs - 1;
+          checkpoint();
+        }
       }
       throw error;
     }
@@ -1088,10 +1098,6 @@ async function landBranch(options, cwd = process.cwd()) {
         applied = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, applied);
         if (!applied) throw error;
         used++;
-        if (options.worker) {
-          options.worker.repairs = used;
-          options.checkpoint();
-        }
         say('agent repaired the branch; checking the new commit from the start');
         continue;
       }

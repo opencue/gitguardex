@@ -118,27 +118,34 @@ function available() {
 async function dispatch(server, raw = '1', single) {
   if (!/^([1-9]|1\d|20)$/.test(raw)) throw new Error('guardex.landWorkers must be 1–20');
   const { dir } = server;
-  if (single) {
-    const limit = capacity(Number(raw), available());
-    if (!limit) throw new Error('insufficient available memory; jobs remain queued');
-    for (let i = 0; i < limit; i++) {
-      const slot = lock(dir, 'slot-' + i);
-      if (!slot) continue;
-      try {
-        // Include surviving higher slots if capacity fell after admission.
-        const busy = fs.readdirSync(dir).filter((name) => /^slot-\d+$/.test(name) &&
-          readTickets(path.join(dir, name)).length);
-        if (busy.length > limit) return;
-        return await watch(server);
-      } finally {
-        slot.release();
-      }
-    }
-    return;
-  }
+  const pendingJobs = pending(dir);
+  if (!pendingJobs.length) return;
   const count = capacity(Number(raw), available());
   if (!count) throw new Error('insufficient available memory; jobs remain queued');
-  const jobs = pending(dir).filter(({ file }) => !readTickets(file.slice(0, -5)).length).slice(0, count);
+  if (single) {
+    // Serialize only the reservation. Every child keeps its own durable
+    // ticket until its checks stop, independent of the dispatcher's life.
+    const slots = path.join(dir, 'slots');
+    let admission;
+    for (let i = 0; i < 80 && !admission; i++) {
+      admission = lock(dir, 'admission');
+      if (!admission) await new Promise((resolve) => setTimeout(resolve, 25 + Math.random() * 75));
+    }
+    if (!admission) throw new Error('worker admission busy; jobs remain queued');
+    let slot;
+    try {
+      if (readTickets(slots).length >= capacity(Number(raw), available())) return;
+      slot = takeTicket(slots, 'worker');
+    } finally {
+      admission.release();
+    }
+    try {
+      return await watch(server);
+    } finally {
+      slot.release();
+    }
+  }
+  const jobs = pendingJobs.filter(({ file }) => !readTickets(file.slice(0, -5)).length).slice(0, count);
   const codes = await Promise.all(jobs.map(({ file }) => new Promise((resolve) => {
     const child = spawn(process.execPath, [process.argv[1], 'land', '--watch'], {
       cwd: server.root, stdio: ['ignore', 'inherit', 'inherit'],
@@ -171,7 +178,13 @@ function snapshot(dir) {
         throw error;
       }
       if (suffix === '.json') active = job;
-      else if (active?.id && job.id === active.id) rows.pop();
+      else if (active?.id && job.id === active.id) {
+        if (fs.existsSync(file + '.json')) {
+          rows[rows.length - 1].state = 'cleanup';
+          continue;
+        }
+        rows.pop();
+      }
       const state = suffix === '.last' ? job.outcome : job.finished ? 'cleanup' :
         readTickets(file).length ? 'running' : job.held ? 'held' : job.attempts ? 'retry' : 'queued';
       rows.push({ number: job.number, branch: job.branch, head: job.head, state,

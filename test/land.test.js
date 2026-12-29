@@ -499,7 +499,7 @@ test('cloud repair allowance survives discarded worktrees after inconclusive che
   fs.writeFileSync(f.at('review.json.steps'), '');
   f.git(f.server, 'config', 'guardex.landFixLimit', '2');
   f.git(f.server, 'config', 'guardex.landCheck', 'if grep -q step src/latest.js; then exit 96; else exit 1; fi');
-  assert.equal(f.land(f.work, '--cloud', '--autofix').status, 0);
+  assert.equal(f.gx(f.work, 'ship', '--autofix', '--cloud').status, 0);
   for (const count of [1, 2]) {
     const result = f.watch();
     assert.equal(result.status, 96, result.stderr + result.stdout);
@@ -539,7 +539,7 @@ test('ship hands off a draft and jobs reports a hold, then the final result', (t
   assert.equal(f.dispatch(f.server, 2).status, 96);
   assert.equal(f.dispatch(f.server, 2, '--watch').status, 96);
   assert.equal(jobs()[0].attempts, 0);
-  const occupied = takeTicket(path.join(path.dirname(f.record()), 'slot-1'), 'busy');
+  const occupied = takeTicket(path.join(path.dirname(f.record()), 'slots'), 'busy');
   try {
     assert.equal(f.dispatch(f.server, 3).status, 0);
     assert.equal(jobs()[0].attempts, 0);
@@ -549,6 +549,8 @@ test('ship hands off a draft and jobs reports a hold, then the final result', (t
   const result = f.dispatch(f.server, 8);
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(jobs()[0].state, 'merged');
+  assert.equal(f.dispatch(f.server, 1).status, 0);
+  assert.equal(f.dispatch(f.server, 1, '--watch').status, 0);
   assert.match(f.gx(f.server, 'dashboard', '--local').stdout, /merged/);
 });
 
