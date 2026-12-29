@@ -76,13 +76,12 @@ const CLAUDE = `#!/usr/bin/env node
 const fs = require('fs');
 const base = process.env.FAKE_REVIEW;
 const prompt = fs.readFileSync(0, 'utf8') + process.argv.join(' ');
-if (prompt.includes('gitguardex-code-assist in FIX mode')) {
-  if (fs.existsSync('.git')) process.exit(1);
-  fs.appendFileSync(base + '.fixes', 'x');
-  if (!process.argv.includes('--tools') || !process.argv.includes('')) process.exit(1);
-  const file = fs.existsSync(base + '.foreign') ? 'a.txt' : 'b.txt';
-  process.stdout.write(JSON.stringify({ edits: [{ path: file, before: 'b', after: 'fixed' }] }));
-  fs.writeFileSync(base, '{"findings":[]}');
+if (prompt.includes('GX REPAIR REQUEST')) {
+  if (fs.existsSync('.git') || !process.argv.includes('--tools') || !process.argv.includes('')) process.exit(1);
+  const file = fs.existsSync(base + '.foreign') ? 'a.txt' : 'src/latest.js';
+  process.stdout.write(JSON.stringify({ findings: [
+    { path: file, line: 1, severity: 'high', message: 'bug', suggestion: 'fixed' }
+  ] }));
   process.exit(0);
 }
 const hunter = prompt.includes('independent GitGuardex BugHunter');
@@ -95,7 +94,8 @@ if (fs.existsSync(base + '.overlap')) {
   if (!fs.existsSync(peer)) process.exit(1);
 }
 const extra = process.env.FAKE_REVIEW + '.hunter';
-process.stdout.write(fs.readFileSync(hunter && fs.existsSync(extra) ? extra : process.env.FAKE_REVIEW, 'utf8'));
+if (prompt.includes('src/latest.js') && prompt.includes('+fixed')) process.stdout.write('{"findings":[]}');
+else process.stdout.write(fs.readFileSync(hunter && fs.existsSync(extra) ? extra : process.env.FAKE_REVIEW, 'utf8'));
 `;
 
 function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
@@ -344,54 +344,83 @@ test('remote-only land uses the checked base launcher and refuses chained wrappe
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+test('a changed remote launcher cannot run again on retry', (t) => {
+  const f = fixture(t, { remoteOnly: true });
+  const launcher = 'scripts/remote-check.sh';
+  f.pushMain({ [launcher]: '#!/bin/bash\necho "exit 0" > "$0"\nexit 75\n' });
+  fs.chmodSync(path.join(f.repo, launcher), 0o755);
+  f.commit(f.repo, {}, 'enable remote launcher');
+  f.git(f.repo, 'push', '-q', 'origin', 'main');
+  const work = f.branch('work', { 'b.txt': 'b' });
+  assert.equal(f.land(work, '--check', 'scripts/remote-check.sh "npm test"').status, 78);
+});
+
+for (const mode of ['unchanged line', 'skipped file']) {
+  test('--autofix refuses a suggestion on a ' + mode, (t) => {
+    const f = fixture(t);
+    f.pushMain({ 'src/latest.js': 'unchanged\nold\n' });
+    const work = f.branch('work', { 'src/latest.js': mode === 'skipped file' ? 'new' : 'unchanged\nnew\n',
+      'src/other.js': 'other' });
+    if (mode === 'skipped file') f.git(work, 'config', 'guardex.landReviewSkip', 'src/latest.js');
+    const before = f.git(work, 'rev-parse', 'HEAD');
+    const result = f.land(work, '--autofix', '--check', 'false');
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /requesting suggested repairs/);
+    assert.equal(f.git(work, 'rev-parse', 'HEAD'), before);
+  });
+}
+
 test('remote-only land never falls back to running the check locally', (t) => {
   const f = fixture(t, { remoteOnly: true });
-  const work = f.branch('work', { 'b.txt': 'b' });
+  const work = f.branch('work', { 'src/latest.js': 'b' });
   f.git(work, 'config', 'guardex.landCheck', 'touch ' + f.at('local'));
   const result = f.land(work, '--autofix');
   assert.equal(result.status, 78, result.stdout + result.stderr);
   assert.equal(fs.existsSync(f.at('local')), false);
-  assert.equal(fs.existsSync(f.at('review.json.fixes')), false);
+  assert.doesNotMatch(result.stdout, /requesting suggested repairs/);
 });
 
 for (const cause of ['check', 'review']) {
   test('--autofix repairs a failed ' + cause + ' once and rechecks the new head', (t) => {
     const f = fixture(t);
-    const work = f.branch('work', { 'b.txt': 'b' });
+    const work = f.branch('work', { 'src/latest.js': 'b' });
     if (cause === 'review')
-      fs.writeFileSync(f.at('review.json'), '{"findings":[{"path":"b.txt","line":1,"severity":"high","message":"bug"}]}');
-    const check = cause === 'check' ? 'grep -q fixed b.txt' : 'true';
+      fs.writeFileSync(f.at('review.json'), '{"findings":[{"path":"src/latest.js","line":1,"severity":"high","message":"bug"}]}');
+    const check = cause === 'check' ? 'grep -q fixed src/latest.js' : 'true';
     const result = f.land(work, '--autofix', '--check', 'echo x >> ' + f.at('runs') + '; ' + check);
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.equal(f.reviews(), 2);
     assert.equal(fs.readFileSync(f.at('runs'), 'utf8'), 'x\nx\n');
-    assert.equal(fs.readFileSync(f.at('review.json.fixes'), 'utf8'), 'x');
-    assert.equal(f.main('show', 'main:b.txt'), 'fixed');
+    assert.equal(result.stdout.match(/requesting suggested repairs/g)?.length, 1);
+    assert.equal(f.main('show', 'main:src/latest.js'), 'fixed');
   });
 }
 
 test('--autofix rejects edits outside the PR without touching the original checkout', (t) => {
   const f = fixture(t);
-  const work = f.branch('work', { 'b.txt': 'b' });
+  const work = f.branch('work', { 'src/latest.js': 'b' });
   fs.writeFileSync(f.at('review.json.foreign'), '');
   const before = f.git(work, 'rev-parse', 'HEAD');
-  assert.equal(f.land(work, '--autofix', '--check', 'false').status, 1);
+  const result = f.land(work, '--autofix', '--check', 'false');
+  assert.equal(result.status, 1);
   assert.equal(f.git(work, 'rev-parse', 'HEAD'), before);
   assert.equal(f.git(work, 'status', '--porcelain'), '');
 });
 
 test('a change confined to tests cannot be auto-repaired', (t) => {
   const f = fixture(t);
-  const work = f.branch('work', { 'widget.test.js': 'a', 'LoginTest.java': 'b' });
-  assert.equal(f.land(work, '--autofix', '--check', 'false').status, 1);
-  assert.equal(fs.existsSync(f.at('review.json.fixes')), false);
+  const work = f.branch('work', { 'src/widget.test.js': 'a', 'src/conftest.py': 'b', 'src/setup.js': 'c' });
+  const result = f.land(work, '--autofix', '--check', 'false');
+  assert.equal(result.status, 1);
+  assert.doesNotMatch(result.stdout, /requesting suggested repairs/);
 });
 
 test('a persistent failure gets a single repair and cannot merge', (t) => {
   const f = fixture(t);
-  const work = f.branch('work', { 'b.txt': 'b' });
-  assert.equal(f.land(work, '--autofix', '--check', 'false').status, 1);
-  assert.equal(fs.readFileSync(f.at('review.json.fixes'), 'utf8'), 'x');
+  const work = f.branch('work', { 'src/latest.js': 'b' });
+  const result = f.land(work, '--autofix', '--check', 'false');
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout.match(/requesting suggested repairs/g)?.length, 1);
   assert.equal(f.reviews(), 2);
   assert.deepEqual(f.github().prs, []);
 });
