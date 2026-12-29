@@ -1082,7 +1082,13 @@ async function landBranch(options, cwd = process.cwd()) {
     let history = record;
     let incompleteHead;
     const ancestors = new Set();
-    if (options.smart) context.rejectedTrees = new Set();
+    const rejectionMarker = path.join(state, 'rejected.log');
+    if (options.smart) {
+      const trees = fs.existsSync(rejectionMarker) ? JSON.parse(fs.readFileSync(rejectionMarker, 'utf8')) : [];
+      if (!Array.isArray(trees) || trees.some((tree) => typeof tree !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)))
+        throw new Stop(NEEDS_WORK, 'invalid rejected tree marker');
+      context.rejectedTrees = new Set(trees);
+    }
     let historySize = 0;
     while (record !== undefined) {
       if (!record || typeof record !== 'object' || !Array.isArray(record.retained))
@@ -1115,13 +1121,16 @@ async function landBranch(options, cwd = process.cwd()) {
             git(root, ['cat-file', '-e', fixed], { allowFailure: true }).ok)
           throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
       }
+      // Older markers only identify the rejected tree through the repair's
+      // parent. A rewind changes the budget, but not that rejection.
+      if (context.rejectedTrees && (ancestry.ok || ancestry.status === 1))
+        context.rejectedTrees.add(git(root, ['rev-parse', fixed + '^1^{tree}']).out);
       if (ancestry.ok) {
         if (record === history && record.pendingAt) {
           delete record.pendingAt;
           writeRepairMarker(marker, history);
         }
         ancestors.add(fixed);
-        context.rejectedTrees?.add(git(root, ['rev-parse', fixed + '^1^{tree}']).out);
         used = Math.max(used, repairs, ancestors.size);
         const remaining = new Set(retained);
         for (const command of [...config.checks, ...config.focus.map((rule) => rule.command)])
@@ -1174,7 +1183,10 @@ async function landBranch(options, cwd = process.cwd()) {
         // across rewrites without evicting any lineage or blocking manual fixes.
         if (historySize >= MAX_SMART_REPAIRS || used >= MAX_SMART_REPAIRS)
           throw new Stop(NEEDS_WORK, 'repair history full; fix manually and land without --autofix');
-        context.rejectedTrees?.add(git(root, ['rev-parse', head + '^{tree}']).out);
+        if (context.rejectedTrees) {
+          context.rejectedTrees.add(git(root, ['rev-parse', head + '^{tree}']).out);
+          writeRepairMarker(rejectionMarker, [...context.rejectedTrees]);
+        }
         history = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, history);
         historySize++;
         if (!history) throw error;
@@ -1192,6 +1204,7 @@ async function landBranch(options, cwd = process.cwd()) {
       if (!moved) {
         try {
           fs.rmSync(marker, { force: true });
+          fs.rmSync(rejectionMarker, { force: true });
         } catch {
           console.error('Merged, but could not remove repair marker: ' + marker);
         }

@@ -924,6 +924,21 @@ test('remote-only land never falls back to running the check locally', (t) => {
   assert.doesNotMatch(result.stdout, /requesting suggested repairs/);
 });
 
+test('smart resume rejects a repair parent after a rewind', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'broken' });
+  f.git(work, 'switch', '-c', 'repair');
+  f.commit(work, { 'src/latest.js': 'fixed' }, 'last repair');
+  const fixed = f.git(work, 'rev-parse', 'HEAD');
+  f.git(work, 'switch', 'work');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify({ fixed, retained: [], smart: true }));
+  assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
+  assert.equal(f.github().prs.length, 0);
+});
+
 test('smart resume remembers rejected content; ordinary land can recover a long history', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'fixed' });
@@ -932,16 +947,17 @@ test('smart resume remembers rejected content; ordinary land can recover a long 
   const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
   const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
   fs.mkdirSync(path.dirname(marker), { recursive: true });
-  fs.writeFileSync(marker, JSON.stringify({ fixed: head, retained: [], smart: true, repairs: 4 }));
   f.git(work, 'config', 'guardex.landFocus', 'src/latest.js false');
-  const smart = f.land(work, '--smart');
-  assert.match(smart.stderr, /repeat a rejected tree/);
-  assert.equal(f.git(work, 'rev-parse', 'HEAD'), head);
-  assert.equal(f.github().prs[0].isDraft, true);
   const full = { fixed: head, retained: [], smart: true, repairs: 64 };
   fs.writeFileSync(marker, JSON.stringify(full));
   assert.match(f.land(work, '--smart').stderr, /repair history full/);
   assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), full);
+  fs.writeFileSync(marker, JSON.stringify({ ...full, repairs: 4 }));
+  const smart = f.land(work, '--smart');
+  assert.match(smart.stderr, /repeat a rejected tree/);
+  assert.equal(f.git(work, 'rev-parse', 'HEAD'), head);
+  assert.equal(f.github().prs[0].isDraft, true);
+  assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
   const manual = f.land(work);
   assert.equal(manual.status, 1, manual.stderr);
   assert.doesNotMatch(manual.stderr, /invalid repair marker/);
