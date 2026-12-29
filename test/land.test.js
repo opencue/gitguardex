@@ -82,8 +82,13 @@ const prompt = fs.readFileSync(0, 'utf8') + process.argv.join(' ');
 if (prompt.includes('GX REPAIR REQUEST')) {
   if (fs.existsSync('.git') || !process.argv.includes('--tools') || !process.argv.includes('')) process.exit(1);
   const file = fs.existsSync(base + '.foreign') ? 'a.txt' : 'src/latest.js';
+  let suggestion = 'fixed';
+  if (fs.existsSync(base + '.steps')) {
+    fs.appendFileSync(base + '.steps', 'x');
+    suggestion = 'step' + fs.statSync(base + '.steps').size;
+  }
   process.stdout.write(JSON.stringify({ findings: [
-    { path: file, line: 1, severity: 'high', message: 'bug', suggestion: 'fixed' }
+    { path: file, line: 1, severity: 'high', message: 'bug', suggestion }
   ] }));
   process.exit(0);
 }
@@ -178,6 +183,7 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
     });
   return {
     at,
+    gx: (cwd, ...args) => run(cwd, process.execPath, [cli, ...args]),
     repo,
     git,
     branch,
@@ -451,6 +457,37 @@ test('a failed notification leaves a local receipt without blocking another subm
   const saved = JSON.parse(fs.readFileSync(path.join(path.dirname(file), receipt), 'utf8'));
   assert.equal(saved.notification, 'retries exhausted');
   assert.equal(f.submit().status, 0);
+});
+
+test('dispatch capacity leaves headroom and obeys the configured ceiling', () => {
+  const { capacity } = require('../package/gitguardex/src/land/cloud');
+  assert.equal(capacity(5, 2 ** 31), 0);
+  assert.equal(capacity(5, 5 * 2 ** 30), 2);
+  assert.equal(capacity(2, 16 * 2 ** 30), 2);
+});
+
+test('ship hands off a draft and jobs reports a hold, then the final result', (t) => {
+  const f = cloudFixture(t);
+  const ship = f.gx(f.work, 'ship', '--cloud');
+  assert.equal(ship.status, 0, ship.stderr + ship.stdout);
+  assert.equal(f.github().prs.length, 1);
+  assert.equal(f.reviews(), 0);
+  const jobs = () => JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout);
+  assert.equal(jobs()[0].state, 'queued');
+  const data = f.github();
+  data.prs[0].reviewDecision = 'CHANGES_REQUESTED';
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.watch().status, 0);
+  assert.equal(jobs()[0].state, 'held');
+  delete data.prs[0].reviewDecision;
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  f.git(f.server, 'config', 'guardex.landWorkers', '21');
+  assert.notEqual(f.land(f.server, '--dispatch').status, 0);
+  f.git(f.server, 'config', 'guardex.landWorkers', '2');
+  const result = f.land(f.server, '--dispatch');
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(jobs()[0].state, 'merged');
+  assert.match(f.gx(f.server, 'dashboard', '--local').stdout, /merged/);
 });
 
 test('the watcher skips a claimed job and processes the next submitted draft', (t) => {
@@ -730,6 +767,20 @@ test('remote-only land never falls back to running the check locally', (t) => {
   assert.equal(result.status, 78, result.stdout + result.stderr);
   assert.equal(fs.existsSync(f.at('local')), false);
   assert.doesNotMatch(result.stdout, /requesting suggested repairs/);
+});
+
+test('three repairs each require another check and cannot be refilled by restarting', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'b' });
+  fs.writeFileSync(f.at('review.json.steps'), '');
+  f.git(work, 'config', 'guardex.landFixLimit', '3');
+  const attempt = () => f.land(work, '--autofix', '--check', 'echo x >> ' + f.at('runs') + '; false');
+  const result = attempt();
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(f.at('runs'), 'utf8'), 'x\nx\nx\nx\n');
+  assert.equal(attempt().status, 1);
+  assert.equal(fs.readFileSync(f.at('review.json.steps'), 'utf8'), 'xxx');
+  assert.deepEqual(f.github().prs, []);
 });
 
 for (const cause of ['check', 'review']) {

@@ -67,6 +67,10 @@ function parseArgs(args) {
     '--cloud': 'cloud',
     '--receive': 'receive',
     '--watch': 'watch',
+    '--dispatch': 'dispatch',
+    '--jobs': 'jobs',
+    '--live': 'live',
+    '--local': 'local',
     '--autofix': 'autofix',
     // The process that --draft leaves behind.
     '--background': 'background'
@@ -85,8 +89,10 @@ function parseArgs(args) {
     if (arg === '--check') options.checks.push(value);
     else options[values[arg]] = value;
   }
-  if ((options.receive || options.watch) && args.length !== 1)
-    throw new Stop(USAGE_ERROR, '--receive and --watch are standalone server commands');
+  if ((options.receive || options.watch || options.dispatch) && args.length !== 1)
+    throw new Stop(USAGE_ERROR, '--receive, --watch and --dispatch are standalone server commands');
+  if (options.jobs ? args.some((a) => !['--jobs', '--local', '--live', '--json'].includes(a)) : options.local || options.live)
+    throw new Stop(USAGE_ERROR, 'use gx jobs or gx dashboard');
   if (options.cloud && (options.checks.length || options.reviewer || options.background || options.queue))
     throw new Stop(USAGE_ERROR, '--cloud uses the server checks and reviewer; do not pass local commands');
   return options;
@@ -378,6 +384,7 @@ function openPullRequest(context) {
   const worker = context.worker;
   if (worker && pr && (pr.reviewDecision === 'CHANGES_REQUESTED' || /guardex:merge-hold/.test(pr.body || ''))) {
     worker.attempts--;
+    worker.held = true;
     context.checkpoint();
     throw new Stop(NO_RESULT, 'cloud PR is paused until the hold or change request is resolved');
   }
@@ -635,7 +642,7 @@ async function checkGroup({ root, state }, base, head, commands, prefix) {
 
 // Use the review provider's read-only, no-tools mode. GX alone writes the
 // proposed replacements, on a detached head, and validates the resulting tree.
-function repair({ root, branch, config, state, worker }, base, head, checks, review, requiredFocus) {
+function repair({ root, branch, config, state, worker }, base, head, checks, review, requiredFocus, repairs) {
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
@@ -713,11 +720,16 @@ function repair({ root, branch, config, state, worker }, base, head, checks, rev
     const fixed = git(dir, ['rev-parse', 'HEAD']).out;
     if (git(dir, ['show', '-s', '--format=%T %P', fixed]).out !== `${tree} ${head}`) return false;
     assertUntouched(root, worker ? '' : branch, head);
-    fs.writeFileSync(path.join(state, 'fix.log'), JSON.stringify({ fixed, retained: [...requiredFocus].map(focusKey) }));
+    const marker = path.join(state, 'fix.log');
+    const previous = fs.existsSync(marker) && fs.readFileSync(marker);
+    fs.writeFileSync(marker, JSON.stringify({ fixed, repairs, retained: [...requiredFocus].map(focusKey) }));
     try {
       git(root, ['merge', '--ff-only', fixed]);
     } catch (error) {
-      if (git(root, ['rev-parse', 'HEAD']).out === head) fs.rmSync(path.join(state, 'fix.log'), { force: true });
+      if (git(root, ['rev-parse', 'HEAD']).out === head) {
+        if (previous) fs.writeFileSync(marker, previous);
+        else fs.rmSync(marker, { force: true });
+      }
       throw error;
     }
     return true;
@@ -869,15 +881,19 @@ async function landBranch(options, cwd = process.cwd()) {
     return;
   }
 
-  if (options.receive || options.watch) {
+  const cloudDir = path.join(land, 'cloud');
+  if (options.jobs) return cloud.dashboard(cloudDir, options,
+    options.local ? null : cloud.destination(configList(root, 'landCloud').at(-1)));
+  if (options.receive || options.watch || options.dispatch) {
     const slug = repoSlug(git(root, ['config', '--get', 'remote.origin.url']).out);
     if (!slug || inCloudSession() || !configList(root, 'landCheck').length)
       throw new Stop(USAGE_ERROR, 'use a dedicated GitHub worker clone with gh and guardex.landCheck');
-    const server = { dir: path.join(land, 'cloud'), slug, base, root, git, hub: github(root, slug),
+    const server = { dir: cloudDir, slug, base, root, git, hub: github(root, slug),
       protectedBranches: readProtectedBranches(root), blocked: (message) => new Stop(NEEDS_WORK, message),
       run: (checkout, worker, checkpoint) => landBranch({ checks: [], base, worker, checkpoint,
         autofix: worker.autofix }, checkout) };
-    return options.receive ? cloud.receive(server) : cloud.watch(server);
+    if (options.receive) return cloud.receive(server);
+    return cloud.dispatch(server, configList(root, 'landWorkers').at(-1), options.watch);
   }
   if (options.cloud) {
     options.destination = cloud.destination(configList(root, 'landCloud').at(-1));
@@ -1001,18 +1017,21 @@ async function landBranch(options, cwd = process.cwd()) {
     };
     const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks,
       worker: options.worker, checkpoint: options.checkpoint };
-    let canFix = options.autofix;
+    const limit = configList(root, 'landFixLimit').at(-1) ?? '1';
+    if (options.autofix && !/^[123]$/.test(limit))
+      throw new Stop(USAGE_ERROR, 'guardex.landFixLimit must be 1, 2 or 3');
+    let used = options.worker?.repairs ?? 0;
     const requiredFocus = new Set();
     // Bind the repair budget and checks to the repaired lineage across both
     // foreground and background retries. Never execute commands from a log.
     const marker = path.join(state, 'fix.log');
     if (fs.existsSync(marker)) {
-      const { fixed, retained } = JSON.parse(fs.readFileSync(marker, 'utf8'));
+      const { fixed, retained, repairs = 1 } = JSON.parse(fs.readFileSync(marker, 'utf8'));
       const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
       if (!ancestry.ok && ancestry.status !== 1)
         throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
       if (ancestry.ok) {
-        canFix = false;
+        used = Math.max(used, repairs);
         const remaining = new Set(retained);
         for (const command of [...config.checks, ...config.focus.map((rule) => rule.command)])
           if (remaining.delete(focusKey(command))) requiredFocus.add(command);
@@ -1040,12 +1059,16 @@ async function landBranch(options, cwd = process.cwd()) {
       try {
         report(checks, review);
       } catch (error) {
-        if (!canFix || round === ROUNDS || error.code !== RED || review.failed ||
+        if (!options.autofix || !(used < Number(limit)) || round === ROUNDS || error.code !== RED || review.failed ||
             review.hunter === 'unavailable' || checks.some(({ code }) => NOT_RUN.has(code))) throw error;
         assertUntouched(root, checkoutBranch, head);
         openPullRequest(context); // Look up an existing PR for holds; never creates a PR.
-        canFix = false;
-        if (!repair(context, checkedBase, head, checks, review, requiredFocus)) throw error;
+        used++;
+        if (options.worker) {
+          options.worker.repairs = used;
+          options.checkpoint();
+        }
+        if (!repair(context, checkedBase, head, checks, review, requiredFocus, used)) throw error;
         say('agent repaired the branch; checking the new commit from the start');
         continue;
       }

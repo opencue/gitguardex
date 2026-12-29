@@ -334,6 +334,11 @@ async function main() {
   if (command === 'shell-init') return require('./commands/worktree-navigation').shellInit(rest);
   if (command === 'update') return require('../toolchain').update(rest);
   if (command === 'pivot') return require('./commands/branch').pivot(rest);
+  if (command === 'ship' && rest.includes('--cloud')) return require('../land').land(rest);
+  if (command === 'jobs' || command === 'dashboard') {
+    if (rest.some((flag) => !['--json', '--local'].includes(flag))) throw new Error('Use --json or --local');
+    return require('../land').land(['--jobs', ...rest, ...(command === 'dashboard' ? ['--live'] : [])]);
+  }
   if (command === 'ship') return require('./commands/branch').ship(rest);
   if (command === 'land') return require('../land').land(rest);
   if (command === 'overlap') return require('../overlap').overlap(rest);

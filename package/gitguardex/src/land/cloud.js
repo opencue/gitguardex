@@ -5,7 +5,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+const os = require('node:os');
 const { readTickets, takeTicket } = require('./queue');
 
 function destination(value) {
@@ -84,16 +85,102 @@ function receive({ dir, slug, base, git, root, hub, protectedBranches }) {
   }
 }
 
-// One sweep claims one branch. A timer can restart this command after a
-// reboot; the job stays on disk until the outcome is known.
-async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
+function pending(dir) {
   fs.mkdirSync(dir, { recursive: true });
-  const jobs = fs.readdirSync(dir).filter((name) => /^[a-f0-9]{64}\.json$/.test(name))
+  return fs.readdirSync(dir).filter((name) => /^[a-f0-9]{64}\.json$/.test(name))
     .map((name) => path.join(dir, name))
     .map((file) => ({ file, time: fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs }))
     .filter(({ time }) => time !== undefined).sort((a, b) => a.time - b.time);
+}
+
+function capacity(max, free) {
+  // Reserve 1 GiB for the host and budget 2 GiB per new worker.
+  return Math.max(0, Math.min(max, Math.floor((free / 2 ** 30 - 1) / 2)));
+}
+
+function available() {
+  if (process.platform === 'linux') {
+    const match = /^MemAvailable:\s+(\d+)/m.exec(fs.readFileSync('/proc/meminfo', 'utf8'));
+    if (match) return Number(match[1]) * 1024;
+  }
+  return os.freemem();
+}
+
+// Each worker has its own signal handlers and check process group. The
+// child owns the slot so killing or restarting the timer cannot free it.
+async function dispatch(server, raw = '1', single) {
+  if (!/^([1-9]|1\d|20)$/.test(raw)) throw new Error('guardex.landWorkers must be 1–20');
+  const { dir } = server;
+  if (single) {
+    for (let i = 0; i < Number(raw); i++) {
+      const slot = lock(dir, 'slot-' + i);
+      if (!slot) continue;
+      try {
+        return await watch(server);
+      } finally {
+        slot.release();
+      }
+    }
+    return;
+  }
+  const count = capacity(Number(raw), available());
+  if (!count) throw new Error('insufficient available memory; jobs remain queued');
+  const jobs = pending(dir).filter(({ file }) => !readTickets(file.slice(0, -5)).length).slice(0, count);
+  const codes = await Promise.all(jobs.map(({ file }) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [process.argv[1], 'land', '--watch'], {
+      cwd: server.root, stdio: ['ignore', 'inherit', 'inherit'],
+      env: { ...process.env, GUARDEX_LAND_ITEM: path.basename(file) }
+    });
+    child.once('error', () => resolve(96));
+    child.once('close', (code) => resolve(code ?? 96));
+  })));
+  if (codes.some(Boolean)) process.exitCode = Math.max(...codes);
+}
+
+function snapshot(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const rows = new Map();
+  for (const name of fs.readdirSync(dir).filter((s) => /^[a-f0-9]{64}\.(last|json)$/.test(s)).sort().reverse()) {
+    const file = path.join(dir, name);
+    try {
+      const job = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const active = name.endsWith('.json');
+      const state = !active ? job.outcome : job.finished ? 'cleanup' :
+        readTickets(file.slice(0, -5)).length ? 'running' : job.held ? 'held' : job.attempts ? 'retry' : 'queued';
+      rows.set(job.branch, { number: job.number, branch: job.branch, head: job.head, state,
+        attempts: job.attempts, repairs: job.repairs || 0 });
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  return [...rows.values()];
+}
+
+async function dashboard(dir, options, remote) {
+  const live = options.live && process.stdout.isTTY && !options.json;
+  do {
+    let rows;
+    if (remote) {
+      const [host, clone] = remote;
+      const result = spawnSync('ssh', ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+        host, 'cd ' + clone + ' && gx jobs --local --json'], { encoding: 'utf8', timeout: 15000 });
+      if (result.status !== 0) throw new Error('cloud job lookup failed');
+      rows = JSON.parse(result.stdout);
+    } else rows = snapshot(dir);
+    if (options.json) return console.log(JSON.stringify(rows));
+    if (live) console.clear();
+    console.log('PR  STATE  ATTEMPTS  REPAIRS  HEAD  BRANCH');
+    for (const row of rows)
+      console.log(('#' + row.number + '  ' + row.state + '  ' + row.attempts + '  ' + row.repairs +
+        '  ' + row.head.slice(0, 12) + '  ' + row.branch).replace(/[\x00-\x1f\x7f-\x9f]/g, ''));
+    if (live) await new Promise((resolve) => setTimeout(resolve, 5000));
+  } while (live);
+}
+
+async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
   let ticket;
-  const next = jobs.find(({ file }) => {
+  const next = pending(dir).find(({ file }) => {
+    if (process.env.GUARDEX_LAND_ITEM && path.basename(file) !== process.env.GUARDEX_LAND_ITEM) return false;
     ticket = lock(dir, path.basename(file, '.json'));
     if (!ticket) return false;
     if (fs.existsSync(file)) return true;
@@ -136,7 +223,8 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
         throw new Error('not a private detached checkout: ' + checkout);
       git(root, ['worktree', 'remove', '--force', checkout]);
     };
-    const finish = (message) => {
+    const finish = (message, outcome = 'stopped') => {
+      job.outcome ??= outcome;
       job.finished = true;
       if (message) job.notification = message;
       save(file, job);
@@ -157,10 +245,12 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
         console.error('Cleanup pending: inspect ' + checkout);
         return;
       }
+      save(file.slice(0, -5) + '.last', job);
       if (job.notification) fs.renameSync(file, file + '.notice-' + Date.now());
       else fs.rmSync(file);
     };
     if (job.finished) return finish();
+    delete job.held;
     job.attempts++;
     save(file, job);
     let pr;
@@ -186,6 +276,7 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       throw blocked('cloud job stopped: PR closed, replaced or changed; submit the new head explicitly');
     }
     if (/guardex:merge-hold/.test(pr.body || '') || pr.reviewDecision === 'CHANGES_REQUESTED') {
+      job.held = true;
       job.attempts--;
       save(file, job);
       return;
@@ -211,10 +302,10 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       if ([1, 2, 3, 78].includes(error.code)) finish('exit ' + error.code);
       throw error;
     }
-    finish();
+    finish(undefined, 'merged');
   } finally {
     ticket.release();
   }
 }
 
-module.exports = { destination, submit, receive, watch };
+module.exports = { destination, submit, receive, dispatch, dashboard, capacity };
