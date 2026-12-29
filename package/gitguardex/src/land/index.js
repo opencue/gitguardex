@@ -312,9 +312,13 @@ function reviewContext(root, baseRef, head, { skip, rules }) {
     say(`guardex.landReviewRules: ${rules} is not on the base, so the review goes on without it`);
     return { files };
   }
+  // Stopped before it lands: on the base it would hold up every branch, also the one that shortens it.
+  const next = git(root, ['show', `${head}:${rules}`], { allowFailure: true });
+  if (next.ok && next.out.length > MAX_RULES_CHARS)
+    throw new Stop(NEEDS_WORK, `guardex.landReviewRules: ${rules} is longer than ${MAX_RULES_CHARS} characters`);
   if (text.out.length > MAX_RULES_CHARS)
-    throw new Stop(USAGE_ERROR, `guardex.landReviewRules: ${rules} is longer than ${MAX_RULES_CHARS} characters`);
-  return { files, rules: text.out };
+    say(`guardex.landReviewRules: only the first ${MAX_RULES_CHARS} characters of ${rules} are used`);
+  return { files, rules: text.out.slice(0, MAX_RULES_CHARS) };
 }
 
 const reviewSettings = () =>

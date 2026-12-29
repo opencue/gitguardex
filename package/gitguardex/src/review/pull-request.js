@@ -163,11 +163,21 @@ function changeContextInstructions({ rules, parts = 1 }) {
   ];
 }
 
-const changeContextFiles = ({ files = [] }) => [
-  '',
-  'All files of the change:',
-  ...files.map((file) => `${file.status} ${JSON.stringify(file.path)}${file.skipped ? ' (not shown)' : ''}`)
-];
+const MAX_CONTEXT_FILES = 300;
+
+const changeContextFiles = ({ files = [] }) => {
+  // Files left out of the review go last, so that the limit drops them first.
+  const ordered = [...files.filter((file) => !file.skipped), ...files.filter((file) => file.skipped)];
+  const more = ordered.length - MAX_CONTEXT_FILES;
+  return [
+    '',
+    'All files of the change:',
+    ...ordered
+      .slice(0, MAX_CONTEXT_FILES)
+      .map((file) => `${file.status} ${JSON.stringify(file.path)}${file.skipped ? ' (not shown)' : ''}`),
+    ...(more > 0 ? [`and ${more} more changed files, not listed here`] : [])
+  ];
+};
 
 function compactReviewPrompt(
   diff,

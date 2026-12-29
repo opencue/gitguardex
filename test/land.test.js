@@ -1813,6 +1813,27 @@ test('the reviewer is told of every changed file and measured by the rules of th
   ]);
 });
 
+test('missing rules do not stop a landing, too long ones do not reach the base', (t) => {
+  const f = fixture(t);
+  f.git(f.repo, 'config', 'guardex.landReviewRules', 'rules.md');
+  const first = f.land(f.branch('first', { 'rules.md': 'One rule.\n' }));
+  assert.equal(first.status, 0);
+  assert.match(first.stdout + first.stderr, /rules\.md is not on the base/);
+  const long = f.land(f.branch('long', { 'rules.md': 'x'.repeat(12_001) }));
+  assert.equal(long.status, 3);
+  assert.match(long.stdout + long.stderr, /longer than 12000 characters/);
+  f.pushMain({ 'rules.md': 'x'.repeat(12_001) });
+  assert.equal(f.land(f.branch('short', { 'rules.md': 'Short.\n' })).status, 0);
+});
+
+test('a long list of files is cut, those left out of the review first', () => {
+  const file = (path, more) => ({ status: 'M', path, ...more });
+  const files = [file('gen', { skipped: true }), ...Array.from({ length: 300 }, (_, i) => file(`f${i}`))];
+  const prompt = compactReviewPrompt('+a', { changeContext: { files } });
+  assert.match(prompt, /M "f299"\nand 1 more changed files/);
+  assert.doesNotMatch(prompt, /M "gen"/);
+});
+
 test('the review of one part names the files of the others', () => {
   const file = (name) => `diff --git a/${name} b/${name}\n+${'x'.repeat(Math.ceil(MAX_BATCH_CHARS * 0.6))}\n`;
   const settings = [];
