@@ -1320,6 +1320,10 @@ function runPrReview(options, deps = {}) {
   // post-time check refuse a review whose base moved meanwhile.
   const prBaseSha = prHeadSha && (options.smart || priorImprovements.length || refs || batches) ? scope.base : undefined;
   if (options.smart && !prBaseSha) throw new Error('Cannot pin smart review to the PR base.');
+  const prUrl = options.smart && runner(
+    GH_BIN, ['pr', 'view', String(pr), '--json', 'url', '-q', '.url'],
+    { cwd: repoRoot, timeout: 60_000, allowFailure: true }
+  );
   if (prBaseSha && options.expectedBaseSha && prBaseSha !== options.expectedBaseSha) {
     throw new Error(`PR #${pr} base changed before review; rerun against the current diff.`);
   }
@@ -1355,7 +1359,8 @@ function runPrReview(options, deps = {}) {
     if (options.smart) {
       return (deps.smartReview || require('./smart').smartReview)({
         provider, diff: chunk, repoRoot, settings, timeout: resolveReviewTimeoutMs(timeoutMs),
-        repo: repoNameWithOwner(repoRoot, runner), pr, head: prHeadSha, base: prBaseSha
+        repo: repoNameWithOwner(repoRoot, runner), pr, head: prHeadSha, base: prBaseSha,
+        prUrl: prUrl.status === 0 ? prUrl.stdout?.trim() : undefined
       });
     }
     return runProviderReviewPayload(provider, chunk, repoRoot, timeoutMs, runner, settings);

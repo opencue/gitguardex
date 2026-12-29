@@ -87,8 +87,12 @@ test('external review matches only the eligible repository regardless of case', 
   });
   process.env.OPENROUTER_API_KEY = 'test';
   const calls = [];
-  for (const repo of ['OpenCue/GitGuardEx', 'other/GitGuardEx']) {
-    await parallel({ repo, diff: '' }, async () => ({ findings: [] }), async () => {
+  for (const [repo, host] of [
+    ['OpenCue/GitGuardEx', 'github.com'], ['other/GitGuardEx', 'github.com'],
+    [PUBLIC_REPO, 'github.example'], [PUBLIC_REPO, undefined]
+  ]) {
+    const prUrl = host && `https://${host}/${repo}/pull/12`;
+    await parallel({ repo, pr: 12, prUrl, diff: '' }, async () => ({ findings: [] }), async () => {
       calls.push(repo);
       return { findings: [] };
     });
@@ -185,29 +189,48 @@ test('repair publication requires the same open revision after the comment write
     headRefOid: 'a'.repeat(40), baseRefOid: 'b'.repeat(40), baseRefName: 'main',
     statusCheckRollup: []
   };
-  function publish(change) {
-    let written = false;
+  const writes = [];
+  function publish(change, { existing = false, newer = false, message = bug.message } = {}) {
+    writes.length = 0;
     const json = (value) => ({ status: 0, stdout: JSON.stringify(value) });
     return mergeEvidence('/repo', '42', {
       post: true, gatePhase: 'repairing', expectedHead: pr.headRefOid,
       expectedBase: pr.baseRefOid, expectedBaseBranch: pr.baseRefName,
-      repair: { round: 1, total: 1, blockers: [bug] },
+      repair: { round: 1, total: 1, blockers: [{ ...bug, message }] },
       runner(_, args) {
         if (args[0] === 'rev-parse') return { status: 1 };
-        if (args[0] === 'pr') return json(written ? { ...pr, ...change } : pr);
+        if (args[0] === 'pr') return json(writes.length ? { ...pr, ...change } : pr);
+        if (existing && args.some(arg => arg.includes('/42/comments?'))) return json(1);
         if (args.includes('--paginate')) return { status: 0, stdout: '' };
         if (args.includes('user')) return json('gx-owner');
-        assert.ok(args.includes('--method'));
-        written = true;
-        return json({ body: args.at(-1).slice(5), html_url: pr.url + '#issuecomment-1' });
+        if (args.includes('repos/opencue/example/issues/comments/1') && args.includes('--jq'))
+          return json(newer ? 'new evidence' : writes[0]);
+        assert.ok(args.includes(existing || writes.length ? 'PATCH' : 'POST'));
+        const body = Buffer.from(args.at(-1).slice(5)).toString('utf8');
+        writes.push(body);
+        return json({ id: 1, body, html_url: pr.url + '#issuecomment-1' });
       }
     });
   }
   assert.equal(publish({}).url, pr.url + '#issuecomment-1');
+  const prefix = `${bug.path}:${bug.line} — `;
+  for (const length of [448, 449]) {
+    const message = 'x'.repeat(length - prefix.length) + '😀';
+    assert.equal(publish({}, { message }).body.includes('😀'), length === 448);
+  }
   for (const change of [
     { headRefOid: 'c'.repeat(40) }, { baseRefOid: 'd'.repeat(40) },
     { baseRefName: 'dev' }, { state: 'CLOSED' }
-  ]) assert.throws(() => publish(change), /revision changed while posting/);
+  ]) {
+    for (const existing of [false, true]) {
+      assert.throws(() => publish(change, { existing }), /revision changed while posting/);
+      assert.equal(writes.length, 2);
+      assert.match(writes[1], /^<!-- gitguardex:merge-evidence -->/);
+      assert.doesNotMatch(writes[1], /Repair required|wrong count/);
+    }
+    assert.throws(() => publish(change, { newer: true }), /revision changed while posting/);
+    assert.equal(writes.length, 1);
+  }
 });
 
 test('ordinary repairs update the card; the final review has no inline comments', (t) => {
@@ -235,7 +258,10 @@ test('ordinary repairs update the card; the final review has no inline comments'
   };
   const deps = {
     env: { GUARDEX_REVIEW_BUG_HUNTER: '0' },
-    smartReview: () => ({ findings: [{ ...bug, line: 1, severity: blocked ? 'high' : 'low' }] }),
+    smartReview: (job) => {
+      assert.equal(job.prUrl, 'https://github.example/example/private/pull/42');
+      return { findings: [{ ...bug, line: 1, severity: blocked ? 'high' : 'low' }] };
+    },
     publishEvidence: (_, pr, card) => {
       assert.equal(card.expectedHead, head);
       assert.equal(card.expectedBase, base);
@@ -245,6 +271,7 @@ test('ordinary repairs update the card; the final review has no inline comments'
     run(cmd, args) {
       if (cmd === 'git') return { status: 1 };
       if (args[0] === 'repo') return { status: 0, stdout: 'example/private' };
+      if (args.includes('.url')) return { status: 0, stdout: 'https://github.example/example/private/pull/42' };
       if (args[0] === 'auth' || args.includes('--paginate')) return { status: 0, stdout: '' };
       if (args[1] === 'view')
         return {
