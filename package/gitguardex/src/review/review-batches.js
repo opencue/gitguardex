@@ -14,6 +14,11 @@ const continuationHeader = 'gx-c\n';
 function splitLargeFile(section, maxChars, chunks) {
   const [header, ...hunks] = section.split(/(?<=\n)(?=@@ -)/);
   if (!hunks.length || header.length > maxChars / 2) return false;
+  // Only Git metadata and batch markers may precede the first hunk.
+  const metadataRows = header.slice(header.indexOf('\n') + 1)
+    .replace(/(?:--- [^\n]+\n\+\+\+ [^\n]+\n)?(?:gx-c\n)?(?:gx-f\n)?$/, '');
+  const extendedHeader = /^(?:index|old mode|new mode|deleted file mode|new file mode|(?:dis)?similarity index|(?:copy|rename) (?:from|to)) .+/;
+  if (metadataRows && !metadataRows.slice(0, -1).split('\n').every(row => extendedHeader.test(row))) return false;
   let chunk = header;
   for (const hunk of hunks) {
     const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@([^\n]*)\n/.exec(hunk);

@@ -317,6 +317,11 @@ test('a complete review will not guess missing file or hunk headers', () => {
   assert.equal(splitDiffForReview('diff --git a/a b/a\n+' + 'a'.repeat(300), 200), null);
   assert.equal(splitDiffForReview('partial diff\n' + valid, 200), null);
   assert.equal(splitDiffForReview(valid + '@@ -oops\n+more\n'.repeat(30), 200), null);
+  const large = fileDiff('a', 'x'.repeat(300));
+  for (const prefix of ['-old\n+new\n', '@@ broken @@\n context\n', '+++ b/literal\n', '\n']) {
+    assert.equal(splitDiffForReview(large.replace('@@ -1', prefix + '@@ -1'), 200), null);
+  }
+  assert.ok(splitDiffForReview(large.replace('--- a/a', 'index abc..def 100644\n--- a/a'), 200));
   const amplified = fileDiff('a', 'x'.repeat(300)).replace(' @@', ' @@' + 'x'.repeat(90));
   assert.equal(splitDiffForReview(amplified, 200), null);
 });
