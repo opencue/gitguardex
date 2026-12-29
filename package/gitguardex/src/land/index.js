@@ -18,6 +18,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: sleep } = require('node:timers/promises');
+const { bugHunterEnabled } = require('../review/bug-hunter');
 const { currentBranchName, readProtectedBranches, resolveBaseBranch } = require('../git');
 const { github, inCloudSession } = require('./github');
 const { readTickets, takeTicket } = require('./queue');
@@ -203,14 +204,15 @@ const reviewSettings = () =>
     .sort();
 
 /** The review of this diff by this reviewer. A clean one is kept, so a new round does not pay again. */
-async function runReview({ root, state, head, baseRef, config }) {
+async function runReview({ root, state, head, baseRef, config, draft }) {
+  const bugHunter = draft || bugHunterEnabled();
   const diff = reviewText(root, baseRef, head, config.skip);
   const log = path.join(state, 'review.log');
   fs.rmSync(log, { force: true });
   if (!diff.trim()) return { clean: true, findings: [], log };
   const key = crypto
     .createHash('sha256')
-    .update(JSON.stringify([config.reviewer, reviewSettings(), diff]))
+    .update(JSON.stringify([config.reviewer, reviewSettings(), bugHunter, bugHunter && head, diff]))
     .digest('hex');
   const kept = path.join(state, `review-${key.slice(0, 24)}.json`);
   if (fs.existsSync(kept)) {
@@ -220,7 +222,7 @@ async function runReview({ root, state, head, baseRef, config }) {
   const job = path.join(state, 'review-job.json');
   const out = path.join(state, 'review-result.json');
   fs.rmSync(out, { force: true });
-  fs.writeFileSync(job, JSON.stringify({ repoRoot: root, diff, provider: config.reviewer, out }));
+  fs.writeFileSync(job, JSON.stringify({ repoRoot: root, diff, provider: config.reviewer, bugHunter, out }));
   const code = await execute(process.execPath, [path.join(__dirname, 'review.js'), job], {
     cwd: root,
     log
@@ -446,7 +448,9 @@ function report(checks, review) {
   else say(`review: ${review.clean ? 'clean' : 'blocked'}, ${review.findings.length} finding(s)`);
   for (const { severity, path: file, line, message } of review.findings)
     console.log(`  ${severity} ${file}:${line} ${message}`);
-  if (!review.clean && !review.failed) problems.push('the review found a critical or high problem');
+  if (review.hunter) say(`BugHunter: ${review.hunter}`);
+  if (!review.clean && !review.failed)
+    problems.push(review.hunter ? `BugHunter: ${review.hunter}` : 'the review found a critical or high problem');
   if (!problems.length) return;
   const noResult = review.failed || checks.some(({ code }) => NOT_RUN.has(code));
   const red = checks.some(({ code }) => code !== 0 && !NOT_RUN.has(code));
@@ -503,6 +507,7 @@ function handOver({ root, branch, base, baseRef, state, hub, options }) {
   ];
   spawn(process.execPath, [process.argv[1], 'land', '--background', ...args], {
     cwd: root,
+    env: { ...process.env, GUARDEX_REVIEW_BUG_HUNTER: '1' },
     stdio: ['ignore', file, file],
     detached: true
   }).unref();

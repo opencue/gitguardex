@@ -1033,6 +1033,10 @@ function huntBatches(batches, configuredMs, budgetMs, hunt) {
   }));
 }
 
+function runBugHunter(provider, diff, repoRoot) {
+  return runProviderReviewPayload(provider, diff, repoRoot, undefined, run, { bugHunter: true });
+}
+
 function runProviderReviewPayload(provider, diff, repoRoot, timeoutMs, runner, settings) {
   const prompt = settings.graphRepair
     ? [
@@ -1668,6 +1672,7 @@ module.exports = {
   resolveReviewModel,
   splitMessage,
   runProviderReview,
+  runBugHunter,
   runPrReview,
   resolveOutdatedReviewThreads,
   evaluateReviewGate,
