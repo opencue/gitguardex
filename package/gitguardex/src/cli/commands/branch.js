@@ -25,6 +25,7 @@ const { autoCommitWorktreeForFinish } = require('../../finish');
 const { finish, merge } = require('./finish');
 const { locks } = require('../shared-locks');
 const { applyGateFlagAt } = require('../shared/gate-flags');
+const { shouldHoldPr } = require('../args');
 
 function printBranchFinishHelp() {
   console.log(`USAGE: ${SHORT_TOOL_NAME} branch finish [options]
@@ -38,10 +39,11 @@ TARGET
   --base <branch>             Destination branch
 
 PUBLISH AND MERGE
-  --via-pr                    Finish through a pull request
+  --via-pr                    Open/update a draft PR; hold for review unless merging explicitly
+  --auto-promote              Lift a held PR and attempt merge (use with --gate-review)
   --direct-only               Finish by direct merge only
   --no-push                   Do not push the branch
-  --wait-for-merge            Wait until the PR is merged
+  --wait-for-merge            Request merge and wait; does not lift a previous hold
   --cleanup                   Remove the finished worktree and branch
   --keep-remote-branch        Preserve the remote branch after merge
 
@@ -176,6 +178,7 @@ function splitGateReviewFlags(args) {
     if (!scriptArgs.includes('--via-pr')) scriptArgs.push('--via-pr');
   }
 
+  if (shouldHoldPr(args, gateOpts.gateReview)) scriptArgs.push('--no-auto-promote');
   return {
     ...gateOpts,
     noAutoCommit,

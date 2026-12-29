@@ -737,6 +737,7 @@ function finish(rawArgs, defaults = {}) {
       ];
       if (options.mergeMode === 'pr') {
         finishArgs.push('--via-pr');
+        if (options.holdPr) finishArgs.push('--no-auto-promote');
       } else if (options.mergeMode === 'direct') {
         finishArgs.push('--direct-only');
       } else {
