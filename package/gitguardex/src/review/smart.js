@@ -163,15 +163,14 @@ async function parallel(job, local = localReview, external = publicReview) {
     tasks.push(external(job));
   const results = await Promise.allSettled(tasks);
   const failed = results.findIndex((r) => r.status === 'rejected');
-  if (failed >= 0) {
-    if (job.rejection) {
-      const { common, tree, blockSeverities } = job.rejection;
-      const findings = results.flatMap((r) => r.status === 'fulfilled' ? r.value.findings : []);
-      if (require('./pull-request').evaluateReviewGate(findings, { blockSeverities }).blocking.length)
-        rejectedTrees(common, job.pr).add(tree);
-    }
-    throw new Error((providers[failed] || 'OpenRouter') + ' review incomplete');
+  // A later batch can fail before the aggregate gate sees these findings.
+  if (job.rejection) {
+    const { common, tree, blockSeverities } = job.rejection;
+    const findings = results.flatMap((r) => r.status === 'fulfilled' ? r.value.findings : []);
+    if (require('./pull-request').evaluateReviewGate(findings, { blockSeverities }).blocking.length)
+      rejectedTrees(common, job.pr).add(tree);
   }
+  if (failed >= 0) throw new Error((providers[failed] || 'OpenRouter') + ' review incomplete');
   return combine(
     results.map((r) => r.value),
     job

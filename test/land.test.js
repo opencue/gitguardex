@@ -1052,6 +1052,28 @@ test('an existing PR cannot publish an unpublished legacy rejection', (t) => {
   assert.equal(f.main('rev-parse', 'work'), headRefOid);
 });
 
+test('smart land keeps all legacy rejections when retrying a published head', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'changed' });
+  f.git(work, 'push', '-q', 'origin', 'work');
+  const trees = [f.git(work, 'rev-parse', 'HEAD^{tree}'), 'e'.repeat(40)];
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'rejected.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify(trees));
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [
+    { number: 1, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u',
+      headRefOid: f.git(work, 'rev-parse', 'HEAD'), isDraft: true }
+  ] }));
+  cleanSmartReview(f);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.match(f.land(work, '--smart', '--check', 'true').stderr, /previous review rejected this content/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), { pr: 1, trees });
+    for (const tree of trees)
+      assert.ok(fs.existsSync(path.join(f.repo, '.git/guardex/rejected-trees/1', tree)));
+  }
+});
+
 test('smart land blocks republication without a PR but isolates a replacement PR', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'a.txt': 'changed' });

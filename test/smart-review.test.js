@@ -79,6 +79,21 @@ test('both local reviewers start together; duplicates retain the highest severit
   );
 });
 
+test('a completed smart batch persists blockers before a later batch fails', async (t) => {
+  const common = gateDirectory(t);
+  const store = require('../package/gitguardex/src/review/smart').rejectedTrees(common, 42);
+  const tree = 'c'.repeat(40);
+  const job = { pr: 42, diff: 'diff', rejection: { common, tree, blockSeverities: ['critical'] } };
+  const review = async () => ({ findings: [bug] });
+  await parallel(job, review);
+  assert.equal(store.has(tree), false);
+  delete job.rejection.blockSeverities;
+  await parallel(job, review);
+  assert.ok(store.has(tree));
+  await assert.rejects(parallel(job, async () => { throw new Error('offline'); }), /incomplete/);
+  assert.ok(store.has(tree));
+});
+
 test('external review matches only the eligible repository regardless of case', async (t) => {
   const key = process.env.OPENROUTER_API_KEY;
   t.after(() => {
