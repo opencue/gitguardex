@@ -679,11 +679,11 @@ function remoteOnly() {
   const xdg = process.env.XDG_CONFIG_HOME || '';
   const config = path.isAbsolute(xdg) ? xdg : path.join(homedir(), '.config');
   try {
-    const settings = fs.readFileSync(path.join(config, 'gitguardex', 'heavy.env'), 'utf8');
+    const bytes = fs.readFileSync(path.join(config, 'gitguardex', 'heavy.env'));
+    const settings = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     return /^\s*GUARDEX_HEAVY_LOCAL=0\s*$/m.test(settings);
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    return false;
+    return error.code !== 'ENOENT';
   }
 }
 

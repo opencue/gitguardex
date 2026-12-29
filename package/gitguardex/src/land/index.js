@@ -100,7 +100,7 @@ function git(cwd, args, { allowFailure = false } = {}) {
   if (result.error) throw result.error;
   if (result.status !== 0 && !allowFailure)
     throw new Error(`git ${args[0]} failed: ${(result.stderr || result.stdout).trim()}`);
-  return { ok: result.status === 0, out: result.stdout.trimEnd(), err: result.stderr.trim() };
+  return { ok: result.status === 0, status: result.status, out: result.stdout.trimEnd(), err: result.stderr.trim() };
 }
 
 const lines = (text) => text.split('\n').filter(Boolean);
@@ -177,7 +177,7 @@ function checkInvocation(root, base, command) {
     const trusted = git(root, ['ls-tree', base, '--', script]).out;
     // scripts/ is a single trust boundary: shell helpers can load each other
     // dynamically. Never infer a partial dependency list by parsing Bash.
-    if (changedFiles(root, base, 'HEAD', ['scripts']).length)
+    if (git(root, ['ls-tree', base, '--', 'scripts']).out !== git(root, ['ls-tree', 'HEAD', '--', 'scripts']).out)
       throw new Stop(78, 'remote launcher helpers under scripts/ changed; use a configured external runner');
     if (!trusted.startsWith('100755 blob ') || !fs.existsSync(target) ||
         fs.realpathSync(target) !== target || !(fs.statSync(target).mode & 0o100) ||
@@ -194,6 +194,21 @@ function checkInvocation(root, base, command) {
   return heavyInvocation('bash', ['-c', command]);
 }
 
+function verifyHelpers(cwd, base) {
+  const entries = git(cwd, ['ls-tree', '-rz', base, '--', 'scripts']).out.split('\0').filter(Boolean);
+  const files = entries.map((entry) => {
+    const match = /^100(?:644|755) blob ([a-f0-9]+)\t(.+)$/s.exec(entry);
+    if (!match) throw new Stop(78, 'remote launcher helpers must be regular files');
+    return { oid: match[1], file: match[2] };
+  });
+  for (let i = 0; i < files.length; i += 100) {
+    const group = files.slice(i, i + 100);
+    const hashes = lines(git(cwd, ['hash-object', '--no-filters', '--', ...group.map(({ file }) => file)]).out);
+    if (group.some(({ oid }, index) => oid !== hashes[index]))
+      throw new Stop(78, 'remote launcher helpers were transformed during checkout');
+  }
+}
+
 async function runCheck(root, base, head, command, log) {
   for (let attempt = 1; ; attempt += 1) {
     const call = checkInvocation(root, base, command);
@@ -205,12 +220,17 @@ async function runCheck(root, base, head, command, log) {
       if (tmp) {
         git(root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', '--detach', cwd, head]);
         checkInvocation(cwd, base, command);
+        verifyHelpers(cwd, base);
       }
       code = await execute(call.command, call.args, { cwd, log, env });
     } finally {
       if (tmp) {
-        if (fs.existsSync(cwd)) git(root, ['worktree', 'remove', '--force', cwd]);
-        fs.rmSync(tmp, { recursive: true, force: true });
+        try {
+          if (fs.existsSync(cwd)) git(root, ['worktree', 'remove', '--force', cwd]);
+          fs.rmSync(tmp, { recursive: true, force: true });
+        } catch {
+          console.error(`Could not clean temporary remote checkout: ${tmp}`);
+        }
       }
     }
     if (stopping || code === 78 || !NOT_RUN.has(code) || attempt === CHECK_TRIES) return { command, code, log };
@@ -904,7 +924,10 @@ async function landBranch(options) {
     const marker = path.join(state, 'fix.log');
     if (fs.existsSync(marker)) {
       const { fixed, retained } = JSON.parse(fs.readFileSync(marker, 'utf8'));
-      if (git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true }).ok) {
+      const ancestry = git(root, ['merge-base', '--is-ancestor', fixed, 'HEAD'], { allowFailure: true });
+      if (!ancestry.ok && ancestry.status !== 1)
+        throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
+      if (ancestry.ok) {
         canFix = false;
         const remaining = new Set(retained);
         for (const command of config.checks) remaining.delete(focusKey(command));

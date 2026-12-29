@@ -1807,7 +1807,7 @@ def load_host_settings():
         config = os.path.join(home, ".config")
     path = os.path.join(config, "gitguardex", "heavy.env")
     try:
-        settings = Path(path).read_text()
+        settings = Path(path).read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         return
     except (OSError, UnicodeError):

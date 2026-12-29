@@ -30,15 +30,22 @@ PREFLIGHT_REQUIRED_RAW="${GUARDEX_FINISH_REQUIRE_PREFLIGHT:-false}"
 
 # GUARDEX_HEAVY_LOCAL=0, from the environment or this machine's heavy.env (src/heavy/run.py reads the same file).
 heavy_local_off() {
-  local config="${XDG_CONFIG_HOME:-}"
-  [[ "$config" == /* ]] || config="${HOME:-}/.config"
-  if [[ "${GUARDEX_HEAVY_LOCAL:-}" == 0 ]]; then return 0; fi
-  local policy="$config/gitguardex/heavy.env" status=0
-  [[ -e "$policy" || -L "$policy" ]] || return 1
-  [[ -f "$policy" ]] || return 0
-  grep -E '^[[:space:]]*GUARDEX_HEAVY_LOCAL=0[[:space:]]*$' "$policy" >/dev/null || status=$?
-  # Only an unambiguous no-match permits local work; read errors do not.
-  [[ "$status" != 1 ]]
+  [[ "${GUARDEX_HEAVY_LOCAL:-}" != 0 ]] || return 0
+  # Only an absent policy or a readable non-veto permits local execution.
+  local status=0
+  "${NODE_BIN:-node}" -e '
+    const path = require("node:path");
+    const xdg = process.env.XDG_CONFIG_HOME || "";
+    const config = path.isAbsolute(xdg) ? xdg : path.join(require("node:os").homedir(), ".config");
+    try {
+      const file = path.join(config, "gitguardex", "heavy.env");
+      const data = new TextDecoder("utf-8", { fatal: true }).decode(require("node:fs").readFileSync(file));
+      if (!/^\s*GUARDEX_HEAVY_LOCAL=0\s*$/m.test(data)) process.exit(42);
+    } catch (error) {
+      if (error.code === "ENOENT") process.exit(42);
+    }
+  ' || status=$?
+  [[ "$status" != 42 ]]
 }
 PREFLIGHT_CACHE_ENABLED_RAW="${GUARDEX_FINISH_PREFLIGHT_CACHE:-true}"
 PREFLIGHT_LOCK_TIMEOUT_S="${GUARDEX_FINISH_PREFLIGHT_LOCK_TIMEOUT_S:-1800}"
