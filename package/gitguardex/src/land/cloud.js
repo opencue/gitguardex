@@ -112,10 +112,15 @@ async function dispatch(server, raw = '1', single) {
   if (!/^([1-9]|1\d|20)$/.test(raw)) throw new Error('guardex.landWorkers must be 1–20');
   const { dir } = server;
   if (single) {
-    for (let i = 0; i < Number(raw); i++) {
+    const limit = process.env.GUARDEX_LAND_ITEM ? capacity(Number(raw), available()) : Number(raw);
+    for (let i = 0; i < limit; i++) {
       const slot = lock(dir, 'slot-' + i);
       if (!slot) continue;
       try {
+        // Include surviving higher slots if capacity fell after admission.
+        const busy = fs.readdirSync(dir).filter((name) => /^slot-\d+$/.test(name) &&
+          readTickets(path.join(dir, name)).length);
+        if (busy.length > limit) return;
         return await watch(server);
       } finally {
         slot.release();
@@ -139,21 +144,26 @@ async function dispatch(server, raw = '1', single) {
 
 function snapshot(dir) {
   if (!fs.existsSync(dir)) return [];
-  const rows = new Map();
-  for (const name of fs.readdirSync(dir).filter((s) => /^[a-f0-9]{64}\.(last|json)$/.test(s)).sort().reverse()) {
-    const file = path.join(dir, name);
+  const rows = [];
+  const ids = new Set(fs.readdirSync(dir).filter((s) => /^[a-f0-9]{64}\.(last|json)$/.test(s)).map((s) => s.slice(0, 64)));
+  for (const id of ids) {
+    const file = path.join(dir, id);
+    let active = true;
+    let job;
     try {
-      const job = JSON.parse(fs.readFileSync(file, 'utf8'));
-      const active = name.endsWith('.json');
-      const state = !active ? job.outcome : job.finished ? 'cleanup' :
-        readTickets(file.slice(0, -5)).length ? 'running' : job.held ? 'held' : job.attempts ? 'retry' : 'queued';
-      rows.set(job.branch, { number: job.number, branch: job.branch, head: job.head, state,
-        attempts: job.attempts, repairs: job.repairs || 0 });
+      job = JSON.parse(fs.readFileSync(file + '.json', 'utf8'));
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
+      active = false;
+      if (!fs.existsSync(file + '.last')) continue;
+      job = JSON.parse(fs.readFileSync(file + '.last', 'utf8'));
     }
+    const state = !active ? job.outcome : job.finished ? 'cleanup' :
+      readTickets(file).length ? 'running' : job.held ? 'held' : job.attempts ? 'retry' : 'queued';
+    rows.push({ number: job.number, branch: job.branch, head: job.head, state,
+      attempts: job.attempts, repairs: job.repairs || 0 });
   }
-  return [...rows.values()];
+  return rows;
 }
 
 async function dashboard(dir, options, remote) {

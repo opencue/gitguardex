@@ -642,7 +642,7 @@ async function checkGroup({ root, state }, base, head, commands, prefix) {
 
 // Use the review provider's read-only, no-tools mode. GX alone writes the
 // proposed replacements, on a detached head, and validates the resulting tree.
-function repair({ root, branch, config, state, worker }, base, head, checks, review, requiredFocus, repairs) {
+function repair({ root, branch, config, state, worker }, base, head, checks, review, requiredFocus, repairs, anchor) {
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
@@ -721,18 +721,13 @@ function repair({ root, branch, config, state, worker }, base, head, checks, rev
     if (git(dir, ['show', '-s', '--format=%T %P', fixed]).out !== `${tree} ${head}`) return false;
     assertUntouched(root, worker ? '' : branch, head);
     const marker = path.join(state, 'fix.log');
-    const previous = fs.existsSync(marker) && fs.readFileSync(marker);
-    fs.writeFileSync(marker, JSON.stringify({ fixed, repairs, retained: [...requiredFocus].map(focusKey) }));
-    try {
-      git(root, ['merge', '--ff-only', fixed]);
-    } catch (error) {
-      if (git(root, ['rev-parse', 'HEAD']).out === head) {
-        if (previous) fs.writeFileSync(marker, previous);
-        else fs.rmSync(marker, { force: true });
-      }
-      throw error;
-    }
-    return true;
+    // Keep the first applied repair as the lineage anchor. A crash before
+    // a later fast-forward must not discard the earlier budget or checks.
+    const tmpMarker = marker + '.' + process.pid;
+    fs.writeFileSync(tmpMarker, JSON.stringify({ fixed: anchor || fixed, repairs, retained: [...requiredFocus].map(focusKey) }));
+    fs.renameSync(tmpMarker, marker);
+    git(root, ['merge', '--ff-only', fixed]);
+    return fixed;
   } finally {
     try {
       if (fs.existsSync(dir)) git(root, ['worktree', 'remove', '--force', dir]);
@@ -1021,6 +1016,7 @@ async function landBranch(options, cwd = process.cwd()) {
     if (options.autofix && !/^[123]$/.test(limit))
       throw new Stop(USAGE_ERROR, 'guardex.landFixLimit must be 1, 2 or 3');
     let used = options.worker?.repairs ?? 0;
+    let anchor;
     const requiredFocus = new Set();
     // Bind the repair budget and checks to the repaired lineage across both
     // foreground and background retries. Never execute commands from a log.
@@ -1031,6 +1027,7 @@ async function landBranch(options, cwd = process.cwd()) {
       if (!ancestry.ok && ancestry.status !== 1)
         throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
       if (ancestry.ok) {
+        anchor = fixed;
         used = Math.max(used, repairs);
         const remaining = new Set(retained);
         for (const command of [...config.checks, ...config.focus.map((rule) => rule.command)])
@@ -1068,7 +1065,9 @@ async function landBranch(options, cwd = process.cwd()) {
           options.worker.repairs = used;
           options.checkpoint();
         }
-        if (!repair(context, checkedBase, head, checks, review, requiredFocus, used)) throw error;
+        const fixed = repair(context, checkedBase, head, checks, review, requiredFocus, used, anchor);
+        if (!fixed) throw error;
+        anchor ??= fixed;
         say('agent repaired the branch; checking the new commit from the start');
         continue;
       }

@@ -14,7 +14,11 @@ const { MAX_BATCH_CHARS, reviewDiff } = require('../package/gitguardex/src/land/
 const GH = `#!/usr/bin/env node
 const fs = require('fs'); const { execFileSync } = require('child_process');
 const args = process.argv.slice(2); const file = process.env.FAKE_GH;
-const all = JSON.parse(fs.readFileSync(file, 'utf8')); all.calls ??= []; const save = () => fs.writeFileSync(file, JSON.stringify(all));
+const all = JSON.parse(fs.readFileSync(file, 'utf8')); all.calls ??= []; const save = () => {
+  const tmp = file + '.' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(all));
+  fs.renameSync(tmp, file);
+};
 const value = (name) => args[args.indexOf(name) + 1];
 const git = (...a) => execFileSync('git', ['-C', process.env.FAKE_ORIGIN, ...a], { encoding: 'utf8' }).trim();
 all.calls.push(args.join(' ')); save();
@@ -184,6 +188,17 @@ function fixture(t, { cloud = false, remoteOnly = false, poll = '50' } = {}) {
   return {
     at,
     gx: (cwd, ...args) => run(cwd, process.execPath, [cli, ...args]),
+    dispatch: (cwd, gib) => {
+      const stub = at('memory.cjs');
+      fs.writeFileSync(stub, `const fs = require('node:fs');
+        const read = fs.readFileSync;
+        fs.readFileSync = (name, ...args) => name === '/proc/meminfo'
+          ? 'MemAvailable: ${gib * 2 ** 20} kB' : read(name, ...args);
+        require('node:os').freemem = () => ${gib * 2 ** 30};`);
+      return spawnSync(process.execPath, [cli, 'land', '--dispatch'], {
+        cwd, encoding: 'utf8', env: { ...env, NODE_OPTIONS: '--require=' + stub }
+      });
+    },
     repo,
     git,
     branch,
@@ -484,10 +499,35 @@ test('ship hands off a draft and jobs reports a hold, then the final result', (t
   f.git(f.server, 'config', 'guardex.landWorkers', '21');
   assert.notEqual(f.land(f.server, '--dispatch').status, 0);
   f.git(f.server, 'config', 'guardex.landWorkers', '2');
-  const result = f.land(f.server, '--dispatch');
+  assert.equal(f.dispatch(f.server, 2).status, 96);
+  assert.equal(jobs()[0].attempts, 0);
+  const occupied = takeTicket(path.join(path.dirname(f.record()), 'slot-1'), 'busy');
+  try {
+    assert.equal(f.dispatch(f.server, 3).status, 0);
+    assert.equal(jobs()[0].attempts, 0);
+  } finally {
+    occupied.release();
+  }
+  const result = f.dispatch(f.server, 8);
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(jobs()[0].state, 'merged');
   assert.match(f.gx(f.server, 'dashboard', '--local').stdout, /merged/);
+});
+
+test('dispatch starts two distinct checks before either finishes', (t) => {
+  const f = cloudFixture(t);
+  const other = f.branch('agent/other', { 'c.txt': 'c' });
+  assert.equal(f.land(other, '--cloud').status, 0);
+  f.git(f.server, 'config', 'guardex.landWorkers', '2');
+  const barrier = f.at('barrier');
+  f.git(f.server, 'config', 'guardex.landCheck',
+    'if test -e c.txt; then a=c; b=b; else a=b; b=c; fi; touch ' + barrier + '.$a; ' +
+    'for i in $(seq 1 100); do if test -f ' + barrier + '.$b; then touch ' + barrier +
+    '.passed-$a; break; fi; sleep .1; done; exit 1');
+  const result = f.dispatch(f.server, 8);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  for (const suffix of ['b', 'c']) assert.ok(fs.existsSync(barrier + '.passed-' + suffix), result.stdout + result.stderr);
+  assert.ok(f.github().prs.every((pr) => pr.isDraft));
 });
 
 test('the watcher skips a claimed job and processes the next submitted draft', (t) => {
