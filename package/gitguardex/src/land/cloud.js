@@ -20,7 +20,8 @@ function submit([host, dir], job) {
     input: JSON.stringify(job), encoding: 'utf8', timeout: 60000
   });
   if (result.status !== 0 || !result.stdout.trim().endsWith('queued ' + job.head))
-    throw new Error('no cloud acknowledgement; check server access and retry gx land --cloud');
+    throw new Error('cloud handoff unconfirmed; the job may still merge. Inspect the server queue and PR #' + job.number +
+      ' before resubmitting the same draft');
 }
 
 function key(branch) {
@@ -115,12 +116,15 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
         throw new Error('not a private detached checkout: ' + checkout);
       git(root, ['worktree', 'remove', '--force', checkout]);
     };
-    const finish = (message) => {
+    const finish = (message = job.notification) => {
       job.finished = true;
+      job.notification = message;
       save(file, job);
       if (message) {
         try {
           hub.comment(job.number, 'GX cloud stopped: ' + message + '. Check worker logs and resubmit the draft.');
+          delete job.notification;
+          save(file, job);
         } catch {
           console.error('Cannot notify PR #' + job.number);
         }
@@ -128,12 +132,10 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       try {
         cleanup();
       } catch {
-        job.cleanupAttempts = (job.cleanupAttempts || 0) + 1;
-        save(file, job);
-        if (job.cleanupAttempts >= 3) fs.renameSync(file, file + '.cleanup');
         console.error('Cleanup pending: inspect ' + checkout);
         return;
       }
+      if (job.notification) return;
       fs.rmSync(file);
     };
     if (job.finished) return finish();
@@ -146,9 +148,11 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       if (job.attempts >= 12) finish('GitHub lookup retries exhausted');
       throw error;
     }
-    if (job.pushing && pr?.headRefOid === job.pushing) job.head = job.pushing;
-    delete job.pushing;
-    save(file, job);
+    if (job.pushing && pr?.headRefOid === job.pushing) {
+      job.head = job.pushing;
+      delete job.pushing;
+      save(file, job);
+    }
     if (!pr || pr.baseRefName !== base || pr.headRefOid !== job.head || pr.autoMergeRequest ||
         pr.isDraft === Boolean(job.promoted)) {
       finish(pr && 'PR state or head changed');
@@ -166,7 +170,9 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
     try {
       const ref = 'refs/remotes/origin/' + branch;
       git(root, ['fetch', '-q', 'origin', '+refs/heads/' + branch + ':' + ref]);
-      if (git(root, ['rev-parse', ref]).out !== job.head) throw blocked('cloud branch moved');
+      const fetched = git(root, ['rev-parse', ref]).out;
+      if (fetched === job.pushing && fetched !== job.head) throw new Error('waiting for PR head to catch up with push');
+      if (fetched !== job.head) throw blocked('cloud branch moved');
       // Only a private detached checkout belongs to the job. A fresh
       // submission may be a rebase; never reset or delete a named branch.
       cleanup();

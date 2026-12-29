@@ -537,6 +537,7 @@ async function mergePullRequest(context, checkedBase, head) {
         }
         context.draft = false;
       }
+      if (context.worker) openPullRequest(context);
       merge = hub.merge(pr.number, head);
     }
     const now = hub.view(pr.number);
@@ -745,8 +746,9 @@ function handOver({ root, branch, base, baseRef, state, hub, options, slug }) {
   const busy = ['runs', 'background'].some((dir) => readTickets(path.join(state, dir)).length);
   if (busy) throw new Stop(NO_RESULT, `another gx land runs for ${branch}`);
   const context = { hub, branch, base, submitOnly: options.cloud };
-  openPullRequest(context);
-  pushBranch(root, branch);
+  const existing = openPullRequest(context);
+  // A receiver refusal must never move a PR already owned by a worker.
+  if (!options.cloud || !existing) pushBranch(root, branch);
   let pr = openPullRequest(context);
   if (!pr) {
     const { title, bodyFile } = options;
@@ -758,7 +760,7 @@ function handOver({ root, branch, base, baseRef, state, hub, options, slug }) {
   if (options.cloud) {
     const head = git(root, ['rev-parse', 'HEAD']).out;
     if (!pr.isDraft || pr.headRefOid !== head)
-      throw new Stop(NEEDS_WORK, 'cloud handoff requires a draft at the pushed head');
+      throw new Stop(NEEDS_WORK, 'cloud handoff requires a draft at the pushed head; publish changes to existing drafts explicitly');
     cloud.submit(options.destination, { repo: slug, branch, base, head, number: pr.number, autofix: !!options.autofix });
     say(`${pr.url} queued on the server at ${head.slice(0, 12)}; no local worker started`);
     return;

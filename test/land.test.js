@@ -228,6 +228,14 @@ for (const isDraft of [true, false]) {
   });
 }
 
+test('a rejected update never pushes over an existing cloud draft', (t) => {
+  const f = cloudFixture(t);
+  const head = f.main('rev-parse', 'agent/cloud');
+  f.commit(f.work, { 'b.txt': 'unsubmitted' }, 'more changes');
+  assert.equal(f.submit().status, 3);
+  assert.equal(f.main('rev-parse', 'agent/cloud'), head);
+});
+
 test('a submitted draft survives the client, deduplicates and lands with server gates and BugHunter', (t) => {
   const f = cloudFixture(t);
   assert.equal(f.github().prs[0].isDraft, true);
@@ -269,6 +277,7 @@ test('retry removes generated files; locked terminal cleanup retries without mer
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.equal(f.github().prs[0].state, 'MERGED');
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).finished, true);
+  for (let i = 0; i < 3; i++) assert.equal(f.watch().status, 0);
   f.git(f.server, 'worktree', 'unlock', checkout);
   assert.equal(f.watch().status, 0);
   assert.equal(fs.existsSync(file), false);
