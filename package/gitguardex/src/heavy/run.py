@@ -989,7 +989,8 @@ def github_land_check(command: list[str], seconds: int | None) -> int | None:
         return left
 
     def output(*args: str) -> str:
-        return subprocess.check_output(args, stdin=subprocess.DEVNULL, text=True, timeout=min(30, remaining())).strip()
+        timeout = remaining() if deadline is not None else None
+        return subprocess.check_output(args, stdin=subprocess.DEVNULL, text=True, timeout=timeout).strip()
 
     # Read the rollup on the commit itself. PR numbers can move to another
     # head and back while a separate "gh pr checks --watch" is running.
@@ -997,7 +998,11 @@ def github_land_check(command: list[str], seconds: int | None) -> int | None:
       repository(owner:$owner, name:$name) {
         pullRequest(number:$number) {
           state isCrossRepository headRefOid
-          commits(last:1) { nodes { commit { oid statusCheckRollup { state contexts(first:1) { totalCount } } } } }
+          commits(last:1) { nodes { commit { oid statusCheckRollup {
+            state contexts(first:1) {
+              totalCount checkRunCountsByState { state count } statusContextCountsByState { state count }
+            }
+          } } } }
         }
       }
     }"""
@@ -1024,8 +1029,12 @@ def github_land_check(command: list[str], seconds: int | None) -> int | None:
                 return 1
             state = rollup["state"]
             print(f"[gx] GitHub CI #{number} {head[:12]}: {state}", file=sys.stderr)
-            if state not in ("PENDING", "EXPECTED"):
-                return 0 if state == "SUCCESS" else 1
+            contexts = rollup["contexts"]
+            counts = contexts["checkRunCountsByState"] + contexts["statusContextCountsByState"]
+            active = {row["state"] for row in counts if row["count"] > 0}
+            if state not in ("PENDING", "EXPECTED") and not active.intersection(
+                    {"IN_PROGRESS", "QUEUED", "PENDING", "EXPECTED", "WAITING", "REQUESTED"}):
+                return 0 if state == "SUCCESS" and "SUCCESS" in active else 1
             time.sleep(min(int(interval or 10), remaining()))
     except subprocess.TimeoutExpired:
         return 124

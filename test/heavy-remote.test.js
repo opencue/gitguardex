@@ -204,10 +204,10 @@ def view(args, **kwargs):
         return check_output(args, **kwargs)
     assert args[:5] == ("gh", "api", "graphql", "--hostname", "github.com")
     assert args[-6:] == ("-f", "owner=acme", "-f", "name=shop", "-F", "number=85")
-    assert 0 < kwargs["timeout"] <= 30
-    seen.append(args)
+    seen.append(kwargs["timeout"])
     return json.dumps({"data": {"repository": {"pullRequest": pr}}})
-rollup = {"state": "SUCCESS", "contexts": {"totalCount": 2}}
+counts = [{"state": "SUCCESS", "count": 1}]
+rollup = {"state": "SUCCESS", "contexts": {"totalCount": 1, "checkRunCountsByState": counts, "statusContextCountsByState": []}}
 commit = {"oid": head, "statusCheckRollup": rollup}
 pr = {"state": "OPEN", "headRefOid": head, "isCrossRepository": False, "commits": {"nodes": [{"commit": commit}]}}
 with patch.object(subprocess, "check_output", view):
@@ -215,20 +215,39 @@ with patch.object(subprocess, "check_output", view):
     assert ns["run"](["bash", "-c", "gh pr checks 85 --watch"]) == 0
     with patch.dict(rollup, state="FAILURE"):
         assert ns["run"](command) == 1
-    with patch.dict(rollup, state="PENDING"), patch.object(time, "sleep", lambda _: rollup.update(state="SUCCESS")):
+    def finish(_):
+        counts[0]["state"] = "SUCCESS"
+        rollup["state"] = "SUCCESS"
+    counts[0]["state"] = "IN_PROGRESS"
+    with patch.dict(rollup, state="FAILURE"), patch.object(time, "sleep", finish):
         assert ns["run"](command) == 0
+    def move_pr(delay):
+        finish(delay)
+        commit["oid"] = "other"
+    with patch.dict(commit), patch.dict(rollup, state="PENDING"), patch.object(time, "sleep", move_pr):
+        assert ns["run"](command) == 1
+    def move_checkout(delay):
+        finish(delay)
+        git("commit", "--allow-empty", "-qm", "move")
+    with patch.dict(rollup, state="PENDING"), patch.object(time, "sleep", move_checkout):
+        assert ns["run"](command) == 1
+    head = pr["headRefOid"] = commit["oid"] = check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    with patch.dict(rollup, state="PENDING"), patch.object(time, "monotonic", side_effect=[0, 1, 2, 3, 4, 5, 10]), patch.object(time, "sleep") as sleep:
+        assert ns["run"](command, 10) == 124
+        assert seen[-1] == 7
+        sleep.assert_called_once_with(5)
     for target, change in [(commit, {"oid": "other"}), (commit, {"statusCheckRollup": None}),
                            (pr, {"state": "CLOSED"}), (pr, {"isCrossRepository": True}),
                            (pr, {"headRefOid": "other"}), (pr, {"commits": {}})]:
         with patch.dict(target, change):
             assert ns["run"](command) == 1
     assert ns["run"](command, 0) == 124
-    git("remote", "set-url", "origin", "https://other.invalid/acme/shop")
-    assert ns["run"](command) == 78
-    assert len(seen) == 11
+    watches = len(seen)
     for suffix in ("; pnpm test", " && pnpm build", " --repo other/shop", "\\nwhoami", " >file"):
         assert ns["run"](["bash", "-c", command[2] + suffix]) == 78
-    assert len(seen) == 11 and not local
+    git("remote", "set-url", "origin", "https://other.invalid/acme/shop")
+    assert ns["run"](command) == 78
+    assert len(seen) == watches and not local
 `
   );
 });
