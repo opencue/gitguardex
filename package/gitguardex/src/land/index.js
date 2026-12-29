@@ -501,7 +501,7 @@ async function bringUpToDate(context) {
     const tree = git(root, ['rev-parse', 'HEAD^{tree}']).out;
     // An already pushed head may still be reviewed to obtain a repair.
     if (context.rejectedTrees.has(tree) ||
-        ((context.unresolved.has(tree) || context.sharedRejections?.has(tree) ||
+        ((context.unresolved.has(tree) || context.legacyRejections?.has(tree) || context.sharedRejections?.has(tree) ||
           (!existing && context.previousRejections?.has(tree))) &&
           existing?.headRefOid !== git(root, ['rev-parse', 'HEAD']).out))
       throw new Stop(NEEDS_WORK, 'Smart landing would repeat a rejected tree');
@@ -598,6 +598,9 @@ async function mergePullRequest(context, checkedBase, head) {
         const latest = openPullRequest(context);
         if (latest?.headRefOid !== head || latest.isDraft)
           throw new Stop(NEEDS_WORK, 'The reviewed PR changed before merge');
+        fetchBase(root, base);
+        if (git(root, ['rev-parse', baseRef]).out !== checkedBase)
+          throw new Stop(NEEDS_WORK, 'The reviewed PR base changed before merge');
       }
       assertAccepted();
       merge = hub.merge(pr.number, head);
@@ -757,7 +760,8 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
     for (const [file, text] of expected) fs.writeFileSync(path.join(dir, file), text);
     git(dir, ['add', '-u']);
     const tree = git(dir, ['write-tree']).out;
-    if (rejectedTrees?.has(tree) || context.unresolved?.has(tree) || context.sharedRejections?.has(tree))
+    if (rejectedTrees?.has(tree) || context.unresolved?.has(tree) ||
+        context.legacyRejections?.has(tree) || context.sharedRejections?.has(tree))
       throw new Stop(NEEDS_WORK, 'Repair would repeat a rejected tree');
     const changes = git(dir, ['diff', '-z', '--raw', '--no-renames', head, tree]).out.split('\0');
     if (changes.length !== 2 * expected.size + 1) return false;
@@ -1119,7 +1123,9 @@ async function landBranch(options, cwd = process.cwd()) {
       // Repaired parents cannot recur. An unresolved review can be retried
       // after a failed fixer, but a later clean verdict alone cannot clear it.
       context.rejectedTrees = new Set();
-      context.unresolved = new Set(trees);
+      // Unscoped markers still guard unpublished trees even when a PR exists.
+      if (Array.isArray(saved)) context.legacyRejections = new Set(trees);
+      context.unresolved = new Set(saved.pr ? trees : []);
       if (saved.pr) context.previousRejections = require('../review/smart').rejectedTrees(common, saved.pr);
       context.bindRejections = (number) => {
         if (context.sharedRejections) {
@@ -1128,8 +1134,6 @@ async function landBranch(options, cwd = process.cwd()) {
         }
         context.rejectionPr = number;
         context.sharedRejections = require('../review/smart').rejectedTrees(common, number);
-        // Legacy arrays protect an unpublished head. Their original PR already
-        // has the shared rejection, so never import them into an unknown PR.
         if (saved.pr !== number) context.unresolved.clear();
         for (const tree of context.unresolved) context.sharedRejections.add(tree);
         context.rejectedTrees.clear();

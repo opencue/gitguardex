@@ -295,6 +295,7 @@ test('ordinary repairs update the card; the final review has no inline comments'
   const head = 'a'.repeat(40);
   const base = 'b'.repeat(40);
   let blocked = true;
+  let tree = 'c'.repeat(40);
   const posts = [];
   const opts = {
     pr: 42,
@@ -324,7 +325,7 @@ test('ordinary repairs update the card; the final review has no inline comments'
     },
     run(cmd, args) {
       if (cmd === 'git' && args.includes(head + '^{tree}'))
-        return { status: 0, stdout: 'c'.repeat(40) };
+        return { status: 0, stdout: tree };
       if (cmd === 'git') return { status: 1 };
       if (args[0] === 'repo') return { status: 0, stdout: 'example/private' };
       if (args.includes('.url'))
@@ -394,6 +395,9 @@ test('ordinary repairs update the card; the final review has no inline comments'
   assert.ok(runPrReview(opts, deps).posted);
   assert.equal(posts.length, 0);
   blocked = false;
+  assert.throws(() => runPrReview(opts, deps), /previous review rejected/);
+  assert.equal(posts.length, 0);
+  tree = 'd'.repeat(40);
   assert.equal(runPrReview(opts, deps).reviewId, 9);
   assert.deepEqual(
     posts.map((p) => p.comments),
@@ -448,6 +452,13 @@ test(
       );
     }
     fs.writeFileSync(path.join(dir, 'claude'), '#!/bin/sh\nexit 1\n');
+    job.pr = 42;
+    job.rejection = { common: dir, tree: 'c'.repeat(40), blockSeverities: ['critical'] };
+    const marker = path.join(dir, 'guardex/rejected-trees/42', job.rejection.tree);
     assert.throws(() => smartReview(job), /incomplete/);
+    assert.equal(fs.existsSync(marker), false);
+    delete job.rejection.blockSeverities;
+    assert.throws(() => smartReview(job), /incomplete/);
+    assert.ok(fs.existsSync(marker));
   }
 );

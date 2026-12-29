@@ -1353,6 +1353,14 @@ function runPrReview(options, deps = {}) {
   const requirementComparisons = !truncated && prBaseSha
     ? evidenceChecker.context(previousImpact.filter((item) => item.revision && item.revision !== revision))
     : '';
+  let rejection;
+  if (options.smart && options.post && prHeadSha) {
+    const common = (deps.commonGitDirectory || require('../worktree/start').commonGitDirectory)(repoRoot);
+    const tree = runner('git', ['rev-parse', '--verify', `${prHeadSha}^{tree}`], { cwd: repoRoot });
+    if (tree.status !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree.stdout.trim()))
+      throw new Error('Cannot track smart review rejection.');
+    rejection = { common, tree: tree.stdout.trim(), blockSeverities: options.blockSeverities };
+  }
   const reviewChunk = (chunk, timeoutMs) => {
     const settings = {
       model,
@@ -1368,7 +1376,7 @@ function runPrReview(options, deps = {}) {
     if (options.smart) {
       return (deps.smartReview || require('./smart').smartReview)({
         provider, diff: chunk, repoRoot, settings, timeout: resolveReviewTimeoutMs(timeoutMs),
-        repo: smartRepo, pr, head: prHeadSha, base: prBaseSha, prUrl
+        repo: smartRepo, pr, head: prHeadSha, base: prBaseSha, prUrl, rejection
       });
     }
     return runProviderReviewPayload(provider, chunk, repoRoot, timeoutMs, runner, settings);
@@ -1491,13 +1499,8 @@ function runPrReview(options, deps = {}) {
     blockSeverities: options.blockSeverities || ['high', 'critical']
   };
   // Persist the verdict before any artifact or GitHub publication can fail.
-  if (options.smart && options.post && gate.blocking.length && prHeadSha) {
-    const common = (deps.commonGitDirectory || require('../worktree/start').commonGitDirectory)(repoRoot);
-    const tree = runner('git', ['rev-parse', '--verify', `${prHeadSha}^{tree}`], { cwd: repoRoot });
-    if (tree.status !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree.stdout.trim()))
-      throw new Error('Cannot track smart review rejection.');
-    require('./smart').rejectedTrees(common, pr).add(tree.stdout.trim());
-  }
+  const rejected = rejection && require('./smart').rejectedTrees(rejection.common, pr);
+  if (rejected && gate.blocking.length) rejected.add(rejection.tree);
   const payload = {
     pr,
     provider,
@@ -1591,6 +1594,8 @@ function runPrReview(options, deps = {}) {
     throw new Error('Cannot publish required improvement history without a verified PR head.');
   }
   if (options.smart) {
+    if (gate.clean && rejected?.has(rejection.tree))
+      throw new Error('A previous review rejected this content; a matching change is required');
     // Keep signed-off review history for requirements and the final revision.
     // Intermediate ordinary blockers update the existing evidence card instead.
     if (!gate.clean && gate.blocking.length && !priorImprovements.length && !issuedImprovements.length) {

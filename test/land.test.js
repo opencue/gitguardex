@@ -75,6 +75,10 @@ if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branc
 if (args[1] === 'create') { const branch = value('--head'); all.prs.push({ number: all.prs.length + 1, branch, state: 'OPEN', headRefOid: git('rev-parse', branch), baseRefName: value('--base'), isDraft: args.includes('--draft'), url: 'https://github.com/acme/shop/pull/' + (all.prs.length + 1) }); save(); }
 if (args[1] === 'ready') {
   pr.isDraft = false;
+  if (all.advanceBaseOnReady) {
+    const next = git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'advance');
+    git('update-ref', 'refs/heads/main', next);
+  }
   if (all.requestChangesOnReady) pr.reviewDecision = 'CHANGES_REQUESTED';
   save();
 }
@@ -1020,6 +1024,32 @@ test('smart land rechecks requested changes after promotion', (t) => {
   fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], requestChangesOnReady: true }));
   assert.match(f.land(work, '--smart', '--check', 'true').stderr, /Requested changes/);
   assert.equal(f.github().prs[0].state, 'OPEN');
+});
+
+test('smart land refuses a base SHA change during promotion even without overlapping edits', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'changed' });
+  cleanSmartReview(f);
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [], advanceBaseOnReady: true }));
+  assert.match(f.land(work, '--smart', '--check', 'true').stderr, /base changed before merge/);
+  assert.equal(f.github().prs[0].state, 'OPEN');
+});
+
+test('an existing PR cannot publish an unpublished legacy rejection', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'a.txt': 'first' });
+  f.git(work, 'push', '-q', 'origin', 'work');
+  const headRefOid = f.git(work, 'rev-parse', 'HEAD');
+  f.commit(work, { 'a.txt': 'changed' }, 'rejected');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'rejected.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify([f.git(work, 'rev-parse', 'HEAD^{tree}')]));
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify({ prs: [
+    { number: 1, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u', headRefOid, isDraft: true }
+  ] }));
+  assert.match(f.land(work, '--smart').stderr, /Smart landing would repeat a rejected tree/);
+  assert.equal(f.main('rev-parse', 'work'), headRefOid);
 });
 
 test('smart land blocks republication without a PR but isolates a replacement PR', (t) => {
