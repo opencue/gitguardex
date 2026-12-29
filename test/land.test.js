@@ -542,8 +542,8 @@ test('jobs ignores incomplete receipts and distinguishes cleanup locks from work
   const file = f.record();
   const key = file.slice(0, -5);
   const job = JSON.parse(fs.readFileSync(file, 'utf8'));
-  for (const invalid of [{ id: undefined }, { repairs: -1 }, { repairs: '1' }]) {
-    fs.writeFileSync(key + '.last', JSON.stringify({ ...job, id: 'other', outcome: 'merged', ...invalid }));
+  for (const invalid of [{ id: undefined }, { repairs: -1 }, { repairs: '1' }, { finished: undefined }, { finished: false }]) {
+    fs.writeFileSync(key + '.last', JSON.stringify({ ...job, id: 'other', finished: true, outcome: 'merged', ...invalid }));
     assert.equal(JSON.parse(f.gx(f.server, 'jobs', '--local', '--json').stdout).length, 1);
   }
   fs.copyFileSync(file, key + '.last');
@@ -934,7 +934,8 @@ test('three repairs each require another check and cannot be refilled by restart
   const unrelated = { fixed: f.git(other, 'rev-parse', 'HEAD'), retained: [], repairs: 3 };
   fs.writeFileSync(marker, JSON.stringify(unrelated));
   const shallow = path.join(f.repo, '.git/shallow');
-  fs.writeFileSync(shallow, f.git(work, 'rev-parse', 'HEAD') + '\n');
+  // Keep the fork point visible so landing reaches the repair ancestry check.
+  fs.writeFileSync(shallow, f.git(work, 'rev-parse', 'HEAD^') + '\n');
   assert.match(f.land(work, '--check', 'false').stderr, /fetch full history/);
   fs.writeFileSync(shallow, unrelated.fixed + '\n');
   fs.writeFileSync(f.at('review.json.steps'), '');

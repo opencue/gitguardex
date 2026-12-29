@@ -187,7 +187,7 @@ function snapshotRecord(file) {
         Number.isSafeInteger(job.number) && job.number > 0 && Number.isSafeInteger(job.attempts) && job.attempts >= 0 &&
         (job.repairs === undefined || (Number.isSafeInteger(job.repairs) && job.repairs >= 0 && job.repairs <= 3)) &&
         (job.held === undefined || typeof job.held === 'boolean') &&
-        (job.finished === undefined || typeof job.finished === 'boolean')) return job;
+        (receipt ? job.finished === true : job.finished === undefined || typeof job.finished === 'boolean')) return job;
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
   }
