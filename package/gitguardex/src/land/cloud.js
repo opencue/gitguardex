@@ -103,7 +103,12 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
     // This directory is exclusively a throwaway worker sandbox. Never force
     // removal of a named branch, a linked path or a foreign checkout.
     const cleanup = () => {
-      if (!fs.existsSync(checkout)) return;
+      if (!fs.existsSync(checkout)) {
+        const registered = git(root, ['worktree', 'list', '--porcelain', '-z']).out.split('\0');
+        if (registered.includes('worktree ' + checkout))
+          git(root, ['worktree', 'remove', '--force', checkout]);
+        return;
+      }
       if (fs.realpathSync(checkout) !== checkout ||
           git(checkout, ['rev-parse', '--show-toplevel']).out !== checkout ||
           git(checkout, ['symbolic-ref', '-q', 'HEAD'], { allowFailure: true }).status !== 1)
@@ -132,13 +137,15 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       fs.rmSync(file);
     };
     if (job.finished) return finish();
-    if (job.attempts >= 12) {
-      finish('retries exhausted');
-      throw blocked('cloud retries exhausted; resubmit the draft');
-    }
     job.attempts++;
     save(file, job);
-    const pr = hub.list(branch, 'open').find((item) => item.number === job.number && !item.isCrossRepository);
+    let pr;
+    try {
+      pr = hub.list(branch, 'open').find((item) => item.number === job.number && !item.isCrossRepository);
+    } catch (error) {
+      if (job.attempts >= 12) finish('GitHub lookup retries exhausted');
+      throw error;
+    }
     if (job.pushing && pr?.headRefOid === job.pushing) job.head = job.pushing;
     delete job.pushing;
     save(file, job);
@@ -151,6 +158,10 @@ async function watch({ dir, slug, base, root, hub, git, run, blocked }) {
       job.attempts--;
       save(file, job);
       return;
+    }
+    if (job.attempts > 12) {
+      finish('retries exhausted');
+      throw blocked('cloud retries exhausted; resubmit the draft');
     }
     try {
       const ref = 'refs/remotes/origin/' + branch;

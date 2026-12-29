@@ -198,7 +198,9 @@ function cloudFixture(t) {
   f.git(server, 'config', 'guardex.landCheck', 'echo checked >> ' + f.at('cloud-runs'));
   f.git(f.repo, 'config', 'guardex.landCloud', 'worker:' + server);
   f.git(f.repo, 'config', 'guardex.landCheck', 'exit 1');
-  fs.writeFileSync(f.at('bin/ssh'), '#!/bin/sh\ncd "' + server + '" || exit 1\nexec "' +
+  fs.writeFileSync(f.at('bin/ssh'), '#!/bin/sh\n' +
+    '[ "$*" = "-T -o BatchMode=yes -o StrictHostKeyChecking=yes worker cd ' + server + ' && gx land --receive" ] || exit 1\n' +
+    'cd "' + server + '" || exit 1\nexec "' +
     process.execPath + '" "' + cli + '" land --receive\n', { mode: 0o755 });
   const work = f.branch('agent/cloud', { 'b.txt': 'b' });
   const submit = () => f.land(work, '--cloud');
@@ -290,6 +292,12 @@ test('a duplicate preserves the retry budget and exhaustion notifies the PR', (t
   fs.writeFileSync(file, JSON.stringify({ ...job, autofix: true, attempts: 12 }));
   assert.equal(f.submit().status, 0);
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).autofix, false);
+  const data = f.github();
+  data.prs[0].body = 'guardex:merge-hold';
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
+  assert.equal(f.watch().status, 0);
+  data.prs[0].body = '';
+  fs.writeFileSync(f.at('gh.json'), JSON.stringify(data));
   assert.equal(f.watch().status, 3);
   assert.match(f.github().prs[0].comment, /retries exhausted/);
   assert.equal(f.reviews(), 0);
