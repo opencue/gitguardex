@@ -63,7 +63,7 @@ function porcelain(root, slug) {
   };
 }
 
-function rest(root, slug) {
+function rest(root, slug, worker) {
   const repo = `repos/${slug}`;
   const get = (route) => JSON.parse(gh(root, ['api', `${repo}/${route}`]).out);
   const send = (method, route, body, options) =>
@@ -72,6 +72,18 @@ function rest(root, slug) {
       input: JSON.stringify(body)
     });
   const pull = (number) => get(`pulls/${number}`);
+  function reviewDecision(number) {
+    const decisions = new Map();
+    for (let page = 1; ; page++) {
+      const reviews = get(`pulls/${number}/reviews?per_page=${PAGE}&page=${page}`);
+      for (const review of reviews) {
+        if (['APPROVED', 'CHANGES_REQUESTED'].includes(review.state))
+          decisions.set(review.user?.id ?? review.id, review.state);
+      }
+      if (reviews.length < PAGE) break;
+    }
+    return [...decisions.values()].includes('CHANGES_REQUESTED') ? 'CHANGES_REQUESTED' : undefined;
+  }
   return {
     list(branch, state) {
       // The owner in `head` leaves out the forks. A merged one counts as closed here.
@@ -93,6 +105,7 @@ function rest(root, slug) {
           isDraft: pr.draft,
           body: pr.body,
           autoMergeRequest: pr.auto_merge,
+          reviewDecision: worker && state === 'open' ? reviewDecision(pr.number) : undefined,
           isCrossRepository: pr.head.repo?.full_name !== pr.base.repo.full_name
         }));
     },
@@ -102,6 +115,8 @@ function rest(root, slug) {
         : fill();
       send('POST', 'pulls', { base, head: branch, ...text, ...(draft ? { draft: true } : {}) });
     },
+    ready: worker ? (number) => send('POST', `pulls/${number}/ccr/ready_for_review`, {}) : undefined,
+    comment: (number, body) => send('POST', `issues/${number}/comments`, { body }),
     disableAutoMerge: (number) =>
       gh(root, ['api', '-X', 'DELETE', `${repo}/pulls/${number}/ccr/auto_merge`]),
     merge: (number, head) =>
@@ -137,6 +152,6 @@ function rest(root, slug) {
 const inCloudSession = () => process.env.CLAUDE_CODE_REMOTE === 'true';
 
 /** The GitHub of one repository, by the way that works where this runs. */
-const github = (root, slug) => (inCloudSession() ? rest : porcelain)(root, slug);
+const github = (root, slug, worker) => (inCloudSession() ? rest : porcelain)(root, slug, worker);
 
 module.exports = { github, inCloudSession };

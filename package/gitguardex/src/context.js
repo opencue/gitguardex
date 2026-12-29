@@ -538,7 +538,7 @@ const CLI_COMMAND_HELP = {
       ['--reviewer <name>', 'codex or claude (default: guardex.landReviewer, then codex; in a Claude Code cloud session claude)'],
       ['--base <branch>', 'Land on this branch instead of the repo base'],
       ['--draft', 'Open a draft PR immediately; merge in the background only after checks, independent review and a clean BugHunter pass. Report blockers on the PR'],
-      ['--cloud', 'Submit a pinned draft over SSH. Set guardex.landCloud to host:/absolute/clone. Uses server checks and reviewer. Push updates to existing drafts explicitly.'],
+      ['--cloud', 'Submit a pinned draft. Set guardex.landCloud to claude for a detached FCC session (pnpm gate, Claude review and BugHunter), or host:/absolute/clone for SSH. Push updates to existing drafts explicitly.'],
       ['--receive', 'Server SSH endpoint: accept a draft into this dedicated clone’s persistent queue. Only grant SSH access to trusted submitters.'],
       ['--watch', 'Server timer: process one queued PR per invocation. Schedule every minute in a dedicated clone with gh, guardex.landCheck and the reviewer installed.'],
       ['--dispatch', 'Server timer: independent PR workers up to guardex.landWorkers (1–20, default 1), limited by available memory.'],
