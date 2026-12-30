@@ -889,6 +889,32 @@ test('remote-only land uses the checked base launcher and refuses chained wrappe
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+test('remote-only scripts changes require an opted-in cloud runner pinned to the checked head', (t) => {
+  const f = fixture(t, { remoteOnly: true });
+  const launcher = 'scripts/remote-check.sh';
+  f.pushMain({ [launcher]: '#!/bin/sh\nexit 42\n' });
+  fs.chmodSync(path.join(f.repo, launcher), 0o755);
+  f.commit(f.repo, {}, 'enable remote launcher');
+  f.git(f.repo, 'push', '-q', 'origin', 'main');
+  const work = f.branch('work', { 'scripts/catalog.js': 'changed' });
+  const head = f.git(work, 'rev-parse', 'HEAD');
+  const check = 'scripts/remote-check.sh --ready --db "npm test"';
+  f.git(work, 'config', 'guardex.landCheck', check);
+  fs.writeFileSync(f.at('bin/fcc-worker'), `#!/usr/bin/env node
+require('fs').writeFileSync(${JSON.stringify(f.at('cloud.json'))}, JSON.stringify(process.argv.slice(2)));
+`, { mode: 0o755 });
+  assert.equal(f.land(work).status, 78);
+  assert.equal(fs.existsSync(f.at('cloud.json')), false);
+  f.git(work, 'config', 'guardex.landScriptsRunner', 'fcc-worker');
+  const other = f.branch('other', { [launcher]: '#!/bin/bash\nexit 0\n' });
+  assert.equal(f.land(other).status, 78);
+  assert.equal(fs.existsSync(f.at('cloud.json')), false);
+  const result = f.land(work);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.at('cloud.json'), 'utf8')),
+    ['test', '-d', work, '-s', head, check]);
+});
+
 test('a host veto separated by a vertical tab preserves a remote exit 78 without retry', (t) => {
   const f = fixture(t);
   fs.mkdirSync(f.at('config/gitguardex'), { recursive: true });
