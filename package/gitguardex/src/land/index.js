@@ -188,7 +188,7 @@ function tail(log, count = 15) {
   return fs.readFileSync(log, 'utf8').trimEnd().split('\n').slice(-count).join('\n');
 }
 
-function checkInvocation(root, base, command) {
+function checkInvocation(root, base, head, command) {
   if (!remoteOnly()) return { command: 'bash', args: ['-c', command] };
   // Only the base may supply the launcher. Pass one literal argument, never a shell suffix.
   const remote = /^(?:\.\/)?scripts\/remote-check\.sh((?: --(?:ready|db))*) (?:'([^']+)'|"([^"\\$`]+)")$/.exec(command);
@@ -196,15 +196,21 @@ function checkInvocation(root, base, command) {
     const script = 'scripts/remote-check.sh';
     const target = path.join(root, script);
     const trusted = git(root, ['ls-tree', base, '--', script]).out;
-    // scripts/ is a single trust boundary: shell helpers can load each other
-    // dynamically. Never infer a partial dependency list by parsing Bash.
-    if (git(root, ['ls-tree', base, '--', 'scripts']).out !== git(root, ['ls-tree', 'HEAD', '--', 'scripts']).out)
-      throw new Stop(78, 'remote launcher helpers under scripts/ changed; use a configured external runner');
-    if (!trusted.startsWith('100755 blob ') || !fs.existsSync(target) ||
+    if (!trusted.startsWith('100755 blob ') || git(root, ['ls-tree', head, '--', script]).out !== trusted ||
+        !fs.existsSync(target) ||
         fs.realpathSync(target) !== target || !(fs.statSync(target).mode & 0o100) ||
         !fs.readFileSync(target, 'utf8').trim() ||
         !trusted.startsWith(`100755 blob ${git(root, ['hash-object', '--no-filters', script]).out}\t`))
       throw new Stop(78, `not merged. ${script} must be an unchanged executable from the base`);
+    // Shell helpers can load each other dynamically. If any change, never
+    // execute the checkout locally. Only an explicit clone setting permits
+    // sending the original check (including --db) to the external runner.
+    if (git(root, ['ls-tree', base, '--', 'scripts']).out !== git(root, ['ls-tree', head, '--', 'scripts']).out) {
+      const runner = git(root, ['config', '--local', '--default', '', '--get', 'guardex.landScriptsRunner']).out;
+      if (runner === 'fcc-worker')
+        return { command: runner, args: ['test', '-d', root, '-s', head, command] };
+      throw new Stop(78, 'remote launcher helpers under scripts/ changed; use a configured external runner');
+    }
     // A private checkout preserves both cwd and script-relative paths without
     // executing a pathname another worker may replace in the source checkout.
     return { command: script, snapshot: true,
@@ -232,7 +238,7 @@ function verifyHelpers(cwd, base) {
 
 async function runCheck(root, base, head, command, log) {
   for (let attempt = 1; ; attempt += 1) {
-    const call = checkInvocation(root, base, command);
+    const call = checkInvocation(root, base, head, command);
     const env = call.queued ? { GUARDEX_HEAVY_LOCAL: '0', GUARDEX_HEAVY_LAND_CHECK: '1' } : {};
     const tmp = call.snapshot && fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-remote-')));
     const cwd = tmp ? path.join(tmp, 'checkout') : root;
@@ -240,7 +246,7 @@ async function runCheck(root, base, head, command, log) {
     try {
       if (tmp) {
         git(root, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '-q', '--detach', cwd, head]);
-        checkInvocation(cwd, base, command);
+        checkInvocation(cwd, base, head, command);
         verifyHelpers(cwd, base);
       }
       code = await execute(call.command, call.args, { cwd, log, env });

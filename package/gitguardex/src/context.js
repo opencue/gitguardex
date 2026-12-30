@@ -557,7 +557,7 @@ const CLI_COMMAND_HELP = {
     notes: [
       'Exit codes: 0 merged, 1 red check or review, 2 wrong use, 3 the branch needs work (conflict), 78 local checks disabled (do not retry), 96 no result, run it again.',
       'landFocus selects extra checks before the full gate. Format: <pathspec> <command>. Double-quote a pathspec containing spaces. Required landCheck commands are never replaced.',
-      'Remote-only scripts/remote-check.sh runs in a private checkout. The entire scripts/ directory is trusted as a unit and must match the base. Use an external runner for scripts/ changes.',
+      'Remote-only scripts/remote-check.sh runs locally only in a private checkout with scripts/ identical to the base. To send checks for other scripts/ changes to an authorized cloud instead: git config --local guardex.landScriptsRunner fcc-worker. The launcher itself must still match the base.',
       'Worktrees share a final merge queue. On remote-only machines use guardex.heavyRemote or scripts/remote-check.sh with a quoted check.',
     ],
   },
