@@ -1,21 +1,15 @@
-// Opt-in merge gate for `gx branch finish --gate-review` / `gx ship`.
+// Merge gate for `gx ship` / `gx branch finish --gate-review`.
 //
-// `gx branch finish` trusts server-side branch protection for the actual merge,
-// which can fail open (it merged PR #610 to main with red preflight tests). When
-// `--gate-review` is set, this module enforces a REAL local gate BEFORE the merge
-// runs: a clean AI review (fail-closed) AND green CI AND GitHub reporting the PR
-// mergeable under branch protection. It throws to block; the finish() catch then
-// skips the merge for that branch. Synchronous, to match finish().
+// One pass, no AI review: push, open or reuse the PR, close the review threads
+// GitGuardex itself left open, mark the PR ready, wait for green CI and GitHub's
+// own "mergeable" verdict, then let the caller merge. It throws to block, and the
+// finish() catch then skips the merge for that branch. Synchronous, to match
+// finish(). `gx pr-review` still reviews on request; it never holds a merge.
 
 const { run } = require('../core/runtime');
 const { TOOL_NAME } = require('../context');
-const { commonGitDirectory } = require('../worktree/start');
 const pr = require('../pull-request/index');
 const prReview = require('../review/pull-request');
-const { bugHunterStatusLine } = require('../review/bug-hunter');
-const { readPublishedImprovements, DISMISS_PREFIX } = require('../pull-request/value-history');
-const reviewFix = require('../review/fix');
-const { reviewReceipt } = require('./review-receipt');
 const { mapWorktreePathsByBranch } = require('../git');
 
 const DEFAULT_GATE_TIMEOUT_SECONDS = 1800; // 30 min — CI can be slow.
@@ -54,42 +48,9 @@ function requireGhAction(result, failureMessage) {
   }
 }
 
-/**
- * A review that never reached the PR does not count as a review.
- *
- * `runPrReview` can come back `posted: false` — GitHub auth unavailable to the
- * runner, or any path that writes a local artifact instead of posting. Treating
- * that as a pass makes two failures look like success: an in-memory verdict
- * cannot be audited after the merge, and a provider that returned nothing is
- * indistinguishable from a clean review.
- */
-function requirePostedReview(review, prNumber) {
-  if (review.posted) return;
-  const why =
-    review.reason === 'github-auth-unavailable'
-      ? 'GitHub auth was unavailable to the review runner'
-      : `the review runner reported posted=${JSON.stringify(review.posted)}`;
-  throw new Error(
-    `review gate: the AI review was not posted to PR #${prNumber} (${why}). Refusing to merge — ` +
-      'an unposted review leaves no evidence the diff was examined, and a provider that returns ' +
-      'nothing then looks exactly like a clean pass.' +
-      (review.artifactPath ? `\nLocal artifact: ${review.artifactPath}` : '') +
-      '\nFix the provider/auth issue and re-run, or bypass with --skip-review-gate.'
-  );
-}
-
 /** The commit checked out in `cwd`, or '' when git cannot answer. */
 function readHeadSha(cwd) {
   const result = run('git', ['-C', cwd, 'rev-parse', 'HEAD'], { cwd, allowFailure: true });
-  return result.status === 0 ? String(result.stdout || '').trim() : '';
-}
-
-function readTreeSha(cwd, revision) {
-  if (!revision) return '';
-  const result = run('git', ['rev-parse', '--verify', `${revision}^{tree}`], {
-    cwd,
-    allowFailure: true
-  });
   return result.status === 0 ? String(result.stdout || '').trim() : '';
 }
 
@@ -351,34 +312,8 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
 }
 
 /**
- * Files that carried a blocking finding earlier but can no longer be accounted
- * for: not edited by any auto-fix, and not mentioned by the latest review.
- *
- * Exists because provider output varies run to run. Observed in the wild: a HIGH
- * ("the compact card drops the set-total price line") blocked round 2, the fix
- * round edited a different file entirely, and round 3 just did not report it —
- * flipping the gate to pass with the bug still in the branch. Absence of a
- * finding is not evidence of a fix.
- *
- * @param {Set<string>} blockedPaths every file that has held a blocking finding
- * @param {Set<string>} repairedPaths every file an auto-fix actually edited
- * @param {Array<object>} currentFindings the latest review's findings, any severity
- * @returns {string[]} paths whose disappearance is unexplained
- */
-function resolveCarriedFindings(blockedPaths, repairedPaths, currentFindings) {
-  const stillReported = new Set(
-    (Array.isArray(currentFindings) ? currentFindings : [])
-      .map((finding) => finding && finding.path)
-      .filter(Boolean)
-  );
-  return [...blockedPaths]
-    .filter((path) => !repairedPaths.has(path) && !stillReported.has(path))
-    .sort();
-}
-
-/**
  * Enforce the merge gate for `branch`. Throws (blocking the merge) unless the PR
- * passes a clean AI review AND green CI AND GitHub reports it mergeable. Returns
+ * has green CI AND GitHub reports it mergeable. Returns
  * `{ prNumber }` on pass; the caller then proceeds to the real merge.
  */
 function runReviewGate(args, deps = {}) {
@@ -421,31 +356,18 @@ function enforceReviewGate(
   // Quiet mode suppresses successful narration, never warnings or blocking errors.
   const logProgress = options.agentQuiet ? () => {} : gateLog;
   const openPullRequest = deps.openPullRequest || pr.openPullRequest;
-  const runPrReview = deps.runPrReview || prReview.runPrReview;
   const markReady = deps.markPullRequestReady || pr.markPullRequestReady;
-  const markDraft = deps.markPullRequestDraft || pr.markPullRequestDraft;
-  const evaluate = deps.evaluateReviewGate || prReview.evaluateReviewGate;
-  const resolveThreads = deps.resolveOutdatedReviewThreads || prReview.resolveOutdatedReviewThreads;
+  const resolveThreads = deps.resolveOwnReviewThreads || prReview.resolveOwnReviewThreads;
   const waitGreen = deps.waitForGreenCi || waitForGreenCi;
   const readBaseline = deps.baselineFailures || pr.baselineFailures;
-  const runFix = deps.runReviewFix || reviewFix.runReviewFix;
-  const pushBranch = deps.pushBranch || pr.pushBranch;
   const headSha = deps.readHeadSha || readHeadSha;
-  const treeSha = deps.readTreeSha || readTreeSha;
   const baseSha = deps.readBaseSha || readBaseSha;
   const waitHead = deps.waitForPullRequestHead || waitForPullRequestHead;
-
-  const provider = options.reviewProvider;
   const requireChecks = !options.allowNoChecks;
-  // Fix rounds are opt-in and bounded: an unfixable finding must fall through to
-  // the block rather than spin the provider forever.
-  const maxFixRounds = options.gateAutofix ? Math.max(1, options.gateAutofixRounds || 3) : 0;
-  // Fixes are edits to the checked-out branch, so they run in the worktree that
-  // holds it — repoRoot may be the primary checkout sitting on a protected base.
-  const fixCwd = worktreePath || resolveWorktreeForBranch(repoRoot, branch);
+  // repoRoot may be the primary checkout sitting on a protected base.
+  const cwd = worktreePath || resolveWorktreeForBranch(repoRoot, branch);
 
-  // 1. Ensure a PR exists (push + open as draft, so promoting to ready is what
-  //    starts CI and we control when that happens).
+  // 1. Ensure a PR exists for the pushed commit.
   reportProgress(progress, 'start', 'pr', 'pushing branch and opening or reusing a PR');
   let opened;
   try {
@@ -455,397 +377,56 @@ function enforceReviewGate(
     throw error;
   }
   const prNumber = opened.pr.number;
-  const initialHeadSha = headSha(fixCwd);
-  const reviewedBaseSha = baseSha(fixCwd, baseBranch);
-  observePr(prNumber, initialHeadSha, reviewedBaseSha);
+  const pushedHeadSha = headSha(cwd);
+  const reviewedBaseSha = baseSha(cwd, baseBranch);
+  observePr(prNumber, pushedHeadSha, reviewedBaseSha);
   if (!reviewedBaseSha) {
     throw new Error('review gate: cannot resolve the remote base commit. Refusing to merge.');
   }
-  // The post-push PR lookup can already confirm visibility. The review still
-  // checks the exact PR's live head before spending a provider call.
+  // The post-push PR lookup can already confirm visibility.
   if (
-    !initialHeadSha ||
-    opened.pr.headRefOid !== initialHeadSha ||
+    !pushedHeadSha ||
+    opened.pr.headRefOid !== pushedHeadSha ||
     opened.pr.baseRefName !== baseBranch
   ) {
-    const initialHeadSync = waitHead(repoRoot, branch, initialHeadSha, {
-      timeoutSeconds: options.gateHeadTimeoutSeconds,
-      pollSeconds: options.gateHeadPollSeconds
-    });
-    if (initialHeadSync.status !== 'current') {
-      const seen = initialHeadSync.pr?.headSha || 'unknown';
-      reportProgress(progress, 'fail', 'pr', `PR head is still ${seen}`);
-      throw new Error(
-        `review gate: PR #${prNumber} still reports head ${seen}, not the pushed commit ` +
-          `${initialHeadSha || 'unknown'}. Refusing to review a stale PR diff.`
-      );
-    }
-  }
-  reportProgress(progress, 'complete', 'pr', `PR #${prNumber}`);
-  logProgress(`PR #${prNumber}: enforcing review + CI gate before merge`);
-  const getReceipt = (head) => (
-    opened.pr.baseRefName === baseBranch && opened.pr.url
-      ? (deps.reviewReceipt || reviewReceipt)(repoRoot, {
-        prNumber, prUrl: opened.pr.url, baseBranch, head, base: reviewedBaseSha,
-      }, options)
-      : null
-  );
-  const readPending = deps.readPendingImprovements || ((head) =>
-    deps.runPrReview ? [] : readPublishedImprovements(repoRoot, prNumber, run, { head, base: reviewedBaseSha })
-  );
-  const reusable = !options.smart && opened.pr.headRefOid === initialHeadSha && readPending(initialHeadSha)?.length === 0
-    ? getReceipt(initialHeadSha)?.read()
-    : null;
-
-  // 1b. The default keeps the PR draft while review is pending. The explicit
-  //     `--no-gate-serial-ci` fast mode promotes first so CI overlaps the review:
-  //     draft state is the only GitHub-side hard barrier this gate controls before
-  //     its verdict, so even green CI cannot be merged manually or by automation.
-  //     Undefined stays serial as a fail-safe for direct/internal callers.
-  const serialCi = options.gateSerialCi !== false;
-  if (!reusable && serialCi && opened.pr.isDraft === false) {
-    requireGhAction(
-      markDraft(repoRoot, prNumber),
-      `review gate: could not hold PR #${prNumber} as draft before review. Refusing to merge.`
-    );
-    logProgress(`PR #${prNumber}: held as draft while the review runs`);
-  }
-  if (!serialCi && !(reusable && opened.pr.isDraft === false)) {
-    requireGhAction(
-      markReady(repoRoot, prNumber),
-      `review gate: could not promote PR #${prNumber} before review. Refusing to merge.`
-    );
-    logProgress(`PR #${prNumber}: promoted to ready — CI runs alongside the review`);
-  }
-
-  // 2. AI review — FAIL CLOSED. A provider error / timeout / unparseable output
-  //    throws here; convert it to a block, never a silent pass.
-  //
-  //    With --gate-autofix, a dirty verdict gets up to `maxFixRounds` repair
-  //    rounds: fix in the worktree, push, then RE-REVIEW with a fresh provider
-  //    run so the fixer never grades its own homework.
-  let review = reusable ? { findings: [] } : undefined;
-  let verdict = reusable ? { clean: true, blocking: [] } : undefined;
-  // Files that have carried a blocker, and files an auto-fix has
-  // actually edited. A blocking finding that vanishes from a later round is only
-  // treated as repaired when its file was touched — see resolveCarriedFindings.
-  const blockedPaths = new Set();
-  const blockedTrees = options.smart
-    ? require('../review/smart').rejectedTrees((deps.commonGitDirectory || commonGitDirectory)(repoRoot), prNumber)
-    : new Set();
-  function assertNotRejected(head, allowRepair = false) {
-    if (!options.smart) return;
-    const tree = treeSha(fixCwd, head);
-    if (!tree) throw new Error('Cannot track smart repair progress; refusing to continue.');
-    if (!allowRepair && blockedTrees.has(tree))
-      throw new Error('review gate: file content already blocked by review. Change the tree before retrying.');
-  }
-  // The published head can be reviewed again to obtain a repair, never accepted unchanged.
-  assertNotRejected(initialHeadSha, maxFixRounds > 0);
-  const previousBugHunter = new Set();
-  const findingIdentity = ({ path, line, message }) => JSON.stringify([path, line, message]);
-  const repairedPaths = new Set();
-  // A finding with no .path cannot be keyed into blockedPaths, so it needs its
-  // own flag: if one ever blocked a round and then disappears, the gate must
-  // fail closed rather than silently treating its absence as a fix.
-  let hasPathlessBlocker = false;
-  let pendingImprovements = [];
-  let autofixAttempted = false;
-  // Pin CI from the first review, and advance only after a reviewed autofix.
-  let pushedHeadSha = initialHeadSha;
-  const assertReviewedRevision = () => {
-    if (headSha(fixCwd) !== pushedHeadSha || baseSha(fixCwd, baseBranch) !== reviewedBaseSha) {
-      throw new Error(
-        'review gate: source or base changed during review. Rerun the review gate before merging.'
-      );
-    }
-  };
-  for (let round = 0; !reusable && round <= maxFixRounds; round += 1) {
-    reportProgress(
-      progress,
-      'start',
-      'review',
-      options.smart ? `smart review round ${round + 1}, repair budget: ${Number.isFinite(maxFixRounds) ? maxFixRounds : 'until clean'}` : `round ${round + 1}/${maxFixRounds + 1} via ${provider || 'codex (auto)'}`
-    );
-    try {
-      review = runPrReview({
-        target: repoRoot,
-        pr: prNumber,
-        provider,
-        post: true,
-        ...(options.smart ? { smart: true, repairRound: round + 1, baseBranch } : {}),
-        requireCompleteDiff: true,
-        expectedBaseSha: reviewedBaseSha,
-        expectedHeadSha: pushedHeadSha,
-        ...(pendingImprovements.length ? { pendingImprovements } : {}),
-        model: options.reviewModel,
-        timeoutMs: options.reviewTimeoutMs,
-        agentQuiet: options.agentQuiet,
-        // abide's AGENTS.md verdicts ride along with the AI review; `act`
-        // verdicts block like a high finding. --no-gate-abide turns them off.
-        abide: options.gateAbide !== false
-      });
-    } catch (err) {
-      reportProgress(progress, 'fail', 'review', err.message);
-      throw new Error(
-        `review gate: AI review did not complete (${err.message}). Refusing to merge.`
-      );
-    }
-    // Evidence check, before anything is spent on this review. A review that
-    // did not reach the PR cannot be audited afterwards, and a provider that
-    // returned nothing then looks exactly like a clean pass — which is how
-    // lifted.sk-storefront #463, #465 and #466 each merged carrying zero
-    // reviews while this gate announced it was enforcing one.
-    //
-    // Here rather than after the loop: `posted` is known the moment the first
-    // review returns and its cause does not change between rounds, so deferring
-    // would burn every --gate-autofix round and push agent-authored fix commits
-    // before refusing. It also keeps the error honest when the review is both
-    // unposted and dirty, where the blocking-findings message would otherwise
-    // send the operator to a PR that has no review on it.
-    try {
-      requirePostedReview(review, prNumber);
-    } catch (error) {
-      reportProgress(progress, 'fail', 'review', error.message);
-      throw error;
-    }
-
-    if (pendingImprovements.length && !Array.isArray(review.pendingImprovements)) {
-      const message = 'Required PR improvements were not re-verified. Refusing to merge.';
-      reportProgress(progress, 'fail', 'review', message);
-      throw new Error(`review gate: ${message}`);
-    }
-    pendingImprovements = review.pendingImprovements ?? [];
-    verdict = evaluate(review.findings, { bugHunter: review.bugHunter, pendingImprovements });
-    const bugHunterFindings = review.bugHunter?.findings ?? [];
-    for (const finding of bugHunterFindings) previousBugHunter.add(findingIdentity(finding));
-    if (
-      verdict.blocking.length === 0 &&
-      (verdict.bugHunterIncomplete ||
-        (previousBugHunter.size && review.bugHunter?.status !== 'clean'))
-    ) {
-      const status = review.bugHunter?.status === 'unavailable' ? bugHunterStatusLine(review.bugHunter) : '';
-      const message = (status || `BugHunter did not complete (${review.bugHunter?.status ?? 'missing'}).`) +
-        ' Rerun with a complete BugHunter verdict.';
-      reportProgress(progress, 'fail', 'review', message);
-      throw new Error(`review gate: ${message} Refusing to merge.`);
-    }
-    for (const finding of verdict.blocking) {
-      if (finding.improvement) continue;
-      if (finding && finding.path) {
-        blockedPaths.add(finding.path);
-      } else if (finding) {
-        hasPathlessBlocker = true;
-      }
-    }
-    if (verdict.clean || (!options.smart && round === maxFixRounds)) break;
-    const blockedTree = treeSha(fixCwd, pushedHeadSha);
-    if (options.smart && !blockedTree) throw new Error('Cannot track smart repair progress; refusing to continue.');
-    if (blockedTree) blockedTrees.add(blockedTree);
-    if (round === maxFixRounds) break;
-
-    logProgress(
-      `PR #${prNumber}: ${verdict.blocking.length} blocking finding(s) — auto-fix round ${round + 1}${Number.isFinite(maxFixRounds) ? '/' + maxFixRounds : ''}`
-    );
-    autofixAttempted = true;
-    reportProgress(
-      progress,
-      'start',
-      'autofix',
-      `round ${round + 1}${Number.isFinite(maxFixRounds) ? '/' + maxFixRounds : ''}: ${verdict.blocking.length} blocking finding(s)`
-    );
-    let fix;
-    try {
-      fix = runFix({
-        repoRoot: fixCwd,
-        provider: review.provider || provider,
-        model: !provider && review.provider === 'claude' ? null : undefined,
-        agentQuiet: options.agentQuiet,
-        findings: verdict.blocking,
-        expectBranch: branch
-      });
-    } catch (err) {
-      reportProgress(progress, 'fail', 'autofix', err.message);
-      gateLog(`auto-fix failed: ${err.message}`);
-      break;
-    }
-    if (fix.status !== 'fixed') {
-      reportProgress(progress, 'fail', 'autofix', fix.reason || fix.status);
-      gateLog(`auto-fix changed nothing (${fix.reason || fix.status})`);
-      break;
-    }
-    for (const changed of fix.changedFiles) repairedPaths.add(changed);
-    logProgress(
-      `auto-fix committed ${fix.changedFiles.length} file(s): ${fix.changedFiles.slice(0, 5).join(', ')}`
-    );
-    // A different commit SHA can still restore previously blocked file content.
-    const fixedTree = treeSha(fixCwd, headSha(fixCwd));
-    if (options.smart && !fixedTree) throw new Error('Cannot verify smart repair progress; not pushing.');
-    if (fixedTree && blockedTrees.has(fixedTree)) {
-      const message = 'Auto-fix returned to file content already blocked by review; fix commit was not pushed.';
-      reportProgress(progress, 'fail', 'autofix', message);
-      reportProgress(progress, 'fail', 'review', message);
-      throw new Error(`review gate: ${message} Resolve the remaining findings and rerun the gate.`);
-    }
-    const pushed = pushBranch(fixCwd, branch);
-    if (!pushed.ok) {
-      reportProgress(progress, 'fail', 'autofix', 'push failed');
-      gateLog(`push after auto-fix failed: ${pushed.output}`);
-      throw new Error(
-        `review gate: push after auto-fix failed. Refusing to continue.\n${pushed.output || '(no output)'}`
-      );
-    }
-    pushedHeadSha = headSha(fixCwd);
-    observePr(prNumber, pushedHeadSha, reviewedBaseSha);
     const headSync = waitHead(repoRoot, branch, pushedHeadSha, {
       timeoutSeconds: options.gateHeadTimeoutSeconds,
       pollSeconds: options.gateHeadPollSeconds
     });
     if (headSync.status !== 'current') {
       const seen = headSync.pr?.headSha || 'unknown';
-      reportProgress(progress, 'fail', 'autofix', `PR head is still ${seen}`);
+      reportProgress(progress, 'fail', 'pr', `PR head is still ${seen}`);
       throw new Error(
-        `review gate: PR #${prNumber} still reports head ${seen}, not the auto-fix commit ` +
-          `${pushedHeadSha || 'unknown'}. Refusing to re-review a stale PR diff.`
+        `review gate: PR #${prNumber} still reports head ${seen}, not the pushed commit ` +
+          `${pushedHeadSha || 'unknown'}. Refusing to merge.`
       );
     }
-    reportProgress(
-      progress,
-      'complete',
-      'autofix',
-      `${fix.changedFiles.length} file(s) fixed and pushed`
-    );
+  }
+  reportProgress(progress, 'complete', 'pr', `PR #${prNumber}`);
+  reportProgress(progress, 'skip', 'review', 'not part of finish');
+  reportProgress(progress, 'skip', 'autofix', 'not part of finish');
+  if (options.smart || options.gateAutofix || options.reviewProvider || options.reviewModel) {
+    logProgress('AI review and auto-fix no longer run in finish; their flags have no effect');
   }
 
-  if (!verdict.clean) {
-    const incomplete = verdict.bugHunterIncomplete ? bugHunterStatusLine(review.bugHunter) : '';
-    reportProgress(
-      progress,
-      'fail',
-      'review',
-      `${verdict.blocking.length} blocking finding(s) remain${incomplete ? ` · ${incomplete}` : ''}`
-    );
-    if (!autofixAttempted) {
-      reportProgress(
-        progress,
-        'skip',
-        'autofix',
-        maxFixRounds > 0 ? 'no repair round completed' : 'disabled'
-      );
-    }
-    const detail = verdict.blocking
-      .map((f) =>
-        f.improvement
-          ? `  - REQUIRED PR IMPROVEMENT: ${f.message}`
-          : `  - ${String(f.severity).toUpperCase()} ${f.path}:${f.line} ${f.message}`
-      )
-      .join('\n');
-    const dismissalCommands = pendingImprovements
-      .filter(({ reviewId }) => Number.isSafeInteger(reviewId) && reviewId > 0)
-      .map(({ id, reviewId }) => `  ${DISMISS_PREFIX}${reviewId} ${id} ${pushedHeadSha} ${reviewedBaseSha} <reason>`);
-    throw new Error(
-      `review gate: ${verdict.blocking.length} blocking finding(s). Refusing to merge.\n${detail}\n` +
-        (incomplete ? `${incomplete}\n` : '') +
-        (maxFixRounds > 0
-          ? 'Auto-fix did not clear them. Fix the remaining findings and rerun the gate.'
-          : 'Fix the findings or rerun with --gate-autofix to let the agent repair them.') +
-        (dismissalCommands.length
-          ? '\nFor a false-positive required improvement, post its command with a reason as the first line of a GitHub Comment review (write access required):\n' +
-            dismissalCommands.join('\n')
-          : '')
-    );
-  }
-
-  const survivingBugHunterFinding = previousBugHunter.size && review.findings.find(
-    (finding) => previousBugHunter.has(findingIdentity(finding))
-  );
-  if (survivingBugHunterFinding) {
-    const { path, line } = survivingBugHunterFinding;
-    const message = `The primary review still reports a previous BugHunter finding: ${path}:${line}.`;
-    reportProgress(progress, 'fail', 'review', message);
-    throw new Error(`review gate: ${message} Refusing to merge.`);
-  }
-  const unexplained = resolveCarriedFindings(blockedPaths, repairedPaths, review.findings);
-  if (unexplained.length > 0) {
-    reportProgress(
-      progress,
-      'fail',
-      'review',
-      `${unexplained.length} finding(s) disappeared without a matching edit`
-    );
-    throw new Error(
-      `review gate: ${unexplained.length} earlier blocking finding(s) disappeared without their file being changed. ` +
-        `Refusing to merge — a finding that is merely absent from a later review is not a fixed finding.\n` +
-        unexplained
-          .map((p) => `  - ${p} (blocked earlier, never edited, no current finding)`)
-          .join('\n') +
-        '\nRe-run the review, fix these by hand, or bypass with --skip-review-gate.'
-    );
-  }
-  // A pathless blocker (no .path on the finding) cannot be keyed into
-  // blockedPaths or verified by resolveCarriedFindings. If one appeared in any
-  // earlier round and is absent from the final clean verdict, it may still
-  // exist — the gate must fail closed rather than read the silence as a fix.
-  if (hasPathlessBlocker) {
-    reportProgress(
-      progress,
-      'fail',
-      'review',
-      'blocking finding with no file path disappeared without explanation'
-    );
-    throw new Error(
-      `review gate: a blocking finding with no file path was present in an earlier review round ` +
-        `but is absent from the final round. ` +
-        `Refusing to merge — a finding absent from one review is not a fixed finding.\n` +
-        `Re-run the review, fix the issue by hand, or bypass with --skip-review-gate.`
-    );
-  }
-  assertNotRejected(pushedHeadSha);
-  const threadResolution = reusable
-    ? { ok: true, resolved: 0 }
-    : resolveThreads(prNumber, repoRoot, review.findings);
-  if (threadResolution.ok === false) {
+  // 2. Branch protection can require resolved conversations. Threads an earlier
+  //    `gx pr-review` opened must not hold the merge; human threads still do.
+  const threads = resolveThreads(prNumber, repoRoot);
+  if (threads.ok === false) {
     gateLog(
-      `PR #${prNumber}: could not inspect outdated GitGuardex review threads` +
-        `${threadResolution.output ? ` (${threadResolution.output})` : ''}; merge-state gate remains authoritative`
+      `PR #${prNumber}: could not close every GitGuardex review thread` +
+        `${threads.output ? ` (${threads.output})` : ''}; GitHub's merge state decides`
     );
-  } else if (threadResolution.resolved > 0) {
-    logProgress(
-      `PR #${prNumber}: resolved ${threadResolution.resolved} outdated GitGuardex review thread(s)`
-    );
-  }
-  reportProgress(
-    progress,
-    'complete',
-    'review',
-    reusable
-      ? 'reused verified Codex review for unchanged head and base'
-      : `clean review posted${threadResolution.resolved > 0 ? `; ${threadResolution.resolved} stale thread(s) resolved` : ''}`
-  );
-  if (!autofixAttempted) {
-    reportProgress(progress, 'skip', 'autofix', 'not needed');
-  }
-  if (reusable) {
-    logProgress(`PR #${prNumber}: reusing its verified Codex review (${reusable.count} non-blocking finding(s))`);
-  } else {
-    logProgress(
-      `PR #${prNumber}: review clean (${review.findings.length} non-blocking finding(s)), posted to the PR`
-    );
-    const receipt = threadResolution.ok !== false && getReceipt(pushedHeadSha);
-    if (receipt) {
-      assertReviewedRevision();
-      receipt.write(review);
-    }
+  } else if (threads.resolved > 0) {
+    logProgress(`PR #${prNumber}: closed ${threads.resolved} GitGuardex review thread(s)`);
   }
 
-  // 3. Promote draft -> ready so required CI checks fire. Already done in step
-  //    1b unless serial CI held the draft barrier until the review came in clean.
-  if (serialCi && !(reusable && opened.pr.isDraft === false)) {
+  // 3. Promote draft -> ready so required CI checks fire.
+  if (opened.pr.isDraft !== false) {
     requireGhAction(
       markReady(repoRoot, prNumber),
-      `review gate: could not promote PR #${prNumber} after a clean review. Refusing to merge.`
+      `review gate: could not mark PR #${prNumber} ready. Refusing to merge.`
     );
-    logProgress(`PR #${prNumber}: promoted to ready after a clean review`);
   }
 
   // 4. Wait for CI to settle green + GitHub to report mergeable. waitForGreenCi
@@ -894,14 +475,9 @@ function enforceReviewGate(
   }
   failUnlessGreen(ci, { prNumber, baseBranch, options, progress, pushedHeadSha });
 
-  assertReviewedRevision();
-  if (readPending(pushedHeadSha)?.length !== 0) {
-    throw new Error('review gate: required PR improvement history changed or is unavailable. Rerun before merging.');
+  if (headSha(cwd) !== pushedHeadSha || baseSha(cwd, baseBranch) !== reviewedBaseSha) {
+    throw new Error('review gate: source or base changed while CI ran. Rerun the finish before merging.');
   }
-  if (reusable && getReceipt(pushedHeadSha)?.read()?.id !== reusable.id) {
-    throw new Error('review gate: the saved Codex review changed during CI. Rerun before merging.');
-  }
-  assertNotRejected(pushedHeadSha);
   const mss = ci.pr && ci.pr.mergeStateStatus;
   const billingChecksWaived = Array.isArray(ci.billingWaivedNames) ? ci.billingWaivedNames : [];
   if (billingChecksWaived.length > 0) {
@@ -912,19 +488,19 @@ function enforceReviewGate(
       `${billingChecksWaived.length} GitHub billing-blocked check(s) waived; local preflight required`
     );
     gateLog(
-      `PR #${prNumber}: review clean; GitHub billing prevented [${billingChecksWaived.join(', ')}] from starting. ` +
+      `PR #${prNumber}: GitHub billing prevented [${billingChecksWaived.join(', ')}] from starting. ` +
         'Proceeding only with mandatory repository preflight.'
     );
     return { prNumber, ...revision, billingChecksWaived, requiresLocalPreflight: true };
   }
   if (ci.requiresLocalPreflight) {
     reportProgress(progress, 'complete', 'ci', 'GitHub Actions workflows disabled; local preflight required');
-    gateLog(`PR #${prNumber}: review clean; GitHub confirms workflows are disabled. Proceeding only with mandatory repository preflight.`);
+    gateLog(`PR #${prNumber}: GitHub confirms workflows are disabled. Proceeding only with mandatory repository preflight.`);
     return { prNumber, ...revision, requiresLocalPreflight: true };
   }
   reportProgress(progress, 'complete', 'ci', `green${mss ? `, mergeStateStatus=${mss}` : ''}`);
   logProgress(
-    `PR #${prNumber}: review clean + CI green${mss ? ` + mergeStateStatus=${mss}` : ''} — proceeding to merge`
+    `PR #${prNumber}: CI green${mss ? ` + mergeStateStatus=${mss}` : ''} — proceeding to merge`
   );
   return { prNumber, ...revision };
 }
@@ -970,7 +546,7 @@ function failUnlessGreen(ci, { prNumber, baseBranch, options = {}, progress, pus
     const seen = (ci.pr && ci.pr.headSha) || 'unknown';
     reportProgress(progress, 'fail', 'ci', `stale PR head ${seen}`);
     throw new Error(
-      `review gate: PR #${prNumber} still reports head ${seen}, not the auto-fix commit ` +
+      `review gate: PR #${prNumber} still reports head ${seen}, not the pushed commit ` +
         `${pushedHeadSha}. Refusing to merge — the checks GitHub is reporting describe a ` +
         'commit that push replaced, so their green says nothing about the code being merged.'
     );
@@ -1101,7 +677,6 @@ function enforceCiGate({ repoRoot, worktreePath, branch, baseBranch, options = {
 module.exports = {
   runReviewGate,
   enforceCiGate,
-  resolveCarriedFindings,
   waitForGreenCi,
   waitForPullRequestHead,
   DEFAULT_GATE_TIMEOUT_SECONDS,

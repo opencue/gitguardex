@@ -51,9 +51,8 @@ If you are a Claude Code session arriving in this repo for the first time:
    hook paths, an unresolvable package, a missing key, a rubric older than its
    sources; `--calibrate` scores the rules against git history);
    `gx claude doctor` diagnoses and repairs. The same rules judge the PR:
-   `gx pr-review` and `gx branch finish --gate-review` run `abide check` on
-   the PR diff and post its verdicts beside the AI review (`act` blocks like a
-   high finding, `flag` is advisory); `--no-abide` / `--no-gate-abide` or
+   `gx pr-review` runs `abide check` on the PR diff and posts its verdicts
+   beside the AI review; `--no-abide` or
    `GUARDEX_REVIEW_ABIDE=0` turn that off. `gx codex install` wires the same
    hooks into `.codex/hooks.json` for Codex (accept them once via `/hooks`);
    `gx status` and the MCP `my_context` tool show whether the rules are
@@ -72,7 +71,7 @@ When writing complex features or significant refactors, use an ExecPlan (as desc
 - Never edit, stage, or commit on `dev` / `main`. Open an `agent/*` branch + worktree first.
 - Claim files before edits: `gx locks claim --branch "<agent-branch>" <file...>` (or Colony `task_claim_file` on an active task).
 - Finish completed work with `gx branch finish --branch "<agent-branch>" --via-pr --wait-for-merge --cleanup`. Never stop at bare `--via-pr`. `gx ship` is the short alias for that exact gated finish.
-- In this repo, add `--gate-review --gate-autofix` when shipping. The independent review of the final PR head uses the local Codex CLI first, and Claude Code only if Codex cannot launch. A review by the implementation session is not a substitute. Do not provision model API keys in GitHub Actions for this review.
+- In this repo, add `--gate-review` when shipping: green CI, then merge, in one pass. No AI reviewer, BugHunter or auto-fix round runs before a merge (owner, 2026-12-31). Do not start review rounds of your own on an open PR.
 - When work is complete, always offer to finish and merge it — never leave commits stranded in a worktree. Set `GUARDEX_AUTO_SHIP=1` to make a bare `gx finish` / `gx branch finish` default to that gated ship automatically (see Toggle).
 - Commit, push, and open/update a PR for completed work unless the user explicitly says to keep it local.
 - OpenSpec is opt-in. Work directly in code/tests unless the user requests it, an existing change is being continued, or T2/T3 is explicitly selected.
@@ -101,7 +100,7 @@ openspec validate --specs
 gx branch finish \
   --branch "agent/claude-<name>/<slug>" \
   --base main --via-pr --wait-for-merge --cleanup \
-  --gate-review --gate-autofix
+  --gate-review
 
 # Branch protection blocks merge? Enable auto-merge once PR URL is known:
 gh pr merge <PR-NUMBER> --repo <owner>/<repo> --auto --squash
@@ -172,7 +171,7 @@ Guardex is enabled by default. Disable via repo-root `.env` with `GUARDEX_ON=0`.
 - Work from an `agent/*` branch + worktree — never edit the protected base (`main`/`dev`) directly. Start with `gx branch start "<task>" "<agent-name>"`, then `cd` into the printed worktree.
 - Claim files before editing: `gx locks claim --branch "<agent-branch>" <file...>`.
 - Finish completed work via PR + cleanup: `gx branch finish --branch "<agent-branch>" --via-pr --wait-for-merge --cleanup` (or `gx finish --all`).
-- Default to the self-repairing gated ship — add `--gate-review --gate-autofix` so blocking findings are fixed and re-verified before the merge instead of leaving the PR open. Add `--gate-baseline` only where the base branch CI is already red. CI waits until the review is clean by default; `--no-gate-serial-ci` opts into overlapping CI with review. Posting a review is not merging: `gx pr-review` posts and exits; only `gx branch finish` merges. Never ask the user whether to run the review or to merge: review automatically and merge when the gate is clean; stop only when it blocks or the user said keep-local.
+- Ship in one pass — add `--gate-review`: it waits for green CI and a mergeable PR, then merges. It runs no AI review and edits nothing. Add `--gate-baseline` only where the base branch CI is already red. `gx pr-review` is optional, on request; it posts and exits and never holds a merge. Never ask the user whether to merge: merge when the gate is green; stop only when it blocks or the user said keep-local.
 
 Want the full multi-agent contract (Colony coordination, OpenSpec, token discipline, recovery)? Run `gx setup --contract`.
 <!-- multiagent-safety:END -->

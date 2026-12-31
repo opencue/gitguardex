@@ -49,7 +49,7 @@ git diff --name-only
 git add .codex/skills package/gitguardex/templates/codex/skills
 git commit -m "Merge skill file updates into ${BASE_BRANCH}"
 gx branch finish --branch "$(git branch --show-current)" --base "$BASE_BRANCH" \
-  --via-pr --wait-for-merge --cleanup --gate-review --gate-autofix
+  --via-pr --wait-for-merge --cleanup --gate-review
 ```
 
 ## Notes

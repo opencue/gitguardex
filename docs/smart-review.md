@@ -1,12 +1,10 @@
 # Smart review and repair
 
-Run `gx ship --smart` on your task branch. For repeat use, set
-`GUARDEX_SMART_REVIEW=1` in the trusted shell that launches ship or finish.
-This opts into using both local CLI accounts, editing, committing, pushing
-and re-reviewing the branch. It does not lift an existing merge hold.
+Only `gx land --smart` uses this. `gx ship` and `gx branch finish` run no AI
+review; they accept `--smart` and ignore it.
 
-With the existing land check configuration, use `gx land --smart` (or
-`gx land --draft --smart` in the background). This opens a draft for the
+Run `gx land --smart` (or `gx land --draft --smart` in the background) with the
+existing land check configuration. This opens a draft for the
 review and runs the normal land checks on each repair. The restricted
 land fixer still cannot change tests, workflows, scripts or files outside
 its allowlist. In smart mode, `guardex.landReviewSkip` excludes files from
@@ -26,9 +24,7 @@ inline comments in this mode.
 There is no default fixed repair count in smart mode. Each new tree must pass
 a fresh independent review. An unchanged or previously rejected tree, a
 missing reviewer, unverified revision, missing evidence, holds or failed CI
-must not merge. To limit spending, pass `--gate-autofix-rounds 3` to
-ship or finish, set `guardex.landFixLimit` for land, or interrupt.
-The ordinary non-smart gate retains its existing defaults.
+must not merge. To limit spending, set `guardex.landFixLimit` or interrupt.
 
 Optional third reviewer: supply `OPENROUTER_API_KEY` through your local secret
 manager. Only public `opencue/gitguardex` PRs are eligible, on the pinned

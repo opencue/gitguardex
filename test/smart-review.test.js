@@ -2,7 +2,6 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { parseFinishArgs } = require('../package/gitguardex/src/cli/args');
 const { splitGateReviewFlags } = require('../package/gitguardex/src/cli/commands/branch');
-const { runReviewGate } = require('../package/gitguardex/src/finish/review-gate');
 const { parallel, publicReview, PUBLIC_REPO } = require('../package/gitguardex/src/review/smart');
 
 const bug = { path: 'a.js', line: 4, message: 'wrong count', severity: 'high' };
@@ -265,95 +264,6 @@ test('external review uses only anonymously verified published source and a free
   content = '{"findings":[]}';
   refusal = 'no';
   await assert.rejects(publicReview(job, request), /Incomplete OpenRouter review/);
-});
-
-function gateDirectory(t) {
-  const fs = require('node:fs');
-  const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'smart-gate-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-
-function gate(commonDir, { tree, flags = [], clean = false, duringReview } = {}) {
-  let n = 0;
-  const head = () => 'head-' + n;
-  return runReviewGate(
-    {
-      repoRoot: '/r',
-      worktreePath: '/r',
-      branch: 'agent/x/y',
-      baseBranch: 'main',
-      options: parseFinishArgs(['--smart', ...flags])
-    },
-    {
-      openPullRequest: () => ({ pr: { number: 42 } }),
-      readHeadSha: head,
-      readBaseSha: () => 'base',
-      commonGitDirectory: () => commonDir,
-      readTreeSha: () => tree || head(),
-      waitForPullRequestHead: () => ({ status: 'current' }),
-      runPrReview: (opts) => {
-        assert.equal(opts.expectedHeadSha, head());
-        assert.equal(opts.repairRound, n + 1);
-        duringReview?.();
-        return { posted: true, findings: !clean && n < 6 ? [bug] : [] };
-      },
-      runReviewFix: ({ findings }) => {
-        assert.deepEqual(findings, [bug]);
-        n++;
-        return { status: 'fixed', changedFiles: ['a.js'] };
-      },
-      pushBranch: () => ({ ok: true }),
-      markPullRequestReady: () => {},
-      resolveOutdatedReviewThreads: () => ({ ok: true, resolved: 0 }),
-      waitForGreenCi: () => ({ status: 'green', pr: { mergeStateStatus: 'CLEAN' } })
-    }
-  );
-}
-
-test('fresh heads continue past five repairs; repeated trees never merge', (t) => {
-  assert.equal(gate(gateDirectory(t)).reviewedHeadSha, 'head-6');
-  assert.throws(() => gate(gateDirectory(t), { tree: 'unchanged' }), /already blocked/);
-});
-
-test('smart finish retries a published blocker after evidence publication fails', (t) => {
-  const dir = gateDirectory(t);
-  const store = require('../package/gitguardex/src/review/smart').rejectedTrees(dir, 42);
-  assert.throws(
-    () =>
-      gate(dir, {
-        duringReview() {
-          store.add('head-0');
-          throw new Error('publication failed');
-        }
-      }),
-    /publication failed/
-  );
-  assert.throws(() => gate(dir, { clean: true }), /already blocked/);
-  assert.equal(gate(dir).reviewedHeadSha, 'head-6');
-});
-
-test('smart finish remembers rejected trees across restarts including the last allowed round', (t) => {
-  const commonDir = gateDirectory(t);
-  assert.throws(() => gate(commonDir, { flags: ['--gate-autofix-rounds=2'] }), /blocking/);
-  for (const tree of ['head-0', 'head-2'])
-    assert.throws(() => gate(commonDir, { tree, clean: true }), /already blocked/);
-  assert.equal(gate(commonDir, { tree: 'changed', clean: true }).reviewedHeadSha, 'head-0');
-});
-
-test('smart finish sees concurrent rejections before accepting or pushing a tree', (t) => {
-  for (const clean of [true, false]) {
-    const dir = gateDirectory(t);
-    const duringReview = () => {
-      require('node:fs').mkdirSync(
-        require('node:path').join(dir, 'guardex/rejected-trees/42', clean ? 'head-0' : 'head-1')
-      );
-    };
-    assert.throws(
-      () => gate(dir, { clean, duringReview }),
-      clean ? /already blocked/ : /was not pushed/
-    );
-  }
 });
 
 test('repair publication requires the same open revision after the comment write', () => {
