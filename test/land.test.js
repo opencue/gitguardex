@@ -15,6 +15,8 @@ const { compactReviewPrompt } = require('../package/gitguardex/src/review/pull-r
 const GH = `#!/usr/bin/env node
 const fs = require('fs'); const { execFileSync } = require('child_process');
 const args = process.argv.slice(2); const file = process.env.FAKE_GH;
+// A look at the pull request is ended with the checks: finish first, or the lock stays for ever.
+process.on('SIGTERM', () => {});
 const lock = file + '.lock';
 const delay = new Int32Array(new SharedArrayBuffer(4));
 for (let i = 0; ; i++) {
