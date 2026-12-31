@@ -31,7 +31,7 @@ function command(job) {
     'cd "$d"',
     `npm install --prefix "$d" --ignore-scripts --no-fund --no-audit https://registry.npmjs.org/gitguardex/-/gitguardex-${version}.tgz`,
     'cd - >/dev/null',
-    `GUARDEX_REVIEW_BUG_HUNTER=1 node "$d/node_modules/gitguardex/src/land/claude-cloud.js" ${data}`
+    `node "$d/node_modules/gitguardex/src/land/claude-cloud.js" ${data}`
   ].join('\n');
 }
 
