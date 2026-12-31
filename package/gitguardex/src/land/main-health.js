@@ -140,20 +140,27 @@ function receipt(file, time) {
   return Number.isSafeInteger(seen) && seen >= time && seen - time <= FRESH_MS;
 }
 
+function identity({ base, updatedAt, status, owner, kind }) {
+  return require('node:crypto')
+    .createHash('sha256')
+    .update(JSON.stringify([base, updatedAt, status, owner, kind]))
+    .digest('hex');
+}
+
 function remember(dir, record) {
   persist(
     dir,
-    record.base + '.' + record.updatedAt + (record.status === 'READY' ? '.resolved' : '.blocked')
+    record.base +
+      '.' +
+      record.updatedAt +
+      (record.status === 'READY' ? '.resolved' : '.' + identity(record) + '.blocked')
   );
 }
 
 // Bound a misdated report from the first observation, not the last poll.
 // Keep the association until the original timestamp is itself obsolete.
 function blockerTime(dir, record, now) {
-  const id = require('node:crypto')
-    .createHash('sha256')
-    .update(JSON.stringify(record))
-    .digest('hex');
+  const id = identity(record);
   const name = record.base + '.' + record.updatedAt + '.' + id + '.first';
   let first = record.updatedAt;
   let stored = false;
@@ -202,7 +209,7 @@ function scan(dir, base) {
 
   for (const name of directory(dir) ? fs.readdirSync(dir) : []) {
     const hold =
-      /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.(blocked|ready\.rejected|[a-f0-9]{64}\.first)$/.exec(
+      /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.((?:[a-f0-9]{64}\.)?blocked|ready\.rejected|[a-f0-9]{64}\.first)$/.exec(
         name
       );
     if (!hold) continue;
@@ -214,9 +221,9 @@ function scan(dir, base) {
         /* expired */
       }
     } else if (hold[1] === base) {
-      if (hold[3] === 'blocked') {
+      if (hold[3].endsWith('blocked')) {
         newest = Math.max(newest, time);
-        blockers.add(time);
+        blockers.add(time + '.' + hold[3]);
       } else if (hold[3] === 'ready.rejected') rejected.add(time);
     }
   }
@@ -226,7 +233,7 @@ function scan(dir, base) {
       if (!directory(folder)) continue;
       for (const name of fs.readdirSync(folder)) {
         const match =
-          /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready|\.blocked|\.resolved|\.\d+\.resolved|\.[a-f0-9]{64}\.first)?(\.rejected)?$/.exec(
+          /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready|\.(?:[a-f0-9]{64}\.)?blocked|\.resolved|\.\d+\.(?:[a-f0-9]{64}\.)?blocked\.resolved|\.[a-f0-9]{64}\.first)?(\.rejected)?$/.exec(
             name
           );
         if (!match) continue;
@@ -238,7 +245,7 @@ function scan(dir, base) {
           try {
             if (match[3]?.endsWith('.first')) fs.unlinkSync(file);
             else if (
-              (match[3] === '.blocked' || match[3]?.endsWith('.resolved')) &&
+              (match[3]?.endsWith('.blocked') || match[3]?.endsWith('.resolved')) &&
               !match[4] &&
               receipt(file, time)
             )
@@ -253,10 +260,10 @@ function scan(dir, base) {
           if (match[1] === base && match[3] === '.ready') rejected.add(time);
         } else if (match[3]?.endsWith('.resolved') && match[3] !== '.resolved') {
           if (match[1] === base && receipt(file, time)) acknowledgements.add(name);
-        } else if (match[3] === '.blocked' || match[3] === '.resolved') {
+        } else if (match[3]?.endsWith('.blocked') || match[3] === '.resolved') {
           if (match[1] !== base) continue;
           // A damaged blocker still holds its own timestamp, not later resolutions.
-          if (match[3] === '.blocked') {
+          if (match[3]?.endsWith('.blocked')) {
             let valid = false;
             try {
               valid = receipt(file, time);
@@ -266,7 +273,7 @@ function scan(dir, base) {
             const at = valid ? time : blockerTime(dir, { base, updatedAt: time }, Date.now());
             if (Date.now() - at <= FRESH_MS) {
               newest = Math.max(newest, at);
-              blockers.add(at);
+              blockers.add(at + match[3]);
             }
           } else if (receipt(file, time)) ready.push(time);
         } else if (age < 0) {
@@ -345,6 +352,11 @@ function inspectIncident(dir, base, branch) {
         return newest > 0 && newest >= resolved
           ? { base, status: 'MAIN_BLOCKED', updatedAt: newest }
           : null;
+      }
+      // Replaying the same READY must never expand its original coverage.
+      if (ready.includes(record.updatedAt)) {
+        if (resolved !== record.updatedAt) return undefined;
+        return record;
       }
       const current = readIncident(dir, base);
       if (current?.status !== 'READY' || current.updatedAt !== record.updatedAt) return undefined;

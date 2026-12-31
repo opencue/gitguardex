@@ -1087,3 +1087,39 @@ test('hidden approvals do not cover a later blocker even if both stores fail', (
     Date.now.mock.mockImplementation(() => now);
   }
 });
+
+test('a different incident cannot reuse an acknowledged timestamp or replay READY', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 1000);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  Date.now.mock.mockImplementation(() => now);
+  writeIncident(dir, { owner: 'new owner' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  Date.now.mock.mockImplementation(() => now + 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 2000);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('incidental metadata does not renew a misdated hold', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const updatedAt = now + 86400000;
+  writeIncident(dir, { updatedAt, notes: 'first' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 7200001);
+  writeIncident(dir, { updatedAt, notes: 'second' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
