@@ -1190,3 +1190,72 @@ test('expired damaged receipt files are pruned', (t) => {
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
   assert.deepStrictEqual(fs.readdirSync(folder), []);
 });
+
+test('a new publication at a formerly future date has a fresh lifetime', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { updatedAt: now + 86400000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 86400000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  fs.renameSync(path.join(dir, BASE + '.json'), path.join(dir, 'previous'));
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('interruption before READY commit cannot extend its original coverage', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { updatedAt: now - 2000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to.endsWith(BASE + '.' + now + '.resolved')) throw new Error('interrupted');
+    return rename(from, to);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  writeIncident(dir, { updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('failed persistence of an earlier tip never masks a fetch error or healthy replacement', async (t) => {
+  for (const moved of [false, true]) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    writeIncident(dir);
+    let mock;
+    let writes;
+    const outcome = waitForMainHealth({
+      dir,
+      base: BASE,
+      attempts: 1,
+      readTip: () => {
+        const stat = fs.lstatSync;
+        mock = t.mock.method(fs, 'lstatSync', (file, opts) => {
+          if (file.includes(BASE)) throw new Error('read-only');
+          return stat(file, opts);
+        });
+        writes = t.mock.method(fs, 'writeFileSync', () => {
+          throw new Error('read-only');
+        });
+        if (!moved) throw new Error('network offline');
+        return MOVED;
+      }
+    });
+    try {
+      if (moved) assert.strictEqual(await outcome, 'moved');
+      else await assert.rejects(outcome, /network offline/);
+    } finally {
+      mock.mock.restore();
+      writes.mock.restore();
+    }
+  }
+});

@@ -173,7 +173,15 @@ function remember(dir, record) {
 // Bound a misdated report from the first observation, not the last poll.
 // Keep the association until the original timestamp is itself obsolete.
 function blockerTime(dir, record, now) {
-  const id = identity(record);
+  // Rewrites while the date is still in the future share the original
+  // deadline. Once it arrives, only that publication inherits its old age.
+  if (!record[publication] || record.status === 'READY')
+    return anchor(dir, record, now, identity(record), now);
+  const first = record.updatedAt > now ? anchor(dir, record, now, identity(record), now) : now;
+  return anchor(dir, record, now, identity(record, record[publication]), first);
+}
+
+function anchor(dir, record, now, id, start) {
   const name = record.base + '.' + record.updatedAt + '.' + id + '.first';
   let first = record.updatedAt;
   let stored = false;
@@ -187,7 +195,7 @@ function blockerTime(dir, record, now) {
       const file = path.join(folder, folder === dir ? '.gx-hold-' + name : name);
       if (record.updatedAt > now && (folder !== dir || !stored)) {
         try {
-          fs.writeFileSync(file, String(now), { flag: 'wx', mode: 0o600 });
+          fs.writeFileSync(file, String(start), { flag: 'wx', mode: 0o600 });
         } catch (error) {
           if (error.code !== 'EEXIST') throw error;
         }
@@ -246,7 +254,7 @@ function scan(dir, base) {
       if (!directory(folder)) continue;
       for (const name of fs.readdirSync(folder)) {
         const match =
-          /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready|\.(?:[a-f0-9]{64}\.)?blocked|\.resolved|\.\d+\.(?:[a-f0-9]{64}\.)?blocked\.resolved|\.[a-f0-9]{64}\.first)?(\.rejected)?$/.exec(
+          /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.coverage|\.ready|\.(?:[a-f0-9]{64}\.)?blocked|\.resolved|\.\d+\.(?:[a-f0-9]{64}\.)?blocked\.resolved|\.[a-f0-9]{64}\.first)?(\.rejected)?$/.exec(
             name
           );
         if (!match) continue;
@@ -256,7 +264,7 @@ function scan(dir, base) {
         const file = path.join(folder, name);
         if (age > FRESH_MS) {
           try {
-            if (match[3]?.endsWith('.first')) fs.unlinkSync(file);
+            if (match[3] === '.coverage' || match[3]?.endsWith('.first')) fs.unlinkSync(file);
             else if (
               (match[3]?.endsWith('.blocked') || match[3]?.endsWith('.resolved')) &&
               !match[4] &&
@@ -267,7 +275,7 @@ function scan(dir, base) {
           } catch {
             /* expired regardless of cleanup */
           }
-        } else if (match[3]?.endsWith('.first')) {
+        } else if (match[3] === '.coverage' || match[3]?.endsWith('.first')) {
           continue;
         } else if (match[4]) {
           if (match[1] === base && match[3] === '.ready') rejected.add(time);
@@ -308,6 +316,42 @@ function scan(dir, base) {
     }
   }
   return { newest, ready, rejected, incomplete, blockers, acknowledgements };
+}
+
+// Bind the first validation to an immutable set before any per-blocker
+// writes. A retry may finish those writes but cannot add a later incident.
+function sealCoverage(dir, base, time, blockers) {
+  const name = base + '.' + time + '.coverage';
+  let saved = false;
+  for (const folder of folders(dir)) {
+    const file = path.join(folder, name);
+    if (!directory(folder)) {
+      try {
+        fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+      } catch {
+        continue;
+      }
+      if (!directory(folder)) continue;
+    }
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+      const tmp = file + '.' + require('node:crypto').randomUUID();
+      try {
+        fs.writeFileSync(tmp, JSON.stringify([...blockers]), { flag: 'wx', mode: 0o600 });
+        fs.linkSync(tmp, file);
+      } catch (error) {
+        if (error.code !== 'EEXIST') continue;
+      } finally {
+        fs.rmSync(tmp, { force: true });
+      }
+    }
+    if (!fs.lstatSync(file).isFile()) return false;
+    const entries = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!Array.isArray(entries)) return false;
+    const covered = new Set(entries);
+    for (const at of blockers) if (!covered.has(at)) return false;
+    saved = true;
+  }
+  return saved;
 }
 
 function observed(dir, base, branch) {
@@ -379,6 +423,7 @@ function inspectIncident(dir, base, branch) {
       }
       const current = readIncident(dir, base);
       if (current?.status !== 'READY' || current.updatedAt !== record.updatedAt) return undefined;
+      if (!sealCoverage(dir, base, record.updatedAt, blockers)) return undefined;
       // Publish READY last: interrupted coverage writes can be retried.
       if (record.updatedAt > newest) {
         for (const at of blockers) persist(dir, ack(record.updatedAt, at));
@@ -437,14 +482,24 @@ async function waitForMainHealth({
   const known = new Map([[base, current]]);
   for (let attempt = 1; attempt <= attempts; attempt++) {
     let tip;
+    let failedRestore = false;
     try {
       tip = readTip();
     } finally {
       // A failed fetch must not lose any remembered blocker after a state reset.
       for (const [oid, incident] of known) {
-        if (active(incident, oid)) remember(dir, incident);
+        if (active(incident, oid)) {
+          try {
+            remember(dir, incident);
+          } catch {
+            // A failed refresh must keep its original error. A different
+            // healthy base is independent of this tip's storage failure.
+            if (tip === oid) failedRestore = true;
+          }
+        }
       }
     }
+    if (failedRestore) return 'blocked';
     if (typeof tip !== 'string' || !BASE_OID.test(tip))
       throw new Error('Cannot resolve base during health check');
     let next = observed(dir, tip, branch);
