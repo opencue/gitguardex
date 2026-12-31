@@ -278,6 +278,7 @@ function scan(dir, base) {
   const rejected = new Set();
   const future = new Set();
   const ready = [];
+  const emergency = [];
   const blockers = new Set();
   const acknowledgements = new Set();
   const seals = new Map();
@@ -285,6 +286,7 @@ function scan(dir, base) {
   let newest = 0;
 
   let incomplete = false;
+  const otherTips = new Set();
   let inbox = [];
   try {
     if (directory(dir)) inbox = fs.readdirSync(dir);
@@ -292,6 +294,8 @@ function scan(dir, base) {
     incomplete = true;
   }
   for (const name of inbox) {
+    if (name.startsWith('incidents-')) otherTips.add(name.slice(10));
+    if (name.startsWith('.gx-incident-')) otherTips.add(name.slice(13).split('.')[0]);
     const hold =
       /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.((?:[a-f0-9]{64}\.)?blocked|(?:[a-f0-9]{64}\.)?pending|(?:ready|future)\.rejected|[a-f0-9]{64}\.first)$/.exec(
         name
@@ -309,6 +313,7 @@ function scan(dir, base) {
       else if (hold[3].endsWith('blocked')) {
         newest = Math.max(newest, time);
         blockers.add(time + '.' + hold[3]);
+        emergency.push(path.join(dir, name));
       } else if (hold[3] === 'ready.rejected') rejected.add(time);
       else if (hold[3] === 'future.rejected') future.add(time);
     }
@@ -317,6 +322,7 @@ function scan(dir, base) {
     try {
       if (!directory(folder)) continue;
       for (const name of fs.readdirSync(folder)) {
+        if (name.startsWith('incidents-')) otherTips.add(name.slice(10));
         const match =
           /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.pending|\.coverage|\.future|\.ready|\.(?:[a-f0-9]{64}\.)?blocked|\.resolved|\.\d+\.(?:[a-f0-9]{64}\.)?blocked\.resolved|\.[a-f0-9]{64}\.first)?(\.rejected)?$/.exec(
             name
@@ -387,6 +393,14 @@ function scan(dir, base) {
       incomplete = true;
     }
   }
+  if (!incomplete) {
+    for (const tip of otherTips) {
+      if (tip === base || !BASE_OID.test(tip)) continue;
+      const states = new Map();
+      const { entries, failure } = readReceipts(dir, tip, states, inbox);
+      if (!failure) pruneReceipts(dir, tip, states, entries);
+    }
+  }
   // Resolve the original timestamp once per blocker across both stores.
   for (const [name, valid] of receipts) {
     const [, timestamp, ...suffix] = name.split('.');
@@ -426,7 +440,7 @@ function scan(dir, base) {
     persist(dir, base + '.' + time + '.future.rejected');
     if (!ready.includes(time)) rejected.add(time);
   }
-  return { newest, ready, rejected, incomplete, blockers, acknowledgements, seals };
+  return { newest, ready, rejected, incomplete, blockers, acknowledgements, seals, emergency };
 }
 
 // Distinguish invalid seal contents from I/O failures. An unreadable
@@ -772,7 +786,7 @@ function replicate(dir, base, states) {
   if (failed) throw new Error('Cannot retain incident');
 }
 
-function decisions(dir, base, states, record, decision) {
+function readReceipts(dir, base, states, inbox) {
   // Read before writing: an already anchored future report must not create
   // a new receipt every time a different landing process sees it.
   const entries = [];
@@ -782,7 +796,7 @@ function decisions(dir, base, states, record, decision) {
     const folder = root ? path.join(root, 'incidents-' + base) : dir;
     try {
       if ((root && !directory(root)) || !directory(folder)) continue;
-      for (const entry of fs.readdirSync(folder)) {
+      for (const entry of (!root && inbox) || fs.readdirSync(folder)) {
         if (!root && !entry.startsWith(prefix)) continue;
         const name = root ? entry : entry.slice(prefix.length);
         const [id, rev, kind, stamp, ...extra] = name.split('.');
@@ -806,6 +820,47 @@ function decisions(dir, base, states, record, decision) {
       failure = error;
     }
   }
+  return { entries, failure };
+}
+
+// Never drop the first-seen anchor of a still published incident. A stale
+// mirror could otherwise start a fresh two-hour hold on every observation.
+function pruneReceipts(dir, base, states, entries, record) {
+  const cutoff = Date.now() - FRESH_MS;
+  const expired = new Set();
+  for (const [id, state] of states)
+    if (id !== record?.incidentId && [...state.variants.values()].every((at) => at < cutoff))
+      expired.add(id);
+  for (const entry of entries) if (entry.time >= cutoff) expired.delete(entry.id);
+  if (!expired.size) return;
+  for (const suffix of ['.incident', '.json']) {
+    const report = readIncident(dir, base, true, suffix, true);
+    if (report === undefined) return;
+    if (report) expired.delete(report.incidentId);
+  }
+  for (const id of expired) states.delete(id);
+  for (const { folder, name, id } of entries) {
+    if (!expired.has(id)) continue;
+    try {
+      if (folder === dir) fs.unlinkSync(path.join(folder, name));
+      else fs.rmdirSync(path.join(folder, name));
+    } catch {
+      // Only remove the immutable names from this scan.
+    }
+  }
+  if (!states.size)
+    for (const root of [...folders(dir), dir]) {
+      try {
+        if (directory(root)) fs.rmdirSync(path.join(root, 'incidents-' + base));
+      } catch {
+        // A concurrent publication or a read-only directory wins.
+      }
+    }
+}
+
+function decisions(dir, base, states, record, decision) {
+  const { entries, failure } = readReceipts(dir, base, states);
+  if (!failure) pruneReceipts(dir, base, states, entries, record);
   // An incomplete scan may preserve a blocker, never grant permission.
   if (record && (!failure || decision !== 'ready')) {
     const prior = states.get(record.incidentId);
@@ -833,6 +888,7 @@ function decisions(dir, base, states, record, decision) {
   const inbox = path.join(dir, 'incidents-' + base);
   for (const { folder, name, id, revision, kind, time } of entries) {
     const current = states.get(id);
+    if (!current) continue;
     if (folder !== dir && current.revision === revision && current.variants.get(kind) === time)
       continue;
     try {
@@ -1023,8 +1079,10 @@ function observed(dir, base, branch, history = new Map()) {
       if (
         snapshot &&
         ('incidentId' in snapshot || 'revision' in snapshot || 'resolves' in snapshot)
-      )
+      ) {
+        decisions(dir, base, history);
         return undefined;
+      }
       // Record the legacy denial before a damaged versioned store can interrupt the scan.
       retainObservation(dir, base, history, snapshot);
       const pending = ![...decisions(dir, base, history).values()].every(settled);
@@ -1169,6 +1227,17 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
       resolved = Math.max(resolved, time);
     }
   }
+  // Only a committed decision covering this snapshot can retire its inbox holds.
+  const retireEmergency = () => {
+    for (const file of snapshot.emergency) {
+      try {
+        fs.unlinkSync(file);
+      } catch {
+        // A read-only inbox will be retried on the next validated decision.
+      }
+    }
+  };
+  if (!incomplete && resolved > newest && !active(record, base)) retireEmergency();
   if (incomplete || record === undefined) return undefined;
   if (
     (!record || now - record.updatedAt > FRESH_MS) &&
@@ -1232,6 +1301,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
         for (const at of blockers) persist(dir, ack(record.updatedAt, at));
       }
       remember(dir, record);
+      retireEmergency();
     }
   }
   if (active(record, base) && repairOwner(record, branch)) return { ...record, status: 'EXEMPT' };
@@ -1289,16 +1359,17 @@ async function waitForMainHealth({
     let report;
     if (failedRestore) {
       // An incomplete restore cannot authorize a new seal or retire a hold.
+      const mirror = readIncident(dir, oid, true, '.json', true);
+      const journal = readIncident(dir, oid, true, '.incident', true);
       try {
-        report = retainPair(
-          dir,
-          oid,
-          history,
-          readIncident(dir, oid, true, '.json', true),
-          readIncident(dir, oid, true, '.incident', true)
-        );
+        report = retainObservation(dir, oid, history, mirror);
       } catch {
-        return undefined;
+        if (active(mirror, oid) && !('incidentId' in mirror)) report = mirror;
+      }
+      try {
+        retainObservation(dir, oid, history, journal);
+      } catch {
+        // Keep the independent mirror in memory even if the journal cannot spool.
       }
     } else report = observed(dir, oid, branch, history);
     if (!history.size || (report !== undefined && !active(report, oid))) return report;
