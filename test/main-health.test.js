@@ -2622,3 +2622,100 @@ test('a failed store scan still spools both halves of a conflicting pair', (t) =
   publishV2(dir, a, 2, 'READY');
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+test('a mismatched legacy mirror survives loss of both stores during a versioned wait', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  let polls = 0;
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    sleep: 0,
+    attempts: 2,
+    readTip() {
+      if (++polls === 1) {
+        // Keep the journal active while the legacy mirror changes.
+        writeIncident(dir);
+      } else {
+        cleanup(path.join(dir, 'observed'));
+        const key = require('node:crypto')
+          .createHash('sha256')
+          .update(path.resolve(dir))
+          .digest('hex');
+        cleanup(path.join(cache, 'gitguardex', 'health-' + key));
+        publishV2(dir, id, 2, 'READY');
+      }
+      return BASE;
+    }
+  });
+  assert.strictEqual(polls, 2);
+  assert.strictEqual(result, 'blocked');
+});
+
+test('an earlier legacy resolution survives cleanup while the versioned incident is pending', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  writeIncident(dir, { updatedAt: Date.now() - 10000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 1, 'RECHECK');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.incident'));
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+test('a split future revision keeps its first observation deadline', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  publishV2(dir, require('node:crypto').randomUUID(), 2, 'READY', { updatedAt: start + 3600000 });
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  now = start + 3600001;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  now = start + 7200001;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+test('unwritable approval replicas cannot suppress the inbox fallback for a later denial', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const first = require('node:crypto').randomUUID();
+  const second = require('node:crypto').randomUUID();
+  publishV2(dir, first, 1, 'RECHECK');
+  const key = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  let mock;
+  let poll = 0;
+  const third = require('node:crypto').randomUUID();
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    sleep: 0,
+    attempts: 3,
+    readTip() {
+      poll++;
+      if (poll === 1) publishV2(dir, second, 1, 'RECHECK');
+      else if (poll === 2) publishV2(dir, first, 2, 'READY');
+      else {
+        cleanup(path.join(dir, 'observed'));
+        cleanup(path.join(cache, 'gitguardex', 'health-' + key));
+        publishV2(dir, third, 1, 'RECHECK');
+        const mkdir = fs.mkdirSync;
+        mock = t.mock.method(fs, 'mkdirSync', (folder, ...args) => {
+          if (folder.startsWith(cache) || folder.startsWith(path.join(dir, 'observed')))
+            throw new Error('offline');
+          return mkdir(folder, ...args);
+        });
+      }
+      return BASE;
+    }
+  });
+  assert.strictEqual(result, 'blocked');
+  mock.mock.restore();
+  publishV2(dir, second, 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});

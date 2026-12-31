@@ -727,6 +727,7 @@ function track(states, id, revision, kind, observedAt) {
 }
 
 function replicate(dir, base, states) {
+  let failed = false;
   for (const [id, state] of states)
     for (const [kind, time] of state.variants) {
       let stored = false;
@@ -743,8 +744,10 @@ function replicate(dir, base, states) {
           /* consult the peer */
         }
       }
-      if (!stored) throw new Error('Cannot retain incident');
+      if (!stored) failed = true;
     }
+  // An unavailable approval replica must not prevent spooling later denials.
+  if (failed) throw new Error('Cannot retain incident');
 }
 
 function decisions(dir, base, states, record, decision) {
@@ -787,7 +790,7 @@ function decisions(dir, base, states, record, decision) {
       const rollback =
         prior?.revision === record.revision &&
         ((decision === 'future' && released(prior)) ||
-          (decision === 'ready' && prior.variants.has('future')));
+          ((decision === 'ready' || decision === 'partial') && prior.variants.has('future')));
       if (!rollback) {
         // For denials, measure the safety window from first observation.
         // An absent node may hold newer evidence even after a successful scan.
@@ -836,7 +839,11 @@ function retainObservation(dir, base, history, record) {
   if ('incidentId' in record) return;
   if (active(record, base)) {
     const updatedAt = blockerTime(dir, record, Date.now());
-    if (Date.now() - updatedAt <= FRESH_MS) remember(dir, { ...record, updatedAt });
+    if (Date.now() - updatedAt <= FRESH_MS) {
+      const hold = { ...record, updatedAt };
+      remember(dir, hold);
+      return hold;
+    }
   } else if (record.status === 'READY' && record.updatedAt > Date.now()) {
     persist(dir, base + '.' + record.updatedAt + '.future.rejected');
     blockerTime(dir, record, Date.now());
@@ -846,7 +853,7 @@ function retainObservation(dir, base, history, record) {
 function retainPair(dir, base, history, mirror, journal) {
   // A damaged replica must not prevent spooling the other publication.
   try {
-    retainObservation(dir, base, history, mirror);
+    return retainObservation(dir, base, history, mirror);
   } finally {
     retainObservation(dir, base, history, journal);
   }
@@ -862,12 +869,15 @@ function published(dir, base, branch, history, orphan) {
   const mirror = orphan ?? readIncident(dir, base, true, '.json', true);
   const record = journal ?? orphan;
   if (!validRevision(record)) {
-    retainObservation(dir, base, history, mirror);
-    return undefined;
+    return retainObservation(dir, base, history, mirror);
   }
   const ready = record.status === 'READY';
   const agrees = journal && mirror && JSON.stringify(mirror) === JSON.stringify(journal);
-  if (!agrees && journal) retainPair(dir, base, history, mirror, journal);
+  if (!agrees && journal) {
+    // Surface legacy evidence too: the versioned journal is already in history.
+    const legacy = retainPair(dir, base, history, mirror, journal);
+    if (legacy) return legacy;
+  }
   if (ready && (record.resolves !== record.incidentId || record.revision < 2)) return undefined;
   if (!ready && record.resolves !== undefined) {
     retainObservation(dir, base, history, record);
@@ -930,8 +940,7 @@ function published(dir, base, branch, history, orphan) {
     JSON.stringify(current) !== JSON.stringify(journal) ||
     JSON.stringify(copy) !== JSON.stringify(mirror)
   ) {
-    retainPair(dir, base, history, copy, current);
-    return undefined;
+    return retainPair(dir, base, history, copy, current);
   }
   if (expired) return { ...record, status: 'EXPIRED' };
   if (!ready)
@@ -961,17 +970,11 @@ function observed(dir, base, branch, history = new Map()) {
         return undefined;
       // Record the legacy denial before a damaged versioned store can interrupt the scan.
       retainObservation(dir, base, history, snapshot);
-      if (![...decisions(dir, base, history).values()].every(settled)) {
-        // Surface a concurrent legacy blocker to the waiter as well; the
-        // versioned denials already survive in its independent history.
-        if (active(snapshot, base)) {
-          const blocker = inspectIncident(dir, base, null, snapshot);
-          if (active(blocker, base)) return blocker;
-        }
-        return undefined;
-      }
+      const pending = ![...decisions(dir, base, history).values()].every(settled);
       const version = snapshot && identity(snapshot, snapshot[publication]);
-      const result = inspectIncident(dir, base, branch, snapshot);
+      // Record the independent legacy outcome even if a versioned hold
+      // still forbids landing. The two repairs can arrive in either order.
+      const result = inspectIncident(dir, base, pending ? null : branch, snapshot);
       if (result === undefined || active(result, base)) return result;
       // A cached approval, owner exemption and missing report all authorize
       // progress. Check the publication again after all evidence repairs.
@@ -986,7 +989,7 @@ function observed(dir, base, branch, history = new Map()) {
         retainObservation(dir, base, history, appeared);
         return undefined;
       }
-      if (![...decisions(dir, base, history).values()].every(settled)) return undefined;
+      if (pending || ![...decisions(dir, base, history).values()].every(settled)) return undefined;
       return result;
     });
   } catch {
