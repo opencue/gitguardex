@@ -70,6 +70,61 @@ function readGitDir(checkoutDir) {
 }
 
 /**
+ * @param {string} dir
+ * @param {string} parent
+ */
+function isAtOrBelow(dir, parent) {
+  if (dir.length !== parent.length && dir[parent.length] !== path.sep) return false;
+  const prefix = dir.slice(0, parent.length);
+  if (prefix === parent) return true;
+  // Case sensitivity varies by volume, even on the same host.
+  if (prefix.toLowerCase() !== parent.toLowerCase()) return false;
+  const a = fs.lstatSync(prefix, { bigint: true, throwIfNoEntry: false });
+  const b = fs.lstatSync(parent, { bigint: true, throwIfNoEntry: false });
+  return !!a && !!b && a.dev === b.dev && a.ino === b.ino;
+}
+
+/** Report only: unregistered directories may hold the last copy of local work.
+ * @param {string} repo
+ */
+function reportOrphans(repo) {
+  const checkout = fs.realpathSync(repo);
+  const roots = new Set();
+  for (const owner of ['.omx', '.omc']) {
+    const parent = path.join(checkout, owner);
+    if (fs.lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
+      const root = path.join(parent, 'agent-worktrees');
+      if (fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) roots.add(root);
+    }
+  }
+  if (!roots.size) return;
+  const result = require('../git').gitRun(repo, ['worktree', 'list', '--porcelain', '-z']);
+  if (!result.stdout.startsWith('worktree ')) throw new Error('Invalid git worktree list output');
+  // Skip the main checkout: only a linked checkout protects its whole subtree.
+  const registered = result.stdout.split('\0').slice(1)
+    .filter((field) => field.startsWith('worktree '))
+    .map((field) => path.normalize(field.slice('worktree '.length)));
+  const candidates = [...roots];
+  for (const dir of candidates) {
+    if (registered.some((worktree) => isAtOrBelow(dir, worktree))) continue;
+    if (!roots.has(dir) && !registered.some((worktree) => isAtOrBelow(worktree, dir))) {
+      console.log(`[gx] Possible orphan (kept, not registered): ${JSON.stringify(dir)}`);
+      continue;
+    }
+    // Only descend into groups on the way to a registered worktree.
+    try {
+      if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
+      if (fs.realpathSync(dir) !== dir) continue;
+      for (const child of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (child.isDirectory()) candidates.push(path.join(dir, child.name));
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+}
+
+/**
  * Find every git checkout under `roots` whose repository has linked worktrees:
  * main repositories (`.git` directory) and submodule checkouts (`.git` file
  * pointing into `.git/modules/...`). Linked worktrees themselves are never
@@ -77,13 +132,14 @@ function readGitDir(checkoutDir) {
  * directories are skipped, and results are deduplicated by git directory.
  *
  * @param {ReadonlyArray<string>} roots Directories to search.
- * @param {{ maxDepth?: number }} [options]
+ * @param {{ maxDepth?: number, onRepo?: (repo: string, hasWorktrees: boolean) => void }} [options]
  * @returns {string[]} Absolute checkout paths, sorted.
  */
 function discoverReposWithWorktrees(roots, options = {}) {
   const maxDepth = options.maxDepth ?? DEFAULT_DISCOVER_MAX_DEPTH;
   /** @type {Map<string, string>} git dir (real path) -> checkout path */
   const found = new Map();
+  const seen = new Set();
 
   /**
    * @param {string} dir
@@ -91,14 +147,19 @@ function discoverReposWithWorktrees(roots, options = {}) {
    */
   const walk = (dir, depth) => {
     const info = readGitDir(dir);
-    if (info && !info.linked && hasEntries(path.join(info.gitDir, 'worktrees'))) {
+    if (info && !info.linked) {
       let key = info.gitDir;
       try {
         key = fs.realpathSync(info.gitDir);
       } catch {
         // keep the unresolved path
       }
-      if (!found.has(key)) found.set(key, dir);
+      if (!seen.has(key)) {
+        seen.add(key);
+        const hasWorktrees = hasEntries(path.join(info.gitDir, 'worktrees'));
+        options.onRepo?.(dir, hasWorktrees);
+        if (hasWorktrees) found.set(key, dir);
+      }
     }
     if (depth >= maxDepth) return;
     let entries;
@@ -127,6 +188,7 @@ function discoverReposWithWorktrees(roots, options = {}) {
 }
 
 module.exports = {
+  reportOrphans,
   DEFAULT_DISCOVER_MAX_DEPTH,
   SKIP_DIR_NAMES,
   discoverReposWithWorktrees
