@@ -44,25 +44,24 @@ function directory(folder) {
 const publication = Symbol('publisher file version');
 const retained = Symbol('original blocker receipts');
 
-function readIncident(dir, base) {
+function fileVersion(fd) {
+  const stat = fs.fstatSync(fd, { bigint: true });
+  return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.birthtimeNs, stat.size].join(':');
+}
+
+function readIncident(dir, base, retry = true) {
   try {
     const file = path.join(dir, base + '.json');
     if (!fs.lstatSync(file).isFile()) return undefined;
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     let record;
     try {
-      record = JSON.parse(fs.readFileSync(fd, 'utf8'));
-      // Atomic replacement or a rewrite is a new publication even if the
-      // publisher's wall clock and all incident fields repeat.
-      const stat = fs.fstatSync(fd, { bigint: true });
-      record[publication] = [
-        stat.dev,
-        stat.ino,
-        stat.ctimeNs,
-        stat.mtimeNs,
-        stat.birthtimeNs,
-        record.signature
-      ].join(':');
+      const version = fileVersion(fd);
+      const data = fs.readFileSync(fd, 'utf8');
+      // Never combine bytes from one report with another report's metadata.
+      if (version !== fileVersion(fd)) return retry ? readIncident(dir, base, false) : undefined;
+      record = JSON.parse(data);
+      record[publication] = version + ':' + (record.signature ?? '');
     } finally {
       fs.closeSync(fd);
     }
@@ -256,6 +255,7 @@ function anchor(dir, record, now, id, start) {
 // not let a failed retry on one base hold a healthy replacement base.
 function scan(dir, base) {
   const damaged = new Set();
+  const receipts = new Map();
   const rejected = new Set();
   const future = new Set();
   const ready = [];
@@ -335,16 +335,13 @@ function scan(dir, base) {
           if (match[1] !== base) continue;
           // A damaged blocker still holds its own timestamp, not later resolutions.
           if (match[3]?.endsWith('.blocked')) {
-            let valid = false;
-            try {
-              valid = receipt(file, time);
-            } catch {
-              /* treat as damaged */
-            }
-            const at = valid ? time : blockerTime(dir, { base, updatedAt: time }, Date.now());
-            if (Date.now() - at <= FRESH_MS) {
-              newest = Math.max(newest, at);
-              blockers.add(at + match[3]);
+            if (!receipts.get(name)) {
+              try {
+                receipts.set(name, receipt(file, time));
+              } catch {
+                // A failed read is not evidence that the clock is wrong.
+                incomplete = true;
+              }
             }
           } else if (receipt(file, time)) ready.push(time);
         } else if (age < 0) {
@@ -363,6 +360,17 @@ function scan(dir, base) {
       }
     } catch {
       incomplete = true;
+    }
+  }
+  // Resolve the original timestamp once per blocker across both stores.
+  for (const [name, valid] of receipts) {
+    const [, timestamp, ...suffix] = name.split('.');
+    const time = Number(timestamp);
+    if (!valid && incomplete && time > Date.now()) continue;
+    const at = valid ? time : blockerTime(dir, { base, updatedAt: time }, Date.now());
+    if (Date.now() - at <= FRESH_MS) {
+      newest = Math.max(newest, at);
+      blockers.add(at + '.' + suffix.join('.'));
     }
   }
   // A broken seal cannot be broadened on replay. Only deny its own
@@ -598,6 +606,7 @@ function serialized(run) {
 // A concurrent repair committed after the snapshot remains untouched.
 function priorDecisions(dir, base) {
   const prior = [];
+  let complete = true;
   for (const folder of folders(dir)) {
     try {
       if (!directory(folder)) continue;
@@ -612,26 +621,34 @@ function priorDecisions(dir, base) {
           prior.push({ folder, name, time });
       }
     } catch {
-      /* the other store may still contain the decision */
+      complete = false;
     }
   }
-  return prior;
+  return { prior, complete };
 }
 
-function invalidateRepeat(dir, record, prior) {
+function invalidateRepeat(dir, record, { prior, complete }) {
   const key = record.updatedAt + '.' + identity(record, record[publication]) + '.blocked';
   for (const { folder, name, time } of prior) {
     if (time <= record.updatedAt) continue;
     const prefix = record.base + '.' + time;
     try {
-      if (
-        name === prefix + '.' + key + '.resolved' ||
-        (name === prefix + '.coverage' && readCoverage(path.join(folder, name))?.has(key))
-      )
-        persist(dir, prefix + '.ready.rejected');
+      if (name === prefix + '.coverage') {
+        const seal = readCoverage(path.join(folder, name));
+        if (!seal) complete = false;
+        if (!seal?.has(key)) continue;
+      } else if (name !== prefix + '.' + key + '.resolved') continue;
+      persist(dir, prefix + '.ready.rejected');
     } catch {
-      /* a missing copy cannot authorize progress */
+      complete = false;
     }
+  }
+  if (!complete) {
+    // When even the prior decision set is hidden, an identical publication
+    // may be a recurrence. Only add an independent denial if still live.
+    const live = readIncident(dir, record.base);
+    if (active(live, record.base) && live[publication] === record[publication])
+      remember(dir, { ...record, [publication]: require('node:crypto').randomUUID() });
   }
 }
 
@@ -802,7 +819,11 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
         return undefined;
       }
       if (!sealCoverage(dir, base, record.updatedAt, blockers))
-        return resolved > newest ? { base, status: 'READY', updatedAt: resolved } : undefined;
+        return resolved > newest
+          ? { base, status: 'READY', updatedAt: resolved }
+          : newest
+            ? missing()
+            : undefined;
       // Publish READY last: interrupted coverage writes can be retried.
       if (record.updatedAt > newest) {
         for (const at of blockers) persist(dir, ack(record.updatedAt, at));

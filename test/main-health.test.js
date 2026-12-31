@@ -1876,3 +1876,102 @@ test('an uncovered replay keeps polling for a subsequent repair', async (t) => {
   );
   assert.strictEqual(polls, 2);
 });
+test('rewriting before the metadata sample cannot mix blocker and READY versions', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir, { updatedAt: Date.now() - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  let busy = true;
+  denyLock(t, () => busy);
+  const read = fs.readFileSync;
+  let approved;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    const data = read(file, ...args);
+    if (busy && typeof file === 'number') {
+      busy = false;
+      writeIncident(dir, { status: 'READY' });
+      approved = !mainBlocked(BASE, 'ordinary', dir);
+    }
+    return data;
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.strictEqual(approved, true);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('hidden decisions cannot release an identical contended recurrence', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  const stat = fs.fstatSync;
+  t.mock.method(fs, 'fstatSync', (fd, opts) =>
+    opts?.bigint ? { dev: 1n, ino: 2n, ctimeNs: 3n, mtimeNs: 4n } : stat(fd, opts)
+  );
+  writeIncident(dir, { updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY', updatedAt: now });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  writeIncident(dir, { updatedAt: now - 1000 });
+  const lock = denyLock(t);
+  const list = t.mock.method(fs, 'readdirSync', () => {
+    throw new Error('offline');
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  lock.mock.restore();
+  list.mock.restore();
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('transient receipt failure cannot mint a synthetic rollback blocker', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  Date.now.mock.mockImplementation(() => now - 2000);
+  const read = fs.readFileSync;
+  const mock = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (String(file).startsWith(dir) && String(file).endsWith('.blocked'))
+      throw new Error('offline');
+    return read(file, ...args);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  Date.now.mock.mockImplementation(() => now + 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('an interrupted uncovered repair keeps polling for a new decision', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  writeIncident(dir, { status: 'READY', updatedAt: now - 1000 });
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to.endsWith('.resolved')) throw new Error('interrupted');
+    return rename(from, to);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  writeIncident(dir, { updatedAt: now - 2000 });
+  let polls = 0;
+  assert.strictEqual(
+    await waitForMainHealth({
+      dir,
+      base: BASE,
+      sleep: 0,
+      attempts: 2,
+      readTip() {
+        writeIncident(dir, { status: 'READY', updatedAt: ++polls === 1 ? now - 1000 : now });
+        return BASE;
+      }
+    }),
+    'proceed'
+  );
+  assert.strictEqual(polls, 2);
+});
