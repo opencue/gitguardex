@@ -1301,3 +1301,60 @@ test('a coarse file clock cannot revive an earlier acknowledgement', (t) => {
   Date.now.mock.mockImplementation(() => now + 1000);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('rollback resolution remains valid when the earlier approval is replayed', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  Date.now.mock.mockImplementation(() => now - 2000);
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now - 1000);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  Date.now.mock.mockImplementation(() => now);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('the monitor still admits READY and the repair owner without flock', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const original = fs.existsSync;
+  t.mock.method(fs, 'existsSync', (file) => file !== '/usr/bin/flock' && original(file));
+  const owner = 'agent/me/main-health-repair-123';
+  writeIncident(dir, { owner, updatedAt: Date.now() - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.strictEqual(mainBlocked(BASE, owner, dir), false);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a rejected replay restores the original seal before the only copy disappears', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY' });
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to.endsWith('.resolved')) throw new Error('interrupted');
+    return rename(from, to);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  const name = BASE + '.' + now + '.coverage';
+  const file = path.join(dir, 'observed', name);
+  fs.unlinkSync(file);
+  writeIncident(dir, { updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), []);
+  const id = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  fs.unlinkSync(path.join(cache, 'gitguardex', 'health-' + id, name));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});

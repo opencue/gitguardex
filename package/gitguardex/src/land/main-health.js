@@ -156,7 +156,10 @@ function identity({ base, updatedAt, status, owner, kind }, version) {
 
 function remember(dir, record) {
   if (record[retained]) {
-    for (const name of record[retained]) persist(dir, record.base + '.' + name);
+    for (const name of record[retained]) {
+      if (Date.now() - Number(name.split('.')[0]) <= FRESH_MS)
+        persist(dir, record.base + '.' + name);
+    }
     return;
   }
   persist(
@@ -334,7 +337,6 @@ function sealCoverage(dir, base, time, blockers) {
     const entries = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!Array.isArray(entries)) return false;
     const covered = new Set(entries);
-    for (const at of blockers) if (!covered.has(at)) return false;
     if (snapshot && (snapshot.size !== covered.size || entries.some((at) => !snapshot.has(at))))
       return false;
     snapshot = covered;
@@ -366,6 +368,8 @@ function sealCoverage(dir, base, time, blockers) {
     if (fs.readFileSync(file, 'utf8') !== contents) return false;
     saved = true;
   }
+  // A rejected replay must also restore the original (narrower) seal.
+  if (snapshot) for (const at of blockers) if (!snapshot.has(at)) return false;
   return saved;
 }
 
@@ -373,6 +377,16 @@ function sealCoverage(dir, base, time, blockers) {
 // GX processes, not the network refresh or the sleep between polls. The fd
 // stays open in the parent and the kernel releases it on exit, even on crash.
 function serialized(run) {
+  if (typeof process.getuid !== 'function' || !fs.existsSync('/usr/bin/flock')) {
+    const name = path.join(os.homedir(), '.gx-main-health.exclusive');
+    const handle = fs.openSync(name, 'wx', 0o600);
+    try {
+      return run();
+    } finally {
+      fs.closeSync(handle);
+      fs.unlinkSync(name);
+    }
+  }
   const fd = fs.openSync(
     path.join(os.homedir(), '.gx-main-health.lock'),
     fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
@@ -426,7 +440,14 @@ function inspectIncident(dir, base, branch) {
     record = null;
   }
   const { newest, ready, rejected, incomplete, blockers, acknowledgements } = scan(dir, base);
-  if (record === undefined || incomplete) return undefined;
+  if (record === undefined) return undefined;
+  if (incomplete) {
+    // A hidden store can contain a previous approval of this same coarse
+    // file version. Preserve a new observation that no old seal can cover.
+    if (active(record, base))
+      remember(dir, { ...record, [publication]: require('node:crypto').randomUUID() });
+    return undefined;
+  }
   // Wall time alone cannot order observations across a clock rollback.
   // A cached READY only covers blockers actually seen during that check.
   const missing = () => ({
@@ -435,7 +456,7 @@ function inspectIncident(dir, base, branch) {
     updatedAt: newest,
     owner: 'unknown',
     kind: 'missing update',
-    [retained]: [...blockers].filter((name) => name.startsWith(newest + '.'))
+    [retained]: [...blockers]
   });
   const ack = (time, blocked) => base + '.' + time + '.' + blocked + '.resolved';
   let resolved = 0;
@@ -457,7 +478,13 @@ function inspectIncident(dir, base, branch) {
     if ([...blockers].every((at) => acknowledgements.has(ack(time, at))))
       resolved = Math.max(resolved, time);
   }
-  if (!active(record, base) && resolved > newest && resolved > (record?.updatedAt ?? 0))
+  if (
+    !active(record, base) &&
+    resolved > newest &&
+    (resolved > (record?.updatedAt ?? 0) ||
+      ready.includes(record?.updatedAt) ||
+      rejected.has(record?.updatedAt))
+  )
     return { base, status: 'READY', updatedAt: resolved };
   if (record) {
     const age = Date.now() - record.updatedAt;
@@ -475,7 +502,8 @@ function inspectIncident(dir, base, branch) {
       }
       const current = readIncident(dir, base);
       if (current?.status !== 'READY' || current.updatedAt !== record.updatedAt) return undefined;
-      if (!sealCoverage(dir, base, record.updatedAt, blockers)) return undefined;
+      if (!sealCoverage(dir, base, record.updatedAt, blockers))
+        return resolved > newest ? { base, status: 'READY', updatedAt: resolved } : undefined;
       // Publish READY last: interrupted coverage writes can be retried.
       if (record.updatedAt > newest) {
         for (const at of blockers) persist(dir, ack(record.updatedAt, at));
