@@ -742,3 +742,37 @@ test('clock rollback and loss of primary storage retain a validated blocker', (t
   Date.now.mock.mockImplementation(() => now + 1000);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('a validated resolution survives coarse file times, cleanup, and clock rollback', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { updatedAt: now - 10000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY', updatedAt: now });
+  const file = path.join(dir, BASE + '.json');
+  const coarse = new Date(now - 2000);
+  fs.utimesSync(file, coarse, coarse);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  fs.unlinkSync(file);
+  Date.now.mock.mockImplementation(() => now - 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a redirected observation folder cannot hide a blocker after cleanup', (t) => {
+  const dir = makeDir();
+  const outside = makeDir();
+  t.after(() => {
+    cleanup(dir);
+    cleanup(outside);
+  });
+  fs.symlinkSync(outside, path.join(dir, 'observed'), 'junction');
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.deepEqual(fs.readdirSync(outside), []);
+});

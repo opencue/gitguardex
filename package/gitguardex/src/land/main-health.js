@@ -45,12 +45,9 @@ function readIncident(dir, base) {
   try {
     const file = path.join(dir, base + '.json');
     if (!fs.lstatSync(file).isFile()) return undefined;
-    // Tie the timestamp check to the same inode as the JSON. A report
-    // postdating its publication cannot mature while both stores are down.
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
-    let record, published;
+    let record;
     try {
-      published = Math.ceil(fs.fstatSync(fd).mtimeMs);
       record = JSON.parse(fs.readFileSync(fd, 'utf8'));
     } finally {
       fs.closeSync(fd);
@@ -62,12 +59,6 @@ function readIncident(dir, base) {
       (record.kind !== undefined && typeof record.kind !== 'string') ||
       !Number.isSafeInteger(record.updatedAt) ||
       record.updatedAt <= 0
-    )
-      return undefined;
-    if (
-      record.status === 'READY' &&
-      record.updatedAt > published &&
-      Date.now() - record.updatedAt <= FRESH_MS
     )
       return undefined;
     return record;
@@ -87,6 +78,7 @@ function quarantine(file) {
 // A marker is immutable; independent waiters never replace a newer observation.
 function persist(dir, name) {
   directory(dir);
+  const at = Date.now();
   let failure;
   let stored = false;
   for (const folder of folders(dir)) {
@@ -95,6 +87,24 @@ function persist(dir, name) {
       if (!directory(folder)) continue;
       const file = path.join(folder, name);
       const old = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!name.endsWith('.rejected')) {
+        // Commit the observation time atomically. Directory mtime can be coarse
+        // or change during cleanup, and is not proof of when a tip was checked.
+        if (old?.isFile() && receipt(file, Number(name.split('.')[1]))) {
+          stored = true;
+          continue;
+        }
+        if (old && !old.isFile()) quarantine(file);
+        const tmp = file + '.' + require('node:crypto').randomUUID();
+        fs.writeFileSync(tmp, String(at), { flag: 'wx', mode: 0o600 });
+        try {
+          fs.renameSync(tmp, file);
+        } finally {
+          fs.rmSync(tmp, { force: true });
+        }
+        stored = true;
+        continue;
+      }
       if (old?.isDirectory()) {
         stored = true;
         continue;
@@ -109,6 +119,13 @@ function persist(dir, name) {
   if (!stored) throw failure || new Error('Cannot persist health evidence');
 }
 
+function receipt(file, time) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.size > 16) return false;
+  const seen = Number(fs.readFileSync(file, 'utf8'));
+  return Number.isSafeInteger(seen) && seen >= time && seen - time <= FRESH_MS;
+}
+
 function remember(dir, record) {
   persist(
     dir,
@@ -118,7 +135,24 @@ function remember(dir, record) {
 
 // Scan even if the primary JSON is unreadable: future markers cannot become
 // valid just because another tip or an invalid report hid them on the first poll.
+const pendingRejections = new Map();
+
+function rejectFuture(dir, base, time) {
+  const key = base + '.' + time + '.ready.rejected';
+  const id = path.join(dir, key);
+  pendingRejections.set(id, { dir, key, time });
+  persist(dir, key);
+  pendingRejections.delete(id);
+}
+
 function scan(dir, base) {
+  for (const [id, pending] of pendingRejections) {
+    if (Date.now() - pending.time > FRESH_MS) pendingRejections.delete(id);
+    else if (pending.dir === dir) {
+      persist(dir, pending.key);
+      pendingRejections.delete(id);
+    }
+  }
   const rejected = new Set();
   const ready = [];
   let newest = 0;
@@ -131,21 +165,27 @@ function scan(dir, base) {
         );
       if (!match) continue;
       const time = Number(match[2]);
+      if (!Number.isSafeInteger(time) || time <= 0) continue;
       const age = Date.now() - time;
       const file = path.join(folder, name);
       if (age > FRESH_MS) {
         try {
-          fs.rmdirSync(file);
+          if (
+            (match[3] === '.blocked' || match[3] === '.resolved') &&
+            !match[4] &&
+            receipt(file, time)
+          )
+            fs.unlinkSync(file);
+          else fs.rmdirSync(file);
         } catch {
           /* expired regardless of cleanup */
         }
       } else if (match[4]) {
         if (match[1] === base && match[3] === '.ready') rejected.add(time);
-      } else if (match[3] === '.blocked') {
-        // Only previously validated blockers have this suffix. Keep them
-        // through a clock rollback; an unverified timestamp is not a release.
-        if (match[1] === base && fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory())
-          newest = Math.max(newest, time);
+      } else if (match[3] === '.blocked' || match[3] === '.resolved') {
+        if (match[1] !== base || !receipt(file, time)) continue;
+        if (match[3] === '.blocked') newest = Math.max(newest, time);
+        else if (age >= 0) ready.push(time);
       } else if (age < 0) {
         try {
           fs.rmdirSync(file);
@@ -158,9 +198,6 @@ function scan(dir, base) {
             }
           }
         }
-      } else if (match[1] === base && match[3] === '.resolved') {
-        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-        if (stat?.isDirectory() && time <= Math.ceil(stat.mtimeMs)) ready.push(time);
       }
     }
   }
@@ -180,17 +217,18 @@ function observed(dir, base, branch) {
 
 function inspectIncident(dir, base, branch) {
   const record = directory(dir) ? readIncident(dir, base) : null;
+  if (record && active(record, base) && record.updatedAt <= Date.now()) remember(dir, record);
+  if (record?.status === 'READY' && record.updatedAt > Date.now()) {
+    rejectFuture(dir, base, record.updatedAt);
+    return undefined;
+  }
   const { newest, resolved, rejected } = scan(dir, base);
   if (record === undefined) return undefined;
   if (record) {
     const age = Date.now() - record.updatedAt;
-    if (age < 0) {
-      if (record.status === 'READY')
-        persist(dir, base + '.' + record.updatedAt + '.ready.rejected');
-      return undefined;
-    }
-    if (age <= FRESH_MS) {
-      if (record.status === 'READY' && rejected.has(record.updatedAt)) return undefined;
+    if (age < 0) return undefined;
+    if (age <= FRESH_MS && record.status === 'READY') {
+      if (rejected.has(record.updatedAt)) return undefined;
       remember(dir, record);
     }
   }
