@@ -179,7 +179,11 @@ function blockerTime(dir, record, now) {
       /* the independent copy may still be readable */
     }
   }
-  if (!stored && record.updatedAt > now) throw new Error('Cannot anchor future blocker');
+  if (!stored && record.updatedAt > now) {
+    // When both stores are down, preserve at least a bounded emergency hold.
+    remember(dir, { base: record.base, status: 'MAIN_BLOCKED', updatedAt: now });
+    throw new Error('Cannot anchor future report');
+  }
   return first;
 }
 
@@ -238,8 +242,16 @@ function scan(dir, base) {
       } else if (match[3] === '.blocked' || match[3] === '.resolved') {
         if (match[1] !== base) continue;
         // A damaged blocker still holds its own timestamp, not later resolutions.
-        if (match[3] === '.blocked') newest = Math.max(newest, time);
-        else if (age >= 0 && receipt(file, time)) ready.push(time);
+        if (match[3] === '.blocked') {
+          let valid = false;
+          try {
+            valid = receipt(file, time);
+          } catch {
+            /* treat as damaged */
+          }
+          const at = valid ? time : blockerTime(dir, { base, updatedAt: time }, Date.now());
+          if (Date.now() - at <= FRESH_MS) newest = Math.max(newest, at);
+        } else if (receipt(file, time)) ready.push(time);
       } else if (age < 0) {
         try {
           fs.rmdirSync(file);
@@ -255,9 +267,7 @@ function scan(dir, base) {
       }
     }
   }
-  let resolved = 0;
-  for (const time of ready) if (!rejected.has(time)) resolved = Math.max(resolved, time);
-  return { newest, resolved, rejected };
+  return { newest, ready, rejected };
 }
 
 function observed(dir, base, branch) {
@@ -270,8 +280,9 @@ function observed(dir, base, branch) {
 }
 
 function inspectIncident(dir, base, branch) {
-  const record = directory(dir) ? readIncident(dir, base) : null;
+  let record = directory(dir) ? readIncident(dir, base) : null;
   const now = Date.now();
+  const publishedAt = record?.updatedAt;
   if (record && active(record, base)) {
     // An untrusted future date may not extend a hold beyond the freshness window.
     record.updatedAt = blockerTime(dir, record, now);
@@ -288,15 +299,23 @@ function inspectIncident(dir, base, branch) {
         return false;
       }
     });
-    if (!validated) persist(dir, key + '.ready.rejected');
-    return undefined;
+    if (validated) return undefined;
+    persist(dir, key + '.ready.rejected');
+    if (now - blockerTime(dir, record, now) <= FRESH_MS) return undefined;
+    record = null;
   }
-  const { newest, resolved, rejected } = scan(dir, base);
+  const { newest, ready, rejected } = scan(dir, base);
   if (record === undefined) return undefined;
-  // A live blocker from the publisher wins over cached READY across rollback.
-  if (active(record, base) && resolved >= newest && resolved > record.updatedAt) {
-    record.updatedAt = resolved;
-    remember(dir, record);
+  let resolved = 0;
+  for (const time of new Set(ready)) {
+    if (rejected.has(time)) continue;
+    if (active(record, base) && time > record.updatedAt) {
+      // Only invalidate a pre-rollback resolution if the publisher still
+      // reports this incident after we observed the competing receipt.
+      const current = readIncident(dir, base);
+      if (!active(current, base) || current.updatedAt !== publishedAt) return undefined;
+      persist(dir, base + '.' + time + '.ready.rejected');
+    } else if (time <= now) resolved = Math.max(resolved, time);
   }
   if (resolved > newest && resolved > (record?.updatedAt ?? 0))
     return { base, status: 'READY', updatedAt: resolved };
@@ -304,7 +323,10 @@ function inspectIncident(dir, base, branch) {
     const age = Date.now() - record.updatedAt;
     if (age < 0) return undefined;
     if (age <= FRESH_MS && record.status === 'READY') {
-      if (rejected.has(record.updatedAt)) return undefined;
+      if (rejected.has(record.updatedAt)) {
+        if (now - blockerTime(dir, record, now) <= FRESH_MS) return undefined;
+        return newest ? { base, status: 'MAIN_BLOCKED', updatedAt: newest } : null;
+      }
       remember(dir, record);
     }
   }

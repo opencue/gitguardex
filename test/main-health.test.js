@@ -908,3 +908,51 @@ test('clock recovery cannot resolve a blocker published during rollback', (t) =>
   writeIncident(dir, { status: 'READY' });
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+
+test('rollback evidence survives removal of the report before recovery', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  Date.now.mock.mockImplementation(() => now - 1000);
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  Date.now.mock.mockImplementation(() => now + 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('far-future READY and damaged future markers do not hold forever', (t) => {
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (const report of [true, false]) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    const updatedAt = now + 86400000;
+    if (report) writeIncident(dir, { status: 'READY', updatedAt });
+    else {
+      const folder = path.join(dir, 'observed');
+      fs.mkdirSync(folder);
+      fs.writeFileSync(path.join(folder, BASE + '.' + updatedAt + '.blocked'), '');
+    }
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    Date.now.mock.mockImplementation(() => now + 7200001);
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    Date.now.mock.mockImplementation(() => now);
+  }
+});
+
+test('a future blocker falls back to the inbox when both stores fail', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir, { updatedAt: Date.now() + 86400000 });
+  const mock = t.mock.method(fs, 'mkdirSync', () => {
+    throw new Error('read-only');
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
