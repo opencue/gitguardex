@@ -696,22 +696,24 @@ function validRevision(record) {
   );
 }
 
-function track(states, id, revision, kind) {
+function track(states, id, revision, kind, time) {
   const prior = states.get(id);
-  if (!prior || prior.revision < revision) states.set(id, { revision, variants: new Set([kind]) });
-  else if (prior.revision === revision) prior.variants.add(kind);
+  if (!prior || prior.revision < revision)
+    states.set(id, { revision, variants: new Map([[kind, time]]) });
+  else if (prior.revision === revision)
+    prior.variants.set(kind, Math.min(time, prior.variants.get(kind) ?? time));
 }
 
 function replicate(dir, base, states) {
   for (const [id, state] of states)
-    for (const kind of state.variants) {
+    for (const [kind, time] of state.variants) {
       let stored = false;
       for (const root of folders(dir)) {
         try {
           if (!directory(root)) fs.mkdirSync(root, { recursive: true, mode: 0o700 });
           const folder = path.join(root, 'incidents-' + base);
           if (!directory(folder)) fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-          const entry = path.join(folder, id + '.' + state.revision + '.' + kind);
+          const entry = path.join(folder, id + '.' + state.revision + '.' + kind + '.' + time);
           if (!directory(entry)) fs.mkdirSync(entry, { recursive: true, mode: 0o700 });
           stored ||= directory(entry);
         } catch {
@@ -726,29 +728,43 @@ function decisions(dir, base, states, record, decision) {
   // Retain a denial even if enumeration fails, but never mint an approval
   // until both stores have been inspected.
   if (record && decision !== 'ready' && decision !== 'future') {
-    track(states, record.incidentId, record.revision, decision);
+    track(
+      states,
+      record.incidentId,
+      record.revision,
+      decision,
+      Math.min(Date.now(), record.updatedAt)
+    );
     replicate(dir, base, states);
   }
   for (const root of folders(dir)) {
     const folder = path.join(root, 'incidents-' + base);
     if (!directory(root) || !directory(folder)) continue;
     for (const name of fs.readdirSync(folder)) {
-      const [id, rev, kind, ...extra] = name.split('.');
+      const [id, rev, kind, stamp, ...extra] = name.split('.');
       const revision = Number(rev);
       if (
         extra.length ||
+        !Number.isSafeInteger(Number(stamp)) ||
+        Number(stamp) <= 0 ||
         !validRevision({ incidentId: id, revision }) ||
         !/^(?:ready|future|[a-f0-9]{64})$/.test(kind) ||
         !directory(path.join(folder, name))
       )
         throw new Error('Invalid incident receipt');
-      track(states, id, revision, kind);
+      track(states, id, revision, kind, Number(stamp));
     }
   }
   if (record) {
     const prior = states.get(record.incidentId);
     if (!(decision === 'future' && prior?.revision === record.revision && released(prior)))
-      track(states, record.incidentId, record.revision, decision);
+      track(
+        states,
+        record.incidentId,
+        record.revision,
+        decision,
+        Math.min(Date.now(), record.updatedAt)
+      );
   }
   replicate(dir, base, states);
   return states;
@@ -758,16 +774,35 @@ function released(state) {
   return state.variants.size === 1 && state.variants.has('ready');
 }
 
+function settled(state) {
+  return (
+    released(state) || [...state.variants.values()].every((time) => Date.now() - time > FRESH_MS)
+  );
+}
+
+function retainMirror(dir, base, history, mirror) {
+  if (!active(mirror, base)) return;
+  if (validRevision(mirror)) decisions(dir, base, history, mirror, identity(mirror));
+  else if (!('incidentId' in mirror)) {
+    const updatedAt = blockerTime(dir, mirror, Date.now());
+    if (Date.now() - updatedAt <= FRESH_MS) remember(dir, { ...mirror, updatedAt });
+  }
+}
+
 // The monitor is the only writer. A terminal READY is a receipt for its own
 // incident, never for a timestamp. The JSON mirror is committed last.
 function published(dir, base, branch, history) {
   const journal = readIncident(dir, base, true, '.incident', true);
-  if (journal === null)
-    return [...decisions(dir, base, history).values()].every(released) ? null : undefined;
+  if (journal === null) {
+    if ([...decisions(dir, base, history).values()].every(settled)) return null;
+    retainMirror(dir, base, history, readIncident(dir, base, true, '.json', true));
+    return undefined;
+  }
   if (!validRevision(journal)) return undefined;
   const ready = journal.status === 'READY';
   const mirror = readIncident(dir, base, true, '.json', true);
   const agrees = mirror && JSON.stringify(mirror) === JSON.stringify(journal);
+  if (!agrees) retainMirror(dir, base, history, mirror);
   if (ready && (!agrees || journal.resolves !== journal.incidentId || journal.revision < 2))
     return undefined;
   const decision = !ready ? identity(journal) : journal.updatedAt > Date.now() ? 'future' : 'ready';
@@ -781,7 +816,7 @@ function published(dir, base, branch, history) {
     !own.variants.has(decision)
   )
     return undefined;
-  if (ready || repairOwner(journal, branch)) {
+  if (ready || settled(own) || repairOwner(journal, branch)) {
     const legacy = scan(dir, base);
     if (legacy.incomplete) return undefined;
     if (legacy.newest) {
@@ -789,13 +824,27 @@ function published(dir, base, branch, history) {
       if (older === undefined || active(older, base)) return undefined;
     }
     for (const [id, state] of states)
-      if (id !== journal.incidentId && !released(state)) return undefined;
+      if (id !== journal.incidentId && !settled(state)) return undefined;
   }
   if (!ready && journal.resolves !== undefined) return undefined;
   const current = readIncident(dir, base, true, '.incident', true);
-  if (!current || JSON.stringify(current) !== JSON.stringify(journal)) return undefined;
-  if (ACTIVE.has(journal.status) && repairOwner(journal, branch))
-    return { ...journal, status: 'EXEMPT' };
+  const copy = readIncident(dir, base, true, '.json', true);
+  if (
+    !current ||
+    JSON.stringify(current) !== JSON.stringify(journal) ||
+    JSON.stringify(copy) !== JSON.stringify(journal)
+  ) {
+    retainMirror(dir, base, history, copy);
+    if (validRevision(current) && active(current, base))
+      decisions(dir, base, history, current, identity(current));
+    return undefined;
+  }
+  if (!ready)
+    return {
+      ...journal,
+      updatedAt: own.variants.get(decision),
+      status: ACTIVE.has(journal.status) && repairOwner(journal, branch) ? 'EXEMPT' : journal.status
+    };
   return journal;
 }
 
@@ -851,7 +900,7 @@ function observed(dir, base, branch, history = new Map()) {
 }
 
 function inspectIncident(dir, base, branch, initial, retry = false) {
-  let record = initial;
+  let record = initial && { ...initial };
   const now = Date.now();
   if (record && active(record, base)) {
     // An untrusted future date may not extend a hold beyond the freshness window.
@@ -1016,7 +1065,7 @@ function mainBlocked(base, branch, dir = defaultDir()) {
 function active(incident, base) {
   if (!incident || incident.base !== base) return false;
   if (!ACTIVE.has(incident.status)) return false;
-  return !!incident.incidentId || Date.now() - incident.updatedAt <= FRESH_MS;
+  return Date.now() - incident.updatedAt <= FRESH_MS;
 }
 
 async function waitForMainHealth({
@@ -1045,7 +1094,7 @@ async function waitForMainHealth({
   if (!active(current, base)) return 'proceed';
   log(`main health: ${base.slice(0, 12)} is ${current.status} (${current.kind}, ${current.owner})`);
 
-  const known = new Map([[base, current]]);
+  const known = new Map(current.incidentId ? [] : [[base, current]]);
   for (let attempt = 1; attempt <= attempts; attempt++) {
     let tip;
     let failedRestore = false;
@@ -1078,11 +1127,10 @@ async function waitForMainHealth({
     let next = observe(tip);
     // Missing or unreadable data for a known incident is not proof of resolution.
     const prior = known.get(tip);
-    if (prior?.incidentId && !next?.incidentId) next = prior;
     if (failedRestore || next === undefined) return 'blocked';
     if (
       next?.status !== 'EXEMPT' &&
-      !prior?.incidentId &&
+      !next?.incidentId &&
       active(prior, tip) &&
       (!next ||
         next.updatedAt < prior.updatedAt ||
@@ -1094,7 +1142,7 @@ async function waitForMainHealth({
     if (!next.incidentId && prior) {
       next[superseded] = [...new Set([...(prior[superseded] ?? []), ...(next[superseded] ?? [])])];
     }
-    known.set(tip, next);
+    if (!next.incidentId) known.set(tip, next);
     if (tip !== base) {
       base = tip;
       log(`main health: ${base.slice(0, 12)} is ${next.status} (${next.kind}, ${next.owner})`);

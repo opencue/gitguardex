@@ -2118,7 +2118,7 @@ test('versioned holds survive publisher deletion and future approval replay', (t
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
   cleanup(dir);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
-  fs.mkdirSync(dir);
+  fs.mkdirSync(dir, { recursive: true });
   publishV2(dir, id, 2, 'READY', { updatedAt: now + 1000 });
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
   Date.now.mock.mockImplementation(() => now + 1001);
@@ -2223,4 +2223,59 @@ test('a different publisher incident cannot clear a retained legacy hold', (t) =
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
   publishV2(dir, require('node:crypto').randomUUID(), 2, 'READY');
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a deleted versioned future hold expires from first observation', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  publishV2(dir, require('node:crypto').randomUUID(), 1, 'RECHECK', { updatedAt: now + 86400000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  now += 7200001;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  cleanup(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a conflicting active mirror needs its own resolution with or without a journal', (t) => {
+  for (const missing of [true, false]) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    const a = require('node:crypto').randomUUID();
+    const b = require('node:crypto').randomUUID();
+    publishV2(dir, a, 1, 'RECHECK');
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    publishV2(dir, b, 1, 'RECHECK');
+    const mirror = fs.readFileSync(path.join(dir, BASE + '.json'));
+    publishV2(dir, a, 2, 'READY');
+    fs.writeFileSync(path.join(dir, BASE + '.json'), mirror);
+    if (missing) fs.unlinkSync(path.join(dir, BASE + '.incident'));
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    publishV2(dir, a, 2, 'READY');
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    publishV2(dir, b, 2, 'READY');
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  }
+});
+
+test('another observer can commit READY before publisher cleanup between polls', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  assert.strictEqual(
+    await waitForMainHealth({
+      dir,
+      base: BASE,
+      attempts: 1,
+      readTip() {
+        publishV2(dir, id, 2, 'READY');
+        assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+        cleanup(dir);
+        return BASE;
+      }
+    }),
+    'proceed'
+  );
 });
