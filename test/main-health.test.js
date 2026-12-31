@@ -462,6 +462,7 @@ test('a live waiter remembers its blocker across complete state removal', async 
     }
   });
   assert.strictEqual(result, 'blocked');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
 
 test('future marker files are removed before their timestamps become valid', (t) => {
@@ -473,4 +474,17 @@ test('future marker files are removed before their timestamps become valid', (t)
     assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
     assert.strictEqual(fs.existsSync(marker), false);
   }
+});
+
+test('unexpected future entries are quarantined without deleting their contents', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const folder = path.join(dir, 'observed');
+  const name = BASE + '.' + (Date.now() + 60000);
+  fs.mkdirSync(path.join(folder, name, 'child'), { recursive: true });
+  fs.writeFileSync(path.join(folder, name + '.ready'), 'other');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  const names = fs.readdirSync(folder);
+  assert.strictEqual(names.length, 2);
+  assert.ok(names.every((entry) => entry.includes('.invalid-')));
 });

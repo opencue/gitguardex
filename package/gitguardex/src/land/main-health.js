@@ -74,8 +74,19 @@ function observed(dir, base, branch) {
       } else {
         try {
           fs.rmdirSync(path.join(folder, name));
-        } catch {
-          // Expired evidence is already ignored. Cleanup is best effort only.
+        } catch (error) {
+          // Expired evidence can never become fresh. Quarantine unexpected
+          // future entries without deleting any contents they may contain.
+          if (age < 0 && error.code !== 'ENOENT') {
+            try {
+              fs.renameSync(
+                path.join(folder, name),
+                path.join(folder, name + '.invalid-' + require('node:crypto').randomUUID())
+              );
+            } catch (failure) {
+              if (failure.code !== 'ENOENT') throw failure;
+            }
+          }
         }
       }
     }
@@ -147,8 +158,13 @@ async function waitForMainHealth({
       (!next ||
         next.updatedAt < prior.updatedAt ||
         (next.status === 'READY' && next.updatedAt === prior.updatedAt))
-    )
+    ) {
+      fs.mkdirSync(path.join(dir, 'observed', tip + '.' + prior.updatedAt), {
+        recursive: true,
+        mode: 0o700
+      });
       next = prior;
+    }
     if (!active(next, tip)) return tip === initial ? 'proceed' : 'moved';
     known.set(tip, next);
     if (tip !== base) {
