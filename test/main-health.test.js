@@ -2937,3 +2937,68 @@ test('a cached legacy approval respects clock rollback after publisher cleanup',
   now += 1000;
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+test('mixed protocol repeat publication on a coarse clock invalidates prior coverage', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  const stat = fs.fstatSync;
+  t.mock.method(fs, 'fstatSync', (fd, opts) =>
+    opts?.bigint ? { dev: 1n, ino: 2n, ctimeNs: 3n, mtimeNs: 4n } : stat(fd, opts)
+  );
+  writeIncident(dir, { updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY', updatedAt: now });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  writeIncident(dir, { updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a lock outage retains a hidden legacy blocker before both replicas disappear', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  const lock = denyLock(t);
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    attempts: 1,
+    readTip() {
+      lock.mock.restore();
+      dropReplicas(dir);
+      publishV2(dir, id, 2, 'READY');
+      return BASE;
+    }
+  });
+  assert.strictEqual(result, 'blocked');
+});
+
+test('a versioned READY cannot bypass rollback of a legacy approval', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  now -= 1000;
+  publishV2(dir, require('node:crypto').randomUUID(), 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  now += 1000;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('mirror equality is independent of JSON field order', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  publishV2(dir, require('node:crypto').randomUUID(), 2, 'READY');
+  const file = path.join(dir, BASE + '.json');
+  const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify(Object.fromEntries(Object.entries(record).reverse())));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
