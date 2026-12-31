@@ -67,8 +67,16 @@ function observed(dir, base, branch) {
       if (!match) continue;
       const time = Number(match[2]);
       const age = Date.now() - time;
+      if (age < 0 && match[1] !== base) continue;
       if (age >= 0 && age <= FRESH_MS) {
         if (match[1] !== base) continue;
+        const stat = fs.lstatSync(path.join(folder, name), { throwIfNoEntry: false });
+        // A failed cleanup must never turn a forged future date into evidence.
+        if (
+          !stat?.isDirectory() ||
+          (stat.birthtimeMs > 0 && time > Math.ceil(stat.birthtimeMs) + 10)
+        )
+          continue;
         if (match[3]) resolved = Math.max(resolved, time);
         else newest = Math.max(newest, time);
       } else {
@@ -93,8 +101,7 @@ function observed(dir, base, branch) {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  if (resolved && resolved > newest && resolved > (record?.updatedAt ?? 0))
-    return { base, status: 'READY', updatedAt: resolved };
+  if (!record && resolved > newest) return { base, status: 'READY', updatedAt: resolved };
   if (
     newest > (record?.updatedAt ?? 0) ||
     (record?.status === 'READY' && newest === record.updatedAt)

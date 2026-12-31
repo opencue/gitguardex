@@ -488,3 +488,16 @@ test('unexpected future entries are quarantined without deleting their contents'
   assert.strictEqual(names.length, 2);
   assert.ok(names.every((entry) => entry.includes('.invalid-')));
 });
+
+test('ordinary files and symlinks are not resolution evidence', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  writeIncident(dir, { updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  const folder = path.join(dir, 'observed');
+  fs.writeFileSync(path.join(folder, BASE + '.' + now + '.ready'), '');
+  fs.symlinkSync(dir, path.join(folder, BASE + '.' + (now - 1) + '.ready'), 'junction');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});

@@ -1109,11 +1109,13 @@ async function landBranch(options, cwd = process.cwd()) {
   }
   // Wait outside the queue so the repair can land. This never approves a PR:
   // bringUpToDate fetches again and all normal checks still apply.
+  // This state channel is published only by the Haszno main monitor.
+  const monitored = base === 'main' && slug.toLowerCase() === 'haszno-labs/haszno';
   const tip = () => git(root, ['rev-parse', '--verify', baseRef]).out;
   const assertHealthy = () => {
-    if (base === 'main' && mainBlocked(tip(), branch)) throw new MainChanged();
+    if (monitored && mainBlocked(tip(), branch)) throw new MainChanged();
   };
-  if (base === 'main') {
+  if (monitored) {
     // fetchBase already ran above. Observe shared local ref updates between remote refreshes.
     let refreshAt = Date.now() + 60_000;
     const outcome = await waitForMainHealth({
