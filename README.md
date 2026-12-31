@@ -63,9 +63,9 @@ starts by itself, run `gx mem-doctor --install-hooks` from a gitguardex checkout
 | `gx status` | Who owns which lane and file |
 | `gx overlap [word...]` | Open branches that change the same files as yours, or that are about those words |
 | `gx land` | Checks and an independent review at the same time, then a PR and the merge of exactly that commit; branches with migrations take turns. `--draft` opens a draft PR and does the rest in the background |
-| `gx batch` | One check for several ready pull requests (label `gx-ready`), then they merge one after another; a red one is found and left out |
-| `gx ready` | A local page of the open pull requests: only the ones with green checks (`guardex.landStatus`) have a merge button |
-| `gx merge-guard install` | In the repositories you add, `gh` refuses a merge without a green `gx/gate` status on exactly that commit |
+| `gx batch` | One check for several ready pull requests (label `gx-ready`), then they merge one after another with a green `gx/gate` status; a red one is found and left out. The checks run in a fresh worktree and install their own dependencies |
+| `gx ready` | A local page of the open pull requests: only the ones with a green status on the newest commit have a merge button |
+| `gx merge-guard install` | In the repositories you add, `gh` refuses a merge without a green `gx/gate` status on exactly that commit. `gx batch` writes the status, or a script of the repository; without one of them every merge is refused |
 | `gx pr-review --pr 123 --post` | AI review of a PR (Codex, falls back to Claude) |
 | `gx cleanup --dry-run` | Preview cleanup candidates. A real `gx cleanup` can also delete eligible merged local **and remote** branches (`--keep-remote` keeps remote ones) |
 | `gx run-heavy -- <cmd>` | Queue builds/tests so the machine doesn't run out of RAM |

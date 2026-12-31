@@ -34,8 +34,8 @@ if (args[0] === 'api') {
   const url = new URL('https://x/' + args.find((a) => a.startsWith('repos/')));
   const route = url.pathname.replace('/repos/acme/shop/', '');
   if (route.startsWith('statuses/')) {
-    const { state } = JSON.parse(fs.readFileSync(0, 'utf8'));
-    all.proofs.push([route.slice(9), state]); save(); console.log('{}');
+    const { state, context } = JSON.parse(fs.readFileSync(0, 'utf8'));
+    all.contexts = [...(all.contexts ?? []), context]; all.proofs.push([route.slice(9), state]); save(); console.log('{}');
   } else if (route === 'pulls') console.log(JSON.stringify(all.prs.filter((p) => p.state === 'OPEN').map(show)));
   else if (/^pulls\\/\\d+$/.test(route)) console.log(JSON.stringify(show(all.prs.find((p) => 'pulls/' + p.number === route))));
   else if (/^issues\\/\\d+\\/events$/.test(route)) {
@@ -205,7 +205,59 @@ test('a red group that was not split further gets no failure proof', (t) => {
   assert.deepEqual(result.red, [[1, 2]]);
   assert.deepEqual(f.merged(), []);
   assert.deepEqual(f.hub().proofs, []);
-  assert.equal(f.runs(), 1);
+  assert.equal(f.runs(), 2); // the second one: is the base green by itself?
+});
+
+for (const [name, script] of [
+  ['is red', 'exit 1'],
+  ['lacks a dependency', 'test -d node_modules'],
+  ['has no result', 'ls f*.txt > /dev/null 2>&1 || exit 96; exit 1']
+])
+  test(`a base that ${name}: nobody is blamed, nothing is written or merged`, (t) => {
+    const f = fixture(t, [{}, {}]);
+    f.checkIs(script);
+    const result = f.batch();
+    assert.equal(result.status, 96, result.err);
+    assert.match(
+      result.err,
+      /the base itself is red, or the checks do not run in a fresh worktree/
+    );
+    assert.doesNotMatch(result.err, /\] red: /);
+    assert.deepEqual([result.red, f.merged(), f.hub().proofs], [[], [], []]);
+    f.assertClean();
+  });
+
+test('a single red one on a green base is blamed after the base was checked alone', (t) => {
+  const f = fixture(t, [{ files: { broken: 'x' } }]);
+  const result = f.batch();
+  assert.equal(result.status, 1, result.err);
+  assert.deepEqual([result.red, f.proofs(1), f.runs()], [[[1]], ['failure'], 2]);
+  f.assertClean();
+});
+
+test('without guardex.landStatus the proof has the default name', (t) => {
+  const f = fixture(t, [{}]);
+  f.git('config', '--unset', 'guardex.landStatus');
+  assert.equal(f.batch().status, 0);
+  assert.deepEqual(f.proofs(1), ['success']);
+  assert.deepEqual(f.hub().contexts, ['gx/gate']);
+});
+
+test('an inherited GIT_DIR and its like reach neither git nor the checks', (t) => {
+  const f = fixture(t, [{}]);
+  const other = f.at('other');
+  f.git('init', '-q', other);
+  f.checkIs('test -z "$GIT_DIR$GIT_WORK_TREE$GIT_INDEX_FILE$GIT_PREFIX$GIT_COMMON_DIR"');
+  Object.assign(f.env, {
+    GIT_DIR: path.join(other, '.git'),
+    GIT_WORK_TREE: other,
+    GIT_INDEX_FILE: path.join(other, 'index'),
+    GIT_PREFIX: 'x/',
+    GIT_COMMON_DIR: path.join(other, '.git')
+  });
+  const result = f.batch();
+  assert.equal(result.status, 0, result.err);
+  assert.deepEqual(numbers(result.merged), [1]);
 });
 
 test('a conflict is left out and named', (t) => {

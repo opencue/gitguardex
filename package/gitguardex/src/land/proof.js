@@ -1,7 +1,8 @@
 'use strict';
 
-// The proof that a commit passed the checks of this clone: a commit status on GitHub. `gx land` and
-// `gx batch` write it, `gx merge-guard` and `gx ready` read it. Only the newest one of a commit counts.
+// The proof that a commit passed the checks of this clone: a commit status on GitHub. `gx batch`
+// writes it, `gx merge-guard` and `gx ready` read it. Only the newest one of a commit counts. `gx land` does
+// not write it yet.
 //   guardex.landStatus   the name of the status (default gx/gate); a script of the repository may write it too
 
 const DEFAULT_CONTEXT = 'gx/gate';

@@ -27,6 +27,15 @@ esac
 printf '[%s]' "$@"; echo
 `;
 
+// An update brings a binary: bash is one that is always there and has a --version. The end tells two apart.
+const binaryGh = (name) =>
+  Buffer.concat([
+    fs.readFileSync(spawnSync('bash', ['-c', 'type -P bash'], { encoding: 'utf8' }).stdout.trim()),
+    Buffer.from(name)
+  ]);
+/** Does nothing by itself: the real gh is the one beside it. */
+const WRAPPER = '#!/bin/sh\nexec "${0%/*}/gh-real" "$@"\n';
+
 function setup(t, { repos = { 'acme/shop': {} } } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-merge-guard-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -95,7 +104,7 @@ test('install: pins a green merge, refuses a red one, leaves nothing in the temp
   const red = it.call(RED);
   assert.equal(red.code, 1);
   assert.equal(red.out, '');
-  assert.match(red.err, /NOT MERGED.*"failure"[\s\S]*gx land[\s\S]*github\.com[\s\S]*not allowed/);
+  assert.match(red.err, /NOT MERGED.*"failure"[\s\S]*gx batch[\s\S]*github\.com[\s\S]*not allowed/);
   assert.equal(
     ok(it.call(['pr', 'merge', '6', '-R', 'else/where', '-b', 'a  b\n'])),
     '[pr][merge][6][-R][else/where][-b][a  b\n]\n'
@@ -138,16 +147,79 @@ test('an install during another one changes nothing, one that died is no obstacl
 
 test('update of gh: check sees it, install takes the new one', (t) => {
   const it = installed(t);
-  it.write(it.gh, fakeGh('2'));
+  it.write(it.gh, binaryGh('2'));
   const check = it.gx('check');
   assert.equal(check.code, 1);
   assert.match(check.out, /update of gh has replaced it/);
   ok(it.gx('install'));
-  assert.match(ok(it.gx('check')), /gh version 2/);
-  it.write(it.gh, fakeGh('3'));
+  assert.match(ok(it.gx('check')), /before GNU bash/);
+  assert.deepEqual(fs.readFileSync(it.real), binaryGh('2'));
+  it.write(it.gh, binaryGh('3'));
   ok(it.gx('remove'));
-  assert.equal(fs.readFileSync(it.gh, 'utf8'), fakeGh('3'));
+  assert.deepEqual(fs.readFileSync(it.gh), binaryGh('3'));
   assert.deepEqual(it.tree(), ['gh']);
+});
+
+/** The command refuses with these words, and every file in the folder keeps its bytes. */
+function refuses(it, args, words) {
+  const bytes = () => it.tree().map((name) => [name, read(path.join(it.bin, name))]);
+  const read = (file) => (fs.statSync(file).isFile() ? fs.readFileSync(file, 'hex') : 'folder');
+  const before = bytes();
+  const done = it.gx(...args);
+  assert.equal(done.code, 1, done.out);
+  assert.match(done.err, words);
+  assert.deepEqual(bytes(), before);
+}
+
+test('a gh-real of somebody else: install changes nothing', (t) => {
+  const it = setup(t);
+  it.write(it.real, fakeGh('only'));
+  for (const gh of [WRAPPER, binaryGh('x')]) {
+    it.write(it.gh, gh);
+    refuses(it, ['install'], /gh-real was not put there by this guard/);
+  }
+  // Also in a folder of its own without a gh.
+  it.write(path.join(it.own, 'gh-real'), fakeGh('own'));
+  refuses(it, ['install', '--dir', it.own], /not put there by this guard/);
+  assert.deepEqual(fs.readdirSync(it.own), ['gh-real']);
+  assert.equal(fs.readFileSync(path.join(it.own, 'gh-real'), 'utf8'), fakeGh('own'));
+});
+
+test('gh replaced by a script after the install: neither install nor remove touches gh-real', (t) => {
+  const it = installed(t);
+  it.write(it.gh, WRAPPER);
+  for (const command of ['install', 'remove'])
+    refuses(it, [command], /replaced by a script after the install[\s\S]*Look at .*gh/);
+  assert.equal(fs.readFileSync(it.real, 'utf8'), fakeGh('1'));
+  // The same bytes as gh-real: nothing can be lost.
+  it.write(it.gh, fakeGh('1'));
+  ok(it.gx('install'));
+  assert.equal(fs.readFileSync(it.real, 'utf8'), fakeGh('1'));
+  ok(it.gx('remove'));
+  assert.equal(fs.readFileSync(it.gh, 'utf8'), fakeGh('1'));
+  assert.deepEqual(it.tree(), ['gh']);
+});
+
+test('remove does not take a gh that is no program, or a gh-real that is no link of --dir', (t) => {
+  const it = installed(t);
+  it.write(it.gh, 'notes', 0o644);
+  refuses(it, ['remove', '--dir', it.bin], /is no program/);
+  fs.rmSync(it.gh);
+  ok(it.gx('remove', '--dir', it.bin));
+  assert.equal(fs.readFileSync(it.gh, 'utf8'), fakeGh('1'));
+  ok(it.gx('install', '--dir', it.own));
+  const real = path.join(it.own, 'gh-real');
+  it.write(real, fakeGh('own'));
+  refuses(it, ['remove'], /not the link this guard made/);
+  assert.equal(fs.readFileSync(real, 'utf8'), fakeGh('own'));
+});
+
+test('gh gone after the install: --dir does not put a link over the only copy', (t) => {
+  const it = installed(t);
+  fs.rmSync(it.gh);
+  it.write(path.join(it.tools, 'gh'), fakeGh('tools'));
+  refuses(it, ['install', '--dir', it.bin], /not the link this guard made/);
+  assert.equal(fs.readFileSync(it.real, 'utf8'), fakeGh('1'));
 });
 
 test('check: an older guard, and another gh earlier in PATH', (t) => {
@@ -344,7 +416,9 @@ for (const more of [[], ['merge']])
 
 test('add, drop and status keep the settings', (t) => {
   const it = setup(t, { repos: null });
-  assert.match(ok(it.gx('add', 'Acme/Shop', '--gate', 'make gate')), /gx\/gate/);
+  const added = ok(it.gx('add', 'Acme/Shop', '--gate', 'make gate'));
+  assert.match(added, /gx\/gate/);
+  assert.match(added, /^gh-guard: gx batch writes .*or a script .*every merge is refused\.$/m);
   ok(it.gx('add', 'acme/shop', '--status', 'ci/all'));
   ok(it.gx('add', 'acme/tools'));
   const read = () => JSON.parse(fs.readFileSync(it.settings, 'utf8'));

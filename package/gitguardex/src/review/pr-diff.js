@@ -10,6 +10,15 @@ const { GH_BIN } = require('../context');
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const TOO_LARGE = /too_large|diff exceeded the maximum number of (?:files|lines)/i;
 
+// A hook or an outer git may name another repository; undefined takes the name out of the environment.
+const NOT_INHERITED = Object.fromEntries(
+  ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR'].map((name) => [name, undefined])
+);
+
+const sections = (diff) => diff.split(/(?<=\n)(?=diff --git )/);
+/** Without its lines. In a section with lines each of them begins with a sign, so this is never one of them. */
+const isBinary = (section) => /\nBinary files [^\n]* differ\n$/.test(section);
+
 const isDiffTooLarge = (stderr) => TOO_LARGE.test(String(stderr || ''));
 
 function localPrDiff(pr, repoRoot, runner) {
@@ -21,7 +30,7 @@ function localPrDiff(pr, repoRoot, runner) {
     );
   };
   const exec = (cmd, args, timeout = 120_000) =>
-    runner(cmd, args, { cwd: repoRoot, timeout, maxBuffer: 512 * 1024 * 1024 });
+    runner(cmd, args, { cwd: repoRoot, timeout, maxBuffer: 512 * 1024 * 1024, env: NOT_INHERITED });
   const git = (reason, args, timeout) => {
     const result = exec('git', ['--no-replace-objects', ...args], timeout);
     if (result.status !== 0) fail(reason, result);
@@ -76,14 +85,25 @@ function localPrDiff(pr, repoRoot, runner) {
   }
 
   // Every setting that would change the text is pinned, so the user's git config cannot.
-  const diff = git('`git diff` failed.', [
+  const render = (...more) => git('`git diff` failed.', [
     '-c', 'core.quotepath=true', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false',
     '-c', 'diff.suppressBlankEmpty=false', '-c', `diff.orderFile=${os.devNull}`,
-    'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative', '--find-renames', '-l100000',
+    '-c', `core.attributesFile=${os.devNull}`, '-c', 'core.bigFileThreshold=1g',
+    'diff', ...more, '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative', '--find-renames', '-l100000',
     '--irreversible-delete', '--unified=3', '--inter-hunk-context=0', '--diff-algorithm=myers',
     '--indent-heuristic', '--submodule=short', '--ignore-submodules=none', '--src-prefix=a/', '--dst-prefix=b/',
     mergeBase, head, '--'
   ], 600_000);
+  let diff = render();
+  // Attributes of the clone or of the tree can call a text file binary. What has no NUL byte is text, as git sees it.
+  const shown = sections(diff);
+  if (shown.some(isBinary)) {
+    const asText = sections(render('--text'));
+    if (asText.length !== shown.length) fail('text files that git calls binary cannot be shown.');
+    diff = shown
+      .map((section, i) => (isBinary(section) && !asText[i].includes('\0') ? asText[i] : section))
+      .join('');
+  }
   const files = diff.match(/^diff --git /gm)?.length || 0;
   if (!files) fail('the local diff is empty although GitHub found it too large.');
   process.stderr.write(

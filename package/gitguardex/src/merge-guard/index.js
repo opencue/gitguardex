@@ -19,7 +19,8 @@ const USAGE = `Usage: gx merge-guard <command>
   check | remove [--dir <folder>]
   status [--json]
   add <owner/name> [--status <name>] [--gate <command>]
-  drop <owner/name>`;
+  drop <owner/name>
+gx batch writes the status, or a script of the repository; without one of them every merge is refused.`;
 const HOME = '.gx-merge-guard';
 
 const say = (text) => console.log(`gh-guard: ${text}`);
@@ -58,6 +59,35 @@ function look(file) {
   const stamp = /^# gx-merge-guard: (\S+)$/.exec(lines[1] ?? '')?.[1];
   if (stamp) return { kind: 'ours', stamp };
   return { kind: lines.some((line) => line.includes('gh-guard:')) ? 'foreign' : 'real' };
+}
+
+const sameBytes = (a, b) => attempt(() => fs.readFileSync(a).equals(fs.readFileSync(b))) ?? false;
+
+/** An update brings a binary. Whatever else stands there may be a wrapper that needs gh-real. */
+function isBinary(file) {
+  const start = fs.readFileSync(file).subarray(0, 4096);
+  return start.includes(0) && start.toString('latin1', 0, 2) !== '#!';
+}
+
+/** Throws when gh-real may be the only copy of a program: then nothing may take its place or delete it. */
+function assertSpare(gh, real, home) {
+  if (!exists(real)) return;
+  if (!exists(home))
+    throw new Error(
+      `${real} was not put there by this guard. Nothing changed. Look at what it is and whether ${gh} calls it; under another name it is not in the way.`
+    );
+  if (isProgram(gh) && !isBinary(gh) && !sameBytes(gh, real))
+    throw new Error(
+      `${gh} was replaced by a script after the install, and ${real} may be the only real gh. Nothing changed. Look at ${gh}: if it calls gh-real, keep both; if not, move the one you do not need out of ${path.dirname(gh)}.`
+    );
+}
+
+/** The gh-real of an added guard is only a link; a program there belongs to somebody. */
+function assertLink(real) {
+  if (exists(real) && !fs.lstatSync(real).isSymbolicLink())
+    throw new Error(
+      `${real} is a program of its own, not the link this guard made. Nothing changed. Look at what it is and move it elsewhere.`
+    );
 }
 
 /** The guard of this package: its stamp, the text of gh, and the files of the helper. */
@@ -167,6 +197,11 @@ function install({ dir: wanted, replace }) {
       if (look(real).kind !== 'real')
         throw new Error(`the real gh (${real}) is missing. Put it back there first.`);
     } else source = realBehind(now.kind === 'none' ? path.join(first, 'gh') : gh, replace);
+    if (now.kind === 'real') assertSpare(gh, real, home);
+    if (now.kind === 'none') {
+      assertSpare(gh, real, home);
+      assertLink(real);
+    }
 
     fs.mkdirSync(home, { recursive: true });
     // A package.json further up may say that .js files are modules.
@@ -277,6 +312,9 @@ function remove({ dir: wanted }) {
     const added = exists(path.join(home, 'added'));
     if (kind === 'foreign')
       throw new Error(`another guard has replaced this one at ${gh}. Nothing changed.`);
+    if (kind === 'none' && exists(gh)) throw new Error(`${gh} is no program. Nothing changed.`);
+    if (added) assertLink(real);
+    if (kind === 'real') assertSpare(gh, real, home);
     if (added && kind !== 'real') {
       // PATH finds the real one in its own folder again.
       fs.rmSync(gh, { force: true });
@@ -324,6 +362,9 @@ function add({ slug, status, gate }) {
     if (gate !== undefined) entry.gate = gate;
     repos[name] = entry;
     say(`${name}: a merge needs a green ${entry.context} on its newest commit.`);
+    say(
+      'gx batch writes that status, or a script of the repository; without one of them every merge is refused.'
+    );
   });
   if (!inspect().active) say('the guard itself is not active yet:  gx merge-guard install');
 }

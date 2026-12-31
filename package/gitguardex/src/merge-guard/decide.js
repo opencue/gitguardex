@@ -10,7 +10,7 @@ const path = require('node:path');
 const { contextOf, readProof } = require('../land/proof');
 
 const SLUG = /^[\w.-]+\/[\w.-]+$/;
-const DEFAULT_GATE = 'gx land';
+const DEFAULT_GATE = 'gx batch';
 /** Not 1: that is also what node gives when it fails, and then the guard has not decided. */
 const REFUSED = 10;
 
@@ -506,7 +506,7 @@ function refusalText({ message, repo, pr }) {
   else if (name)
     lines.push(
       `Nothing is merged into ${name} without a green ${repo.context} on exactly the commit that is merged.`,
-      `Run on the branch:  ${repo.gate}`,
+      `Run first:  ${repo.gate}`,
       `Then:  gh pr merge ${pr ?? '<number>'} --repo ${name} --squash`
     );
   else

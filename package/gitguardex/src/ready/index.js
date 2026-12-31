@@ -6,11 +6,15 @@
 
 const { execFile, spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
 const { GH_BIN } = require('../context');
 const { repoSlug } = require('../land');
 const { github } = require('../land/github');
 const { contextOf, readProof } = require('../land/proof');
+const { readSettings, settingsFile } = require('../merge-guard/decide');
 const { page } = require('./page');
 
 const USAGE =
@@ -125,15 +129,37 @@ async function listPullRequests(slug, context) {
   });
 }
 
+/** The name of the status by repository: as the guard has it, else the one of this folder for its own. */
+function contextFinder(own) {
+  let repos;
+  try {
+    ({ repos } = readSettings());
+  } catch (error) {
+    throw new Error(`${settingsFile()} cannot be read (${error.message}). Repair it first.`);
+  }
+  const chosen = new Map(
+    Object.entries(repos).map(([name, entry]) => [name.toLowerCase(), entry.context])
+  );
+  return (slug) => {
+    const name = slug.toLowerCase();
+    if (chosen.has(name)) return contextOf(chosen.get(name));
+    return contextOf(name === own.toLowerCase() ? gitConfig('guardex.landStatus') : '');
+  };
+}
+
 /** The last good answer of each repository stays, with its time, while GitHub cannot be reached. */
-function source(repos, context, fresh) {
+function source(repos, contextFor, fresh) {
   const state = repos.map((slug) => ({ slug, at: null, error: null, prs: [] }));
   let asked = Number.NEGATIVE_INFINITY;
   let running = null;
   async function refresh(repo) {
     const at = new Date().toISOString();
     try {
-      Object.assign(repo, { prs: await listPullRequests(repo.slug, context), at, error: null });
+      Object.assign(repo, {
+        prs: await listPullRequests(repo.slug, contextFor(repo.slug)),
+        at,
+        error: null
+      });
     } catch (error) {
       repo.error = String(error.message).slice(0, 300);
     }
@@ -175,7 +201,8 @@ async function mergeShown({ slug, number, head, base }, context) {
   // From here on it may be merged whatever gh says, so the pull request itself is asked.
   const result = hub.merge(number, head);
   try {
-    if (hub.view(number).state === 'MERGED') return { merged: true };
+    const now = hub.view(number);
+    if (now.state === 'MERGED') return now.headRefOid === head ? { merged: true } : no('others');
   } catch {
     return no('unknown');
   }
@@ -211,9 +238,9 @@ function parseMerge(text, repos) {
 }
 
 /** Starts the page on this computer only. Gives the server and the address with the token of this run. */
-function serve({ repos, context, lang = '', port = 0, fresh = FRESH_MS }) {
+function serve({ repos, contextFor, lang = '', port = 0, fresh = FRESH_MS, onOpen = () => {} }) {
   const token = crypto.randomBytes(32).toString('hex');
-  const github = source(repos, context, fresh);
+  const github = source(repos, contextFor, fresh);
   const { html, csp } = page(lang);
   let origin;
 
@@ -243,10 +270,11 @@ function serve({ repos, context, lang = '', port = 0, fresh = FRESH_MS }) {
     if (method === 'POST' && req.headers.origin !== origin)
       return send(res, 403, { error: 'origin' });
     if (!knows(req.headers['x-gx-token'])) return send(res, 403, { error: 'token' });
+    onOpen();
     if (req.url === '/data') return send(res, 200, await github.read());
     const wanted = parseMerge(await readBody(req), repos);
     if (!wanted) return send(res, 400, { error: 'body' });
-    const result = await mergeShown(wanted, context);
+    const result = await mergeShown(wanted, contextFor(wanted.slug));
     github.forget();
     send(res, result.merged ? 200 : 409, result);
   }
@@ -267,32 +295,60 @@ function serve({ repos, context, lang = '', port = 0, fresh = FRESH_MS }) {
   });
 }
 
+/**
+ * Other users of this computer see the arguments of a program, so the browser gets a file that leads to the
+ * address, not the address. Gives what removes the file; without a file the address stands in the terminal.
+ */
 function openBrowser(address) {
+  let folder;
+  const clear = () => {
+    try {
+      if (folder) fs.rmSync(folder, { recursive: true, force: true });
+      folder = null;
+    } catch {
+      // The token in it ends with this process.
+    }
+  };
+  const file = () => path.join(folder, 'open.html');
+  try {
+    folder = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-ready-')); // 0700
+    const html = `<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url=${address}"><title>gx ready</title>\n`;
+    fs.writeFileSync(file(), html, { mode: 0o600, flag: 'wx' });
+  } catch {
+    clear();
+    return clear;
+  }
+  process.on('exit', clear);
+  for (const [signal, code] of Object.entries({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }))
+    process.on(signal, () => process.exit(code));
   const [command, ...args] = {
     darwin: ['open'],
     win32: ['rundll32', 'url.dll,FileProtocolHandler']
   }[process.platform] || ['xdg-open'];
-  const child = spawn(command, [...args, address], { detached: true, stdio: 'ignore' });
-  child.on('error', () => {}); // The address stands in the terminal.
+  const child = spawn(command, [...args, file()], { detached: true, stdio: 'ignore' });
+  child.on('error', clear);
+  child.on('exit', (code) => code && clear());
   child.unref();
+  return clear;
 }
 
 async function ready(argv) {
   const options = parseArgs(argv);
-  const own = options.repos.length ? '' : repoSlug(gitConfig('remote.origin.url'));
-  const repos = own ? [own] : options.repos;
+  const own = repoSlug(gitConfig('remote.origin.url')) || '';
+  const repos = options.repos.length ? options.repos : [own].filter(Boolean);
   if (!repos.length) throw new Error(`origin of this folder is not a GitHub repository.\n${USAGE}`);
-  const context = contextOf(gitConfig('guardex.landStatus'));
+  const contextFor = contextFinder(own);
   if (options.json) {
-    const data = await source(repos, context, 0).read();
+    const data = await source(repos, contextFor, 0).read();
     console.log(JSON.stringify(data, null, 2));
     if (data.repos.some((repo) => repo.error)) process.exitCode = 1;
     return;
   }
-  const { address } = await serve({ ...options, repos, context });
+  let clear = () => {};
+  const { address } = await serve({ ...options, repos, contextFor, onOpen: () => clear() });
   console.log(`[gx ready] ${repos.join(', ')}: ${address}`);
   console.log('[gx ready] This address can merge: keep it to yourself. Ctrl+C ends it.');
-  if (options.open) openBrowser(address);
+  if (options.open) clear = openBrowser(address);
 }
 
 module.exports = { parseArgs, ready, serve, stateOf };
