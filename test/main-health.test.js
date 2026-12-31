@@ -2454,3 +2454,77 @@ test('a failed replica read cannot shorten a higher denial', (t) => {
   publishV2(dir, id, 3, 'READY');
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+test('missing legacy publication keeps uncovered seals through replica loss', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  for (const updatedAt of [now - 1000, now - 2000]) {
+    writeIncident(dir, { status: 'READY', updatedAt });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  }
+  writeIncident(dir, { updatedAt: now - 3000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  let polls = 0;
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    sleep: 0,
+    attempts: 3,
+    readTip() {
+      if (!polls) {
+        cleanup(path.join(dir, 'observed'));
+        const id = require('node:crypto')
+          .createHash('sha256')
+          .update(path.resolve(dir))
+          .digest('hex');
+        cleanup(path.join(cache, 'gitguardex', 'health-' + id));
+      }
+      writeIncident(dir, { status: 'READY', updatedAt: [now - 2000, now - 1000, now][polls++] });
+      return BASE;
+    }
+  });
+  assert.strictEqual(result, 'proceed');
+  assert.strictEqual(polls, 3);
+});
+
+test('conflicting journals cannot let a future mirror mature into approval', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  publishV2(dir, id, 2, 'READY', { updatedAt: now + 1000 });
+  const journal = path.join(dir, BASE + '.incident');
+  const ready = fs.readFileSync(journal);
+  fs.writeFileSync(journal, '{');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  now += 1001;
+  fs.writeFileSync(journal, ready);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 3, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  publishV2(dir, id, 2, 'READY');
+  fs.unlinkSync(journal);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a backdated denial cannot shorten a hold while its sole replica is absent', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  const receipts = path.join(dir, 'observed', 'incidents-' + BASE);
+  const saved = fs.readdirSync(receipts);
+  cleanup(dir);
+  const key = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  cleanup(path.join(cache, 'gitguardex', 'health-' + key));
+  fs.mkdirSync(dir);
+  publishV2(dir, id, 2, 'RECHECK', { updatedAt: Date.now() - 10800000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  for (const name of saved) fs.mkdirSync(path.join(receipts, name), { recursive: true });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 3, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});

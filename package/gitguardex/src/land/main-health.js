@@ -777,9 +777,9 @@ function decisions(dir, base, states, record, decision) {
         ((decision === 'future' && released(prior)) ||
           (decision === 'ready' && prior.variants.has('future')));
       if (!rollback) {
-        // The missing replica could hold a more recent denial. Anchor a new
-        // denial at observation until its full safety window has elapsed.
-        let time = failure ? Date.now() : Math.min(Date.now(), record.updatedAt);
+        // For denials, measure the safety window from first observation.
+        // An absent node may hold newer evidence even after a successful scan.
+        let time = decision === 'ready' ? record.updatedAt : Date.now();
         // A higher denial revision supersedes the content, not the remaining
         // lifetime of any still-unresolved observation.
         if (prior && prior.revision < record.revision && !released(prior) && decision !== 'ready')
@@ -817,12 +817,21 @@ function settled(state) {
   );
 }
 
-function retainMirror(dir, base, history, mirror) {
-  if (!active(mirror, base)) return;
-  if (validRevision(mirror)) decisions(dir, base, history, mirror, identity(mirror));
-  else if (!('incidentId' in mirror)) {
-    const updatedAt = blockerTime(dir, mirror, Date.now());
-    if (Date.now() - updatedAt <= FRESH_MS) remember(dir, { ...mirror, updatedAt });
+function retainObservation(dir, base, history, record) {
+  if (!record) return;
+  if (validRevision(record)) {
+    if (ACTIVE.has(record.status)) decisions(dir, base, history, record, identity(record));
+    else if (record.resolves === record.incidentId && record.revision >= 2)
+      decisions(dir, base, history, record, record.updatedAt > Date.now() ? 'future' : 'partial');
+    return;
+  }
+  if ('incidentId' in record) return;
+  if (active(record, base)) {
+    const updatedAt = blockerTime(dir, record, Date.now());
+    if (Date.now() - updatedAt <= FRESH_MS) remember(dir, { ...record, updatedAt });
+  } else if (record.status === 'READY' && record.updatedAt > Date.now()) {
+    persist(dir, base + '.' + record.updatedAt + '.future.rejected');
+    blockerTime(dir, record, Date.now());
   }
 }
 
@@ -836,15 +845,15 @@ function published(dir, base, branch, history, orphan) {
   const mirror = orphan ?? readIncident(dir, base, true, '.json', true);
   const record = journal ?? orphan;
   if (!validRevision(record)) {
-    retainMirror(dir, base, history, mirror);
+    retainObservation(dir, base, history, mirror);
     return undefined;
   }
   const ready = record.status === 'READY';
   const agrees = journal && mirror && JSON.stringify(mirror) === JSON.stringify(journal);
-  if (!agrees && journal) retainMirror(dir, base, history, mirror);
+  if (!agrees && journal) retainObservation(dir, base, history, mirror);
   if (ready && (record.resolves !== record.incidentId || record.revision < 2)) return undefined;
   if (!ready && record.resolves !== undefined) {
-    retainMirror(dir, base, history, record);
+    retainObservation(dir, base, history, record);
     return undefined;
   }
   // An incomplete READY is not an approval. Wait for the missing half or
@@ -860,7 +869,7 @@ function published(dir, base, branch, history, orphan) {
   );
   const own = states.get(record.incidentId);
   let expired = false;
-  if (partial) {
+  if (partial && own.revision <= record.revision) {
     if (mirror === undefined) return undefined;
     const updatedAt = blockerTime(dir, record, Date.now());
     if (Date.now() - updatedAt <= FRESH_MS) return { ...record, status: 'RECHECK', updatedAt };
@@ -898,9 +907,8 @@ function published(dir, base, branch, history, orphan) {
     JSON.stringify(current) !== JSON.stringify(journal) ||
     JSON.stringify(copy) !== JSON.stringify(mirror)
   ) {
-    retainMirror(dir, base, history, copy);
-    if (validRevision(current) && active(current, base))
-      decisions(dir, base, history, current, identity(current));
+    retainObservation(dir, base, history, copy);
+    retainObservation(dir, base, history, current);
     return undefined;
   }
   if (expired) return { ...record, status: 'EXPIRED' };
@@ -930,7 +938,7 @@ function observed(dir, base, branch, history = new Map()) {
       )
         return undefined;
       // Record the legacy denial before a damaged versioned store can interrupt the scan.
-      retainMirror(dir, base, history, snapshot);
+      retainObservation(dir, base, history, snapshot);
       if (![...decisions(dir, base, history).values()].every(settled)) return undefined;
       const version = snapshot && identity(snapshot, snapshot[publication]);
       const result = inspectIncident(dir, base, branch, snapshot);
@@ -943,8 +951,11 @@ function observed(dir, base, branch, history = new Map()) {
         if (current) inspectIncident(dir, base, branch, current, true);
         return undefined;
       }
-      if (directory(dir) && readIncident(dir, base, true, '.incident', true) !== null)
+      const appeared = directory(dir) ? readIncident(dir, base, true, '.incident', true) : null;
+      if (appeared !== null) {
+        retainObservation(dir, base, history, appeared);
         return undefined;
+      }
       if (![...decisions(dir, base, history).values()].every(settled)) return undefined;
       return result;
     });
@@ -1006,6 +1017,9 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
   if (incomplete && active(record, base)) uncertain(dir, record);
   // Wall time alone cannot order observations across a clock rollback.
   // A cached READY only covers blockers actually seen during that check.
+  const uncovered = [];
+  for (const [time, coverage] of seals)
+    if ([...blockers].some((name) => !coverage.has(name))) uncovered.push(time);
   const missing = () => ({
     base,
     status: 'MAIN_BLOCKED',
@@ -1013,7 +1027,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     owner: 'unknown',
     kind: 'missing update',
     [retained]: [...blockers],
-    [superseded]: incomplete ? [] : [...rejected]
+    [superseded]: incomplete ? [] : [...new Set([...rejected, ...uncovered])]
   });
   if (newest) remember(dir, missing());
   // Restore all immutable evidence before deciding whether the live report
