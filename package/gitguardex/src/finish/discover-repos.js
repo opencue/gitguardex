@@ -82,8 +82,8 @@ function reportOrphans(repo) {
       for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
         if (entry.isDirectory()) candidates.push(path.join(root, entry.name));
       }
-    } catch {
-      // Absent or inaccessible managed directory.
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
     }
   }
   if (!candidates.length) return;
@@ -103,8 +103,8 @@ function reportOrphans(repo) {
       for (const child of fs.readdirSync(dir, { withFileTypes: true })) {
         if (child.isDirectory()) candidates.push(path.join(dir, child.name));
       }
-    } catch {
-      // Absent or inaccessible group.
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
     }
   }
 }

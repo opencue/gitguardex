@@ -111,6 +111,29 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.match(failed.stdout, /Skipping open-PR worktree/);
   });
 
+  test('a full sweep starting after the hour changes still inspects linked repos', () => {
+    const root = realRoot();
+    const repo = makeRepo(root, 'repo');
+    git(['worktree', 'add', '-q', '--detach', path.join(root, 'lane')], repo);
+    fs.mkdirSync(path.join(repo, '.omx', 'agent-worktrees', 'leftover'), { recursive: true });
+    const env = { GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: root };
+    const { cleanupSchedule } = require('../package/gitguardex/src/finish/cleanup-timer');
+    cleanupSchedule(true, env, Date.now(), [repo], 1).complete();
+    const probe = path.join(root, 'clock.cjs');
+    fs.writeFileSync(probe, `const fs = require('node:fs');
+      const read = fs.readdirSync;
+      let now = ${Date.now()};
+      Date.now = () => now;
+      fs.readdirSync = (dir, ...args) => {
+        if (dir === ${JSON.stringify(repo)}) now += 3600000;
+        return read(dir, ...args);
+      };`);
+    const res = runNodeWithEnv(['cleanup', '--discover', '--root', repo, '--max-depth', '1',
+      '--apply', '--no-include-pr-merged'], root, { ...env, NODE_OPTIONS: '--require=' + JSON.stringify(probe) });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /Possible orphan .*leftover/);
+  });
+
   test('scheduled discovery retries a failed orphan-only inspection', () => {
     const root = realRoot();
     const repo = path.join(root, 'repo');
@@ -121,11 +144,30 @@ defineSpawnSuite('gx cleanup --discover', () => {
     });
     const failed = run();
     assert.equal(failed.status, 1, failed.stdout);
+    assert.match(failed.stdout, /Summary: repos=1, failed=1/);
     assert.match(failed.stderr, /git worktree list .* failed/);
     git(['init', '-q'], repo);
     const retry = run();
     assert.equal(retry.status, 0, retry.stderr);
+    assert.match(retry.stdout, /Summary: repos=1, failed=0/);
     assert.match(retry.stdout, /Possible orphan .*leftover/);
+  });
+
+  test('orphan inspection propagates managed root and nested group read failures', (t) => {
+    const repo = makeRepo(realRoot(), 'repo');
+    const root = path.join(repo, '.omx', 'agent-worktrees');
+    const group = path.join(root, 'group');
+    git(['worktree', 'add', '-q', '--detach', path.join(group, 'lane')], repo);
+    const read = fs.readdirSync;
+    for (const [target, code] of [[root, 'EACCES'], [group, 'EIO']]) {
+      const mock = t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+        if (dir === target) throw Object.assign(new Error(code), { code });
+        return read(dir, ...args);
+      });
+      assert.throws(() => reportOrphans(repo), { code });
+      mock.mock.restore();
+    }
+    assert.doesNotThrow(() => reportOrphans(repo));
   });
 
   test('orphan reporting keeps registered groups distinct through a symlinked ancestor', (t) => {

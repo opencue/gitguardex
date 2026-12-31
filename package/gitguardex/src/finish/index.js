@@ -390,14 +390,17 @@ function runDiscoverCleanup(options, activeCwd) {
 
   /** @type {string[]} */
   const failed = [];
+  let orphanOnly = 0;
   const repos = discoverReposWithWorktrees(roots, {
     maxDepth: options.maxDepth,
     onRepo: (repo, hasWorktrees) => {
+      if (hasWorktrees) return;
       const schedule = scheduleFor(repo);
       if (schedule.extra) return;
+      orphanOnly++;
       try {
         reportOrphans(repo);
-        if (!hasWorktrees) schedule.complete();
+        schedule.complete();
       } catch (error) {
         console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
         failed.push(repo);
@@ -410,10 +413,10 @@ function runDiscoverCleanup(options, activeCwd) {
   );
 
   for (const repo of repos) {
-    if (failed.includes(repo)) continue;
     const schedule = scheduleFor(repo);
     let status = 1;
     try {
+      if (!schedule.extra) reportOrphans(repo);
       const listing = schedule.scheduled
         ? gitRun(repo, ['worktree', 'list', '--porcelain', '-z'])
         : null;
@@ -439,7 +442,7 @@ function runDiscoverCleanup(options, activeCwd) {
   }
 
   console.log(
-    `\n[${SHORT_TOOL_NAME} cleanup --discover] Summary: repos=${repos.length}, failed=${failed.length}${dryRun ? ', dry run' : ''}`
+    `\n[${SHORT_TOOL_NAME} cleanup --discover] Summary: repos=${repos.length + orphanOnly}, failed=${failed.length}${dryRun ? ', dry run' : ''}`
   );
   for (const repo of failed) console.log(`  failed: ${repo}`);
   if (dryRun && repos.length > 0) {
