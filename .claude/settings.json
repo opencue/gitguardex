@@ -1,0 +1,9 @@
+{"permissions": {"deny": ["Agent", "Task", "Skill", "NotebookEdit", "Artifact", "Workflow", "Monitor", "AskUserQuestion", "TodoWrite",
+  "ScheduleWakeup", "SendMessage", "mcp__*", "CronCreate", "CronDelete", "CronList", "EnterPlanMode", "ExitPlanMode", "EnterWorktree",
+  "ExitWorktree", "ListConnectors", "ListPlugins", "ListSkills", "SearchSkills", "SavePlugin", "SearchMcpRegistry", "SuggestConnectors",
+  "McpTaskCheck", "McpTaskResumePolling", "McpTaskShowQuestion", "PushNotification", "RemoteTrigger", "TaskCreate", "TaskGet", "TaskList",
+  "TaskUpdate", "ToolSearch", "ListMcpResourcesTool", "ReadMcpResourceTool", "ReadMcpResourceDirTool"]},
+  "claudeMdExcludes": ["**/CLAUDE.md", "**/CLAUDE.local.md", "**/AGENTS.md", "**/.claude/rules/**"],
+  "includeGitInstructions": false, "env": {"BASH_MAX_OUTPUT_LENGTH": "12000"},
+  "hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/steps.sh\"", "timeout": 10}]}],
+    "PostToolUseFailure": [{"hooks": [{"type": "command", "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/steps.sh\" failed", "timeout": 10}]}]}}
