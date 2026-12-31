@@ -388,13 +388,20 @@ function runDiscoverCleanup(options, activeCwd) {
   });
   if (options.apply && process.env.GUARDEX_CLEANUP_TIMER === '1') args.push('--preserve-open-prs');
 
+  /** @type {string[]} */
+  const failed = [];
   const repos = discoverReposWithWorktrees(roots, {
     maxDepth: options.maxDepth,
     onRepo: (repo, hasWorktrees) => {
       const schedule = scheduleFor(repo);
       if (schedule.extra) return;
-      reportOrphans(repo);
-      if (!hasWorktrees) schedule.complete();
+      try {
+        reportOrphans(repo);
+        if (!hasWorktrees) schedule.complete();
+      } catch (error) {
+        console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
+        failed.push(repo);
+      }
     },
   });
   console.log(
@@ -402,8 +409,8 @@ function runDiscoverCleanup(options, activeCwd) {
       `${dryRun ? ' (dry run)' : ''}; idle >= ${options.idleMinutes} min, merged lanes only, remote branches kept.`
   );
 
-  const failed = [];
   for (const repo of repos) {
+    if (failed.includes(repo)) continue;
     const schedule = scheduleFor(repo);
     let status = 1;
     try {

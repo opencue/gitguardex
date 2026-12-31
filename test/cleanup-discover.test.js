@@ -111,8 +111,27 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.match(failed.stdout, /Skipping open-PR worktree/);
   });
 
-  test('orphan reporting keeps registered groups distinct from similarly named siblings', (t) => {
-    const repo = makeRepo(realRoot(), 'repo');
+  test('scheduled discovery retries a failed orphan-only inspection', () => {
+    const root = realRoot();
+    const repo = path.join(root, 'repo');
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.omx', 'agent-worktrees', 'leftover'), { recursive: true });
+    const run = () => runNodeWithEnv(['cleanup', '--discover', '--root', root, '--apply'], root, {
+      GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: root
+    });
+    const failed = run();
+    assert.equal(failed.status, 1, failed.stdout);
+    assert.match(failed.stderr, /git worktree list .* failed/);
+    git(['init', '-q'], repo);
+    const retry = run();
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.match(retry.stdout, /Possible orphan .*leftover/);
+  });
+
+  test('orphan reporting keeps registered groups distinct through a symlinked ancestor', (t) => {
+    const parent = realRoot();
+    const repo = makeRepo(parent, 'projects/repo');
+    fs.symlinkSync(path.join(parent, 'projects'), path.join(parent, 'alias'), 'dir');
     const root = path.join(repo, '.omx', 'agent-worktrees');
     git(['worktree', 'add', '-q', '--detach', path.join(root, 'group', 'lane')], repo);
     git(['worktree', 'add', '-q', '--detach', path.join(root, 'direct')], repo);
@@ -125,7 +144,7 @@ defineSpawnSuite('gx cleanup --discover', () => {
     fs.mkdirSync(path.join(managedRoot, 'ordinary-child'));
     fs.mkdirSync(path.join(root, 'group', 'lane', 'tracked-content'));
     const log = t.mock.method(console, 'log', () => {});
-    reportOrphans(repo);
+    reportOrphans(path.join(parent, 'alias', 'repo'));
     assert.equal(log.mock.callCount(), 2);
     for (const dir of [orphan, sibling]) {
       assert.ok(log.mock.calls.some((call) => call.arguments[0].includes(JSON.stringify(dir))));

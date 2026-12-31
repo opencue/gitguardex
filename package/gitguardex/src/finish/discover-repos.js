@@ -73,9 +73,10 @@ function readGitDir(checkoutDir) {
  * @param {string} repo
  */
 function reportOrphans(repo) {
+  const checkout = fs.realpathSync(repo);
   const candidates = [];
   for (const owner of ['.omx', '.omc']) {
-    const root = path.join(repo, owner, 'agent-worktrees');
+    const root = path.join(checkout, owner, 'agent-worktrees');
     try {
       if (fs.realpathSync(root) !== root) continue;
       for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
@@ -86,10 +87,8 @@ function reportOrphans(repo) {
     }
   }
   if (!candidates.length) return;
-  const result = require('../git').gitRun(repo, ['worktree', 'list', '--porcelain', '-z'], {
-    allowFailure: true
-  });
-  if (result.status !== 0 || !result.stdout.startsWith('worktree ')) return;
+  const result = require('../git').gitRun(repo, ['worktree', 'list', '--porcelain', '-z']);
+  if (!result.stdout.startsWith('worktree ')) throw new Error('Invalid git worktree list output');
   // Skip the main checkout: only a linked checkout protects its whole subtree.
   const registered = result.stdout.split('\0').slice(1).filter((field) => field.startsWith('worktree '));
   for (const dir of candidates) {
