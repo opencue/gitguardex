@@ -726,54 +726,68 @@ function replicate(dir, base, states) {
 }
 
 function decisions(dir, base, states, record, decision) {
-  // Retain a denial even if enumeration fails, but never mint an approval
-  // until both stores have been inspected.
-  if (record && decision !== 'ready' && decision !== 'future') {
-    track(
-      states,
-      record.incidentId,
-      record.revision,
-      decision,
-      Math.min(Date.now(), record.updatedAt)
-    );
-    replicate(dir, base, states);
-  }
+  // Read before writing: an already anchored future report must not create
+  // a new receipt every time a different landing process sees it.
+  const entries = [];
+  let failure;
   for (const root of [...folders(dir), dir]) {
     const folder = path.join(root, 'incidents-' + base);
-    if (!directory(root) || !directory(folder)) continue;
-    for (const name of fs.readdirSync(folder)) {
-      const [id, rev, kind, stamp, ...extra] = name.split('.');
-      const revision = Number(rev);
-      if (
-        extra.length ||
-        !Number.isSafeInteger(Number(stamp)) ||
-        Number(stamp) <= 0 ||
-        !validRevision({ incidentId: id, revision }) ||
-        !/^(?:ready|future|[a-f0-9]{64})$/.test(kind) ||
-        !directory(path.join(folder, name))
-      )
-        throw new Error('Invalid incident receipt');
-      track(states, id, revision, kind, Number(stamp));
+    try {
+      if (!directory(root) || !directory(folder)) continue;
+      for (const name of fs.readdirSync(folder)) {
+        const [id, rev, kind, stamp, ...extra] = name.split('.');
+        const revision = Number(rev);
+        const time = Number(stamp);
+        if (
+          extra.length ||
+          !Number.isSafeInteger(time) ||
+          time <= 0 ||
+          !validRevision({ incidentId: id, revision }) ||
+          !/^(?:ready|future|[a-f0-9]{64})$/.test(kind) ||
+          !directory(path.join(folder, name))
+        )
+          throw new Error('Invalid incident receipt');
+        track(states, id, revision, kind, time);
+        entries.push({ folder, name, id, revision, kind, time });
+      }
+    } catch (error) {
+      failure = error;
     }
   }
-  if (record) {
+  // An incomplete scan may preserve a blocker, never grant permission.
+  if (record && (!failure || decision !== 'ready')) {
     const prior = states.get(record.incidentId);
-    if (
-      !(
+    if (prior?.revision !== record.revision || !prior.variants.has(decision)) {
+      const rollback =
         prior?.revision === record.revision &&
         ((decision === 'future' && released(prior)) ||
-          (decision === 'ready' && prior.variants.has('future')))
-      )
-    )
-      track(
-        states,
-        record.incidentId,
-        record.revision,
-        decision,
-        Math.min(Date.now(), record.updatedAt)
-      );
+          (decision === 'ready' && prior.variants.has('future')));
+      if (!rollback) {
+        let time = Math.min(Date.now(), record.updatedAt);
+        // A higher denial revision supersedes the content, not the remaining
+        // lifetime of any still-unresolved observation.
+        if (prior && prior.revision < record.revision && !released(prior) && decision !== 'ready')
+          for (const seen of prior.variants.values()) time = Math.max(time, seen);
+        track(states, record.incidentId, record.revision, decision, time);
+      }
+    }
   }
   replicate(dir, base, states);
+  if (failure) throw failure;
+  // Only compact the entries we actually read, after the replacement is
+  // durable in this same replica. Never remove a concurrent writer's revision.
+  for (const { folder, name, id, revision, kind, time } of entries) {
+    const current = states.get(id);
+    if (current.revision === revision && current.variants.get(kind) === time) continue;
+    try {
+      const copied = [...current.variants].every(([key, at]) =>
+        directory(path.join(folder, id + '.' + current.revision + '.' + key + '.' + at))
+      );
+      if (copied) fs.rmdirSync(path.join(folder, name));
+    } catch {
+      // Read-only replicas and concurrent cleanup are harmless.
+    }
+  }
   return states;
 }
 
@@ -800,39 +814,56 @@ function retainMirror(dir, base, history, mirror) {
 // incident, never for a timestamp. The JSON mirror is committed last.
 function published(dir, base, branch, history) {
   const journal = readIncident(dir, base, true, '.incident', true);
-  if (journal === null) {
-    if ([...decisions(dir, base, history).values()].every(settled)) return null;
-    retainMirror(dir, base, history, readIncident(dir, base, true, '.json', true));
-    return undefined;
-  }
-  if (!validRevision(journal)) {
-    retainMirror(dir, base, history, readIncident(dir, base, true, '.json', true));
-    return undefined;
-  }
-  const ready = journal.status === 'READY';
   const mirror = readIncident(dir, base, true, '.json', true);
-  const agrees = mirror && JSON.stringify(mirror) === JSON.stringify(journal);
-  if (!agrees) retainMirror(dir, base, history, mirror);
-  if (ready && (!agrees || journal.resolves !== journal.incidentId || journal.revision < 2))
+  if (journal === null && !validRevision(mirror)) {
+    if ([...decisions(dir, base, history).values()].every(settled)) return null;
+    retainMirror(dir, base, history, mirror);
     return undefined;
-  const decision = !ready ? identity(journal) : journal.updatedAt > Date.now() ? 'future' : 'ready';
-  const states = decisions(dir, base, history, journal, decision);
-  const own = states.get(journal.incidentId);
-  const expired =
-    !released(own) &&
-    settled(own) &&
-    own.revision === journal.revision &&
-    (agrees || mirror === null || (validRevision(mirror) && ACTIVE.has(mirror.status)));
-  if (
-    !expired &&
-    (!agrees ||
-      decision === 'future' ||
-      own?.revision !== journal.revision ||
-      own.variants.size !== 1 ||
-      !own.variants.has(decision))
-  )
+  }
+  const record = journal === null ? mirror : journal;
+  if (!validRevision(record)) {
+    retainMirror(dir, base, history, mirror);
     return undefined;
-  if (ready || settled(own) || repairOwner(journal, branch)) {
+  }
+  const ready = record.status === 'READY';
+  const agrees = journal && mirror && JSON.stringify(mirror) === JSON.stringify(journal);
+  if (!agrees && journal) retainMirror(dir, base, history, mirror);
+  if (ready && (record.resolves !== record.incidentId || record.revision < 2)) return undefined;
+  if (!ready && record.resolves !== undefined) {
+    retainMirror(dir, base, history, record);
+    return undefined;
+  }
+  // An incomplete READY is not an approval. Wait for the missing half or
+  // age it out, without overwriting the last confirmed incident revision.
+  const partial = ready && !agrees;
+  const decision = !ready ? identity(record) : record.updatedAt > Date.now() ? 'future' : 'ready';
+  const states = partial
+    ? decisions(dir, base, history)
+    : decisions(dir, base, history, record, decision);
+  const own = states.get(record.incidentId);
+  let expired = false;
+  if (partial) {
+    if (mirror === undefined) return undefined;
+    const updatedAt = blockerTime(dir, record, Date.now());
+    if (Date.now() - updatedAt <= FRESH_MS) return { ...record, status: 'RECHECK', updatedAt };
+    if (own && !settled(own)) return undefined;
+    expired = true;
+  } else {
+    // Replayed lower revisions cannot reopen a terminal decision. They
+    // also cannot authorize an exemption from a newer outstanding hold.
+    expired =
+      settled(own) && (own.revision > record.revision || !released(own)) && mirror !== undefined;
+    if (
+      !expired &&
+      (!agrees ||
+        decision === 'future' ||
+        own.revision !== record.revision ||
+        own.variants.size !== 1 ||
+        !own.variants.has(decision))
+    )
+      return undefined;
+  }
+  if (ready || expired || repairOwner(record, branch)) {
     const legacy = scan(dir, base);
     if (legacy.incomplete) return undefined;
     if (legacy.newest) {
@@ -840,13 +871,11 @@ function published(dir, base, branch, history) {
       if (older === undefined || active(older, base)) return undefined;
     }
     for (const [id, state] of states)
-      if (id !== journal.incidentId && !settled(state)) return undefined;
+      if (id !== record.incidentId && !settled(state)) return undefined;
   }
-  if (!ready && journal.resolves !== undefined) return undefined;
   const current = readIncident(dir, base, true, '.incident', true);
   const copy = readIncident(dir, base, true, '.json', true);
   if (
-    !current ||
     JSON.stringify(current) !== JSON.stringify(journal) ||
     JSON.stringify(copy) !== JSON.stringify(mirror)
   ) {
@@ -855,14 +884,14 @@ function published(dir, base, branch, history) {
       decisions(dir, base, history, current, identity(current));
     return undefined;
   }
-  if (expired) return { ...journal, status: 'EXPIRED' };
+  if (expired) return { ...record, status: 'EXPIRED' };
   if (!ready)
     return {
-      ...journal,
+      ...record,
       updatedAt: own.variants.get(decision),
-      status: ACTIVE.has(journal.status) && repairOwner(journal, branch) ? 'EXEMPT' : journal.status
+      status: repairOwner(record, branch) ? 'EXEMPT' : record.status
     };
-  return journal;
+  return record;
 }
 
 function observed(dir, base, branch, history = new Map()) {
@@ -1107,11 +1136,16 @@ async function waitForMainHealth({
     return observed(dir, oid, branch, histories.get(oid));
   };
   const current = observe(base);
-  if (current === undefined) return 'blocked';
-  if (!active(current, base)) return 'proceed';
-  log(`main health: ${base.slice(0, 12)} is ${current.status} (${current.kind}, ${current.owner})`);
-
-  const known = new Map(current.incidentId ? [] : [[base, current]]);
+  const known = new Map();
+  if (current === undefined) {
+    if (!histories.get(base).size) return 'blocked';
+  } else {
+    if (!active(current, base)) return 'proceed';
+    log(
+      `main health: ${base.slice(0, 12)} is ${current.status} (${current.kind}, ${current.owner})`
+    );
+    if (!current.incidentId) known.set(base, current);
+  }
   for (let attempt = 1; attempt <= attempts; attempt++) {
     let tip;
     let failedRestore = false;
