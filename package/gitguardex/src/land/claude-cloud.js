@@ -20,7 +20,7 @@ function preset(config, serial) {
 
 function command(job) {
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('use a released GX version');
-  // This command is visible on the FCC branch. Never copy git config,
+  // This command is visible on the FCC branch. Never copy git config (but the public status name),
   // shell fragments, PR bodies, credentials or local paths into it.
   const data = Buffer.from(JSON.stringify(job)).toString('base64');
   return [
@@ -85,6 +85,7 @@ async function run(job) {
       checks: [check],
       reviewer: 'claude',
       autofix: job.autofix === true,
+      status: job.status,
       worker,
       checkpoint() {}
     });
