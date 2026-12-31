@@ -53,17 +53,25 @@ function observed(dir, base, branch) {
   const record = readIncident(dir, base);
   if (record === undefined || (record && record.base !== base)) return undefined;
   const folder = path.join(dir, 'observed', base);
-  if (active(record, base)) {
-    fs.mkdirSync(path.join(folder, String(record.updatedAt)), { recursive: true, mode: 0o700 });
+  // Keep the resolution watermark as long as any earlier observation can be
+  // fresh. A suspended reader can still publish its old marker after READY.
+  if (record && Date.now() - record.updatedAt <= FRESH_MS) {
+    const marker = record.updatedAt + (record.status === 'READY' ? '.ready' : '');
+    fs.mkdirSync(path.join(folder, marker), { recursive: true, mode: 0o700 });
   }
   let newest = 0;
+  let resolved = 0;
   try {
     for (const name of fs.readdirSync(folder)) {
-      if (!/^\d+$/.test(name)) continue;
-      const resolved = record?.status === 'READY' && record.updatedAt >= Number(name);
-      if (!resolved && Date.now() - Number(name) <= FRESH_MS)
-        newest = Math.max(newest, Number(name));
-      else {
+      const match = /^(\d+)(\.ready)?$/.exec(name);
+      if (!match) continue;
+      const time = Number(match[1]);
+      const age = Date.now() - time;
+      if (age < 0) continue;
+      if (age <= FRESH_MS) {
+        if (match[2]) resolved = Math.max(resolved, time);
+        else newest = Math.max(newest, time);
+      } else {
         try {
           fs.rmdirSync(path.join(folder, name));
         } catch (error) {
@@ -74,6 +82,7 @@ function observed(dir, base, branch) {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
+  if (resolved && resolved >= newest && resolved > (record?.updatedAt ?? 0)) return null;
   if (newest > (record?.updatedAt ?? 0))
     return {
       base,

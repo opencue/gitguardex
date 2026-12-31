@@ -409,3 +409,16 @@ test('resolution retires the observed blocker even after state cleanup', async (
   fs.unlinkSync(file);
   assert.strictEqual(mainBlocked(base, 'ordinary', dir), false);
 });
+
+test('a late observer cannot resurrect an incident after READY cleanup', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  writeIncident(dir, { status: 'READY', updatedAt: now });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  const markers = path.join(dir, 'observed', BASE);
+  fs.mkdirSync(path.join(markers, String(now - 500)), { recursive: true });
+  fs.mkdirSync(path.join(markers, String(now + 60000)), { recursive: true });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
