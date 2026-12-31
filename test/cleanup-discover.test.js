@@ -172,6 +172,22 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.doesNotThrow(() => reportOrphans(repo));
   });
 
+  test('orphan reporting normalizes Git separators before matching groups and lanes', (t) => {
+    const repo = realRoot();
+    const group = path.join(repo, '.omx', 'agent-worktrees', 'group');
+    fs.mkdirSync(path.join(group, 'lane'), { recursive: true });
+    const orphan = path.join(group, 'lane-old');
+    fs.mkdirSync(orphan);
+    const gitRepo = repo.split(path.sep).join('/');
+    t.mock.method(require('../package/gitguardex/src/git'), 'gitRun', () => ({
+      stdout: `worktree ${gitRepo}\0\0worktree ${gitRepo}/.omx//agent-worktrees/group/lane\0\0`
+    }));
+    const log = t.mock.method(console, 'log', () => {});
+    reportOrphans(repo);
+    assert.equal(log.mock.callCount(), 1);
+    assert.ok(log.mock.calls[0].arguments[0].includes(JSON.stringify(orphan)));
+  });
+
   test('orphan reporting keeps registered groups distinct through a symlinked ancestor', (t) => {
     const parent = realRoot();
     const repo = makeRepo(parent, 'projects/repo');

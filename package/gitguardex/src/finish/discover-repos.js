@@ -90,11 +90,12 @@ function reportOrphans(repo) {
   const result = require('../git').gitRun(repo, ['worktree', 'list', '--porcelain', '-z']);
   if (!result.stdout.startsWith('worktree ')) throw new Error('Invalid git worktree list output');
   // Skip the main checkout: only a linked checkout protects its whole subtree.
-  const registered = result.stdout.split('\0').slice(1).filter((field) => field.startsWith('worktree '));
+  const registered = result.stdout.split('\0').slice(1)
+    .filter((field) => field.startsWith('worktree '))
+    .map((field) => path.normalize(field.slice('worktree '.length)));
   for (const dir of candidates) {
-    const entry = 'worktree ' + dir;
-    if (registered.some((field) => entry === field || entry.startsWith(field + path.sep))) continue;
-    if (!registered.some((field) => field.startsWith(entry + path.sep))) {
+    if (registered.some((worktree) => dir === worktree || dir.startsWith(worktree + path.sep))) continue;
+    if (!registered.some((worktree) => worktree.startsWith(dir + path.sep))) {
       console.log(`[gx] Possible orphan (kept, not registered): ${JSON.stringify(dir)}`);
       continue;
     }
