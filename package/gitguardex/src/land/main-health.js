@@ -708,7 +708,8 @@ function replicate(dir, base, states) {
   for (const [id, state] of states)
     for (const [kind, time] of state.variants) {
       let stored = false;
-      for (const root of folders(dir)) {
+      for (const root of [...folders(dir), dir]) {
+        if (root === dir && (stored || kind === 'ready')) break;
         try {
           if (!directory(root)) fs.mkdirSync(root, { recursive: true, mode: 0o700 });
           const folder = path.join(root, 'incidents-' + base);
@@ -737,7 +738,7 @@ function decisions(dir, base, states, record, decision) {
     );
     replicate(dir, base, states);
   }
-  for (const root of folders(dir)) {
+  for (const root of [...folders(dir), dir]) {
     const folder = path.join(root, 'incidents-' + base);
     if (!directory(root) || !directory(folder)) continue;
     for (const name of fs.readdirSync(folder)) {
@@ -757,7 +758,13 @@ function decisions(dir, base, states, record, decision) {
   }
   if (record) {
     const prior = states.get(record.incidentId);
-    if (!(decision === 'future' && prior?.revision === record.revision && released(prior)))
+    if (
+      !(
+        prior?.revision === record.revision &&
+        ((decision === 'future' && released(prior)) ||
+          (decision === 'ready' && prior.variants.has('future')))
+      )
+    )
       track(
         states,
         record.incidentId,
@@ -798,7 +805,10 @@ function published(dir, base, branch, history) {
     retainMirror(dir, base, history, readIncident(dir, base, true, '.json', true));
     return undefined;
   }
-  if (!validRevision(journal)) return undefined;
+  if (!validRevision(journal)) {
+    retainMirror(dir, base, history, readIncident(dir, base, true, '.json', true));
+    return undefined;
+  }
   const ready = journal.status === 'READY';
   const mirror = readIncident(dir, base, true, '.json', true);
   const agrees = mirror && JSON.stringify(mirror) === JSON.stringify(journal);
@@ -808,12 +818,18 @@ function published(dir, base, branch, history) {
   const decision = !ready ? identity(journal) : journal.updatedAt > Date.now() ? 'future' : 'ready';
   const states = decisions(dir, base, history, journal, decision);
   const own = states.get(journal.incidentId);
+  const expired =
+    !released(own) &&
+    settled(own) &&
+    own.revision === journal.revision &&
+    (agrees || mirror === null || (validRevision(mirror) && ACTIVE.has(mirror.status)));
   if (
-    !agrees ||
-    decision === 'future' ||
-    own?.revision !== journal.revision ||
-    own.variants.size !== 1 ||
-    !own.variants.has(decision)
+    !expired &&
+    (!agrees ||
+      decision === 'future' ||
+      own?.revision !== journal.revision ||
+      own.variants.size !== 1 ||
+      !own.variants.has(decision))
   )
     return undefined;
   if (ready || settled(own) || repairOwner(journal, branch)) {
@@ -832,13 +848,14 @@ function published(dir, base, branch, history) {
   if (
     !current ||
     JSON.stringify(current) !== JSON.stringify(journal) ||
-    JSON.stringify(copy) !== JSON.stringify(journal)
+    JSON.stringify(copy) !== JSON.stringify(mirror)
   ) {
     retainMirror(dir, base, history, copy);
     if (validRevision(current) && active(current, base))
       decisions(dir, base, history, current, identity(current));
     return undefined;
   }
+  if (expired) return { ...journal, status: 'EXPIRED' };
   if (!ready)
     return {
       ...journal,
@@ -1127,7 +1144,13 @@ async function waitForMainHealth({
     let next = observe(tip);
     // Missing or unreadable data for a known incident is not proof of resolution.
     const prior = known.get(tip);
-    if (failedRestore || next === undefined) return 'blocked';
+    if (failedRestore || next === undefined) {
+      // A split publication during a live wait is not a resolution. Give the
+      // publisher the rest of the original poll budget to finish its write.
+      if (!histories.get(tip)?.size || attempt === attempts) return 'blocked';
+      await new Promise((resolve) => setTimeout(resolve, sleep));
+      continue;
+    }
     if (
       next?.status !== 'EXEMPT' &&
       !next?.incidentId &&

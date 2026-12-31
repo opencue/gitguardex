@@ -2279,3 +2279,31 @@ test('another observer can commit READY before publisher cleanup between polls',
     'proceed'
   );
 });
+
+test('a malformed journal cannot erase a mirror hold after cleanup', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  fs.writeFileSync(path.join(dir, BASE + '.incident'), '{');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.mkdirSync(dir, { recursive: true });
+  publishV2(dir, id, 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('an abandoned journal and a rejected future resolution have bounded holds', (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (const status of ['RECHECK', 'READY']) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    publishV2(dir, require('node:crypto').randomUUID(), 2, status, { updatedAt: now + 86400000 });
+    if (status === 'RECHECK') fs.unlinkSync(path.join(dir, BASE + '.json'));
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    now += 7200001;
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  }
+});
