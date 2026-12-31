@@ -547,6 +547,8 @@ const CLI_COMMAND_HELP = {
     examples: ['gx batch --dry-run', 'gx batch --only 12,15'],
     notes: [
       'Only pull requests with the label gx-ready (git config guardex.batchLabel) take part. Set it after the review and remove it on every push: the command cannot tell whether the newest commit was reviewed.',
+      'The checks (guardex.landCheck) run in a fresh worktree, so each one installs its own dependencies: "npm ci && npm test". When nothing is green, the base is checked alone; if that is not green either, nobody is blamed and it ends with 96.',
+      'Every pull request it merges gets a green status first, named by guardex.landStatus (default gx/gate).',
       'Settings: guardex.landCheck, landSerial, landStatus, landScriptsRunner, batchLabel, batchTries (default 4).',
     ],
   },
@@ -561,7 +563,10 @@ const CLI_COMMAND_HELP = {
       ['--lang <en|hu>', 'Language of the page (default: the one of the browser, else English)'],
     ],
     examples: ['gx ready', 'gx ready --repo acme/shop --repo acme/api'],
-    notes: ['The printed address can merge while the command runs: keep it to yourself.'],
+    notes: [
+      'The name of the status: the one gx merge-guard has for the repository, else guardex.landStatus for the one of this folder, else gx/gate.',
+      'The printed address can merge while the command runs: keep it to yourself.',
+    ],
   },
   'merge-guard': {
     usage: 'gx merge-guard install|check|remove|status|add <owner/name>|drop <owner/name>',
@@ -570,11 +575,14 @@ const CLI_COMMAND_HELP = {
       ['--dir <folder>', 'A folder of your own, earlier in PATH, when you cannot write to the folder of gh'],
       ['--replace', 'Take the place of another guard and keep its real gh'],
       ['--status <name>', 'The commit status that counts (default gx/gate)'],
-      ['--gate <command>', 'What a refusal tells people to run (default gx land)'],
+      ['--gate <command>', 'What a refusal tells people to run (default gx batch)'],
       ['--json', 'Status for programs'],
     ],
-    examples: ['gx merge-guard add acme/shop --gate "gx land"', 'gx merge-guard install', 'gx merge-guard check'],
-    notes: ['It stops mistakes, not intent: only branch protection on GitHub is a real lock.'],
+    examples: ['gx merge-guard add acme/shop --gate "gx batch"', 'gx merge-guard install', 'gx merge-guard check'],
+    notes: [
+      'gx batch writes the status, or a script of the repository; without one of them every merge is refused.',
+      'It stops mistakes, not intent: only branch protection on GitHub is a real lock.',
+    ],
   },
   land: {
     usage: 'gx land [options]',
