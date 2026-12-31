@@ -74,8 +74,12 @@ defineSpawnSuite('gx cleanup --discover', () => {
     const manual = runNodeWithEnv(args, root, env);
     assert.equal(manual.status, 0, manual.stderr);
     assert.ok(paths.every((dir) => fs.existsSync(dir)), manual.stdout);
+    // One bad repo must not cause another full sweep in a healthy sibling.
+    const broken = path.join(root, 'broken');
+    fs.mkdirSync(path.join(broken, '.git', 'worktrees', 'lane'), { recursive: true });
     const timer = runNodeWithEnv(args, root, { ...env, GUARDEX_CLEANUP_TIMER: '1' });
-    assert.equal(timer.status, 0, timer.stderr);
+    assert.equal(timer.status, 1, timer.stdout);
+    assert.match(timer.stderr, /git worktree list .* failed/);
     assert.ok(fs.existsSync(paths[0]), timer.stdout);
     assert.ok(!fs.existsSync(paths[1]), timer.stdout);
     assert.ok(fs.existsSync(paths[2]), timer.stdout);
@@ -87,14 +91,12 @@ defineSpawnSuite('gx cleanup --discover', () => {
       GUARDEX_PRUNE_NOW_EPOCH: String(Math.floor(Date.now() / 1000) + 7200)
     };
     const extra = runNodeWithEnv(args, root, extraEnv);
-    assert.equal(extra.status, 0, extra.stderr);
+    assert.equal(extra.status, 1, extra.stdout);
+    assert.match(extra.stdout, /Summary: repos=2, failed=1/);
     assert.match(extra.stdout, /Skipping open-PR worktree/);
     for (const dir of [paths[0], paths[2], paths[3]]) assert.ok(fs.existsSync(dir), extra.stdout);
     git(['rev-parse', '--verify', 'agent/branch-only'], repo);
 
-    // Discovery sees worktree metadata, but Git cannot list this invalid repo.
-    const broken = path.join(root, 'broken');
-    fs.mkdirSync(path.join(broken, '.git', 'worktrees', 'lane'), { recursive: true });
     const failed = runNodeWithEnv(args, root, extraEnv);
     assert.equal(failed.status, 1, failed.stdout);
     assert.match(failed.stderr, /git worktree list .* failed/);
@@ -111,6 +113,9 @@ defineSpawnSuite('gx cleanup --discover', () => {
     fs.mkdirSync(orphan);
     const sibling = path.join(root, 'group', 'leftover');
     fs.mkdirSync(sibling);
+    const managedRoot = path.join(repo, '.omc', 'agent-worktrees');
+    git(['worktree', 'add', '-q', '--detach', managedRoot], repo);
+    fs.mkdirSync(path.join(managedRoot, 'ordinary-child'));
     fs.mkdirSync(path.join(root, 'group', 'lane', 'tracked-content'));
     const log = t.mock.method(console, 'log', () => {});
     reportOrphans(repo);
@@ -126,10 +131,13 @@ defineSpawnSuite('gx cleanup --discover', () => {
     const orphan = path.join(repo, '.omx', 'agent-worktrees', 'leftover');
     fs.mkdirSync(orphan, { recursive: true });
     fs.writeFileSync(path.join(orphan, 'work'), 'keep');
-    fs.symlinkSync(orphan, path.join(repo, '.omc'), 'dir');
+    const external = path.join(root, 'external');
+    fs.mkdirSync(path.join(external, 'agent-worktrees', 'not-an-orphan'), { recursive: true });
+    fs.symlinkSync(external, path.join(repo, '.omc'), 'dir');
     const res = runNodeWithEnv(['cleanup', '--discover', '--root', root, '--apply'], root, {});
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /Possible orphan .*leftover/);
+    assert.doesNotMatch(res.stdout, /not-an-orphan/);
     assert.match(res.stdout, /0 repo\(s\)/);
     assert.equal(fs.readFileSync(path.join(orphan, 'work'), 'utf8'), 'keep');
   });

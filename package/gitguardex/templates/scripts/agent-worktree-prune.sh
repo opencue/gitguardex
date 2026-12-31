@@ -1378,15 +1378,24 @@ PY
 
 pressure_only="${GUARDEX_PRUNE_PRESSURE_ONLY:-0}"
 pressure_grace() {
-  local wt="$1"
+  local wt="$1" grace available
   [[ -n "$wt" && "$wt" != *$'\n'* && "${GUARDEX_PRUNE_DISCOVER:-}" == 1 ]] || return 1
   if [[ $'\n'"${GUARDEX_PRUNE_CRITICAL:-}"$'\n' == *$'\n'"$wt"$'\n'* ]]; then
-    echo 60
+    grace=60
   elif [[ $'\n'"${GUARDEX_PRUNE_LOW:-}"$'\n' == *$'\n'"$wt"$'\n'* ]]; then
-    echo 900
+    grace=900
   else
     return 1
   fi
+  # The first removal may already have relieved this volume. Only relax the
+  # initial classification, never shorten a grace period on a later reading.
+  if (( removed_worktrees > 0 )); then
+    available="$(LC_ALL=C df -B1 --output=avail -- "$wt" 2>/dev/null | awk 'NR==2 {print $1}')" || return 1
+    [[ "$available" =~ ^[0-9]{1,11}$ ]] || return 1
+    (( 10#$available < 30000000000 )) || return 1
+    if (( 10#$available >= 10000000000 )); then grace=900; fi
+  fi
+  echo "$grace"
 }
 
 branch_idle_gate() {

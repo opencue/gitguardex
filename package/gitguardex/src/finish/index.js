@@ -378,7 +378,7 @@ function runDiscoverCleanup(options, activeCwd) {
   const { discoverReposWithWorktrees, reportOrphans } = require('./discover-repos');
   const { cleanupSchedule, pressurePaths } = require('./cleanup-timer');
   const roots = options.roots.length > 0 ? options.roots : [require('node:os').homedir()];
-  const schedule = cleanupSchedule(options.apply, process.env, Date.now(), roots, options.maxDepth);
+  const scheduleFor = (repo) => cleanupSchedule(options.apply, process.env, Date.now(), [repo], options.maxDepth);
   const dryRun = !options.apply;
   const args = buildPruneArgs({
     ...options,
@@ -386,11 +386,13 @@ function runDiscoverCleanup(options, activeCwd) {
     includeMergedLinkedWorktrees: true,
     keepRemote: true,
   });
-  if (schedule.scheduled) args.push('--preserve-open-prs');
+  if (options.apply && process.env.GUARDEX_CLEANUP_TIMER === '1') args.push('--preserve-open-prs');
 
   const repos = discoverReposWithWorktrees(roots, {
     maxDepth: options.maxDepth,
-    onRepo: schedule.extra ? undefined : reportOrphans,
+    onRepo: (repo) => {
+      if (!scheduleFor(repo).extra) reportOrphans(repo);
+    },
   });
   console.log(
     `[${SHORT_TOOL_NAME} cleanup --discover] ${repos.length} repo(s) with linked worktrees under ${roots.join(', ')}` +
@@ -399,10 +401,11 @@ function runDiscoverCleanup(options, activeCwd) {
 
   const failed = [];
   for (const repo of repos) {
+    const schedule = scheduleFor(repo);
     let status = 1;
     try {
       const listing = schedule.scheduled
-        ? gitRun(repo, ['worktree', 'list', '--porcelain', '-z'], { allowFailure: !schedule.extra })
+        ? gitRun(repo, ['worktree', 'list', '--porcelain', '-z'])
         : null;
       const { low, critical } = pressurePaths(listing?.status === 0 ? listing.stdout : '');
       if (schedule.extra && !low && !critical) continue;
@@ -422,6 +425,7 @@ function runDiscoverCleanup(options, activeCwd) {
       console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
     }
     if (status !== 0) failed.push(repo);
+    else schedule.complete();
   }
 
   console.log(
@@ -431,7 +435,6 @@ function runDiscoverCleanup(options, activeCwd) {
   if (dryRun && repos.length > 0) {
     console.log(`Nothing was removed. Run \`${SHORT_TOOL_NAME} cleanup --discover --apply\` (same roots) to prune.`);
   }
-  if (failed.length === 0) schedule.complete();
   return failed.length > 0 ? 1 : 0;
 }
 
