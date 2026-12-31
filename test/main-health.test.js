@@ -586,6 +586,9 @@ test('a mismatched future report cannot poison the requested tip', (t) => {
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
   Date.now.mock.mockImplementation(() => updatedAt + 1);
   writeIncident(dir, { status: 'READY', updatedAt });
+  // The fake publication clock also applies to the new inode's metadata.
+  const published = new Date(Date.now());
+  fs.utimesSync(path.join(dir, BASE + '.json'), published, published);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
 
@@ -705,4 +708,37 @@ test('read-only monitor storage permits READY and the named repair using indepen
   writeIncident(dir, { status: 'READY' });
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
   mock.mock.restore();
+});
+
+test('a report cannot outlive rejection when both evidence stores fail', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY', updatedAt: now + 60000 });
+  const mock = t.mock.method(fs, 'mkdirSync', () => {
+    throw new Error('read-only');
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  Date.now.mock.mockImplementation(() => now + 61000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('clock rollback and loss of primary storage retain a validated blocker', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY', updatedAt: now - 5000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  writeIncident(dir, { updatedAt: now });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(dir);
+  Date.now.mock.mockImplementation(() => now - 2000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });

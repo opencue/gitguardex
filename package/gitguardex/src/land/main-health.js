@@ -45,7 +45,16 @@ function readIncident(dir, base) {
   try {
     const file = path.join(dir, base + '.json');
     if (!fs.lstatSync(file).isFile()) return undefined;
-    const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // Tie the timestamp check to the same inode as the JSON. A report
+    // postdating its publication cannot mature while both stores are down.
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    let record, published;
+    try {
+      published = Math.ceil(fs.fstatSync(fd).mtimeMs);
+      record = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    } finally {
+      fs.closeSync(fd);
+    }
     if (
       record?.base !== base ||
       !STATUSES.has(record.status) ||
@@ -53,6 +62,12 @@ function readIncident(dir, base) {
       (record.kind !== undefined && typeof record.kind !== 'string') ||
       !Number.isSafeInteger(record.updatedAt) ||
       record.updatedAt <= 0
+    )
+      return undefined;
+    if (
+      record.status === 'READY' &&
+      record.updatedAt > published &&
+      Date.now() - record.updatedAt <= FRESH_MS
     )
       return undefined;
     return record;
@@ -73,25 +88,32 @@ function quarantine(file) {
 function persist(dir, name) {
   directory(dir);
   let failure;
+  let stored = false;
   for (const folder of folders(dir)) {
     try {
       if (!directory(folder)) fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
       if (!directory(folder)) continue;
       const file = path.join(folder, name);
       const old = fs.lstatSync(file, { throwIfNoEntry: false });
-      if (old?.isDirectory()) return;
+      if (old?.isDirectory()) {
+        stored = true;
+        continue;
+      }
       if (old) quarantine(file);
       fs.mkdirSync(file, { recursive: true, mode: 0o700 });
-      if (directory(file)) return;
+      if (directory(file)) stored = true;
     } catch (error) {
       failure = error;
     }
   }
-  throw failure || new Error('Cannot persist health evidence');
+  if (!stored) throw failure || new Error('Cannot persist health evidence');
 }
 
 function remember(dir, record) {
-  persist(dir, record.base + '.' + record.updatedAt + (record.status === 'READY' ? '.ready' : ''));
+  persist(
+    dir,
+    record.base + '.' + record.updatedAt + (record.status === 'READY' ? '.resolved' : '.blocked')
+  );
 }
 
 // Scan even if the primary JSON is unreadable: future markers cannot become
@@ -103,7 +125,10 @@ function scan(dir, base) {
   for (const folder of folders(dir)) {
     if (!directory(folder)) continue;
     for (const name of fs.readdirSync(folder)) {
-      const match = /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready)?(\.rejected)?$/.exec(name);
+      const match =
+        /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready|\.blocked|\.resolved)?(\.rejected)?$/.exec(
+          name
+        );
       if (!match) continue;
       const time = Number(match[2]);
       const age = Date.now() - time;
@@ -115,12 +140,13 @@ function scan(dir, base) {
           /* expired regardless of cleanup */
         }
       } else if (match[4]) {
-        if (match[1] === base && match[3]) rejected.add(time);
+        if (match[1] === base && match[3] === '.ready') rejected.add(time);
+      } else if (match[3] === '.blocked') {
+        // Only previously validated blockers have this suffix. Keep them
+        // through a clock rollback; an unverified timestamp is not a release.
+        if (match[1] === base && fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory())
+          newest = Math.max(newest, time);
       } else if (age < 0) {
-        if (match[3] && fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory()) {
-          persist(dir, name + '.rejected');
-          if (match[1] === base) rejected.add(time);
-        }
         try {
           fs.rmdirSync(file);
         } catch (error) {
@@ -128,16 +154,13 @@ function scan(dir, base) {
             try {
               quarantine(file);
             } catch {
-              /* rejection already persisted */
+              /* unverified entries cannot resolve an incident */
             }
           }
         }
-      } else if (
-        match[1] === base &&
-        fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory()
-      ) {
-        if (match[3]) ready.push(time);
-        else newest = Math.max(newest, time);
+      } else if (match[1] === base && match[3] === '.resolved') {
+        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        if (stat?.isDirectory() && time <= Math.ceil(stat.mtimeMs)) ready.push(time);
       }
     }
   }
