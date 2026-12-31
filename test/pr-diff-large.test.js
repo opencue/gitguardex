@@ -132,6 +132,55 @@ test('a small pull request gives the same text both ways, whatever the git confi
   assert.equal(localPrDiff(7, clone, run), remote);
 });
 
+test('attributes and settings do not turn a text file into a binary one', (t) => {
+  const { clone, origin } = fixture(t);
+  const plain = localPrDiff(7, clone, run);
+  assert.match(plain, /\+TWO/);
+  const attributes = path.join(origin, '..', 'attributes');
+  fs.writeFileSync(attributes, '*.txt -diff\n');
+  git(clone, 'config', 'core.attributesFile', attributes);
+  assert.equal(localPrDiff(7, clone, run), plain);
+  git(clone, 'config', 'core.bigFileThreshold', '1');
+  assert.equal(localPrDiff(7, clone, run), plain);
+  write(clone, '.gitattributes', '*.txt binary\n');
+  assert.equal(localPrDiff(7, clone, run), plain);
+  fs.rmSync(path.join(clone, '.gitattributes'));
+  fs.mkdirSync(path.join(clone, '.git/info'), { recursive: true });
+  write(clone, '.git/info/attributes', '*.txt -diff\n');
+  assert.equal(localPrDiff(7, clone, run), plain);
+});
+
+test('a real binary file stays one line, beside a text file that attributes hide', (t) => {
+  const { clone, origin, save } = fixture(t);
+  git(origin, 'checkout', '-q', '--detach', 'refs/pull/7/head');
+  fs.writeFileSync(path.join(origin, 'image.bin'), Buffer.from([1, 0, 2, 10, 0, 3]));
+  const head = commit(origin, 'binary');
+  git(origin, 'update-ref', 'refs/pull/7/head', head);
+  save();
+  const view = JSON.parse(fs.readFileSync(process.env.FAKE_GH, 'utf8')).view;
+  save({ view: { ...view, headRefOid: head } });
+  write(clone, '.git/info/attributes', '*.txt -diff\n');
+  const diff = localPrDiff(7, clone, run);
+  assert.match(diff, /\nBinary files \/dev\/null and b\/image\.bin differ\n/);
+  assert.equal(diff.match(/^Binary files/gm).length, 1);
+  assert.match(diff, /\+TWO/);
+  assert.match(diff, /\+new/);
+});
+
+test('an inherited GIT_DIR does not lead to another repository', (t) => {
+  const { clone, origin } = fixture(t);
+  const plain = localPrDiff(7, clone, run);
+  const other = path.join(origin, '../other');
+  git(sandbox, 'init', '-q', other);
+  process.env.GIT_DIR = path.join(other, '.git');
+  t.after(() => delete process.env.GIT_DIR);
+  try {
+    assert.equal(localPrDiff(7, clone, run), plain);
+  } finally {
+    delete process.env.GIT_DIR;
+  }
+});
+
 test('a deleted file keeps its name and status, not its lines', (t) => {
   const { clone } = fixture(t, { deletion: true });
   const diff = localPrDiff(7, clone, run);
