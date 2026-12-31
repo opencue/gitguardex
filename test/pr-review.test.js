@@ -933,14 +933,20 @@ function threadRunner(pages, { failOn } = {}) {
   return { runner, resolved };
 }
 
-function reviewThread(id, { login = 'gitguardex-bot', body = prReview.MARKER, isResolved = false } = {}) {
-  return { id, isResolved, comments: { nodes: [{ body, author: { login } }] } };
+function reviewThread(id, { login = 'gitguardex-bot', body = prReview.MARKER, isResolved = false, replies = [] } = {}) {
+  const nodes = [{ body, author: { login } }, ...replies];
+  return { id, isResolved, comments: { totalCount: nodes.length, nodes } };
 }
 
 test('resolveOwnReviewThreads closes every GitGuardex thread on every page and no other', () => {
   const { runner, resolved } = threadRunner([
     [reviewThread('one'), reviewThread('done', { isResolved: true }), reviewThread('person', { body: 'please check' })],
-    [reviewThread('other-account', { login: 'someone' }), reviewThread('two')],
+    [
+      reviewThread('other-account', { login: 'someone' }),
+      reviewThread('objection', { replies: [{ body: "real bug, don't merge", author: { login: 'someone' } }] }),
+      reviewThread('own-objection', { replies: [{ body: 'keep this open', author: { login: 'gitguardex-bot' } }] }),
+      reviewThread('two'),
+    ],
   ]);
   assert.deepEqual(prReview.resolveOwnReviewThreads(710, '/repo', runner), { ok: true, resolved: 2, output: '' });
   assert.deepEqual(resolved, ['one', 'two']);

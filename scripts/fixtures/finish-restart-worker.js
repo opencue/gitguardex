@@ -43,6 +43,7 @@ const deps = {
     waitForGreenCi(repo, branch, {
       ...options,
       timeoutSeconds: 1,
+      registrationSeconds: 0,
       pollSeconds: 1,
       now: () => time,
       sleep: () => {

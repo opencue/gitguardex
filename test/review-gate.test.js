@@ -56,6 +56,26 @@ test('waitForGreenCi returns green when settled + mergeable + has checks', () =>
   assert.equal(r.status, 'green');
 });
 
+test('waitForGreenCi lets checks register before it accepts green or BLOCKED', () => {
+  const pending = { ...GREEN, checks: { failed: 0, pending: 1, total: 2 }, mergeStateStatus: 'BLOCKED' };
+  const failed = { ...GREEN, checks: { failed: 1, pending: 0, total: 2 }, mergeStateStatus: 'UNSTABLE' };
+  const early = [GREEN, { ...GREEN, mergeStateStatus: 'BLOCKED' }];
+  for (const first of early) {
+    for (const [last, status] of [[GREEN, 'green'], [failed, 'checks-failed']]) {
+      const r = waitForGreenCi('repo', 'br', {
+        ...makeClock(), pollSeconds: 15, registrationSeconds: 60, getStatus: seqStatus([first, pending, last]),
+      });
+      assert.equal(r.status, status);
+    }
+  }
+  const c = makeClock();
+  const blocked = waitForGreenCi('repo', 'br', {
+    ...c, pollSeconds: 15, registrationSeconds: 60, getStatus: constStatus(early[1]),
+  });
+  assert.equal(blocked.status, 'merge-blocked');
+  assert.equal(c.now(), 60_000);
+});
+
 test('waitForGreenCi fails closed on failed checks', () => {
   const c = makeClock();
   const r = waitForGreenCi('repo', 'br', {
@@ -423,11 +443,12 @@ test('runReviewGate passes on green CI without a review', () => {
   });
 });
 
-test('runReviewGate pins CI to the pushed commit', () => {
+test('runReviewGate pins CI to the pushed commit and waits for checks to register', () => {
   let expected;
   runReviewGate(gateArgs, gateDeps({
     waitForGreenCi: (_repo, _branch, options) => {
       expected = options.expectHeadSha;
+      assert.equal(options.registrationSeconds, 60);
       return { status: 'green', pr: { mergeStateStatus: 'CLEAN' } };
     },
   }));

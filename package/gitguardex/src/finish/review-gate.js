@@ -15,6 +15,9 @@ const { mapWorktreePathsByBranch } = require('../git');
 const DEFAULT_GATE_TIMEOUT_SECONDS = 1800; // 30 min — CI can be slow.
 const DEFAULT_GATE_POLL_SECONDS = 15;
 const DEFAULT_NO_CHECKS_GRACE_SECONDS = 60; // let CI register check runs after promote.
+// A fast bot status can be green, or GitHub can say BLOCKED, before the real
+// check runs exist. The gate accepts neither verdict earlier than this.
+const CHECK_REGISTRATION_SECONDS = 60;
 const DEFAULT_PR_HEAD_TIMEOUT_SECONDS = 60;
 const DEFAULT_PR_HEAD_POLL_SECONDS = 2;
 // GitHub mergeStateStatus values that mean "mergeable under current protection".
@@ -160,6 +163,7 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
   const start = now();
   const deadline = start + timeoutSeconds * 1000;
   const graceDeadline = start + graceSeconds * 1000;
+  const registrationDeadline = start + (options.registrationSeconds || 0) * 1000;
   let workflowsJustConfirmedDisabled = false;
 
   // eslint-disable-next-line no-constant-condition
@@ -210,7 +214,7 @@ function waitForGreenCi(repoRoot, branch, options = {}) {
       ? snap.billingWaivedNames
       : [];
     const namedWaivers = waivedCount > 0 && billingWaivedNames.length === waivedCount;
-    const settled = count('pending') === 0;
+    const settled = count('pending') === 0 && now() >= registrationDeadline;
     const namedFailures = failedNames.length === failingCount;
     const novelFailures = failedNames.filter((name) => !baseline.has(name));
     const onlyBaselineFailures =
@@ -467,6 +471,7 @@ function enforceReviewGate(
       pollSeconds: options.gatePollSeconds,
       requireChecks,
       baselineFailures,
+      registrationSeconds: CHECK_REGISTRATION_SECONDS,
       expectHeadSha: pushedHeadSha
     });
   } catch (error) {

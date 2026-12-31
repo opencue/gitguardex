@@ -723,7 +723,8 @@ function fetchPostedFingerprints(pr, repoRoot, runner = run) {
 
 /**
  * Resolve every open review thread this tool started under the signed-in
- * account, page by page. Threads of people, or of another account, stay open.
+ * account, page by page. A thread stays open when a person or another account
+ * started it or replied in it: any comment without the tool's marker counts.
  */
 function resolveOwnReviewThreads(pr, repoRoot, execute = run) {
   const slug = repoNameWithOwner(repoRoot, execute);
@@ -742,7 +743,7 @@ function resolveOwnReviewThreads(pr, repoRoot, execute = run) {
   const query =
     'query($owner:String!,$name:String!,$pr:Int!,$after:String){viewer{login}' +
     'repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$after){' +
-    'nodes{id isResolved comments(first:1){nodes{body author{login}}}}pageInfo{hasNextPage endCursor}}}}}';
+    'nodes{id isResolved comments(first:100){totalCount nodes{body author{login}}}}pageInfo{hasNextPage endCursor}}}}}';
   const mutation =
     'mutation($thread:ID!){resolveReviewThread(input:{threadId:$thread}){thread{isResolved}}}';
   try {
@@ -758,8 +759,10 @@ function resolveOwnReviewThreads(pr, repoRoot, execute = run) {
       const threads = data?.repository?.pullRequest?.reviewThreads;
       if (!login || !Array.isArray(threads?.nodes)) throw new Error('review thread data unavailable');
       for (const thread of threads.nodes) {
-        const first = thread.comments?.nodes?.[0];
-        if (thread.isResolved || first?.author?.login !== login || !String(first.body).includes(MARKER)) continue;
+        const comments = thread.comments?.nodes || [];
+        const own = comments.length > 0 && comments.length === thread.comments.totalCount &&
+          comments.every(({ author, body }) => author?.login === login && String(body).includes(MARKER));
+        if (thread.isResolved || !own) continue;
         const answer = graphql(mutation, [['-f', 'thread', thread.id]]);
         if (answer?.resolveReviewThread?.thread?.isResolved !== true)
           throw new Error('review thread was not resolved');
