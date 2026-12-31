@@ -5,6 +5,7 @@ const { repoApiPath, repoNameWithOwner } = require('../github/api');
 const { codexReviewEffort, resolveProviderBin, withProviderStderr } = require('./provider-binary');
 const { codexQuotaStatus, describeQuota } = require('./codex-quota');
 const { partitionByAnchor } = require('./diff');
+const { isDiffTooLarge, localPrDiff } = require('./pr-diff');
 const {
   combineBugHunterBatches,
   combineReviewBatches,
@@ -600,6 +601,7 @@ function githubAuthAvailable(env = process.env, runner = run) {
 function fetchPrDiff(pr, repoRoot, runner = run) {
   const result = runner(GH_BIN, ['pr', 'diff', String(pr)], { cwd: repoRoot, timeout: 120_000 });
   if (result.status !== 0) {
+    if (isDiffTooLarge(result.stderr)) return localPrDiff(pr, repoRoot, runner);
     throw new Error(`gh pr diff ${pr} failed${result.stderr ? `\n${result.stderr.trim()}` : ''}`);
   }
   return result.stdout || '';
