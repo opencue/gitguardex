@@ -150,18 +150,18 @@ function remember(dir, record) {
 // Bound a misdated report from the first observation, not the last poll.
 // Keep the association until the original timestamp is itself obsolete.
 function blockerTime(dir, record, now) {
-  const name = record.base + '.' + record.updatedAt + '.first';
+  const name = record.base + '.' + record.updatedAt + '.' + (record.status || 'marker') + '.first';
   let first = record.updatedAt;
   let stored = false;
-  for (const folder of folders(dir)) {
+  for (const folder of [...folders(dir), dir]) {
     try {
       if (!directory(folder)) {
         if (record.updatedAt <= now) continue;
         fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
         if (!directory(folder)) continue;
       }
-      const file = path.join(folder, name);
-      if (record.updatedAt > now) {
+      const file = path.join(folder, folder === dir ? '.gx-hold-' + name : name);
+      if (record.updatedAt > now && (folder !== dir || !stored)) {
         try {
           fs.writeFileSync(file, String(now), { flag: 'wx', mode: 0o600 });
         } catch (error) {
@@ -196,7 +196,9 @@ function scan(dir, base) {
 
   for (const name of directory(dir) ? fs.readdirSync(dir) : []) {
     const hold =
-      /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.(blocked|ready\.rejected)$/.exec(name);
+      /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.(blocked|ready\.rejected|[A-Za-z_]+\.first)$/.exec(
+        name
+      );
     if (!hold) continue;
     const time = Number(hold[2]);
     if (Date.now() - time > FRESH_MS) {
@@ -207,67 +209,72 @@ function scan(dir, base) {
       }
     } else if (hold[1] === base) {
       if (hold[3] === 'blocked') newest = Math.max(newest, time);
-      else rejected.add(time);
+      else if (hold[3] === 'ready.rejected') rejected.add(time);
     }
   }
+  let incomplete = false;
   for (const folder of folders(dir)) {
-    if (!directory(folder)) continue;
-    for (const name of fs.readdirSync(folder)) {
-      const match =
-        /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready|\.blocked|\.resolved|\.first)?(\.rejected)?$/.exec(
-          name
-        );
-      if (!match) continue;
-      const time = Number(match[2]);
-      if (!Number.isSafeInteger(time) || time <= 0) continue;
-      const age = Date.now() - time;
-      const file = path.join(folder, name);
-      if (age > FRESH_MS) {
-        try {
-          if (match[3] === '.first') fs.unlinkSync(file);
-          else if (
-            (match[3] === '.blocked' || match[3] === '.resolved') &&
-            !match[4] &&
-            receipt(file, time)
-          )
-            fs.unlinkSync(file);
-          else fs.rmdirSync(file);
-        } catch {
-          /* expired regardless of cleanup */
-        }
-      } else if (match[3] === '.first') {
-        continue;
-      } else if (match[4]) {
-        if (match[1] === base && match[3] === '.ready') rejected.add(time);
-      } else if (match[3] === '.blocked' || match[3] === '.resolved') {
-        if (match[1] !== base) continue;
-        // A damaged blocker still holds its own timestamp, not later resolutions.
-        if (match[3] === '.blocked') {
-          let valid = false;
+    try {
+      if (!directory(folder)) continue;
+      for (const name of fs.readdirSync(folder)) {
+        const match =
+          /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready|\.blocked|\.resolved|\.[A-Za-z_]+\.first)?(\.rejected)?$/.exec(
+            name
+          );
+        if (!match) continue;
+        const time = Number(match[2]);
+        if (!Number.isSafeInteger(time) || time <= 0) continue;
+        const age = Date.now() - time;
+        const file = path.join(folder, name);
+        if (age > FRESH_MS) {
           try {
-            valid = receipt(file, time);
+            if (match[3]?.endsWith('.first')) fs.unlinkSync(file);
+            else if (
+              (match[3] === '.blocked' || match[3] === '.resolved') &&
+              !match[4] &&
+              receipt(file, time)
+            )
+              fs.unlinkSync(file);
+            else fs.rmdirSync(file);
           } catch {
-            /* treat as damaged */
+            /* expired regardless of cleanup */
           }
-          const at = valid ? time : blockerTime(dir, { base, updatedAt: time }, Date.now());
-          if (Date.now() - at <= FRESH_MS) newest = Math.max(newest, at);
-        } else if (receipt(file, time)) ready.push(time);
-      } else if (age < 0) {
-        try {
-          fs.rmdirSync(file);
-        } catch (error) {
-          if (error.code !== 'ENOENT') {
+        } else if (match[3]?.endsWith('.first')) {
+          continue;
+        } else if (match[4]) {
+          if (match[1] === base && match[3] === '.ready') rejected.add(time);
+        } else if (match[3] === '.blocked' || match[3] === '.resolved') {
+          if (match[1] !== base) continue;
+          // A damaged blocker still holds its own timestamp, not later resolutions.
+          if (match[3] === '.blocked') {
+            let valid = false;
             try {
-              quarantine(file);
+              valid = receipt(file, time);
             } catch {
-              /* unverified entries cannot resolve an incident */
+              /* treat as damaged */
+            }
+            const at = valid ? time : blockerTime(dir, { base, updatedAt: time }, Date.now());
+            if (Date.now() - at <= FRESH_MS) newest = Math.max(newest, at);
+          } else if (receipt(file, time)) ready.push(time);
+        } else if (age < 0) {
+          try {
+            fs.rmdirSync(file);
+          } catch (error) {
+            if (error.code !== 'ENOENT') {
+              try {
+                quarantine(file);
+              } catch {
+                /* unverified entries cannot resolve an incident */
+              }
             }
           }
         }
       }
+    } catch {
+      incomplete = true;
     }
   }
-  return { newest, ready, rejected };
+  return { newest, ready, rejected, incomplete };
 }
 
 function observed(dir, base, branch) {
@@ -304,7 +311,7 @@ function inspectIncident(dir, base, branch) {
     if (now - blockerTime(dir, record, now) <= FRESH_MS) return undefined;
     record = null;
   }
-  const { newest, ready, rejected } = scan(dir, base);
+  const { newest, ready, rejected, incomplete } = scan(dir, base);
   if (record === undefined) return undefined;
   let resolved = 0;
   for (const time of new Set(ready)) {
@@ -317,6 +324,7 @@ function inspectIncident(dir, base, branch) {
       persist(dir, base + '.' + time + '.ready.rejected');
     } else if (time <= now) resolved = Math.max(resolved, time);
   }
+  if (incomplete) return undefined;
   if (resolved > newest && resolved > (record?.updatedAt ?? 0))
     return { base, status: 'READY', updatedAt: resolved };
   if (record) {
@@ -325,11 +333,20 @@ function inspectIncident(dir, base, branch) {
     if (age <= FRESH_MS && record.status === 'READY') {
       if (rejected.has(record.updatedAt)) {
         if (now - blockerTime(dir, record, now) <= FRESH_MS) return undefined;
-        return newest ? { base, status: 'MAIN_BLOCKED', updatedAt: newest } : null;
+        return newest > 0 && newest >= resolved
+          ? { base, status: 'MAIN_BLOCKED', updatedAt: newest }
+          : null;
       }
       remember(dir, record);
     }
   }
+  if (
+    active(record, base) &&
+    branch &&
+    record.owner === branch &&
+    /^agent\/[^/]+\/main-health-repair-/.test(branch)
+  )
+    return { ...record, status: 'EXEMPT' };
   if (
     newest > (record?.updatedAt ?? 0) ||
     (record?.status === 'READY' && newest === record.updatedAt)
@@ -341,8 +358,6 @@ function inspectIncident(dir, base, branch) {
       owner: 'unknown',
       kind: 'missing update'
     };
-  if (branch && record?.owner === branch && /^agent\/[^/]+\/main-health-repair-/.test(branch))
-    return { ...record, status: 'EXEMPT' };
   return record;
 }
 

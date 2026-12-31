@@ -956,3 +956,50 @@ test('a future blocker falls back to the inbox when both stores fail', (t) => {
   fs.unlinkSync(path.join(dir, BASE + '.json'));
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('a future READY cannot age out an unrelated new blocker', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY', updatedAt: now + 86400000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 86400000);
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('only the current repair owner may pass a pre-rollback hold', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now - 1000);
+  const owner = 'agent/me/main-health-repair-123';
+  writeIncident(dir, { status: 'AUTO_FIXING', owner });
+  assert.strictEqual(mainBlocked(BASE, owner, dir), false);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('one inaccessible store does not restore an obsolete READY on clock recovery', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  Date.now.mock.mockImplementation(() => now - 1000);
+  writeIncident(dir);
+  const read = fs.readdirSync;
+  const mock = t.mock.method(fs, 'readdirSync', (folder, ...args) => {
+    if (folder === path.join(dir, 'observed')) throw new Error('inaccessible');
+    return read(folder, ...args);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  Date.now.mock.mockImplementation(() => now + 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
