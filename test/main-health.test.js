@@ -67,7 +67,7 @@ test('proceeds when the incident is older than 2 hours', async () => {
 test('proceeds when the incident status is not active', async () => {
   const dir = makeDir();
   try {
-    writeIncident(dir, { status: 'RESOLVED' });
+    writeIncident(dir, { status: 'READY' });
     const result = await waitForMainHealth({
       base: BASE, dir, readTip: () => BASE, sleep: 0, attempts: 1
     });
@@ -86,7 +86,7 @@ test('proceeds when the incident resolves while waiting', async () => {
         calls += 1;
         if (calls === 2) {
           fs.writeFileSync(path.join(dir, BASE + '.json'), JSON.stringify({
-            base: BASE, status: 'RESOLVED', kind: 'rebase', owner: 'ci', updatedAt: Date.now()
+            base: BASE, status: 'READY', kind: 'rebase', owner: 'ci', updatedAt: Date.now()
           }));
         }
         return BASE;
@@ -138,15 +138,15 @@ test('defaults the state dir to XDG_STATE_HOME/gitguardex/main-health', async ()
   const prev = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = root;
   try {
-    writeIncident(dir, { status: 'RESOLVED' });
+    writeIncident(dir, { status: 'AUTO_FIXING' });
     let readTipCalled = false;
     const result = await waitForMainHealth({
       base: BASE,
       readTip: () => { readTipCalled = true; return BASE; },
       sleep: 0, attempts: 1
     });
-    assert.strictEqual(result, 'proceed');
-    assert.strictEqual(readTipCalled, false, 'readTip must not be called when no active incident');
+    assert.strictEqual(result, 'blocked');
+    assert.strictEqual(readTipCalled, true);
   } finally {
     if (prev === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = prev;
@@ -186,4 +186,19 @@ test('a failed fetch must not look like a changed base', async () => {
       readTip: () => { throw new Error('fetch failed'); }
     }), /fetch failed/);
   } finally { cleanup(dir); }
+});
+test('a second blocked tip, broken record or invalid tip does not release a waiter', async t => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  const opts = { dir, base: BASE, attempts: 1 };
+  fs.writeFileSync(path.join(dir, MOVED + '.json'), JSON.stringify({
+    base: MOVED, status: 'MAIN_BLOCKED', updatedAt: Date.now()
+  }));
+  assert.strictEqual(await waitForMainHealth({ ...opts, readTip: () => MOVED }), 'blocked');
+  await assert.rejects(waitForMainHealth({ ...opts, readTip: () => '' }), /resolve base/);
+  assert.strictEqual(await waitForMainHealth({ ...opts, readTip() {
+    fs.writeFileSync(path.join(dir, BASE + '.json'), '{');
+    return BASE;
+  } }), 'blocked');
 });

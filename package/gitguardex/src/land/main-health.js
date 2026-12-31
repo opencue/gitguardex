@@ -24,13 +24,11 @@ function sanitize(text) {
 }
 
 function readIncident(dir, base) {
-  let raw;
-  try { raw = fs.readFileSync(path.join(dir, base + '.json'), 'utf8'); }
-  catch { return null; }
-  let incident;
-  try { incident = JSON.parse(raw); }
-  catch { return null; }
-  return incident && typeof incident === 'object' ? incident : null;
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, base + '.json'), 'utf8'));
+  } catch (error) {
+    return error.code === 'ENOENT' ? null : undefined;
+  }
 }
 
 function active(incident, base) {
@@ -58,28 +56,29 @@ async function waitForMainHealth({
     ? (text) => say(sanitize(text))
     : () => {};
 
-  const incident = readIncident(dir, base);
-  if (!active(incident, base)) {
-    return 'proceed';
-  }
+  let current = readIncident(dir, base);
+  if (current === undefined) return 'blocked';
+  if (!active(current, base)) return 'proceed';
+  log(`main health: ${base.slice(0, 12)} is ${current.status} (${current.kind}, ${current.owner})`);
 
-  const { status, kind = '', owner = '' } = incident;
-  log(`main health: ${base.slice(0, 12)} is ${status} (${sanitize(kind)}, ${sanitize(owner)}), waiting for up to ${attempts} poll(s)`);
-
-  let current = incident;
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    const next = readIncident(dir, base);
-    if (!active(next, base)) {
-      log(`main health: ${base.slice(0, 12)} incident expired or resolved`);
-      return 'proceed';
-    }
-    current = next;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
     const tip = readTip();
-    if (tip !== base) return 'moved';
-    if (attempt === attempts) break;
-    await new Promise((resolve) => setTimeout(resolve, Number(sleep) || 0));
+    if (!BASE_OID.test(tip)) throw new Error('Cannot resolve base during health check');
+    const next = readIncident(dir, tip);
+    // Missing or unreadable data for a known incident is not proof of resolution.
+    if (tip !== base) {
+      if (next === undefined) return 'blocked';
+      if (!active(next, tip)) return 'moved';
+      base = tip;
+      current = next;
+    } else if (next?.base === base && Number.isFinite(next.updatedAt) &&
+               [...ACTIVE, 'READY', 'RECHECK', 'NO_RESULT'].includes(next.status)) {
+      if (!active(next, base)) return 'proceed';
+      current = next;
+    } else if (!active(current, base)) return 'proceed';
+    if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, sleep));
   }
-  log(`main health: ${base.slice(0, 12)} still ${current.status} after ${attempts} poll(s)`);
+  log(`main health: ${base.slice(0, 12)} still blocked after ${attempts} poll(s)`);
   return 'blocked';
 }
 
