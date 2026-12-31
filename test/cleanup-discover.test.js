@@ -153,6 +153,14 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.match(retry.stdout, /Possible orphan .*leftover/);
   });
 
+  test('orphan inspection skips symlink loops at both managed path levels', () => {
+    const repo = realRoot();
+    fs.symlinkSync('.omx', path.join(repo, '.omx'), 'dir');
+    fs.mkdirSync(path.join(repo, '.omc'));
+    fs.symlinkSync('agent-worktrees', path.join(repo, '.omc', 'agent-worktrees'), 'dir');
+    assert.doesNotThrow(() => reportOrphans(repo));
+  });
+
   test('orphan inspection propagates managed root and nested group read failures', (t) => {
     const repo = makeRepo(realRoot(), 'repo');
     const root = path.join(repo, '.omx', 'agent-worktrees');
