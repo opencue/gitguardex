@@ -49,12 +49,21 @@ test('a sweep crossing the hour suppresses retries only for its roots in the com
   const env = { GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: home };
   const start = Date.UTC(2026, 11, 31, 10, 59);
   const end = start + 120000;
-  const full = cleanupSchedule(true, env, start, ['/a', '/b']);
+  const full = cleanupSchedule(true, env, start, ['/a', '/b'], 1);
   t.mock.method(Date, 'now', () => end);
   full.complete();
-  assert.equal(cleanupSchedule(true, env, end, ['/b', '/a']).extra, true);
-  assert.equal(cleanupSchedule(true, env, end, ['/a', '/c']).extra, false);
-  assert.equal(cleanupSchedule(true, env, end + 3600000, ['/a', '/b']).extra, false);
+  assert.equal(cleanupSchedule(true, env, end, ['/b', '/a'], 1).extra, true);
+  assert.equal(cleanupSchedule(true, env, end, ['/a', '/b'], 2).extra, false);
+  assert.equal(cleanupSchedule(true, env, end, ['/a', '/c'], 1).extra, false);
+  assert.equal(cleanupSchedule(true, env, end + 3600000, ['/a', '/b'], 1).extra, false);
+});
+
+test('oversized pressure lists discard both pressure levels', () => {
+  const low = '/' + 'x'.repeat(59995);
+  const listing = `worktree /main\0worktree ${low}\0worktree /c\0`;
+  const probe = (dir) => dir === '/c' ? 'critical' : 'low';
+  assert.deepEqual(pressurePaths(listing, probe), { low, critical: '/c' });
+  assert.deepEqual(pressurePaths(listing + 'worktree /more', probe), { low: '', critical: '' });
 });
 
 test('pressure follows linked paths, not their parent filesystem', () => {

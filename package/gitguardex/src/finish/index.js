@@ -378,7 +378,7 @@ function runDiscoverCleanup(options, activeCwd) {
   const { discoverReposWithWorktrees, reportOrphans } = require('./discover-repos');
   const { cleanupSchedule, pressurePaths } = require('./cleanup-timer');
   const roots = options.roots.length > 0 ? options.roots : [require('node:os').homedir()];
-  const schedule = cleanupSchedule(options.apply, process.env, Date.now(), roots);
+  const schedule = cleanupSchedule(options.apply, process.env, Date.now(), roots, options.maxDepth);
   const dryRun = !options.apply;
   const args = buildPruneArgs({
     ...options,

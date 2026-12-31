@@ -25,14 +25,14 @@ function diskPressure(dir, statfs = fs.statfsSync) {
 
 // Persistent timers can fire late. Only skip an ordinary sweep if one actually
 // completed in this hour. The cache is private to the systemd user unit.
-function cleanupSchedule(apply, env = process.env, now = Date.now(), roots = []) {
+function cleanupSchedule(apply, env = process.env, now = Date.now(), roots = [], maxDepth) {
   const scheduled = apply && env.GUARDEX_CLEANUP_TIMER === '1';
   let stamp;
   if (scheduled && env.CACHE_DIRECTORY) {
     const scope = [...new Set(roots.map((root) => path.resolve(root)))].sort();
     const key = require('node:crypto')
       .createHash('sha256')
-      .update(JSON.stringify(scope))
+      .update(JSON.stringify([scope, maxDepth]))
       .digest('hex');
     stamp = path.join(env.CACHE_DIRECTORY, `last-full-${key}`);
   }
@@ -75,7 +75,7 @@ function pressurePaths(listing, probe = diskPressure) {
     const level = probe(dir);
     if (level === 'normal') continue;
     size += Buffer.byteLength(dir) + 1;
-    if (size > 60000) break;
+    if (size > 60000) return { low: '', critical: '' };
     (level === 'critical' ? critical : low).push(dir);
   }
   return { low: low.join('\n'), critical: critical.join('\n') };

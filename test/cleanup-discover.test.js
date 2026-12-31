@@ -141,7 +141,7 @@ defineSpawnSuite('gx cleanup --discover', () => {
     // A second worktree of the same repo must not produce a second result.
     git(['worktree', 'add', '-q', '-b', 'feat/b', path.join(root, 'elsewhere/with-wt-b')], withWt);
 
-    makeRepo(root, 'projects/no-wt');
+    const withoutWt = makeRepo(root, 'projects/no-wt');
 
     const hidden = makeRepo(root, 'projects/app/node_modules/pkg');
     git(['worktree', 'add', '-q', '-b', 'feat/x', path.join(root, 'hidden-wt')], hidden);
@@ -153,7 +153,11 @@ defineSpawnSuite('gx cleanup --discover', () => {
     const subCheckout = path.join(parent, 'libs/sub');
     git(['worktree', 'add', '-q', '-b', 'feat/sub', path.join(root, 'sub-wt')], subCheckout);
 
-    const found = discoverReposWithWorktrees([root, root]);
+    const reported = [];
+    const found = discoverReposWithWorktrees([root, root, path.join(root, 'projects')], {
+      onRepo: (repo) => reported.push(repo)
+    });
+    assert.deepEqual(reported.sort(), [withWt, withoutWt, sub, parent, subCheckout].sort());
     assert.deepEqual(found, [subCheckout, withWt].sort());
   });
 

@@ -124,6 +124,7 @@ function discoverReposWithWorktrees(roots, options = {}) {
   const maxDepth = options.maxDepth ?? DEFAULT_DISCOVER_MAX_DEPTH;
   /** @type {Map<string, string>} git dir (real path) -> checkout path */
   const found = new Map();
+  const seen = new Set();
 
   /**
    * @param {string} dir
@@ -131,15 +132,18 @@ function discoverReposWithWorktrees(roots, options = {}) {
    */
   const walk = (dir, depth) => {
     const info = readGitDir(dir);
-    if (info && !info.linked) options.onRepo?.(dir);
-    if (info && !info.linked && hasEntries(path.join(info.gitDir, 'worktrees'))) {
+    if (info && !info.linked) {
       let key = info.gitDir;
       try {
         key = fs.realpathSync(info.gitDir);
       } catch {
         // keep the unresolved path
       }
-      if (!found.has(key)) found.set(key, dir);
+      if (!seen.has(key)) {
+        seen.add(key);
+        options.onRepo?.(dir);
+        if (hasEntries(path.join(info.gitDir, 'worktrees'))) found.set(key, dir);
+      }
     }
     if (depth >= maxDepth) return;
     let entries;
