@@ -202,3 +202,34 @@ test('a second blocked tip, broken record or invalid tip does not release a wait
     return BASE;
   } }), 'blocked');
 });
+
+test('only a valid resolution releases a known incident on the same tip', async t => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  for (const update of [
+    { status: 'READY', updatedAt: String(Date.now()) },
+    { status: 'READY', updatedAt: Date.now() + 60_000 },
+    { status: 'RECHECK' }, { status: 'NO_RESULT' }, { status: 'DISABLED' }
+  ]) {
+    writeIncident(dir);
+    const result = await waitForMainHealth({
+      base: BASE, dir, attempts: 1,
+      readTip() { writeIncident(dir, update); return BASE; }
+    });
+    assert.strictEqual(result, 'blocked');
+  }
+});
+
+test('a malformed or rechecking replacement tip cannot release a waiter', async t => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  for (const record of [null, {}, { base: BASE, status: 'READY' }, { status: 'RECHECK' },
+    { status: 'UNKNOWN' }, { status: 'MAIN_BLOCKED', updatedAt: 'bad' }]) {
+    const next = record && { base: MOVED, updatedAt: Date.now(), ...record };
+    fs.writeFileSync(path.join(dir, MOVED + '.json'), JSON.stringify(next));
+    assert.strictEqual(await waitForMainHealth({
+      base: BASE, dir, attempts: 1, readTip: () => MOVED
+    }), 'blocked');
+  }
+});

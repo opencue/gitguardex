@@ -1107,11 +1107,19 @@ async function landBranch(options, cwd = process.cwd()) {
   // Wait outside the queue so the repair can land. This never approves a PR:
   // bringUpToDate fetches again and all normal checks still apply.
   if (base === 'main' && !/^agent\/[^/]+\/main-health-repair-/.test(branch)) {
-    const readTip = () => {
-      fetchBase(root, base);
-      return git(root, ['rev-parse', '--verify', baseRef]).out;
-    };
-    const outcome = await waitForMainHealth({ base: readTip(), say, readTip });
+    // fetchBase already ran above. Observe shared local ref updates between remote refreshes.
+    const tip = () => git(root, ['rev-parse', '--verify', baseRef]).out;
+    let refreshAt = Date.now() + 60_000;
+    const outcome = await waitForMainHealth({
+      base: tip(), say,
+      readTip() {
+        if (Date.now() >= refreshAt) {
+          fetchBase(root, base);
+          refreshAt = Date.now() + 60_000;
+        }
+        return tip();
+      }
+    });
     if (outcome === 'blocked') throw new Stop(NO_RESULT, 'MAIN_BLOCKED: shared repair still pending; retry land');
   }
   // One gx land per branch: two would write into the same worktree.
