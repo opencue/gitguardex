@@ -1665,3 +1665,115 @@ test('incomplete coverage reads cannot permanently revoke a committed repair', (
   mock.mock.restore();
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+
+function denyLock(t, match = () => true) {
+  const open = fs.openSync;
+  return t.mock.method(fs, 'openSync', (name, ...args) => {
+    if (String(name).includes('.gx-main-health') && match(name)) throw new Error('busy');
+    return open(name, ...args);
+  });
+}
+
+test('failed restoration still observes the new report on the same tip', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { updatedAt: now - 7199000 });
+  let lock;
+  assert.strictEqual(
+    await waitForMainHealth({
+      base: BASE,
+      dir,
+      attempts: 1,
+      readTip() {
+        writeIncident(dir, { owner: 'second' });
+        lock = denyLock(t);
+        return BASE;
+      }
+    }),
+    'blocked'
+  );
+  lock.mock.restore();
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  Date.now.mock.mockImplementation(() => now + 2000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('same timestamp does not merge separate lock outages when cleanup is read-only', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const updatedAt = Date.now() - 1000;
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, 'unlinkSync', (file) => {
+    if (file.endsWith('.pending')) throw new Error('read-only');
+    return unlink(file);
+  });
+  for (const owner of ['first', 'second']) {
+    writeIncident(dir, { updatedAt, owner });
+    const lock = denyLock(t);
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    lock.mock.restore();
+    unlink(path.join(dir, BASE + '.json'));
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    if (owner === 'first') {
+      writeIncident(dir, { status: 'READY' });
+      assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    }
+  }
+});
+
+test('damaged coverage affects only that decision and an intact replica suffices', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  writeIncident(dir, { status: 'READY', updatedAt: now - 3000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  const name = BASE + '.' + (now - 3000) + '.coverage';
+  fs.writeFileSync(path.join(dir, 'observed', name), '{');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  const id = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  fs.writeFileSync(path.join(cache, 'gitguardex', 'health-' + id, name), '{');
+  fs.writeFileSync(path.join(dir, 'observed', name), '{');
+  const owner = 'agent/me/main-health-repair-123';
+  writeIncident(dir, { owner, updatedAt: now - 2000 });
+  assert.strictEqual(mainBlocked(BASE, owner, dir), false);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY', updatedAt: now });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('read-only XDG cache does not own the serialization lock', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  denyLock(t, (file) => file.startsWith(cache));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  const owner = 'agent/me/main-health-repair-123';
+  writeIncident(dir, { owner, updatedAt: Date.now() - 1000 });
+  assert.strictEqual(mainBlocked(BASE, owner, dir), false);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a late timeout cannot invent a blocker after a concurrent repair', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir, { updatedAt: Date.now() - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  let busy = true;
+  denyLock(t, () => busy);
+  const stat = fs.fstatSync;
+  let approved;
+  t.mock.method(fs, 'fstatSync', (fd, opts) => {
+    const metadata = stat(fd, opts);
+    if (busy && opts?.bigint) {
+      busy = false;
+      writeIncident(dir, { status: 'READY' });
+      approved = !mainBlocked(BASE, 'ordinary', dir);
+    }
+    return metadata;
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.strictEqual(approved, true);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
