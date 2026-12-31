@@ -24,6 +24,7 @@ const { currentBranchName, readProtectedBranches, resolveBaseBranch } = require(
 const { github, inCloudSession } = require('./github');
 const cloud = require('./cloud');
 const { readTickets, takeTicket } = require('./queue');
+const { waitForMainHealth } = require('./main-health');
 const { heavyInvocation, remoteOnly } = require('../heavy');
 
 const USAGE =
@@ -1102,6 +1103,19 @@ async function landBranch(options, cwd = process.cwd()) {
   if (options.draft) {
     handOver({ root, branch, base, baseRef, state, hub, options, slug });
     return;
+  }
+  // Wait outside the queue so the repair can land. This never approves a PR:
+  // bringUpToDate fetches again and all normal checks still apply.
+  if (base === 'main' && !/^agent\/[^/]+\/main-health-repair-/.test(branch)) {
+    const tip = () => git(root, ['rev-parse', baseRef], { allowFailure: true }).out;
+    const oid = tip();
+    if (/^[a-f0-9]{40}$/.test(oid)) {
+      const outcome = await waitForMainHealth({
+        base: oid, say,
+        readTip: () => { fetchBase(root, base); return tip(); }
+      });
+      if (outcome === 'blocked') throw new Stop(NO_RESULT, 'MAIN_BLOCKED: shared repair still pending; retry land');
+    }
   }
   // One gx land per branch: two would write into the same worktree.
   const mine = takeTicket(path.join(state, 'runs'), branch);

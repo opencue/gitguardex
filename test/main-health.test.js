@@ -1,0 +1,189 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const assert = require('node:assert');
+const { waitForMainHealth } = require('../package/gitguardex/src/land/main-health');
+
+const BASE = 'a'.repeat(40);
+const OTHER = 'b'.repeat(40);
+const MOVED = 'c'.repeat(40);
+
+function makeDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'gx-main-health-'));
+}
+
+function writeIncident(dir, overrides = {}) {
+  fs.mkdirSync(dir, { recursive: true });
+  const incident = {
+    base: BASE,
+    status: 'MAIN_BLOCKED',
+    kind: 'rebase',
+    owner: 'ci',
+    updatedAt: Date.now(),
+    ...overrides
+  };
+  fs.writeFileSync(path.join(dir, BASE + '.json'), JSON.stringify(incident));
+}
+
+function cleanup(dir) {
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+}
+
+test('proceeds when there is no incident file', async () => {
+  const dir = makeDir();
+  try {
+    const result = await waitForMainHealth({
+      base: BASE, dir, readTip: () => BASE, sleep: 0, attempts: 1
+    });
+    assert.strictEqual(result, 'proceed');
+  } finally { cleanup(dir); }
+});
+
+test('proceeds when the incident is for another base', async () => {
+  const dir = makeDir();
+  try {
+    writeIncident(dir, { base: OTHER });
+    const result = await waitForMainHealth({
+      base: BASE, dir, readTip: () => BASE, sleep: 0, attempts: 1
+    });
+    assert.strictEqual(result, 'proceed');
+  } finally { cleanup(dir); }
+});
+
+test('proceeds when the incident is older than 2 hours', async () => {
+  const dir = makeDir();
+  try {
+    writeIncident(dir, { updatedAt: Date.now() - 3 * 60 * 60 * 1000 });
+    const result = await waitForMainHealth({
+      base: BASE, dir, readTip: () => BASE, sleep: 0, attempts: 1
+    });
+    assert.strictEqual(result, 'proceed');
+  } finally { cleanup(dir); }
+});
+
+test('proceeds when the incident status is not active', async () => {
+  const dir = makeDir();
+  try {
+    writeIncident(dir, { status: 'RESOLVED' });
+    const result = await waitForMainHealth({
+      base: BASE, dir, readTip: () => BASE, sleep: 0, attempts: 1
+    });
+    assert.strictEqual(result, 'proceed');
+  } finally { cleanup(dir); }
+});
+
+test('proceeds when the incident resolves while waiting', async () => {
+  const dir = makeDir();
+  try {
+    writeIncident(dir, { status: 'MAIN_BLOCKED' });
+    let calls = 0;
+    const result = await waitForMainHealth({
+      base: BASE, dir, sleep: 0, attempts: 5,
+      readTip: () => {
+        calls += 1;
+        if (calls === 2) {
+          fs.writeFileSync(path.join(dir, BASE + '.json'), JSON.stringify({
+            base: BASE, status: 'RESOLVED', kind: 'rebase', owner: 'ci', updatedAt: Date.now()
+          }));
+        }
+        return BASE;
+      }
+    });
+    assert.strictEqual(result, 'proceed');
+    assert.ok(calls >= 2, 'readTip should be called at least twice');
+  } finally { cleanup(dir); }
+});
+
+test('moved when the tip changes while waiting', async () => {
+  const dir = makeDir();
+  try {
+    writeIncident(dir);
+    let calls = 0;
+    const result = await waitForMainHealth({
+      base: BASE, dir, sleep: 0, attempts: 5,
+      readTip: () => (calls++ === 0 ? BASE : MOVED)
+    });
+    assert.strictEqual(result, 'moved');
+  } finally { cleanup(dir); }
+});
+
+test('blocked when attempts run out', async () => {
+  const dir = makeDir();
+  try {
+    writeIncident(dir);
+    const result = await waitForMainHealth({
+      base: BASE, dir, sleep: 0, attempts: 3,
+      readTip: () => BASE
+    });
+    assert.strictEqual(result, 'blocked');
+  } finally { cleanup(dir); }
+});
+
+test('throws when base is not a lowercase 40 hex OID', async () => {
+  const dir = makeDir();
+  try {
+    await assert.rejects(
+      waitForMainHealth({ base: 'not-an-oid', dir, readTip: () => BASE, sleep: 0, attempts: 1 }),
+      /base must be a full lowercase 40 hex OID/
+    );
+  } finally { cleanup(dir); }
+});
+
+test('defaults the state dir to XDG_STATE_HOME/gitguardex/main-health', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-main-health-root-'));
+  const dir = path.join(root, 'gitguardex', 'main-health');
+  const prev = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = root;
+  try {
+    writeIncident(dir, { status: 'RESOLVED' });
+    let readTipCalled = false;
+    const result = await waitForMainHealth({
+      base: BASE,
+      readTip: () => { readTipCalled = true; return BASE; },
+      sleep: 0, attempts: 1
+    });
+    assert.strictEqual(result, 'proceed');
+    assert.strictEqual(readTipCalled, false, 'readTip must not be called when no active incident');
+  } finally {
+    if (prev === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prev;
+    cleanup(root);
+  }
+});
+
+test('sanitizes output said on the terminal', async () => {
+  const dir = makeDir();
+  const said = [];
+  try {
+    writeIncident(dir, {
+      owner: '\u001b[31mroot\u001b[0m\nevil',
+      kind: 'rebase\u0007bell'
+    });
+    const result = await waitForMainHealth({
+      base: BASE, dir, sleep: 0, attempts: 2,
+      readTip: () => MOVED,
+      say: (text) => said.push(text)
+    });
+    assert.strictEqual(result, 'moved');
+    assert.ok(said.length > 0, 'say must be called at least once');
+    for (const s of said) {
+      assert.ok(!s.includes('\u001b['), 'ANSI escape must be stripped');
+      assert.ok(!s.includes('\u0007'), 'BEL must be stripped');
+      assert.ok(!s.includes('\n'), 'newline must be trimmed or sanitized');
+    }
+  } finally { cleanup(dir); }
+});
+
+test('a failed fetch must not look like a changed base', async () => {
+  const dir = makeDir();
+  try {
+    writeIncident(dir);
+    await assert.rejects(waitForMainHealth({
+      base: BASE, dir, sleep: 0, attempts: 2,
+      readTip: () => { throw new Error('fetch failed'); }
+    }), /fetch failed/);
+  } finally { cleanup(dir); }
+});
