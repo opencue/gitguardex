@@ -1059,3 +1059,31 @@ test('an isolated old READY cannot release a blocker in the other store', (t) =>
   Date.now.mock.mockImplementation(() => now + 1000);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('hidden approvals do not cover a later blocker even if both stores fail', (t) => {
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (const operation of ['readdirSync', 'renameSync']) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    writeIncident(dir, { status: 'READY' });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    Date.now.mock.mockImplementation(() => now - 1000);
+    writeIncident(dir);
+    const original = fs[operation];
+    const mock = t.mock.method(fs, operation, (folder, ...args) => {
+      if (folder !== dir) throw new Error('inaccessible');
+      return original(folder, ...args);
+    });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    mock.mock.restore();
+    fs.unlinkSync(path.join(dir, BASE + '.json'));
+    Date.now.mock.mockImplementation(() => now + 1000);
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    writeIncident(dir, { status: 'READY' });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    fs.unlinkSync(path.join(dir, BASE + '.json'));
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    Date.now.mock.mockImplementation(() => now);
+  }
+});

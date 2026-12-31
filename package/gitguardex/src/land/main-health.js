@@ -196,7 +196,8 @@ function blockerTime(dir, record, now) {
 function scan(dir, base) {
   const rejected = new Set();
   const ready = [];
-  const blockedStores = new Set();
+  const blockers = new Set();
+  const acknowledgements = new Set();
   let newest = 0;
 
   for (const name of directory(dir) ? fs.readdirSync(dir) : []) {
@@ -213,8 +214,10 @@ function scan(dir, base) {
         /* expired */
       }
     } else if (hold[1] === base) {
-      if (hold[3] === 'blocked') newest = Math.max(newest, time);
-      else if (hold[3] === 'ready.rejected') rejected.add(time);
+      if (hold[3] === 'blocked') {
+        newest = Math.max(newest, time);
+        blockers.add(time);
+      } else if (hold[3] === 'ready.rejected') rejected.add(time);
     }
   }
   let incomplete = false;
@@ -223,7 +226,7 @@ function scan(dir, base) {
       if (!directory(folder)) continue;
       for (const name of fs.readdirSync(folder)) {
         const match =
-          /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready|\.blocked|\.resolved|\.[a-f0-9]{64}\.first)?(\.rejected)?$/.exec(
+          /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready|\.blocked|\.resolved|\.\d+\.resolved|\.[a-f0-9]{64}\.first)?(\.rejected)?$/.exec(
             name
           );
         if (!match) continue;
@@ -235,7 +238,7 @@ function scan(dir, base) {
           try {
             if (match[3]?.endsWith('.first')) fs.unlinkSync(file);
             else if (
-              (match[3] === '.blocked' || match[3] === '.resolved') &&
+              (match[3] === '.blocked' || match[3]?.endsWith('.resolved')) &&
               !match[4] &&
               receipt(file, time)
             )
@@ -248,6 +251,8 @@ function scan(dir, base) {
           continue;
         } else if (match[4]) {
           if (match[1] === base && match[3] === '.ready') rejected.add(time);
+        } else if (match[3]?.endsWith('.resolved') && match[3] !== '.resolved') {
+          if (match[1] === base && receipt(file, time)) acknowledgements.add(name);
         } else if (match[3] === '.blocked' || match[3] === '.resolved') {
           if (match[1] !== base) continue;
           // A damaged blocker still holds its own timestamp, not later resolutions.
@@ -261,7 +266,7 @@ function scan(dir, base) {
             const at = valid ? time : blockerTime(dir, { base, updatedAt: time }, Date.now());
             if (Date.now() - at <= FRESH_MS) {
               newest = Math.max(newest, at);
-              blockedStores.add(folder);
+              blockers.add(at);
             }
           } else if (receipt(file, time)) ready.push(time);
         } else if (age < 0) {
@@ -282,7 +287,7 @@ function scan(dir, base) {
       incomplete = true;
     }
   }
-  return { newest, ready, rejected, incomplete, blockedStores };
+  return { newest, ready, rejected, incomplete, blockers, acknowledgements };
 }
 
 function observed(dir, base, branch) {
@@ -297,7 +302,6 @@ function observed(dir, base, branch) {
 function inspectIncident(dir, base, branch) {
   let record = directory(dir) ? readIncident(dir, base) : null;
   const now = Date.now();
-  const publishedAt = record?.updatedAt;
   if (record && active(record, base)) {
     // An untrusted future date may not extend a hold beyond the freshness window.
     record.updatedAt = blockerTime(dir, record, now);
@@ -319,27 +323,18 @@ function inspectIncident(dir, base, branch) {
     if (now - blockerTime(dir, record, now) <= FRESH_MS) return undefined;
     record = null;
   }
-  const { newest, ready, rejected, incomplete, blockedStores } = scan(dir, base);
-  if (record === undefined) return undefined;
+  const { newest, ready, rejected, incomplete, blockers, acknowledgements } = scan(dir, base);
+  if (record === undefined || incomplete) return undefined;
+  // Wall time alone cannot order observations across a clock rollback.
+  // A cached READY only covers blockers actually seen during that check.
+  const ack = (time, blocked) => base + '.' + time + '.' + blocked + '.resolved';
   let resolved = 0;
   for (const time of new Set(ready)) {
-    if (rejected.has(time)) continue;
-    if (active(record, base) && time > record.updatedAt) {
-      // Only invalidate a pre-rollback resolution if the publisher still
-      // reports this incident after we observed the competing receipt.
-      const current = readIncident(dir, base);
-      if (!active(current, base) || current.updatedAt !== publishedAt) return undefined;
-      persist(dir, base + '.' + time + '.ready.rejected');
-    } else if (time <= now) {
-      // A cached approval hidden during rollback cannot resolve a blocker
-      // from another store. A live READY below can still reconcile both.
-      const key = base + '.' + time + '.resolved';
-      if ([...blockedStores].every((folder) => receipt(path.join(folder, key), time)))
-        resolved = Math.max(resolved, time);
-    }
+    if (rejected.has(time) || time > now || time <= newest) continue;
+    if ([...blockers].every((at) => acknowledgements.has(ack(time, at))))
+      resolved = Math.max(resolved, time);
   }
-  if (incomplete) return undefined;
-  if (resolved > newest && resolved > (record?.updatedAt ?? 0))
+  if (!active(record, base) && resolved > newest && resolved > (record?.updatedAt ?? 0))
     return { base, status: 'READY', updatedAt: resolved };
   if (record) {
     const age = Date.now() - record.updatedAt;
@@ -351,7 +346,12 @@ function inspectIncident(dir, base, branch) {
           ? { base, status: 'MAIN_BLOCKED', updatedAt: newest }
           : null;
       }
+      const current = readIncident(dir, base);
+      if (current?.status !== 'READY' || current.updatedAt !== record.updatedAt) return undefined;
       remember(dir, record);
+      if (record.updatedAt > newest) {
+        for (const at of blockers) persist(dir, ack(record.updatedAt, at));
+      }
     }
   }
   if (
