@@ -1387,14 +1387,11 @@ pressure_grace() {
   else
     return 1
   fi
-  # The first removal may already have relieved this volume. Only relax the
-  # initial classification, never shorten a grace period on a later reading.
-  if (( removed_worktrees > 0 )); then
-    available="$(LC_ALL=C df -B1 --output=avail -- "$wt" 2>/dev/null | awk 'NR==2 {print $1}')" || return 1
-    [[ "$available" =~ ^[0-9]{1,11}$ ]] || return 1
-    (( 10#$available < 30000000000 )) || return 1
-    if (( 10#$available >= 10000000000 )); then grace=900; fi
-  fi
+  # Space can recover before the first removal. Only relax the initial classification.
+  available="$(LC_ALL=C df -B1 --output=avail -- "$wt" 2>/dev/null | awk 'NR==2 {print $1}')" || return 1
+  [[ "$available" =~ ^[0-9]{1,11}$ ]] || return 1
+  (( 10#$available < 30000000000 )) || return 1
+  if (( 10#$available >= 10000000000 )); then grace=900; fi
   echo "$grace"
 }
 

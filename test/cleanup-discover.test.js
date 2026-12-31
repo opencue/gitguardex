@@ -11,6 +11,7 @@ const {
   seedCommit,
   runHumanCmd,
   runNodeWithEnv,
+  createFakeBin,
   createFakeGhScript,
   defineSpawnSuite
 } = require('./helpers/install-test-helpers');
@@ -65,7 +66,9 @@ defineSpawnSuite('gx cleanup --discover', () => {
       bsize: 1e9, bavail: ${JSON.stringify(paths.slice(1))}.includes(dir) ? 5 : 50
     });`);
     const args = ['cleanup', '--discover', '--root', root, '--apply'];
+    const df = createFakeBin('df', 'echo Avail; echo 5000000000');
     const env = {
+      PATH: df.fakeBin + path.delimiter + process.env.PATH,
       GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
       GUARDEX_PRUNE_NOW_EPOCH: String(Math.floor(Date.now() / 1000) + 300),
       NODE_OPTIONS: '--require=' + JSON.stringify(probe),
@@ -76,9 +79,12 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.ok(paths.every((dir) => fs.existsSync(dir)), manual.stdout);
     // One bad repo must not cause another full sweep in a healthy sibling.
     const broken = path.join(root, 'broken');
+    const orphanRepo = makeRepo(root, 'orphan-only');
+    fs.mkdirSync(path.join(orphanRepo, '.omx', 'agent-worktrees', 'leftover'), { recursive: true });
     fs.mkdirSync(path.join(broken, '.git', 'worktrees', 'lane'), { recursive: true });
     const timer = runNodeWithEnv(args, root, { ...env, GUARDEX_CLEANUP_TIMER: '1' });
     assert.equal(timer.status, 1, timer.stdout);
+    assert.match(timer.stdout, /Possible orphan .*leftover/);
     assert.match(timer.stderr, /git worktree list .* failed/);
     assert.ok(fs.existsSync(paths[0]), timer.stdout);
     assert.ok(!fs.existsSync(paths[1]), timer.stdout);
@@ -92,6 +98,7 @@ defineSpawnSuite('gx cleanup --discover', () => {
     };
     const extra = runNodeWithEnv(args, root, extraEnv);
     assert.equal(extra.status, 1, extra.stdout);
+    assert.doesNotMatch(extra.stdout, /Possible orphan .*leftover/);
     assert.match(extra.stdout, /Summary: repos=2, failed=1/);
     assert.match(extra.stdout, /Skipping open-PR worktree/);
     for (const dir of [paths[0], paths[2], paths[3]]) assert.ok(fs.existsSync(dir), extra.stdout);

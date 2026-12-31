@@ -118,7 +118,7 @@ function reportOrphans(repo) {
  * directories are skipped, and results are deduplicated by git directory.
  *
  * @param {ReadonlyArray<string>} roots Directories to search.
- * @param {{ maxDepth?: number, onRepo?: (repo: string) => void }} [options]
+ * @param {{ maxDepth?: number, onRepo?: (repo: string, hasWorktrees: boolean) => void }} [options]
  * @returns {string[]} Absolute checkout paths, sorted.
  */
 function discoverReposWithWorktrees(roots, options = {}) {
@@ -142,8 +142,9 @@ function discoverReposWithWorktrees(roots, options = {}) {
       }
       if (!seen.has(key)) {
         seen.add(key);
-        options.onRepo?.(dir);
-        if (hasEntries(path.join(info.gitDir, 'worktrees'))) found.set(key, dir);
+        const hasWorktrees = hasEntries(path.join(info.gitDir, 'worktrees'));
+        options.onRepo?.(dir, hasWorktrees);
+        if (hasWorktrees) found.set(key, dir);
       }
     }
     if (depth >= maxDepth) return;

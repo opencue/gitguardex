@@ -14,6 +14,7 @@ const {
   seedCommit,
   runHumanCmd,
   runWorktreePrune,
+  createFakeBin,
   createFakeGhScript,
   defineSpawnSuite,
 } = require('./helpers/install-test-helpers');
@@ -83,11 +84,14 @@ defineSpawnSuite('agent-worktree-prune — merged PR worktrees', () => {
         echo 'agent/test/reused ${'a'.repeat(40)}'
       fi\n`,
     );
-    function sweep(level, seconds = 300) {
+    const df = createFakeBin('df', 'echo Avail; echo "$AVAILABLE_BYTES"');
+    function sweep(level, seconds = 300, available = 5000000000) {
       const res = runWorktreePrune(
         ['--base', 'main', '--include-pr-merged', '--idle-minutes', '60', '--delete-branches'],
         repo,
         {
+          PATH: df.fakeBin + path.delimiter + process.env.PATH,
+          AVAILABLE_BYTES: String(available),
           GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
           GUARDEX_PRUNE_NOW_EPOCH: String(Math.floor(Date.now() / 1000) + seconds),
           GUARDEX_PRUNE_DISCOVER: '1',
@@ -102,6 +106,9 @@ defineSpawnSuite('agent-worktree-prune — merged PR worktrees', () => {
     }
     assert.match(sweep('critical', 0), /idle=\d+s < 60s/);
     assert.match(sweep('low'), /idle=\d+s < 900s/);
+    assert.match(sweep('critical', 300, 10000000000), /idle=\d+s < 900s/);
+    assert.match(sweep('critical', 1200, 30000000000), /idle=\d+s < 3600s/);
+    assert.ok(fs.existsSync(wt));
     fs.writeFileSync(path.join(wt, 'local-work'), 'keep');
     assert.match(sweep('critical'), /Skipping dirty worktree/);
     fs.unlinkSync(path.join(wt, 'local-work'));

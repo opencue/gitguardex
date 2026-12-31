@@ -390,8 +390,11 @@ function runDiscoverCleanup(options, activeCwd) {
 
   const repos = discoverReposWithWorktrees(roots, {
     maxDepth: options.maxDepth,
-    onRepo: (repo) => {
-      if (!scheduleFor(repo).extra) reportOrphans(repo);
+    onRepo: (repo, hasWorktrees) => {
+      const schedule = scheduleFor(repo);
+      if (schedule.extra) return;
+      reportOrphans(repo);
+      if (!hasWorktrees) schedule.complete();
     },
   });
   console.log(
