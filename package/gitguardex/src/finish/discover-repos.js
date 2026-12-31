@@ -93,8 +93,18 @@ function reportOrphans(repo) {
   const registered = result.stdout.split('\0').filter((field) => field.startsWith('worktree '));
   for (const dir of candidates) {
     const entry = 'worktree ' + dir;
-    if (!registered.some((field) => field === entry || field.startsWith(entry + path.sep))) {
+    if (registered.includes(entry)) continue;
+    if (!registered.some((field) => field.startsWith(entry + path.sep))) {
       console.log(`[gx] Possible orphan (kept, not registered): ${JSON.stringify(dir)}`);
+      continue;
+    }
+    // Only descend into groups on the way to a registered worktree.
+    try {
+      for (const child of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (child.isDirectory()) candidates.push(path.join(dir, child.name));
+      }
+    } catch {
+      // Absent or inaccessible group.
     }
   }
 }

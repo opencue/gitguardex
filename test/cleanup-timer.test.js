@@ -38,9 +38,23 @@ test('only completed full timer sweeps suppress healthy retries, not delayed hou
   assert.equal(cleanupSchedule(true, {}, late).scheduled, false);
   const full = cleanupSchedule(true, env, late);
   assert.equal(full.extra, false);
+  t.mock.method(Date, 'now', () => late);
   full.complete();
   assert.equal(cleanupSchedule(true, env, late + 600000).extra, true);
   assert.equal(cleanupSchedule(true, env, late + 3600000).extra, false);
+});
+
+test('a sweep crossing the hour suppresses retries only for its roots in the completion hour', (t) => {
+  const { home } = harness(t);
+  const env = { GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: home };
+  const start = Date.UTC(2026, 11, 31, 10, 59);
+  const end = start + 120000;
+  const full = cleanupSchedule(true, env, start, ['/a', '/b']);
+  t.mock.method(Date, 'now', () => end);
+  full.complete();
+  assert.equal(cleanupSchedule(true, env, end, ['/b', '/a']).extra, true);
+  assert.equal(cleanupSchedule(true, env, end, ['/a', '/c']).extra, false);
+  assert.equal(cleanupSchedule(true, env, end + 3600000, ['/a', '/b']).extra, false);
 });
 
 test('pressure follows linked paths, not their parent filesystem', () => {

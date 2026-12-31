@@ -109,10 +109,15 @@ defineSpawnSuite('gx cleanup --discover', () => {
     git(['worktree', 'add', '-q', '--detach', path.join(root, 'direct')], repo);
     const orphan = path.join(root, 'gro');
     fs.mkdirSync(orphan);
+    const sibling = path.join(root, 'group', 'leftover');
+    fs.mkdirSync(sibling);
+    fs.mkdirSync(path.join(root, 'group', 'lane', 'tracked-content'));
     const log = t.mock.method(console, 'log', () => {});
     reportOrphans(repo);
-    assert.equal(log.mock.callCount(), 1);
-    assert.ok(log.mock.calls[0].arguments[0].includes(JSON.stringify(orphan)));
+    assert.equal(log.mock.callCount(), 2);
+    for (const dir of [orphan, sibling]) {
+      assert.ok(log.mock.calls.some((call) => call.arguments[0].includes(JSON.stringify(dir))));
+    }
   });
 
   test('reports unregistered agent directories even without linked lanes, never removes them', () => {
