@@ -1888,3 +1888,30 @@ test('the repository is read from the address of origin', () => {
     title: 'T'
   });
 });
+
+test('a main incident appearing during checks releases the merge turn before retry', (t) => {
+  const f = fixture(t);
+  const slug = 'haszno-labs/haszno';
+  const url = 'https://github.com/' + slug + '.git';
+  f.env.GIT_ALLOW_PROTOCOL = 'file';
+  f.env.XDG_STATE_HOME = f.at('state');
+  f.git(f.repo, 'config', '--add', 'url.' + f.at('origin.git') + '.insteadOf', url);
+  f.git(f.repo, 'remote', 'set-url', 'origin', url);
+  fs.writeFileSync(f.at('bin/gh'), GH.replaceAll('acme/shop', slug));
+  const work = f.branch('work', { 'b.txt': 'b\n' });
+  const dir = f.at('state', 'gitguardex', 'main-health');
+  fs.mkdirSync(dir, { recursive: true });
+  const base = f.main('rev-parse', 'main');
+  f.env.INCIDENT = path.join(dir, base + '.json');
+  // Unreadable state causes an immediate stop rather than a ten-minute poll.
+  f.git(work, 'config', 'guardex.landCheck', 'printf "{" > "$INCIDENT"');
+  const stopped = f.land(work);
+  assert.equal(stopped.status, 96, stopped.stderr);
+  assert.match(stopped.stderr, /MAIN_BLOCKED/);
+  assert.equal(f.main('rev-parse', 'main'), base);
+  fs.writeFileSync(f.env.INCIDENT, JSON.stringify({ base, status: 'READY', updatedAt: Date.now() }));
+  f.git(work, 'config', 'guardex.landCheck', 'test ! -e broken');
+  const retry = f.land(work);
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(f.github().prs[0].state, 'MERGED');
+});

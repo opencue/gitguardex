@@ -27,12 +27,41 @@ function sanitize(text) {
     .slice(0, 180);
 }
 
-function readIncident(dir, base) {
+// The monitor can publish while the observations folder is read-only.
+// Keep the rejection in an independent location in that case.
+function rejectionPaths(dir, name) {
+  return [path.join(dir, 'observed', name + '.rejected'), path.join(dir, name + '.rejected')];
+}
+
+function rejectFuture(dir, name) {
+  const [primary, fallback] = rejectionPaths(dir, name);
   try {
-    const record = JSON.parse(fs.readFileSync(path.join(dir, base + '.json'), 'utf8'));
+    fs.mkdirSync(primary, { recursive: true, mode: 0o700 });
+  } catch {
+    try {
+      fs.writeFileSync(fallback, '', { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+}
+
+function rejected(dir, name) {
+  return rejectionPaths(dir, name).some((file) => fs.lstatSync(file, { throwIfNoEntry: false }));
+}
+
+function readIncident(dir, base) {
+  let source;
+  try {
+    source = fs.readFileSync(path.join(dir, base + '.json'), 'utf8');
+  } catch (error) {
+    return error.code === 'ENOENT' ? null : undefined;
+  }
+  try {
+    const record = JSON.parse(source);
     if (
       typeof record?.base !== 'string' ||
-      !BASE_OID.test(record.base) ||
+      record.base !== base ||
       !STATUSES.has(record.status) ||
       (record.owner !== undefined && typeof record.owner !== 'string') ||
       (record.kind !== undefined && typeof record.kind !== 'string') ||
@@ -40,16 +69,16 @@ function readIncident(dir, base) {
       record.updatedAt <= 0
     )
       return undefined;
-    const rejected = path.join(dir, 'observed', base + '.' + record.updatedAt + '.ready.rejected');
-    if (record.updatedAt > Date.now()) {
-      if (record.status === 'READY') fs.mkdirSync(rejected, { recursive: true, mode: 0o700 });
+    const age = Date.now() - record.updatedAt;
+    const name = base + '.' + record.updatedAt + '.ready';
+    if (age < 0) {
+      if (record.status === 'READY') rejectFuture(dir, name);
       return undefined;
     }
-    if (record.status === 'READY' && fs.lstatSync(rejected, { throwIfNoEntry: false }))
-      return undefined;
+    if (age <= FRESH_MS && record.status === 'READY' && rejected(dir, name)) return undefined;
     return record;
-  } catch (error) {
-    return error.code === 'ENOENT' ? null : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -74,7 +103,7 @@ function remember(dir, record) {
 
 function observed(dir, base, branch) {
   const record = readIncident(dir, base);
-  if (record === undefined || (record && record.base !== base)) return undefined;
+  if (record === undefined) return undefined;
   const folder = path.join(dir, 'observed');
   // Keep the resolution watermark as long as any earlier observation can be
   // fresh. A suspended reader can still publish its old marker after READY.
@@ -94,11 +123,7 @@ function observed(dir, base, branch) {
         if (match[1] !== base) continue;
         const stat = fs.lstatSync(path.join(folder, name), { throwIfNoEntry: false });
         if (!stat?.isDirectory() || match[4]) continue;
-        if (
-          match[3] &&
-          fs.lstatSync(path.join(folder, name + '.rejected'), { throwIfNoEntry: false })
-        )
-          continue;
+        if (match[3] && rejected(dir, name)) continue;
         if (match[3]) resolved = Math.max(resolved, time);
         else newest = Math.max(newest, time);
       } else {
@@ -116,10 +141,7 @@ function observed(dir, base, branch) {
             } catch (failure) {
               if (failure.code !== 'ENOENT') {
                 try {
-                  fs.mkdirSync(path.join(folder, name + '.rejected'), {
-                    recursive: true,
-                    mode: 0o700
-                  });
+                  rejectFuture(dir, name);
                 } catch (rejectionError) {
                   if (match[1] === base) throw rejectionError;
                 }
@@ -186,22 +208,22 @@ async function waitForMainHealth({
   const known = new Map([[base, current]]);
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const tip = readTip();
+    // A monitor restart can clear the entire shared directory between polls.
+    for (const [oid, incident] of known) {
+      if (active(incident, oid)) remember(dir, incident);
+    }
     if (typeof tip !== 'string' || !BASE_OID.test(tip))
       throw new Error('Cannot resolve base during health check');
     let next = observed(dir, tip, branch);
     // Missing or unreadable data for a known incident is not proof of resolution.
     const prior = known.get(tip);
-    if (next === undefined) {
-      if (active(prior, tip)) remember(dir, prior);
-      return 'blocked';
-    }
+    if (next === undefined) return 'blocked';
     if (
       active(prior, tip) &&
       (!next ||
         next.updatedAt < prior.updatedAt ||
         (next.status === 'READY' && next.updatedAt === prior.updatedAt))
     ) {
-      remember(dir, prior);
       next = prior;
     }
     if (!active(next, tip)) return tip === initial ? 'proceed' : 'moved';
