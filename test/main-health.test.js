@@ -2108,3 +2108,49 @@ test('older READY cannot be resealed after rollback and simultaneous replica los
   assert.strictEqual(result, 'proceed');
   assert.strictEqual(polls, 3);
 });
+test('versioned holds survive publisher deletion and future approval replay', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.mkdirSync(dir);
+  publishV2(dir, id, 2, 'READY', { updatedAt: now + 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 1001);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 3, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('same revision cannot change repair owner and independent holds each require resolution', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const { randomUUID } = require('node:crypto');
+  const first = randomUUID();
+  const second = randomUUID();
+  const branch = 'agent/me/main-health-repair-123';
+  publishV2(dir, first, 1, 'MAIN_BLOCKED');
+  let polls = 0;
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    branch,
+    sleep: 0,
+    attempts: 4,
+    readTip() {
+      polls++;
+      if (polls === 1) publishV2(dir, first, 1, 'MAIN_BLOCKED', { owner: branch });
+      if (polls === 2) publishV2(dir, second, 1, 'MAIN_BLOCKED');
+      if (polls === 3) publishV2(dir, first, 2, 'READY');
+      if (polls === 4) publishV2(dir, second, 2, 'READY');
+      return BASE;
+    }
+  });
+  assert.strictEqual(polls, 4);
+  assert.strictEqual(result, 'proceed');
+});

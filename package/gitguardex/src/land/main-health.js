@@ -271,7 +271,14 @@ function scan(dir, base) {
   const pending = new Map();
   let newest = 0;
 
-  for (const name of directory(dir) ? fs.readdirSync(dir) : []) {
+  let incomplete = false;
+  let inbox = [];
+  try {
+    if (directory(dir)) inbox = fs.readdirSync(dir);
+  } catch {
+    incomplete = true;
+  }
+  for (const name of inbox) {
     const hold =
       /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.((?:[a-f0-9]{64}\.)?blocked|(?:[a-f0-9]{64}\.)?pending|(?:ready|future)\.rejected|[a-f0-9]{64}\.first)$/.exec(
         name
@@ -293,7 +300,6 @@ function scan(dir, base) {
       else if (hold[3] === 'future.rejected') future.add(time);
     }
   }
-  let incomplete = false;
   for (const folder of folders(dir)) {
     try {
       if (!directory(folder)) continue;
@@ -673,11 +679,53 @@ function repairOwner(record, branch) {
   return branch && record.owner === branch && /^agent\/[^/]+\/main-health-repair-/.test(branch);
 }
 
+// Append immutable observations, never a mutable "latest" cursor. This
+// makes concurrent readers idempotent and keeps unrelated IDs independent.
+function decisions(dir, base, record, decision) {
+  const states = new Map();
+  let stored = !record;
+  for (const root of folders(dir)) {
+    const folder = path.join(root, 'incidents-' + base);
+    if (record) {
+      try {
+        if (!directory(root)) fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+        if (!directory(folder)) fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+        const entry = path.join(folder, record.incidentId + '.' + record.revision + '.' + decision);
+        fs.mkdirSync(entry, { recursive: true, mode: 0o700 });
+        stored ||= directory(entry);
+      } catch {
+        /* a read-only replica can still veto an approval */
+      }
+    }
+    if (!directory(root) || !directory(folder)) continue;
+    for (const name of fs.readdirSync(folder)) {
+      const [id, rev, kind] = name.split('.');
+      const revision = Number(rev);
+      if (!Number.isSafeInteger(revision) || !kind || !directory(path.join(folder, name)))
+        throw new Error('Invalid incident receipt');
+      const state = states.get(id) ?? { revision: 0, variants: new Set() };
+      if (revision > state.revision) {
+        state.revision = revision;
+        state.variants.clear();
+      }
+      if (revision === state.revision) state.variants.add(kind);
+      states.set(id, state);
+    }
+  }
+  if (!stored) throw new Error('Cannot retain incident');
+  return states;
+}
+
+function released(state) {
+  return state.variants.size === 1 && state.variants.has('ready');
+}
+
 // The monitor is the only writer. A terminal READY is a receipt for its own
 // incident, never for a timestamp. The JSON mirror is committed last.
 function published(dir, base, branch) {
   const journal = readIncident(dir, base, true, '.incident', true);
-  if (journal === null) return null;
+  if (journal === null)
+    return [...decisions(dir, base).values()].every(released) ? null : undefined;
   if (
     !journal ||
     typeof journal.incidentId !== 'string' ||
@@ -688,16 +736,27 @@ function published(dir, base, branch) {
     journal.revision < 1
   )
     return undefined;
+  const ready = journal.status === 'READY';
   const mirror = readIncident(dir, base, true, '.json', true);
-  if (!mirror || JSON.stringify(mirror) !== JSON.stringify(journal)) return undefined;
-  if (journal.status === 'READY') {
-    if (
-      journal.resolves !== journal.incidentId ||
-      journal.revision < 2 ||
-      journal.updatedAt > Date.now()
-    )
-      return undefined;
-  } else if (journal.resolves !== undefined) return undefined;
+  const agrees = mirror && JSON.stringify(mirror) === JSON.stringify(journal);
+  if (ready && (!agrees || journal.resolves !== journal.incidentId || journal.revision < 2))
+    return undefined;
+  const decision = !ready ? identity(journal) : journal.updatedAt > Date.now() ? 'future' : 'ready';
+  const states = decisions(dir, base, journal, decision);
+  const own = states.get(journal.incidentId);
+  if (
+    !agrees ||
+    decision === 'future' ||
+    own?.revision !== journal.revision ||
+    own.variants.size !== 1 ||
+    !own.variants.has(decision)
+  )
+    return undefined;
+  if (ready || repairOwner(journal, branch)) {
+    for (const [id, state] of states)
+      if (id !== journal.incidentId && !released(state)) return undefined;
+  }
+  if (!ready && journal.resolves !== undefined) return undefined;
   const current = readIncident(dir, base, true, '.incident', true);
   if (!current || JSON.stringify(current) !== JSON.stringify(journal)) return undefined;
   if (ACTIVE.has(journal.status) && repairOwner(journal, branch))
@@ -708,10 +767,9 @@ function published(dir, base, branch) {
 function observed(dir, base, branch) {
   let entered = false;
   try {
-    if (directory(dir)) {
-      const report = published(dir, base, branch);
-      if (report !== null) return report;
-    } else if (!directory(folders(dir)[1])) return null;
+    if (!directory(dir) && !directory(folders(dir)[1])) return null;
+    const report = published(dir, base, branch);
+    if (report !== null) return report;
     return serialized(() => {
       entered = true;
       const read = () => (directory(dir) ? readIncident(dir, base) : null);
@@ -795,7 +853,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     owner: 'unknown',
     kind: 'missing update',
     [retained]: [...blockers],
-    [superseded]: [...rejected]
+    [superseded]: incomplete ? [] : [...rejected]
   });
   if (newest) remember(dir, missing());
   // Restore all immutable evidence before deciding whether the live report
@@ -977,9 +1035,11 @@ async function waitForMainHealth({
       // A torn publication, stale replay or different incident cannot
       // complete this wait. Keep polling within the same bounded budget.
       if (
-        next?.incidentId !== prior.incidentId ||
-        next.revision < prior.revision ||
-        (next.status === 'READY' && next.revision === prior.revision)
+        !next?.incidentId ||
+        (next.incidentId !== prior.incidentId
+          ? !active(next, tip)
+          : next.revision < prior.revision ||
+            (next.revision === prior.revision && !active(next, tip)))
       )
         next = prior;
     }
