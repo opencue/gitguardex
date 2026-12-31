@@ -49,6 +49,23 @@ function readIncident(dir, base) {
 
 // Record observed blockers outside the monitor's file. Distinct timestamp markers
 // prevent competing land processes overwriting each other's newer evidence.
+function remember(dir, record) {
+  const folder = path.join(dir, 'observed');
+  const marker = record.base + '.' + record.updatedAt + (record.status === 'READY' ? '.ready' : '');
+  fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const file = path.join(folder, marker);
+  const existing = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (existing && !existing.isDirectory()) {
+    try {
+      fs.renameSync(file, file + '.invalid-' + require('node:crypto').randomUUID());
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  fs.mkdirSync(file, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(file).isDirectory()) throw new Error('Invalid main health marker');
+}
+
 function observed(dir, base, branch) {
   const record = readIncident(dir, base);
   if (record === undefined || (record && record.base !== base)) return undefined;
@@ -56,14 +73,13 @@ function observed(dir, base, branch) {
   // Keep the resolution watermark as long as any earlier observation can be
   // fresh. A suspended reader can still publish its old marker after READY.
   if (record && Date.now() - record.updatedAt <= FRESH_MS) {
-    const marker = base + '.' + record.updatedAt + (record.status === 'READY' ? '.ready' : '');
-    fs.mkdirSync(path.join(folder, marker), { recursive: true, mode: 0o700 });
+    remember(dir, record);
   }
   let newest = 0;
   let resolved = 0;
   try {
     for (const name of fs.readdirSync(folder)) {
-      const match = /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready)?$/.exec(name);
+      const match = /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready)?(\.rejected)?$/.exec(name);
       if (!match) continue;
       const time = Number(match[2]);
       const age = Date.now() - time;
@@ -71,11 +87,8 @@ function observed(dir, base, branch) {
       if (age >= 0 && age <= FRESH_MS) {
         if (match[1] !== base) continue;
         const stat = fs.lstatSync(path.join(folder, name), { throwIfNoEntry: false });
-        // A failed cleanup must never turn a forged future date into evidence.
-        if (
-          !stat?.isDirectory() ||
-          (stat.birthtimeMs > 0 && time > Math.ceil(stat.birthtimeMs) + 10)
-        )
+        if (!stat?.isDirectory() || match[4]) continue;
+        if (fs.lstatSync(path.join(folder, name + '.rejected'), { throwIfNoEntry: false }))
           continue;
         if (match[3]) resolved = Math.max(resolved, time);
         else newest = Math.max(newest, time);
@@ -92,7 +105,12 @@ function observed(dir, base, branch) {
                 path.join(folder, name + '.invalid-' + require('node:crypto').randomUUID())
               );
             } catch (failure) {
-              if (failure.code !== 'ENOENT') throw failure;
+              if (failure.code !== 'ENOENT') {
+                fs.mkdirSync(path.join(folder, name + '.rejected'), {
+                  recursive: true,
+                  mode: 0o700
+                });
+              }
             }
           }
         }
@@ -101,7 +119,8 @@ function observed(dir, base, branch) {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  if (!record && resolved > newest) return { base, status: 'READY', updatedAt: resolved };
+  if (resolved > newest && resolved > (record?.updatedAt ?? 0))
+    return { base, status: 'READY', updatedAt: resolved };
   if (
     newest > (record?.updatedAt ?? 0) ||
     (record?.status === 'READY' && newest === record.updatedAt)
@@ -158,18 +177,18 @@ async function waitForMainHealth({
       throw new Error('Cannot resolve base during health check');
     let next = observed(dir, tip, branch);
     // Missing or unreadable data for a known incident is not proof of resolution.
-    if (next === undefined) return 'blocked';
     const prior = known.get(tip);
+    if (next === undefined) {
+      if (active(prior, tip)) remember(dir, prior);
+      return 'blocked';
+    }
     if (
       active(prior, tip) &&
       (!next ||
         next.updatedAt < prior.updatedAt ||
         (next.status === 'READY' && next.updatedAt === prior.updatedAt))
     ) {
-      fs.mkdirSync(path.join(dir, 'observed', tip + '.' + prior.updatedAt), {
-        recursive: true,
-        mode: 0o700
-      });
+      remember(dir, prior);
       next = prior;
     }
     if (!active(next, tip)) return tip === initial ? 'proceed' : 'moved';

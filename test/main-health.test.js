@@ -501,3 +501,40 @@ test('ordinary files and symlinks are not resolution evidence', (t) => {
   fs.symlinkSync(dir, path.join(folder, BASE + '.' + (now - 1) + '.ready'), 'junction');
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('a symlink cannot suppress a blocker and malformed updates restore evidence', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  const folder = path.join(dir, 'observed');
+  fs.mkdirSync(folder);
+  fs.symlinkSync(dir, path.join(folder, BASE + '.' + now), 'junction');
+  writeIncident(dir, { updatedAt: now });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    attempts: 1,
+    readTip() {
+      cleanup(dir);
+      writeIncident(dir, { base: OTHER });
+      return BASE;
+    }
+  });
+  assert.strictEqual(result, 'blocked');
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a rejected resolution remains invalid after its date arrives', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  writeIncident(dir, { updatedAt: now - 1000 });
+  const marker = path.join(dir, 'observed', BASE + '.' + now + '.ready');
+  fs.mkdirSync(marker, { recursive: true });
+  fs.mkdirSync(marker + '.rejected');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
