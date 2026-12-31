@@ -147,6 +147,42 @@ function remember(dir, record) {
   );
 }
 
+// Bound a misdated report from the first observation, not the last poll.
+// Keep the association until the original timestamp is itself obsolete.
+function blockerTime(dir, record, now) {
+  const name = record.base + '.' + record.updatedAt + '.first';
+  let first = record.updatedAt;
+  let stored = false;
+  for (const folder of folders(dir)) {
+    try {
+      if (!directory(folder)) {
+        if (record.updatedAt <= now) continue;
+        fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+        if (!directory(folder)) continue;
+      }
+      const file = path.join(folder, name);
+      if (record.updatedAt > now) {
+        try {
+          fs.writeFileSync(file, String(now), { flag: 'wx', mode: 0o600 });
+        } catch (error) {
+          if (error.code !== 'EEXIST') throw error;
+        }
+      }
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size > 16) continue;
+      const seen = Number(fs.readFileSync(file, 'utf8'));
+      if (Number.isSafeInteger(seen) && seen > 0 && seen <= record.updatedAt) {
+        first = Math.min(first, seen);
+        stored = true;
+      }
+    } catch {
+      /* the independent copy may still be readable */
+    }
+  }
+  if (!stored && record.updatedAt > now) throw new Error('Cannot anchor future blocker');
+  return first;
+}
+
 // Only denied observations go to the inbox. Ignore other tips, and do
 // not let a failed retry on one base hold a healthy replacement base.
 function scan(dir, base) {
@@ -174,7 +210,7 @@ function scan(dir, base) {
     if (!directory(folder)) continue;
     for (const name of fs.readdirSync(folder)) {
       const match =
-        /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready|\.blocked|\.resolved)?(\.rejected)?$/.exec(
+        /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready|\.blocked|\.resolved|\.first)?(\.rejected)?$/.exec(
           name
         );
       if (!match) continue;
@@ -184,7 +220,8 @@ function scan(dir, base) {
       const file = path.join(folder, name);
       if (age > FRESH_MS) {
         try {
-          if (
+          if (match[3] === '.first') fs.unlinkSync(file);
+          else if (
             (match[3] === '.blocked' || match[3] === '.resolved') &&
             !match[4] &&
             receipt(file, time)
@@ -194,18 +231,15 @@ function scan(dir, base) {
         } catch {
           /* expired regardless of cleanup */
         }
+      } else if (match[3] === '.first') {
+        continue;
       } else if (match[4]) {
         if (match[1] === base && match[3] === '.ready') rejected.add(time);
       } else if (match[3] === '.blocked' || match[3] === '.resolved') {
         if (match[1] !== base) continue;
-        if (!receipt(file, time)) {
-          if (match[3] === '.blocked') throw new Error('Unreadable blocker receipt');
-          continue;
-        }
+        // A damaged blocker still holds its own timestamp, not later resolutions.
         if (match[3] === '.blocked') newest = Math.max(newest, time);
-        else {
-          if (age >= 0) ready.push(time);
-        }
+        else if (age >= 0 && receipt(file, time)) ready.push(time);
       } else if (age < 0) {
         try {
           fs.rmdirSync(file);
@@ -240,7 +274,8 @@ function inspectIncident(dir, base, branch) {
   const now = Date.now();
   if (record && active(record, base)) {
     // An untrusted future date may not extend a hold beyond the freshness window.
-    remember(dir, { ...record, updatedAt: Math.min(now, record.updatedAt) });
+    record.updatedAt = blockerTime(dir, record, now);
+    if (active(record, base)) remember(dir, record);
   }
   if (record?.status === 'READY' && record.updatedAt > now) {
     // Check direct receipts before the general scan. A broken store must not
@@ -258,6 +293,11 @@ function inspectIncident(dir, base, branch) {
   }
   const { newest, resolved, rejected } = scan(dir, base);
   if (record === undefined) return undefined;
+  // A live blocker from the publisher wins over cached READY across rollback.
+  if (active(record, base) && resolved >= newest && resolved > record.updatedAt) {
+    record.updatedAt = resolved;
+    remember(dir, record);
+  }
   if (resolved > newest && resolved > (record?.updatedAt ?? 0))
     return { base, status: 'READY', updatedAt: resolved };
   if (record) {

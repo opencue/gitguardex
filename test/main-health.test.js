@@ -868,3 +868,43 @@ test('a future blocker leaves a bounded hold even after the report is removed', 
   Date.now.mock.mockImplementation(() => now + 7200001);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+
+test('repeated observations cannot extend a future blocker', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { updatedAt: now + 86400000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 3600000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  Date.now.mock.mockImplementation(() => now + 7200001);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a later resolution supersedes a damaged blocker receipt', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const folder = path.join(dir, 'observed');
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, BASE + '.' + (Date.now() - 1000) + '.blocked'), '');
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('clock recovery cannot resolve a blocker published during rollback', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  Date.now.mock.mockImplementation(() => now - 1000);
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
