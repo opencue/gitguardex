@@ -1578,3 +1578,37 @@ test('read-only pending cleanup never creates repeat holds after a valid repair'
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
   assert.strictEqual(fs.readdirSync(folder).filter((file) => file.endsWith('.blocked')).length, 1);
 });
+
+test('a denied observation restores the original approval before the other store is lost', (t) => {
+  for (const malformed of [false, true]) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    const now = Date.now();
+    const clock = t.mock.method(Date, 'now', () => now);
+    writeIncident(dir, { status: 'READY' });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    clock.mock.mockImplementation(() => now - 1000);
+    writeIncident(dir);
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    cleanup(path.join(dir, 'observed'));
+    if (malformed) fs.writeFileSync(path.join(dir, BASE + '.json'), '{');
+    else writeIncident(dir, { status: 'READY', updatedAt: now });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    const id = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+    cleanup(path.join(cache, 'gitguardex', 'health-' + id));
+    clock.mock.restore();
+    if (malformed) writeIncident(dir, { status: 'READY', updatedAt: now });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  }
+});
+
+test('a configured XDG cache supports a read-only home', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const owner = 'agent/me/main-health-repair-123';
+  writeIncident(dir, { owner, updatedAt: Date.now() - 1000 });
+  t.mock.method(os, 'homedir', () => path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, owner, dir), false);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});

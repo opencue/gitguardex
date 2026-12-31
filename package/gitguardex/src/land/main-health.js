@@ -468,7 +468,7 @@ function ticketOwner(pid) {
 }
 
 function withTicket(run) {
-  const root = os.homedir();
+  const root = lockRoot();
   const prefix = '.gx-main-health-ticket-';
   const id =
     process.pid + '-' + ticketOwner(process.pid) + '-' + require('node:crypto').randomUUID();
@@ -511,11 +511,18 @@ function withTicket(run) {
 // The Haszno monitor runs on Linux. Serialize each short observation across
 // GX processes, not the network refresh or the sleep between polls. The fd
 // stays open in the parent and the kernel releases it on exit, even on crash.
+function lockRoot() {
+  const root = process.env.XDG_CACHE_HOME || os.homedir();
+  if (!directory(root)) fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (!directory(root)) throw new Error('Invalid health lock directory');
+  return root;
+}
+
 function serialized(run) {
   if (typeof process.getuid !== 'function' || !fs.existsSync('/usr/bin/flock'))
     return withTicket(run);
   const fd = fs.openSync(
-    path.join(os.homedir(), '.gx-main-health.lock'),
+    path.join(lockRoot(), '.gx-main-health.lock'),
     fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
     0o600
   );
@@ -597,7 +604,10 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     [retained]: [...blockers]
   });
   if (newest) remember(dir, missing());
-  if (incomplete || record === undefined) return undefined;
+  // Restore all immutable evidence before deciding whether the live report
+  // is usable. A denied observation may be the only chance to repair a store.
+  for (const name of acknowledgements) persist(dir, name);
+  for (const time of new Set(ready)) remember(dir, { base, status: 'READY', updatedAt: time });
   const ack = (time, blocked) => base + '.' + time + '.' + blocked + '.resolved';
   let resolved = 0;
   // Interrupted publications may already have written acknowledgements.
@@ -631,11 +641,12 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     if (!ready.includes(time) || time > now || time <= newest) continue;
     if (sealed || [...blockers].every((at) => acknowledgements.has(ack(time, at)))) {
       // Restore only the original, sealed decision, never a broader approval.
-      for (const at of blockers) persist(dir, ack(time, at));
-      remember(dir, { base, status: 'READY', updatedAt: time });
+      for (const at of blockers)
+        if (!acknowledgements.has(ack(time, at))) persist(dir, ack(time, at));
       resolved = Math.max(resolved, time);
     }
   }
+  if (incomplete || record === undefined) return undefined;
   if (
     !active(record, base) &&
     resolved > newest &&
