@@ -1003,3 +1003,59 @@ test('one inaccessible store does not restore an obsolete READY on clock recover
   Date.now.mock.mockImplementation(() => now + 1000);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('a different owner starts a new blocker lifetime at the same timestamp', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { updatedAt: now + 86400000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 86400000);
+  writeIncident(dir, { owner: 'new owner' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a waiting repair can be assigned during rollback', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir);
+  const branch = 'agent/me/main-health-repair-123';
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    branch,
+    attempts: 1,
+    readTip: () => {
+      Date.now.mock.mockImplementation(() => now - 1000);
+      writeIncident(dir, { status: 'AUTO_FIXING', owner: branch });
+      return BASE;
+    }
+  });
+  assert.strictEqual(result, 'proceed');
+});
+
+test('an isolated old READY cannot release a blocker in the other store', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  const primary = path.join(dir, 'observed');
+  const hidden = path.join(dir, 'hidden');
+  fs.renameSync(primary, hidden);
+  fs.writeFileSync(primary, 'inaccessible');
+  const id = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  fs.unlinkSync(path.join(cache, 'gitguardex', 'health-' + id, BASE + '.' + now + '.resolved'));
+  Date.now.mock.mockImplementation(() => now - 1000);
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(primary);
+  fs.renameSync(hidden, primary);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  Date.now.mock.mockImplementation(() => now + 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
