@@ -74,33 +74,31 @@ function readGitDir(checkoutDir) {
  */
 function reportOrphans(repo) {
   const checkout = fs.realpathSync(repo);
-  const candidates = [];
+  const roots = new Set();
   for (const owner of ['.omx', '.omc']) {
-    const root = path.join(checkout, owner, 'agent-worktrees');
-    try {
-      if (fs.realpathSync(root) !== root) continue;
-      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-        if (entry.isDirectory()) candidates.push(path.join(root, entry.name));
-      }
-    } catch (error) {
-      if (!['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) throw error;
+    const parent = path.join(checkout, owner);
+    if (fs.lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
+      roots.add(path.join(parent, 'agent-worktrees'));
     }
   }
-  if (!candidates.length) return;
+  if (!roots.size) return;
   const result = require('../git').gitRun(repo, ['worktree', 'list', '--porcelain', '-z']);
   if (!result.stdout.startsWith('worktree ')) throw new Error('Invalid git worktree list output');
   // Skip the main checkout: only a linked checkout protects its whole subtree.
   const registered = result.stdout.split('\0').slice(1)
     .filter((field) => field.startsWith('worktree '))
     .map((field) => path.normalize(field.slice('worktree '.length)));
+  const candidates = [...roots];
   for (const dir of candidates) {
     if (registered.some((worktree) => dir === worktree || dir.startsWith(worktree + path.sep))) continue;
-    if (!registered.some((worktree) => worktree.startsWith(dir + path.sep))) {
+    if (!roots.has(dir) && !registered.some((worktree) => worktree.startsWith(dir + path.sep))) {
       console.log(`[gx] Possible orphan (kept, not registered): ${JSON.stringify(dir)}`);
       continue;
     }
     // Only descend into groups on the way to a registered worktree.
     try {
+      if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
+      if (fs.realpathSync(dir) !== dir) continue;
       for (const child of fs.readdirSync(dir, { withFileTypes: true })) {
         if (child.isDirectory()) candidates.push(path.join(dir, child.name));
       }

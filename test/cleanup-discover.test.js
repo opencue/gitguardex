@@ -55,6 +55,7 @@ defineSpawnSuite('gx cleanup --discover', () => {
       `if [[ "$*" == *"--state merged"* ]]; then
         echo "agent/healthy ${tip}"
         echo "agent/critical ${tip}"
+        echo "agent/extra ${tip}"
         echo "agent/open ${tip}"
       elif [[ "$*" == *"--state open"* ]]; then
         echo "agent/open"
@@ -63,7 +64,7 @@ defineSpawnSuite('gx cleanup --discover', () => {
     const probe = path.join(root, 'pressure.cjs');
     fs.writeFileSync(probe, `Date.now = () => ${Date.now()};
     require('node:fs').statfsSync = dir => ({
-      bsize: 1e9, bavail: ${JSON.stringify(paths.slice(1))}.includes(dir) ? 5 : 50
+      bsize: 1e9, bavail: ${JSON.stringify([...paths.slice(1), path.join(repo, '.omx', 'agent-worktrees', 'extra')])}.includes(dir) ? 5 : 50
     });`);
     const args = ['cleanup', '--discover', '--root', root, '--apply'];
     const df = createFakeBin('df', 'echo Avail; echo 5000000000');
@@ -91,6 +92,8 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.ok(fs.existsSync(paths[2]), timer.stdout);
     assert.match(timer.stdout, /Disk pressure: exact merged PR/);
     git(['branch', 'agent/branch-only', 'main'], repo);
+    const pending = path.join(repo, '.omx', 'agent-worktrees', 'extra');
+    git(['worktree', 'add', '-q', '-b', 'agent/extra', pending, 'main'], repo);
     const extraEnv = {
       ...env,
       GUARDEX_CLEANUP_TIMER: '1',
@@ -101,6 +104,7 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.doesNotMatch(extra.stdout, /Possible orphan .*leftover/);
     assert.match(extra.stdout, /Summary: repos=2, failed=1/);
     assert.match(extra.stdout, /Skipping open-PR worktree/);
+    assert.ok(!fs.existsSync(pending), extra.stdout);
     for (const dir of [paths[0], paths[2], paths[3]]) assert.ok(fs.existsSync(dir), extra.stdout);
     git(['rev-parse', '--verify', 'agent/branch-only'], repo);
 
@@ -210,6 +214,11 @@ defineSpawnSuite('gx cleanup --discover', () => {
     const managedRoot = path.join(repo, '.omc', 'agent-worktrees');
     git(['worktree', 'add', '-q', '--detach', managedRoot], repo);
     fs.mkdirSync(path.join(managedRoot, 'ordinary-child'));
+    const read = fs.readdirSync;
+    t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+      assert.notEqual(dir, managedRoot, 'never enumerate a registered managed root');
+      return read(dir, ...args);
+    });
     fs.mkdirSync(path.join(root, 'group', 'lane', 'tracked-content'));
     const log = t.mock.method(console, 'log', () => {});
     reportOrphans(path.join(parent, 'alias', 'repo'));
