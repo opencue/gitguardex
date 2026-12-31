@@ -207,6 +207,7 @@ test('only a valid resolution releases a known incident on the same tip', async 
   const dir = makeDir();
   t.after(() => cleanup(dir));
   for (const update of [
+    { status: 'READY', updatedAt: Date.now() - 60_000 },
     { status: 'READY', updatedAt: String(Date.now()) },
     { status: 'READY', updatedAt: Date.now() + 60_000 },
     { status: 'RECHECK' }, { status: 'NO_RESULT' }, { status: 'DISABLED' }
@@ -232,4 +233,32 @@ test('a malformed or rechecking replacement tip cannot release a waiter', async 
       base: BASE, dir, attempts: 1, readTip: () => MOVED
     }), 'blocked');
   }
+});
+
+test('a retry cannot treat a fresh unresolved check as ready', async t => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  for (const status of ['NO_RESULT', 'DISABLED', 'RECHECK']) {
+    writeIncident(dir, { status });
+    assert.strictEqual(await waitForMainHealth({
+      dir, base: BASE, attempts: 1, readTip: () => BASE
+    }), 'blocked');
+  }
+});
+
+test('returning to an earlier blocked tip retains its evidence', async t => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  fs.writeFileSync(path.join(dir, MOVED + '.json'), JSON.stringify({
+    base: MOVED, status: 'AUTO_FIXING', updatedAt: Date.now()
+  }));
+  const tips = [MOVED, BASE];
+  assert.strictEqual(await waitForMainHealth({
+    dir, base: BASE, attempts: 2, sleep: 0,
+    readTip() {
+      writeIncident(dir, { status: 'READY', updatedAt: Date.now() - 60_000 });
+      return tips.shift();
+    }
+  }), 'blocked');
 });

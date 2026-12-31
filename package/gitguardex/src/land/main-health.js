@@ -10,8 +10,8 @@ const path = require('node:path');
 
 const FRESH_MS = 2 * 60 * 60 * 1000; // an incident is fresh for two hours
 const BASE_OID = /^[a-f0-9]{40}$/;
-const ACTIVE = new Set(['MAIN_BLOCKED', 'AUTO_FIXING', 'RECHECK']);
-const STATUSES = new Set([...ACTIVE, 'READY', 'NO_RESULT', 'DISABLED']);
+const ACTIVE = new Set(['MAIN_BLOCKED', 'AUTO_FIXING', 'RECHECK', 'NO_RESULT', 'DISABLED']);
+const STATUSES = new Set([...ACTIVE, 'READY']);
 const { stripVTControlCharacters } = require('node:util');
 
 function defaultDir() {
@@ -27,7 +27,9 @@ function sanitize(text) {
 function readIncident(dir, base) {
   try {
     const record = JSON.parse(fs.readFileSync(path.join(dir, base + '.json'), 'utf8'));
-    if (!BASE_OID.test(record?.base) || !STATUSES.has(record.status) ||
+    if (typeof record?.base !== 'string' || !BASE_OID.test(record.base) || !STATUSES.has(record.status) ||
+        (record.owner !== undefined && typeof record.owner !== 'string') ||
+        (record.kind !== undefined && typeof record.kind !== 'string') ||
         !Number.isSafeInteger(record.updatedAt) || record.updatedAt <= 0 ||
         record.updatedAt > Date.now()) return undefined;
     return record;
@@ -58,27 +60,26 @@ async function waitForMainHealth({
     ? (text) => say(sanitize(text))
     : () => {};
 
-  let current = readIncident(dir, base);
+  const current = readIncident(dir, base);
   if (current === undefined) return 'blocked';
   if (!active(current, base)) return 'proceed';
   log(`main health: ${base.slice(0, 12)} is ${current.status} (${current.kind}, ${current.owner})`);
 
+  const known = new Map([[base, current]]);
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const tip = readTip();
     if (typeof tip !== 'string' || !BASE_OID.test(tip)) throw new Error('Cannot resolve base during health check');
     const next = readIncident(dir, tip);
     // Missing or unreadable data for a known incident is not proof of resolution.
     if (next === undefined || (next && next.base !== tip)) return 'blocked';
+    const previous = known.get(tip);
+    const latest = previous && (!next || next.updatedAt < previous.updatedAt) ? previous : next;
+    if (!active(latest, tip)) return tip === base ? 'proceed' : 'moved';
+    known.set(tip, latest);
     if (tip !== base) {
-      if (!active(next, tip)) return 'moved';
       base = tip;
-      current = next;
-      log(`main health: ${base.slice(0, 12)} is ${current.status} (${current.kind}, ${current.owner})`);
-    } else if (next) {
-      if (next.status === 'READY') return 'proceed';
-      if (ACTIVE.has(next.status) && next.updatedAt >= current.updatedAt) current = next;
+      log(`main health: ${base.slice(0, 12)} is ${latest.status} (${latest.kind}, ${latest.owner})`);
     }
-    if (!active(current, base)) return 'proceed';
     if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, sleep));
   }
   log(`main health: ${base.slice(0, 12)} still blocked after ${attempts} poll(s)`);
