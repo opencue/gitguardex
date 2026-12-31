@@ -705,16 +705,24 @@ function validRevision(record) {
   );
 }
 
-function track(states, id, revision, kind, time) {
+function track(states, id, revision, kind, observedAt) {
+  let time = observedAt;
   const prior = states.get(id);
-  if (!prior || prior.revision < revision)
+  // Reconcile deadlines in either replica order. Revision determines
+  // content; a denial cannot shorten a still-live predecessor's window.
+  if (!prior || prior.revision < revision) {
+    if (prior && kind !== 'ready' && !released(prior))
+      for (const at of prior.variants.values()) time = Math.max(time, at);
     states.set(id, { revision, variants: new Map([[kind, time]]) });
-  else if (prior.revision === revision) {
+  } else if (prior.revision > revision) {
+    if (kind !== 'ready' && !released(prior))
+      for (const [key, at] of prior.variants) prior.variants.set(key, Math.max(at, time));
+  } else {
     // The full pair completes a partial READY at the same revision. A
     // future-dated rejection, unlike a missing half, is never upgraded.
     if (kind === 'partial' && prior.variants.has('ready')) return;
     if (kind === 'ready') prior.variants.delete('partial');
-    prior.variants.set(kind, Math.min(time, prior.variants.get(kind) ?? time));
+    prior.variants.set(kind, Math.max(time, prior.variants.get(kind) ?? time));
   }
 }
 
@@ -771,7 +779,11 @@ function decisions(dir, base, states, record, decision) {
   // An incomplete scan may preserve a blocker, never grant permission.
   if (record && (!failure || decision !== 'ready')) {
     const prior = states.get(record.incidentId);
-    if (prior?.revision !== record.revision || !prior.variants.has(decision)) {
+    if (
+      !prior ||
+      prior.revision < record.revision ||
+      (prior.revision === record.revision && !prior.variants.has(decision))
+    ) {
       const rollback =
         prior?.revision === record.revision &&
         ((decision === 'future' && released(prior)) ||
@@ -779,11 +791,7 @@ function decisions(dir, base, states, record, decision) {
       if (!rollback) {
         // For denials, measure the safety window from first observation.
         // An absent node may hold newer evidence even after a successful scan.
-        let time = decision === 'ready' ? record.updatedAt : Date.now();
-        // A higher denial revision supersedes the content, not the remaining
-        // lifetime of any still-unresolved observation.
-        if (prior && prior.revision < record.revision && !released(prior) && decision !== 'ready')
-          for (const seen of prior.variants.values()) time = Math.max(time, seen);
+        const time = decision === 'ready' ? record.updatedAt : Date.now();
         track(states, record.incidentId, record.revision, decision, time);
       }
     }
@@ -835,6 +843,15 @@ function retainObservation(dir, base, history, record) {
   }
 }
 
+function retainPair(dir, base, history, mirror, journal) {
+  // A damaged replica must not prevent spooling the other publication.
+  try {
+    retainObservation(dir, base, history, mirror);
+  } finally {
+    retainObservation(dir, base, history, journal);
+  }
+}
+
 // The monitor is the only writer. A terminal READY is a receipt for its own
 // incident, never for a timestamp. The JSON mirror is committed last.
 function published(dir, base, branch, history, orphan) {
@@ -850,7 +867,7 @@ function published(dir, base, branch, history, orphan) {
   }
   const ready = record.status === 'READY';
   const agrees = journal && mirror && JSON.stringify(mirror) === JSON.stringify(journal);
-  if (!agrees && journal) retainObservation(dir, base, history, mirror);
+  if (!agrees && journal) retainPair(dir, base, history, mirror, journal);
   if (ready && (record.resolves !== record.incidentId || record.revision < 2)) return undefined;
   if (!ready && record.resolves !== undefined) {
     retainObservation(dir, base, history, record);
@@ -869,7 +886,13 @@ function published(dir, base, branch, history, orphan) {
   );
   const own = states.get(record.incidentId);
   let expired = false;
-  if (partial && own.revision <= record.revision) {
+  const cleaned =
+    partial &&
+    (mirror === null || journal === null) &&
+    released(own) &&
+    own.revision === record.revision &&
+    decision === 'ready';
+  if (partial && !cleaned && own.revision <= record.revision) {
     if (mirror === undefined) return undefined;
     const updatedAt = blockerTime(dir, record, Date.now());
     if (Date.now() - updatedAt <= FRESH_MS) return { ...record, status: 'RECHECK', updatedAt };
@@ -882,7 +905,7 @@ function published(dir, base, branch, history, orphan) {
       settled(own) && (own.revision > record.revision || !released(own)) && mirror !== undefined;
     if (
       !expired &&
-      (!agrees ||
+      ((!agrees && !cleaned) ||
         decision === 'future' ||
         own.revision !== record.revision ||
         own.variants.size !== 1 ||
@@ -907,8 +930,7 @@ function published(dir, base, branch, history, orphan) {
     JSON.stringify(current) !== JSON.stringify(journal) ||
     JSON.stringify(copy) !== JSON.stringify(mirror)
   ) {
-    retainObservation(dir, base, history, copy);
-    retainObservation(dir, base, history, current);
+    retainPair(dir, base, history, copy, current);
     return undefined;
   }
   if (expired) return { ...record, status: 'EXPIRED' };
@@ -939,7 +961,15 @@ function observed(dir, base, branch, history = new Map()) {
         return undefined;
       // Record the legacy denial before a damaged versioned store can interrupt the scan.
       retainObservation(dir, base, history, snapshot);
-      if (![...decisions(dir, base, history).values()].every(settled)) return undefined;
+      if (![...decisions(dir, base, history).values()].every(settled)) {
+        // Surface a concurrent legacy blocker to the waiter as well; the
+        // versioned denials already survive in its independent history.
+        if (active(snapshot, base)) {
+          const blocker = inspectIncident(dir, base, null, snapshot);
+          if (active(blocker, base)) return blocker;
+        }
+        return undefined;
+      }
       const version = snapshot && identity(snapshot, snapshot[publication]);
       const result = inspectIncident(dir, base, branch, snapshot);
       if (result === undefined || active(result, base)) return result;

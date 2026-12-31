@@ -2528,3 +2528,97 @@ test('a backdated denial cannot shorten a hold while its sole replica is absent'
   publishV2(dir, id, 3, 'READY');
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+test('partial cleanup of a committed decision does not reopen it', (t) => {
+  for (const suffix of ['.incident', '.json']) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    publishV2(dir, require('node:crypto').randomUUID(), 2, 'READY');
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    fs.unlinkSync(path.join(dir, BASE + suffix));
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  }
+});
+
+test('hidden predecessor deadlines survive a clock rollback and compaction', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  publishV2(dir, id, 1, 'RECHECK');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  const receipts = path.join(dir, 'observed', 'incidents-' + BASE);
+  const saved = fs.readdirSync(receipts);
+  cleanup(dir);
+  const key = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  cleanup(path.join(cache, 'gitguardex', 'health-' + key));
+  fs.mkdirSync(dir);
+  now -= 3600000;
+  publishV2(dir, id, 2, 'RECHECK');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  for (const name of saved) fs.mkdirSync(path.join(receipts, name), { recursive: true });
+  now = start + 3600001;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  now = start + 7200001;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a concurrent legacy hold survives loss of both stores during a versioned wait', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  let polls = 0;
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    sleep: 0,
+    attempts: 2,
+    readTip() {
+      if (++polls === 1) {
+        fs.unlinkSync(path.join(dir, BASE + '.incident'));
+        writeIncident(dir);
+      } else {
+        cleanup(path.join(dir, 'observed'));
+        const key = require('node:crypto')
+          .createHash('sha256')
+          .update(path.resolve(dir))
+          .digest('hex');
+        cleanup(path.join(cache, 'gitguardex', 'health-' + key));
+        publishV2(dir, id, 2, 'READY');
+      }
+      return BASE;
+    }
+  });
+  assert.strictEqual(polls, 2);
+  assert.strictEqual(result, 'blocked');
+});
+
+test('a failed store scan still spools both halves of a conflicting pair', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const a = require('node:crypto').randomUUID();
+  const b = require('node:crypto').randomUUID();
+  publishV2(dir, a, 1, 'RECHECK');
+  const journal = path.join(dir, BASE + '.incident');
+  const data = fs.readFileSync(journal);
+  publishV2(dir, b, 1, 'MAIN_BLOCKED');
+  fs.writeFileSync(journal, data);
+  const key = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  fs.mkdirSync(path.join(cache, 'gitguardex', 'health-' + key, 'incidents-' + BASE), {
+    recursive: true
+  });
+  const read = fs.readdirSync;
+  const mock = t.mock.method(fs, 'readdirSync', (folder, ...args) => {
+    if (folder.startsWith(cache)) throw new Error('offline');
+    return read(folder, ...args);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  publishV2(dir, b, 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, a, 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
