@@ -3051,3 +3051,94 @@ test('a stale mirror cannot bypass rollback of a newer legacy approval', (t) => 
   now += 1000;
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+
+test('invalid revision metadata in an orphan mirror still repairs a lost denial replica', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(path.join(dir, 'observed'));
+  fs.unlinkSync(path.join(dir, BASE + '.incident'));
+  writeIncident(dir, { status: 'READY', incidentId: id, revision: 0 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(path.join(cache, 'gitguardex'));
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a failed journal spool cannot hide the legacy mirror during recovery', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  const mkdir = fs.mkdirSync;
+  const write = fs.writeFileSync;
+  let polls = 0;
+  let outage = false;
+  t.mock.method(fs, 'mkdirSync', (file, ...args) => {
+    if (outage && String(file).includes('incidents-' + BASE)) throw new Error('offline');
+    return mkdir(file, ...args);
+  });
+  t.mock.method(fs, 'writeFileSync', (file, ...args) => {
+    if (outage && String(file).includes('.gx-incident-')) throw new Error('offline');
+    return write(file, ...args);
+  });
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    attempts: 2,
+    sleep: 0,
+    readTip() {
+      dropReplicas(dir);
+      outage = ++polls === 1;
+      if (outage) writeIncident(dir);
+      else publishV2(dir, id, 2, 'READY');
+      return BASE;
+    }
+  });
+  assert.strictEqual(polls, 2);
+  assert.strictEqual(result, 'blocked');
+});
+
+test('a committed legacy repair retires the emergency hold before replica loss', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir, { updatedAt: Date.now() - 1000 });
+  const outage = t.mock.method(fs, 'mkdirSync', () => {
+    throw new Error('offline');
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  outage.mock.restore();
+  assert.ok(fs.readdirSync(dir).some((name) => name.endsWith('.blocked')));
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  dropReplicas(dir);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('expiry removes obsolete incident IDs and abandoned tips without rearming a live publication', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const old = require('node:crypto').randomUUID();
+  publishV2(dir, old, 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  const live = require('node:crypto').randomUUID();
+  publishV2(dir, live, 1, 'RECHECK');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  now += 7200001;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  const folder = path.join(dir, 'observed', 'incidents-' + BASE);
+  assert.deepStrictEqual(
+    fs.readdirSync(folder).map((name) => name.split('.')[0]),
+    [live]
+  );
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  fs.unlinkSync(path.join(dir, BASE + '.incident'));
+  assert.strictEqual(mainBlocked(OTHER, 'ordinary', dir), false);
+  assert.strictEqual(fs.existsSync(folder), false);
+});
