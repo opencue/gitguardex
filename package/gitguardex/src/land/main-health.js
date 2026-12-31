@@ -726,6 +726,15 @@ function track(states, id, revision, kind, observedAt) {
   }
 }
 
+function spoolDenial(file) {
+  try {
+    fs.writeFileSync(file, '', { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  return fs.lstatSync(file).isFile();
+}
+
 function replicate(dir, base, states) {
   let failed = false;
   for (const [id, state] of states)
@@ -744,6 +753,19 @@ function replicate(dir, base, states) {
           /* consult the peer */
         }
       }
+      if (!stored && kind !== 'ready') {
+        try {
+          if (directory(dir))
+            stored = spoolDenial(
+              path.join(
+                dir,
+                '.gx-incident-' + base + '.' + id + '.' + state.revision + '.' + kind + '.' + time
+              )
+            );
+        } catch {
+          // Still attempt every remaining denial.
+        }
+      }
       if (!stored) failed = true;
     }
   // An unavailable approval replica must not prevent spooling later denials.
@@ -755,11 +777,14 @@ function decisions(dir, base, states, record, decision) {
   // a new receipt every time a different landing process sees it.
   const entries = [];
   let failure;
-  for (const root of [...folders(dir), dir]) {
-    const folder = path.join(root, 'incidents-' + base);
+  const prefix = '.gx-incident-' + base + '.';
+  for (const root of [...folders(dir), dir, null]) {
+    const folder = root ? path.join(root, 'incidents-' + base) : dir;
     try {
-      if (!directory(root) || !directory(folder)) continue;
-      for (const name of fs.readdirSync(folder)) {
+      if ((root && !directory(root)) || !directory(folder)) continue;
+      for (const entry of fs.readdirSync(folder)) {
+        if (!root && !entry.startsWith(prefix)) continue;
+        const name = root ? entry : entry.slice(prefix.length);
         const [id, rev, kind, stamp, ...extra] = name.split('.');
         const revision = Number(rev);
         const time = Number(stamp);
@@ -769,11 +794,13 @@ function decisions(dir, base, states, record, decision) {
           time <= 0 ||
           !validRevision({ incidentId: id, revision }) ||
           !/^(?:ready|partial|future|[a-f0-9]{64})$/.test(kind) ||
-          !directory(path.join(folder, name))
+          (root
+            ? !directory(path.join(folder, name))
+            : kind === 'ready' || !fs.lstatSync(path.join(folder, entry)).isFile())
         )
           throw new Error('Invalid incident receipt');
         track(states, id, revision, kind, time);
-        entries.push({ folder, name, id, revision, kind, time });
+        entries.push({ folder, name: entry, id, revision, kind, time });
       }
     } catch (error) {
       failure = error;
@@ -806,10 +833,11 @@ function decisions(dir, base, states, record, decision) {
   const inbox = path.join(dir, 'incidents-' + base);
   for (const { folder, name, id, revision, kind, time } of entries) {
     const current = states.get(id);
-    if (current.revision === revision && current.variants.get(kind) === time) continue;
+    if (folder !== dir && current.revision === revision && current.variants.get(kind) === time)
+      continue;
     try {
       const destinations =
-        folder === inbox && released(current)
+        folder === dir || (folder === inbox && released(current))
           ? folders(dir).map((root) => path.join(root, 'incidents-' + base))
           : [folder];
       const copied = destinations.some((destination) =>
@@ -817,7 +845,10 @@ function decisions(dir, base, states, record, decision) {
           directory(path.join(destination, id + '.' + current.revision + '.' + key + '.' + at))
         )
       );
-      if (copied) fs.rmdirSync(path.join(folder, name));
+      if (copied) {
+        if (folder === dir) fs.unlinkSync(path.join(folder, name));
+        else fs.rmdirSync(path.join(folder, name));
+      }
     } catch {
       // Read-only replicas and concurrent cleanup are harmless.
     }
@@ -1118,6 +1149,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     }
   }
   if (incomplete || record === undefined) return undefined;
+  if (!record && ready.some((time) => time > now && !rejected.has(time))) return undefined;
   // A decision that does not cover the current blockers cannot be allowed
   // to extend its scope after both replica directories are reset.
   if (active(record, base)) {
@@ -1188,7 +1220,16 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
 
 function mainBlocked(base, branch, dir = defaultDir()) {
   if (typeof base !== 'string' || !BASE_OID.test(base)) return true;
-  const record = observed(dir, base, branch);
+  const history = new Map();
+  const record = observed(dir, base, branch, history);
+  if (history.size && (record === undefined || active(record, base))) {
+    // Even a denied landing may be the last reader of a surviving replica.
+    try {
+      if (scan(dir, base).newest) serialized(() => inspectIncident(dir, base, null, null));
+    } catch {
+      return true;
+    }
+  }
   return record === undefined || active(record, base);
 }
 
@@ -1216,16 +1257,54 @@ async function waitForMainHealth({
   const initial = base;
   const histories = new Map();
   const known = new Map();
-  const observe = (oid) => {
+  const observe = (oid, failedRestore = false) => {
     if (!histories.has(oid)) histories.set(oid, new Map());
     const history = histories.get(oid);
-    const report = observed(dir, oid, branch, history);
+    let report;
+    if (failedRestore) {
+      // An incomplete restore cannot authorize a new seal or retire a hold.
+      try {
+        report = retainPair(
+          dir,
+          oid,
+          history,
+          readIncident(dir, oid, true, '.json', true),
+          readIncident(dir, oid, true, '.incident', true)
+        );
+      } catch {
+        return undefined;
+      }
+    } else report = observed(dir, oid, branch, history);
     if (!history.size || (report !== undefined && !active(report, oid))) return report;
     // Keep both protocols independently, before the caller handles polling
     // or a failed restore. A journal can hide a legacy blocker, and a mixed
     // pair carries only the raw mirror, not its superseded approvals.
     const live = active(report, oid) && !report.incidentId ? report : null;
-    if (live) known.set(oid, live);
+    if (live) {
+      const prior = known.get(oid);
+      const snapshot = scan(dir, oid);
+      const key = live.updatedAt + '.' + identity(live, live[publication]) + '.blocked';
+      known.set(oid, {
+        ...live,
+        [retained]: [
+          ...new Set([
+            ...(prior?.[retained] ?? []),
+            ...snapshot.blockers,
+            ...(live[retained] ?? [key])
+          ])
+        ],
+        [superseded]: [
+          ...new Set([
+            ...(prior?.[superseded] ?? []),
+            ...(live[superseded] ?? []),
+            ...snapshot.ready,
+            ...snapshot.rejected,
+            ...priorDecisions(dir, oid).prior.map(({ time }) => time)
+          ])
+        ]
+      });
+    }
+    if (failedRestore) return undefined;
     try {
       if (!live && !scan(dir, oid).newest) return report;
       const legacy = serialized(() => inspectIncident(dir, oid, null, live));
@@ -1276,7 +1355,7 @@ async function waitForMainHealth({
     }
     if (typeof tip !== 'string' || !BASE_OID.test(tip))
       throw new Error('Cannot resolve base during health check');
-    let next = observe(tip);
+    let next = observe(tip, failedRestore);
     // Missing or unreadable data for a known incident is not proof of resolution.
     const prior = known.get(tip);
     if (failedRestore || next === undefined) {
