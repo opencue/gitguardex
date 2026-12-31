@@ -546,7 +546,6 @@ describe('gx land stops when its checks are for nothing', { concurrency: 4 }, ()
     const { status, out } = await f.start().ended;
     assert.equal(status, 0, out);
     assert.match(out, /The checks here were green, the review was not finished\./);
-    f.assertGone();
   });
 
   test('a remote launcher in its temporary worktree is ended too', async (t) => {

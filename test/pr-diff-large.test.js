@@ -220,7 +220,7 @@ test('a large binary that shows by itself does not excuse a hidden text file', (
   const base = commit(origin, 'picture');
   git(origin, 'checkout', '-qb', 'more');
   fs.rmSync(path.join(origin, 'old.bin'));
-  write(origin, '.gitattributes', 'hidden.txt binary\n');
+  write(clone, '.git/info/attributes', 'hidden.txt binary\n');
   write(origin, 'hidden.txt', 'secret change\n');
   const head = commit(origin, 'hide');
   git(origin, 'update-ref', 'refs/pull/7/head', head);
