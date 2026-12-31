@@ -415,12 +415,17 @@ function runDiscoverCleanup(options, activeCwd) {
 
   for (const repo of repos) {
     const schedule = scheduleFor(repo);
+    const reportSchedule = scheduleFor(repo, true);
     let reportFailed = false;
     try {
-      if (!schedule.extra) reportOrphans(repo);
+      if (!reportSchedule.extra) {
+        reportOrphans(repo);
+        reportSchedule.complete();
+      }
     } catch (error) {
       console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
       reportFailed = true;
+      failed.push(repo);
     }
     let status = 1;
     try {
@@ -444,8 +449,8 @@ function runDiscoverCleanup(options, activeCwd) {
     } catch (error) {
       console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
     }
-    if (status !== 0 || reportFailed) failed.push(repo);
-    else schedule.complete();
+    if (status === 0) schedule.complete();
+    else if (!reportFailed) failed.push(repo);
   }
 
   console.log(

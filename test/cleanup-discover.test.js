@@ -415,20 +415,37 @@ defineSpawnSuite('gx cleanup --discover', () => {
     fs.mkdirSync(managed, { recursive: true });
     const probe = path.join(root, 'unreadable.cjs');
     fs.writeFileSync(probe, `const fs = require('node:fs');
+      Date.now = () => ${Date.now()};
+      fs.statfsSync = () => ({ bsize: 1e9, bavail: 50 });
       const read = fs.readdirSync;
       fs.readdirSync = (dir, ...args) => {
-        if (dir === ${JSON.stringify(managed)}) throw new Error('managed root unreadable');
+        if (dir === ${JSON.stringify(managed)} && process.env.UNREADABLE === '1') throw new Error('managed root unreadable');
         return read(dir, ...args);
       };`);
-    const failed = runNodeWithEnv(args, root, {
+    const tick = (unreadable) => runNodeWithEnv(args, root, {
       ...env, NODE_OPTIONS: '--require=' + JSON.stringify(probe),
+      UNREADABLE: unreadable ? '1' : '0',
       GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: root
     });
+    const failed = tick(true);
     assert.equal(failed.status, 1, failed.stdout);
     assert.match(failed.stderr, /managed root unreadable/);
     assert.match(failed.stdout, /Skipping git-locked worktree/);
     assert.match(failed.stdout, /Summary: repos=1, failed=1/);
-    assert.ok(!fs.readdirSync(root).some((name) => name.startsWith('last-full-')));
+    assert.ok(fs.readdirSync(root).some((name) => name.startsWith('last-full-')));
+    const retry = tick(true);
+    assert.equal(retry.status, 1, retry.stdout);
+    assert.match(retry.stderr, /managed root unreadable/);
+    assert.doesNotMatch(retry.stdout, /Skipping git-locked worktree/);
+
+    fs.mkdirSync(path.join(managed, 'leftover'));
+    const recovered = tick(false);
+    assert.equal(recovered.status, 0, recovered.stderr);
+    assert.match(recovered.stdout, /Possible orphan .*leftover/);
+    assert.doesNotMatch(recovered.stdout, /Skipping git-locked worktree/);
+    const extra = tick(false);
+    assert.equal(extra.status, 0, extra.stderr);
+    assert.doesNotMatch(extra.stdout, /Possible orphan .*leftover/);
   });
 
   test('a configured base without a local branch falls back to main, or skips the repo', () => {
