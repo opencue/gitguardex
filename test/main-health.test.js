@@ -1535,3 +1535,46 @@ test('without flock or mkdir an emergency hold is retained across retries', (t) 
   fs.unlinkSync(path.join(dir, BASE + '.json'));
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('future READY does not skip restoration after a store reset', (t) => {
+  for (const validated of [true, false]) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    const now = Date.now();
+    const clock = t.mock.method(Date, 'now', () => now);
+    if (validated) {
+      writeIncident(dir, { status: 'READY' });
+      assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    }
+    clock.mock.mockImplementation(() => now - 1000);
+    writeIncident(dir);
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    cleanup(path.join(dir, 'observed'));
+    writeIncident(dir, { status: 'READY', updatedAt: now });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    const id = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+    cleanup(path.join(cache, 'gitguardex', 'health-' + id));
+    fs.unlinkSync(path.join(dir, BASE + '.json'));
+    clock.mock.restore();
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  }
+});
+
+test('read-only pending cleanup never creates repeat holds after a valid repair', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const folder = path.join(dir, 'observed');
+  fs.mkdirSync(folder);
+  const marker = path.join(folder, BASE + '.' + (Date.now() - 1000) + '.pending');
+  fs.writeFileSync(marker, 'a'.repeat(64));
+  const unlink = fs.unlinkSync;
+  t.mock.method(fs, 'unlinkSync', (file) => {
+    if (file === marker) throw new Error('read-only');
+    return unlink(file);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  assert.strictEqual(fs.readdirSync(folder).filter((file) => file.endsWith('.blocked')).length, 1);
+});

@@ -87,6 +87,8 @@ function persist(dir, name) {
   directory(dir);
   // A waiter may be replaying a previously validated receipt after rollback.
   const at = Math.max(Date.now(), Number(name.split('.')[1]));
+  const pending = name.endsWith('.pending');
+  const nonce = pending ? require('node:crypto').randomBytes(32).toString('hex') : '';
   let failure;
   let stored = false;
   for (const folder of folders(dir)) {
@@ -98,13 +100,16 @@ function persist(dir, name) {
       if (!name.endsWith('.rejected')) {
         // Commit the observation time atomically. Directory mtime can be coarse
         // or change during cleanup, and is not proof of when a tip was checked.
-        if (old?.isFile() && receipt(file, Number(name.split('.')[1]))) {
+        if (
+          old?.isFile() &&
+          (pending ? pendingId(file) : receipt(file, Number(name.split('.')[1])))
+        ) {
           stored = true;
           continue;
         }
         if (old && !old.isFile()) quarantine(file);
         const tmp = file + '.' + require('node:crypto').randomUUID();
-        fs.writeFileSync(tmp, String(at), { flag: 'wx', mode: 0o600 });
+        fs.writeFileSync(tmp, nonce || String(at), { flag: 'wx', mode: 0o600 });
         try {
           fs.renameSync(tmp, file);
         } finally {
@@ -130,7 +135,7 @@ function persist(dir, name) {
   if (!name.endsWith('.resolved')) {
     const hold = path.join(dir, '.gx-hold-' + name);
     try {
-      fs.writeFileSync(hold, '', { flag: 'wx', mode: 0o600 });
+      fs.writeFileSync(hold, nonce, { flag: 'wx', mode: 0o600 });
       return;
     } catch (error) {
       if (error.code === 'EEXIST') return;
@@ -138,6 +143,20 @@ function persist(dir, name) {
     }
   }
   throw failure || new Error('Cannot persist health evidence');
+}
+
+function pendingId(file) {
+  const stat = fs.lstatSync(file, { bigint: true });
+  if (!stat.isFile()) throw new Error('Invalid pending observation');
+  if (stat.size === 64n) {
+    const id = fs.readFileSync(file, 'utf8');
+    if (/^[a-f0-9]{64}$/.test(id)) return id;
+  }
+  // Old or damaged flags still hold, but retries must use the same identity.
+  return require('node:crypto')
+    .createHash('sha256')
+    .update([file, stat.dev, stat.ino, stat.birthtimeNs].join(':'))
+    .digest('hex');
 }
 
 function receipt(file, time) {
@@ -344,16 +363,20 @@ function scan(dir, base) {
       incomplete = true;
     }
   }
-  // Coalesce all polls during an outage into one previously unapproved
-  // observation. Retire the pending flags only after the hold is durable.
-  if (!incomplete && pending.size) {
-    const at = Math.max(...pending.values());
-    const key = at + '.' + require('node:crypto').randomBytes(32).toString('hex') + '.blocked';
-    persist(dir, base + '.' + key);
-    blockers.add(key);
-    newest = Math.max(newest, at);
-    for (const file of pending.keys()) fs.unlinkSync(file);
-  }
+  // A pending file represents one outage. Read-only cleanup must not mint
+  // a different blocker on every retry or invalidate its subsequent repair.
+  if (!incomplete)
+    for (const [file, at] of pending) {
+      const key = at + '.' + pendingId(file) + '.blocked';
+      persist(dir, base + '.' + key);
+      blockers.add(key);
+      newest = Math.max(newest, at);
+      try {
+        fs.unlinkSync(file);
+      } catch {
+        /* same key next time */
+      }
+    }
   return { newest, ready, rejected, incomplete, blockers, acknowledgements, seals };
 }
 
@@ -553,10 +576,9 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
         return false;
       }
     });
-    if (validated) return undefined;
-    persist(dir, key + '.ready.rejected');
-    if (now - blockerTime(dir, record, now) <= FRESH_MS) return undefined;
-    record = null;
+    // Deny the publication without skipping restoration of retained holds.
+    if (!validated) persist(dir, key + '.ready.rejected');
+    record = validated || now - blockerTime(dir, record, now) <= FRESH_MS ? undefined : null;
   }
   const { newest, ready, rejected, incomplete, blockers, acknowledgements, seals } = scan(
     dir,
