@@ -538,3 +538,31 @@ test('a rejected resolution remains invalid after its date arrives', (t) => {
   fs.mkdirSync(marker + '.rejected');
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('cross-tip scans retire future resolutions but preserve rejection and blocker evidence', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const folder = path.join(dir, 'observed');
+  const now = Date.now();
+  const future = path.join(folder, OTHER + '.' + (now + 60000) + '.ready');
+  fs.mkdirSync(future, { recursive: true });
+  fs.mkdirSync(future + '.rejected');
+  fs.writeFileSync(path.join(folder, BASE + '.' + now + '.rejected'), '');
+  writeIncident(dir, { updatedAt: now });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.strictEqual(fs.existsSync(future), false);
+  assert.strictEqual(fs.existsSync(future + '.rejected'), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a future READY report cannot mature into a valid resolution', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY', updatedAt: now + 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 2000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});

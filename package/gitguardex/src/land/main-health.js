@@ -37,9 +37,15 @@ function readIncident(dir, base) {
       (record.owner !== undefined && typeof record.owner !== 'string') ||
       (record.kind !== undefined && typeof record.kind !== 'string') ||
       !Number.isSafeInteger(record.updatedAt) ||
-      record.updatedAt <= 0 ||
-      record.updatedAt > Date.now()
+      record.updatedAt <= 0
     )
+      return undefined;
+    const rejected = path.join(dir, 'observed', base + '.' + record.updatedAt + '.ready.rejected');
+    if (record.updatedAt > Date.now()) {
+      if (record.status === 'READY') fs.mkdirSync(rejected, { recursive: true, mode: 0o700 });
+      return undefined;
+    }
+    if (record.status === 'READY' && fs.lstatSync(rejected, { throwIfNoEntry: false }))
       return undefined;
     return record;
   } catch (error) {
@@ -83,12 +89,15 @@ function observed(dir, base, branch) {
       if (!match) continue;
       const time = Number(match[2]);
       const age = Date.now() - time;
-      if (age < 0 && match[1] !== base) continue;
+      if (match[4] && age <= FRESH_MS) continue;
       if (age >= 0 && age <= FRESH_MS) {
         if (match[1] !== base) continue;
         const stat = fs.lstatSync(path.join(folder, name), { throwIfNoEntry: false });
         if (!stat?.isDirectory() || match[4]) continue;
-        if (fs.lstatSync(path.join(folder, name + '.rejected'), { throwIfNoEntry: false }))
+        if (
+          match[3] &&
+          fs.lstatSync(path.join(folder, name + '.rejected'), { throwIfNoEntry: false })
+        )
           continue;
         if (match[3]) resolved = Math.max(resolved, time);
         else newest = Math.max(newest, time);
@@ -106,10 +115,14 @@ function observed(dir, base, branch) {
               );
             } catch (failure) {
               if (failure.code !== 'ENOENT') {
-                fs.mkdirSync(path.join(folder, name + '.rejected'), {
-                  recursive: true,
-                  mode: 0o700
-                });
+                try {
+                  fs.mkdirSync(path.join(folder, name + '.rejected'), {
+                    recursive: true,
+                    mode: 0o700
+                  });
+                } catch (rejectionError) {
+                  if (match[1] === base) throw rejectionError;
+                }
               }
             }
           }
