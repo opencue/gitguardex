@@ -83,7 +83,7 @@ function reportOrphans(repo) {
         if (entry.isDirectory()) candidates.push(path.join(root, entry.name));
       }
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
     }
   }
   if (!candidates.length) return;

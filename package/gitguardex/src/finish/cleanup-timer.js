@@ -48,6 +48,9 @@ function cleanupSchedule(apply, env = process.env, now = Date.now(), roots = [],
   return {
     scheduled,
     extra,
+    // A missing stamp can require an inspection, but cannot authorize a
+    // broad deletion outside the hourly timer's randomized start window.
+    pressureOnly: extra || (scheduled && new Date(now).getMinutes() >= 15),
     complete() {
       if (!stamp || extra) return;
       try {

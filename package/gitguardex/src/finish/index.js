@@ -421,7 +421,7 @@ function runDiscoverCleanup(options, activeCwd) {
         ? gitRun(repo, ['worktree', 'list', '--porcelain', '-z'])
         : null;
       const { low, critical } = pressurePaths(listing?.status === 0 ? listing.stdout : '');
-      if (schedule.extra && !low && !critical) continue;
+      if (schedule.pressureOnly && !low && !critical) continue;
       console.log(`\n── ${repo}`);
       status = runPackageAsset('worktreePrune', args, {
         cwd: repo,
@@ -429,7 +429,7 @@ function runDiscoverCleanup(options, activeCwd) {
         env: {
           GUARDEX_PRUNE_ACTIVE_CWD: activeCwd,
           GUARDEX_PRUNE_DISCOVER: '1',
-          GUARDEX_PRUNE_PRESSURE_ONLY: schedule.extra ? '1' : '0',
+          GUARDEX_PRUNE_PRESSURE_ONLY: schedule.pressureOnly ? '1' : '0',
           GUARDEX_PRUNE_LOW: low,
           GUARDEX_PRUNE_CRITICAL: critical,
         },

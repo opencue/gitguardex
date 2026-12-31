@@ -156,6 +156,8 @@ defineSpawnSuite('gx cleanup --discover', () => {
   test('orphan inspection propagates managed root and nested group read failures', (t) => {
     const repo = makeRepo(realRoot(), 'repo');
     const root = path.join(repo, '.omx', 'agent-worktrees');
+    fs.writeFileSync(path.join(repo, '.omc'), 'not a directory');
+    assert.doesNotThrow(() => reportOrphans(repo));
     const group = path.join(root, 'group');
     git(['worktree', 'add', '-q', '--detach', path.join(group, 'lane')], repo);
     const read = fs.readdirSync;

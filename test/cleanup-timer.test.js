@@ -38,6 +38,10 @@ test('only completed full timer sweeps suppress healthy retries, not delayed hou
   assert.equal(cleanupSchedule(true, {}, late).scheduled, false);
   const full = cleanupSchedule(true, env, late);
   assert.equal(full.extra, false);
+  assert.equal(full.pressureOnly, true);
+  assert.equal(cleanupSchedule(true, env, late - 30 * 60000).pressureOnly, false);
+  assert.equal(cleanupSchedule(true, { GUARDEX_CLEANUP_TIMER: '1' }, late).pressureOnly, true);
+  assert.equal(cleanupSchedule(true, {}, late).pressureOnly, false);
   t.mock.method(Date, 'now', () => late);
   full.complete();
   assert.equal(cleanupSchedule(true, env, late + 600000).extra, true);
