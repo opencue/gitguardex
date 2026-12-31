@@ -2863,3 +2863,77 @@ test('a cached versioned approval cannot bypass clock rollback after publisher c
   now = start;
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+test('replaying a sealed legacy approval cannot clear a mixed publication after lock failure and replica loss', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  const id = require('node:crypto').randomUUID();
+  writeIncident(dir, { status: 'READY', updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  publishV2(dir, id, 1, 'RECHECK');
+  writeIncident(dir, { updatedAt: now - 2000 });
+  const lock = denyLock(t);
+  let polls = 0;
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    sleep: 0,
+    attempts: 2,
+    readTip() {
+      if (++polls === 1) {
+        lock.mock.restore();
+        dropReplicas(dir);
+        fs.unlinkSync(path.join(dir, BASE + '.incident'));
+        writeIncident(dir, { status: 'READY', updatedAt: now - 1000 });
+      } else publishV2(dir, id, 2, 'READY');
+      return BASE;
+    }
+  });
+  assert.strictEqual(result, 'blocked');
+  assert.strictEqual(polls, 2);
+});
+
+test('an active journal restores a missing legacy replica during mainBlocked', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(path.join(dir, 'observed'));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(path.join(cache, 'gitguardex'));
+  publishV2(dir, id, 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a versioned denial survives a file-only inbox', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  const mock = t.mock.method(fs, 'mkdirSync', () => {
+    throw new Error('offline');
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  fs.unlinkSync(path.join(dir, BASE + '.incident'));
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a cached legacy approval respects clock rollback after publisher cleanup', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  now -= 1000;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  now += 1000;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
