@@ -2719,3 +2719,147 @@ test('unwritable approval replicas cannot suppress the inbox fallback for a late
   publishV2(dir, second, 2, 'READY');
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+function dropReplicas(dir) {
+  cleanup(path.join(dir, 'observed'));
+  const key = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  cleanup(path.join(cache, 'gitguardex', 'health-' + key));
+}
+
+test('replaying a sealed legacy approval cannot clear a mixed publication after replica loss', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  const id = require('node:crypto').randomUUID();
+  writeIncident(dir, { status: 'READY', updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  publishV2(dir, id, 1, 'RECHECK');
+  writeIncident(dir, { updatedAt: now - 2000 });
+  let polls = 0;
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    sleep: 0,
+    attempts: 2,
+    readTip() {
+      if (++polls === 1) {
+        dropReplicas(dir);
+        fs.unlinkSync(path.join(dir, BASE + '.incident'));
+        writeIncident(dir, { status: 'READY', updatedAt: now - 1000 });
+      } else publishV2(dir, id, 2, 'READY');
+      return BASE;
+    }
+  });
+  assert.strictEqual(result, 'blocked');
+  assert.strictEqual(polls, 2);
+});
+
+test('a failed restore cannot discard a legacy hold observed during that poll', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  const mkdir = fs.mkdirSync;
+  let polls = 0;
+  let mock;
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    sleep: 0,
+    attempts: 2,
+    readTip() {
+      dropReplicas(dir);
+      if (++polls === 1) {
+        fs.unlinkSync(path.join(dir, BASE + '.incident'));
+        writeIncident(dir);
+        let failures = 3;
+        mock = t.mock.method(fs, 'mkdirSync', (file, ...args) => {
+          if (failures > 0 && file.endsWith('incidents-' + BASE)) {
+            failures--;
+            throw new Error('brief outage');
+          }
+          return mkdir(file, ...args);
+        });
+      } else {
+        mock.mock.restore();
+        publishV2(dir, id, 2, 'READY');
+      }
+      return BASE;
+    }
+  });
+  assert.strictEqual(polls, 2);
+  assert.strictEqual(result, 'blocked');
+});
+
+test('an active journal does not hide an older independent legacy receipt from a waiter', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 1, 'RECHECK');
+  assert.strictEqual(
+    await waitForMainHealth({
+      dir,
+      base: BASE,
+      attempts: 1,
+      readTip() {
+        dropReplicas(dir);
+        publishV2(dir, id, 2, 'READY');
+        return BASE;
+      }
+    }),
+    'blocked'
+  );
+});
+
+test('a committed repair retires obsolete emergency inbox receipts', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  const mkdir = fs.mkdirSync;
+  const mock = t.mock.method(fs, 'mkdirSync', (file, ...args) => {
+    if (file.startsWith(cache) || file.startsWith(path.join(dir, 'observed')))
+      throw new Error('offline');
+    return mkdir(file, ...args);
+  });
+  publishV2(dir, id, 1, 'RECHECK');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  assert.ok(fs.readdirSync(path.join(dir, 'incidents-' + BASE)).length);
+  publishV2(dir, id, 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  dropReplicas(dir);
+  fs.unlinkSync(path.join(dir, BASE + '.incident'));
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('losing a future READY mirror does not restart its deadline', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  publishV2(dir, require('node:crypto').randomUUID(), 2, 'READY', { updatedAt: start + 86400000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  now += 3600000;
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  now = start + 7200001;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a cached versioned approval cannot bypass clock rollback after publisher cleanup', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const start = Date.now();
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  publishV2(dir, require('node:crypto').randomUUID(), 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  cleanup(dir);
+  now -= 1000;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  now = start;
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
