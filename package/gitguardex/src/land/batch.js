@@ -4,7 +4,10 @@
 // merges them one after another. Only the tree of the whole batch is proven, so each merge has to bring
 // the base to exactly the tree of the plan; when it does not, the rest stays out.
 //
-// Settings in the clone's git config, beside the ones of gx land (landCheck, landSerial, landStatus):
+// The checks run in a fresh worktree: each one installs its own dependencies.
+//
+// Settings in the clone's git config, beside the ones of gx land (landCheck, landSerial):
+//   guardex.landStatus   the name of the status that every merged one gets (default gx/gate)
 //   guardex.batchLabel   the label that says a pull request was reviewed (default gx-ready)
 //   guardex.batchTries   how many further checks may look for a red one (default 4)
 
@@ -39,6 +42,9 @@ const PLAIN = [
   'user.name=gx batch',
   'user.email=gx-batch@localhost'
 ].flatMap((setting) => ['-c', setting]);
+
+// A hook or an outer git may name another repository: every git, gh and check here goes by its folder.
+const INHERITED = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR'];
 
 class Stop extends Error {
   constructor(code, message) {
@@ -270,7 +276,7 @@ async function runBatch(options, result, say) {
   const tries = Number(configList(root, 'batchTries').at(-1) ?? 4);
   if (!Number.isSafeInteger(tries) || tries < 0)
     throw new Stop(USAGE_ERROR, 'guardex.batchTries must be a number');
-  const status = configList(root, 'landStatus').at(-1);
+  const context = contextOf(configList(root, 'landStatus').at(-1));
   const base = resolveBaseBranch(root, options.base);
   const baseRef = `refs/remotes/origin/${base}`;
   const api = ghApi(root);
@@ -289,7 +295,7 @@ async function runBatch(options, result, say) {
   );
   const fetchBase = () => git(root, ['fetch', '-q', 'origin', `+refs/heads/${base}:${baseRef}`]);
   const prove = (sha, state, description) =>
-    status && writeProof(api, { slug, sha, state, description, context: contextOf(status) });
+    writeProof(api, { slug, sha, state, description, context });
 
   const life = lifetime();
   const branch = `gx-batch/${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
@@ -442,9 +448,9 @@ async function runBatch(options, result, say) {
       );
       const answer = verdict(codes);
       say(
-        `check ${result.checkRuns}, ${names(members)}: ${answer === 'none' ? 'no result' : answer}`
+        `check ${result.checkRuns}, ${names(members) || `${base} alone`}: ${answer === 'none' ? 'no result' : answer}`
       );
-      if (answer === 'none')
+      if (answer === 'none' && members.length)
         throw new Stop(NO_RESULT, 'a check gave no result; nothing was merged');
       return answer === 'green';
     };
@@ -460,6 +466,12 @@ async function runBatch(options, result, say) {
       step = looking.next({ green, members });
     }
     const { red, unclear } = step.value;
+    // Nothing was green on this start: before anybody is blamed, the start has to be green by itself.
+    if (red.length && !plan.members.length && !(await check(await build([]))))
+      throw new Stop(
+        NO_RESULT,
+        'the base itself is red, or the checks do not run in a fresh worktree; nothing was written or merged'
+      );
     result.red = red.map(({ members }) => members.map(({ number }) => number));
     for (const { members } of red) say(`red: ${names(members)}`);
     if (unclear.length) {
@@ -618,6 +630,7 @@ async function batch(args) {
   // With --json only the result goes to stdout.
   const say = (text) => (options.json ? console.error : console.log)(`[gx batch] ${text}`);
   let code = 0;
+  for (const name of INHERITED) delete process.env[name];
   try {
     options = parseArgs(args);
     await runBatch(options, result, say);
