@@ -42,6 +42,7 @@ const TEXTS = {
       moved: 'It got a newer commit since the page showed it.',
       base: 'It goes into another branch now than the page showed.',
       already: 'It was merged already.',
+      others: 'It was merged, but with other commits than the page showed. Look at it on GitHub.',
       closed: 'It was closed.',
       unread: 'GitHub did not answer.',
       refused: 'GitHub refused it.',
@@ -86,6 +87,7 @@ const TEXTS = {
       moved: 'Újabb commit került bele, mióta az oldal mutatta.',
       base: 'Már másik ágba menne, mint amit az oldal mutatott.',
       already: 'Már korábban beolvasztották.',
+      others: 'Beolvasztva, de más commitokkal, mint amit az oldal mutatott. Nézd meg a GitHubon.',
       closed: 'Lezárták.',
       unread: 'A GitHub nem válaszolt.',
       refused: 'A GitHub visszautasította.',
@@ -177,7 +179,7 @@ function client(texts) {
     where.append(el('bdi', { textContent: pr.base }));
     const item = el('li', { id: `row ${pr.key}`, tabIndex: -1 }, title, where);
     item.className = done ? 'done' : pr.state;
-    const said = done ? t.merged : t.states[pr.state];
+    const said = done ? merged.get(pr.key).said : t.states[pr.state];
     item.append(el('p', { className: 'state', textContent: said }));
     if (pr.description && !done)
       item.append(el('p', { className: 'proof', dir: 'auto', textContent: pr.description }));
@@ -289,13 +291,14 @@ function client(texts) {
       // Cut off in the middle: it may be merged.
     }
     busy = null;
-    if (body.merged) merged.set(pr.key, pr);
+    const said = body.merged ? t.merged : body.reason === 'others' ? t.reasons.others : '';
+    if (said) merged.set(pr.key, { ...pr, said });
     else {
       const why = t.reasons[body.reason] || t.states[body.reason] || '';
       const start = body.reason === 'unknown' ? '' : t.notMerged;
       notes.set(pr.key, [start, why, body.detail].filter(Boolean).join(' '));
     }
-    at('said').textContent = `#${pr.number}: ${body.merged ? t.merged : notes.get(pr.key)}`;
+    at('said').textContent = `#${pr.number}: ${said || notes.get(pr.key)}`;
     draw(`row ${pr.key}`);
     load();
   }

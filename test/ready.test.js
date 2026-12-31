@@ -41,6 +41,7 @@ if (args[1] === 'graphql') {
     if (all.queue) process.exit(0);
     pr.state = 'MERGED'; fs.writeFileSync(file, JSON.stringify(all));
   }
+  if (args[1] === 'view' && all.mergedAs) Object.assign(pr, { state: 'MERGED', headRefOid: all.mergedAs });
   if (args[1] === 'view') console.log(JSON.stringify({ state: pr.state, headRefOid: pr.headRefOid }));
 }
 `;
@@ -50,6 +51,7 @@ const file = path.join(dir, 'github.json');
 fs.writeFileSync(path.join(dir, 'gh'), GH, { mode: 0o755 });
 process.env.GUARDEX_GH_BIN = path.join(dir, 'gh');
 process.env.FAKE_GH = file;
+process.env.XDG_CONFIG_HOME = path.join(dir, 'config');
 delete process.env.CLAUDE_CODE_REMOTE; // There gh speaks REST only.
 const { parseArgs, serve } = require('../package/gitguardex/src/ready');
 const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
@@ -106,7 +108,12 @@ const merges = () => calls().filter((call) => call.startsWith('pr merge'));
 async function start(t, all = STATES, options = {}) {
   write(all);
   fs.writeFileSync(`${file}.calls`, '');
-  const page = await serve({ repos: ['acme/shop'], context: 'gx/gate', fresh: 0, ...options });
+  const page = await serve({
+    repos: ['acme/shop'],
+    contextFor: () => 'gx/gate',
+    fresh: 0,
+    ...options
+  });
   t.after(() => page.server.close());
   /** Raw HTTP: fetch sets Host and Origin by itself. */
   const ask = (route, { method = 'GET', headers = {}, body } = {}) =>
@@ -192,6 +199,18 @@ test('what changed between the page and the click is not merged', async (t) => {
   assert.equal((await merge(12)).body.reason, 'refused');
   update({ pushDuringMerge: false, queue: true });
   assert.equal((await merge(12)).body.reason, 'unknown');
+});
+
+test('merged by somebody else with other commits: said so, not "Merged."', async (t) => {
+  const page = await start(t, { ...STATES, pushDuringMerge: true, mergedAs: sha(13) });
+  assert.deepEqual((await page.merge(12)).body, { merged: false, reason: 'others', detail: '' });
+  update({ prs: STATES.prs });
+  const { at, row, button, until } = await browse(t, page);
+  button('merge', 12).onclick();
+  button('yes', 12).onclick();
+  await until(() => /merged, but with other commits/.test(row(12).textContent));
+  assert.match(at('said').textContent, /^#12: It was merged, but with other commits/);
+  assert.doesNotMatch(row(12).textContent, /Merged\.|Not merged/);
 });
 
 test('no data and no merge without the token, the right Host and the right Origin', async (t) => {
@@ -470,4 +489,119 @@ test('the command: repository and status name of the folder, --json, and the add
   const [origin, token] = address.split('/#');
   const answer = await fetch(`${origin}/data`, { headers: { 'x-gx-token': token } });
   assert.equal((await answer.json()).repos[0].slug, 'acme/shop');
+});
+
+const inFolder = (name, config = {}) => {
+  const cwd = path.join(dir, name);
+  fs.mkdirSync(cwd);
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd }).status, 0);
+  git('init', '-q');
+  git('config', 'remote.origin.url', 'https://github.com/acme/shop.git');
+  for (const [key, value] of Object.entries(config)) git('config', key, value);
+  return cwd;
+};
+
+test('the status name of each repository: the guard, then its own folder, then the default', () => {
+  write(STATES);
+  const cwd = inFolder('names', { 'guardex.landStatus': 'my/gate' });
+  const settings = path.join(dir, 'config/gitguardex/merge-guard.json');
+  fs.mkdirSync(path.dirname(settings), { recursive: true });
+  const names = (...repos) => {
+    fs.writeFileSync(`${file}.calls`, '');
+    const args = [cli, 'ready', '--json', ...repos.flatMap((repo) => ['--repo', repo])];
+    const { stderr } = spawnSync(process.execPath, args, { cwd, encoding: 'utf8' });
+    const asked = calls().map((call) => [
+      `${/owner=(\S+)/.exec(call)?.[1]}/${/ name=(\S+)/.exec(call)?.[1]}`,
+      / context=(\S+)/.exec(call)?.[1]
+    ]);
+    return { asked: Object.fromEntries(asked), stderr };
+  };
+  try {
+    assert.deepEqual(names('Acme/Shop', 'acme/api').asked, {
+      'Acme/Shop': 'my/gate',
+      'acme/api': 'gx/gate'
+    });
+    const repos = { 'Acme/API': { context: 'api/gate' }, 'acme/shop': { context: 'shop/gate' } };
+    fs.writeFileSync(settings, JSON.stringify({ repos }));
+    assert.deepEqual(names('acme/shop', 'acme/api', 'acme/web').asked, {
+      'acme/shop': 'shop/gate',
+      'acme/api': 'api/gate',
+      'acme/web': 'gx/gate'
+    });
+    assert.deepEqual(names().asked, { 'acme/shop': 'shop/gate' });
+    fs.writeFileSync(settings, '{');
+    assert.match(names().stderr, /merge-guard\.json cannot be read/);
+  } finally {
+    fs.rmSync(settings);
+  }
+});
+
+test('the browser gets a private file, not the address, and the file goes away', async (t) => {
+  write(STATES);
+  const cwd = inFolder('opening');
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  const seen = path.join(dir, 'opened.json');
+  const opener = `#!${process.execPath}
+const fs = require('fs'); const args = process.argv.slice(2); const file = args.at(-1);
+const mode = (f) => fs.statSync(f).mode & 0o777;
+const all = { args, mode: mode(file), folder: mode(require('path').dirname(file)), text: fs.readFileSync(file, 'utf8') };
+fs.writeFileSync('${seen}.tmp', JSON.stringify(all)); fs.renameSync('${seen}.tmp', '${seen}');
+process.exit(Number(process.env.OPENER_EXIT || 0));
+`;
+  for (const name of ['xdg-open', 'open'])
+    fs.writeFileSync(path.join(bin, name), opener, { mode: 0o755 });
+  const until = async (what) => {
+    for (let i = 0; i < 1000; i += 1) {
+      if (what()) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`waited for ${what}`);
+  };
+  const open = async (env = {}) => {
+    fs.rmSync(seen, { force: true });
+    const child = spawn(process.execPath, [cli, 'ready'], {
+      cwd,
+      env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, ...env }
+    });
+    t.after(() => child.kill('SIGKILL'));
+    const ended = new Promise((resolve) => child.on('close', resolve));
+    let out = '';
+    child.stdout.on('data', (chunk) => (out += chunk));
+    await until(() => /Ctrl\+C/.test(out));
+    return { child, ended, address: /http:\/\/127\S+/.exec(out)[0] };
+  };
+  const opened = async (env) => {
+    const page = await open(env);
+    await until(() => fs.existsSync(seen));
+    return { ...page, ...JSON.parse(fs.readFileSync(seen, 'utf8')) };
+  };
+
+  const used = await opened();
+  const [origin, token] = used.address.split('/#');
+  assert.ok(!used.args.join(' ').includes(token));
+  assert.deepEqual([used.mode, used.folder], [0o600, 0o700]);
+  assert.ok(used.text.includes(`url=${used.address}"`));
+  const folder = path.dirname(used.args.at(-1));
+  await fetch(`${origin}/`);
+  assert.equal(fs.existsSync(folder), true);
+  await fetch(`${origin}/data`, { headers: { 'x-gx-token': token } });
+  assert.equal(fs.existsSync(folder), false);
+  used.child.kill();
+  assert.equal(await used.ended, 143);
+
+  const unused = await opened();
+  assert.equal(fs.existsSync(unused.args.at(-1)), true);
+  unused.child.kill('SIGINT');
+  assert.equal(await unused.ended, 130);
+  assert.equal(fs.existsSync(path.dirname(unused.args.at(-1))), false);
+
+  const failed = await opened({ OPENER_EXIT: '3' });
+  await until(() => !fs.existsSync(path.dirname(failed.args.at(-1))));
+  failed.child.kill();
+
+  const without = await open({ TMPDIR: path.join(dir, 'gone') });
+  await fetch(`${without.address.split('/#')[0]}/`);
+  assert.equal(fs.existsSync(seen), false);
+  without.child.kill();
 });
