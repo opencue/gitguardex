@@ -1486,3 +1486,52 @@ test('orphaned acknowledgements cannot authorize additional rollback blockers', 
   writeIncident(dir, { status: 'READY' });
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('a malformed live report still repairs the recovered blocker store', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(path.join(dir, 'observed'));
+  const file = path.join(dir, BASE + '.json');
+  fs.writeFileSync(file, '{');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  const id = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  cleanup(path.join(cache, 'gitguardex', 'health-' + id));
+  fs.unlinkSync(file);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('one inaccessible store coalesces repeated observations of the same blocker', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  const read = fs.readdirSync;
+  const mock = t.mock.method(fs, 'readdirSync', (folder, ...args) => {
+    if (folder.startsWith(cache)) throw new Error('inaccessible');
+    return read(folder, ...args);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  const folder = path.join(dir, 'observed');
+  const first = read(folder).sort();
+  for (let i = 0; i < 4; i++) assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.deepStrictEqual(read(folder).sort(), first);
+  mock.mock.restore();
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('without flock or mkdir an emergency hold is retained across retries', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  const original = fs.existsSync;
+  t.mock.method(fs, 'existsSync', (file) => file !== '/usr/bin/flock' && original(file));
+  const mock = t.mock.method(fs, 'mkdirSync', () => {
+    throw new Error('unavailable');
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});

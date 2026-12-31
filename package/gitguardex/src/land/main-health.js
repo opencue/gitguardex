@@ -239,11 +239,12 @@ function scan(dir, base) {
   const blockers = new Set();
   const acknowledgements = new Set();
   const seals = new Map();
+  const pending = new Map();
   let newest = 0;
 
   for (const name of directory(dir) ? fs.readdirSync(dir) : []) {
     const hold =
-      /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.((?:[a-f0-9]{64}\.)?blocked|ready\.rejected|[a-f0-9]{64}\.first)$/.exec(
+      /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.((?:[a-f0-9]{64}\.)?blocked|pending|ready\.rejected|[a-f0-9]{64}\.first)$/.exec(
         name
       );
     if (!hold) continue;
@@ -255,7 +256,8 @@ function scan(dir, base) {
         /* expired */
       }
     } else if (hold[1] === base) {
-      if (hold[3].endsWith('blocked')) {
+      if (hold[3] === 'pending') pending.set(path.join(dir, name), time);
+      else if (hold[3].endsWith('blocked')) {
         newest = Math.max(newest, time);
         blockers.add(time + '.' + hold[3]);
       } else if (hold[3] === 'ready.rejected') rejected.add(time);
@@ -267,7 +269,7 @@ function scan(dir, base) {
       if (!directory(folder)) continue;
       for (const name of fs.readdirSync(folder)) {
         const match =
-          /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.coverage|\.ready|\.(?:[a-f0-9]{64}\.)?blocked|\.resolved|\.\d+\.(?:[a-f0-9]{64}\.)?blocked\.resolved|\.[a-f0-9]{64}\.first)?(\.rejected)?$/.exec(
+          /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.pending|\.coverage|\.ready|\.(?:[a-f0-9]{64}\.)?blocked|\.resolved|\.\d+\.(?:[a-f0-9]{64}\.)?blocked\.resolved|\.[a-f0-9]{64}\.first)?(\.rejected)?$/.exec(
             name
           );
         if (!match) continue;
@@ -277,7 +279,8 @@ function scan(dir, base) {
         const file = path.join(folder, name);
         if (age > FRESH_MS) {
           try {
-            if (match[3] === '.coverage' || match[3]?.endsWith('.first')) fs.unlinkSync(file);
+            if (match[3] === '.pending' || match[3] === '.coverage' || match[3]?.endsWith('.first'))
+              fs.unlinkSync(file);
             else if (
               (match[3]?.endsWith('.blocked') || match[3]?.endsWith('.resolved')) &&
               !match[4] &&
@@ -288,6 +291,8 @@ function scan(dir, base) {
           } catch {
             /* expired regardless of cleanup */
           }
+        } else if (match[3] === '.pending') {
+          if (match[1] === base) pending.set(file, time);
         } else if (match[3] === '.coverage' || match[3]?.endsWith('.first')) {
           if (match[1] === base && match[3] === '.coverage' && fs.lstatSync(file).isFile()) {
             const entries = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -338,6 +343,16 @@ function scan(dir, base) {
     } catch {
       incomplete = true;
     }
+  }
+  // Coalesce all polls during an outage into one previously unapproved
+  // observation. Retire the pending flags only after the hold is durable.
+  if (!incomplete && pending.size) {
+    const at = Math.max(...pending.values());
+    const key = at + '.' + require('node:crypto').randomBytes(32).toString('hex') + '.blocked';
+    persist(dir, base + '.' + key);
+    blockers.add(key);
+    newest = Math.max(newest, at);
+    for (const file of pending.keys()) fs.unlinkSync(file);
   }
   return { newest, ready, rejected, incomplete, blockers, acknowledgements, seals };
 }
@@ -430,13 +445,14 @@ function ticketOwner(pid) {
 }
 
 function withTicket(run) {
-  const root = path.join(os.homedir(), '.gx-main-health-tickets');
-  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  if (!directory(root)) throw new Error('Invalid ticket directory');
+  const root = os.homedir();
+  const prefix = '.gx-main-health-ticket-';
   const id =
     process.pid + '-' + ticketOwner(process.pid) + '-' + require('node:crypto').randomUUID();
   const others = () =>
-    fs.readdirSync(root).flatMap((name) => {
+    fs.readdirSync(root).flatMap((entry) => {
+      if (!entry.startsWith(prefix)) return [];
+      const name = entry.slice(prefix.length);
       const m = /^(\d+)-([a-f0-9-]+)\.(\d+)$/.exec(name);
       if (!m || name.startsWith(id + '.')) return [];
       try {
@@ -448,11 +464,11 @@ function withTicket(run) {
       }
       return [{ id: name.split('.')[0], ticket: Number(m[3]) }];
     });
-  let file = path.join(root, id + '.0');
+  let file = path.join(root, prefix + id + '.0');
   fs.closeSync(fs.openSync(file, 'wx', 0o600));
   try {
     const ticket = others().reduce((n, item) => Math.max(n, item.ticket), 0) + 1;
-    const next = path.join(root, id + '.' + ticket);
+    const next = path.join(root, prefix + id + '.' + ticket);
     fs.renameSync(file, next);
     file = next;
     const wait = new Int32Array(new SharedArrayBuffer(4));
@@ -547,14 +563,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     base
   );
   for (const time of rejected) persist(dir, base + '.' + time + '.ready.rejected');
-  if (record === undefined) return undefined;
-  if (incomplete) {
-    // A hidden store can contain a previous approval of this same coarse
-    // file version. Preserve a new observation that no old seal can cover.
-    if (active(record, base))
-      remember(dir, { ...record, [publication]: require('node:crypto').randomUUID() });
-    return undefined;
-  }
+  if (incomplete && active(record, base)) persist(dir, base + '.' + record.updatedAt + '.pending');
   // Wall time alone cannot order observations across a clock rollback.
   // A cached READY only covers blockers actually seen during that check.
   const missing = () => ({
@@ -566,6 +575,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     [retained]: [...blockers]
   });
   if (newest) remember(dir, missing());
+  if (incomplete || record === undefined) return undefined;
   const ack = (time, blocked) => base + '.' + time + '.' + blocked + '.resolved';
   let resolved = 0;
   // Interrupted publications may already have written acknowledgements.
