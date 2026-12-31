@@ -77,8 +77,17 @@ function readIncident(dir, base, retry = true, suffix = '.json', versioned = fal
     )
       return undefined;
     if (!versioned && ('incidentId' in record || 'revision' in record || 'resolves' in record)) {
-      if (validRevision(record) && ACTIVE.has(record.status))
-        decisions(dir, base, new Map(), record, identity(record));
+      if (validRevision(record)) {
+        if (ACTIVE.has(record.status)) decisions(dir, base, new Map(), record, identity(record));
+        else if (record.resolves === record.incidentId && record.revision >= 2)
+          decisions(
+            dir,
+            base,
+            new Map(),
+            record,
+            record.updatedAt > Date.now() ? 'future' : 'partial'
+          );
+      }
       return undefined;
     }
     return record;
@@ -700,8 +709,13 @@ function track(states, id, revision, kind, time) {
   const prior = states.get(id);
   if (!prior || prior.revision < revision)
     states.set(id, { revision, variants: new Map([[kind, time]]) });
-  else if (prior.revision === revision)
+  else if (prior.revision === revision) {
+    // The full pair completes a partial READY at the same revision. A
+    // future-dated rejection, unlike a missing half, is never upgraded.
+    if (kind === 'partial' && prior.variants.has('ready')) return;
+    if (kind === 'ready') prior.variants.delete('partial');
     prior.variants.set(kind, Math.min(time, prior.variants.get(kind) ?? time));
+  }
 }
 
 function replicate(dir, base, states) {
@@ -743,7 +757,7 @@ function decisions(dir, base, states, record, decision) {
           !Number.isSafeInteger(time) ||
           time <= 0 ||
           !validRevision({ incidentId: id, revision }) ||
-          !/^(?:ready|future|[a-f0-9]{64})$/.test(kind) ||
+          !/^(?:ready|partial|future|[a-f0-9]{64})$/.test(kind) ||
           !directory(path.join(folder, name))
         )
           throw new Error('Invalid incident receipt');
@@ -763,7 +777,9 @@ function decisions(dir, base, states, record, decision) {
         ((decision === 'future' && released(prior)) ||
           (decision === 'ready' && prior.variants.has('future')));
       if (!rollback) {
-        let time = Math.min(Date.now(), record.updatedAt);
+        // The missing replica could hold a more recent denial. Anchor a new
+        // denial at observation until its full safety window has elapsed.
+        let time = failure ? Date.now() : Math.min(Date.now(), record.updatedAt);
         // A higher denial revision supersedes the content, not the remaining
         // lifetime of any still-unresolved observation.
         if (prior && prior.revision < record.revision && !released(prior) && decision !== 'ready')
@@ -812,15 +828,13 @@ function retainMirror(dir, base, history, mirror) {
 
 // The monitor is the only writer. A terminal READY is a receipt for its own
 // incident, never for a timestamp. The JSON mirror is committed last.
-function published(dir, base, branch, history) {
-  const journal = readIncident(dir, base, true, '.incident', true);
-  const mirror = readIncident(dir, base, true, '.json', true);
-  if (journal === null && !validRevision(mirror)) {
-    if ([...decisions(dir, base, history).values()].every(settled)) return null;
-    retainMirror(dir, base, history, mirror);
-    return undefined;
-  }
-  const record = journal === null ? mirror : journal;
+function published(dir, base, branch, history, orphan) {
+  // With no journal, the JSON may be legacy. Its first read must be under
+  // the legacy lock; only a versioned orphan is routed back here.
+  const journal = orphan ? null : readIncident(dir, base, true, '.incident', true);
+  if (!orphan && journal === null) return null;
+  const mirror = orphan ?? readIncident(dir, base, true, '.json', true);
+  const record = journal ?? orphan;
   if (!validRevision(record)) {
     retainMirror(dir, base, history, mirror);
     return undefined;
@@ -837,9 +851,13 @@ function published(dir, base, branch, history) {
   // age it out, without overwriting the last confirmed incident revision.
   const partial = ready && !agrees;
   const decision = !ready ? identity(record) : record.updatedAt > Date.now() ? 'future' : 'ready';
-  const states = partial
-    ? decisions(dir, base, history)
-    : decisions(dir, base, history, record, decision);
+  const states = decisions(
+    dir,
+    base,
+    history,
+    record,
+    partial && decision === 'ready' ? 'partial' : decision
+  );
   const own = states.get(record.incidentId);
   let expired = false;
   if (partial) {
@@ -867,7 +885,8 @@ function published(dir, base, branch, history) {
     const legacy = scan(dir, base);
     if (legacy.incomplete) return undefined;
     if (legacy.newest) {
-      const older = serialized(() => inspectIncident(dir, base, branch, null));
+      const inspect = () => inspectIncident(dir, base, branch, null);
+      const older = orphan ? inspect() : serialized(inspect);
       if (older === undefined || active(older, base)) return undefined;
     }
     for (const [id, state] of states)
@@ -903,7 +922,16 @@ function observed(dir, base, branch, history = new Map()) {
     return serialized(() => {
       entered = true;
       const read = () => (directory(dir) ? readIncident(dir, base) : null);
-      const snapshot = read();
+      const snapshot = directory(dir) ? readIncident(dir, base, true, '.json', true) : null;
+      if (validRevision(snapshot)) return published(dir, base, branch, history, snapshot);
+      if (
+        snapshot &&
+        ('incidentId' in snapshot || 'revision' in snapshot || 'resolves' in snapshot)
+      )
+        return undefined;
+      // Record the legacy denial before a damaged versioned store can interrupt the scan.
+      retainMirror(dir, base, history, snapshot);
+      if (![...decisions(dir, base, history).values()].every(settled)) return undefined;
       const version = snapshot && identity(snapshot, snapshot[publication]);
       const result = inspectIncident(dir, base, branch, snapshot);
       if (result === undefined || active(result, base)) return result;
@@ -915,7 +943,9 @@ function observed(dir, base, branch, history = new Map()) {
         if (current) inspectIncident(dir, base, branch, current, true);
         return undefined;
       }
-      if (directory(dir) && published(dir, base, branch, history) !== null) return undefined;
+      if (directory(dir) && readIncident(dir, base, true, '.incident', true) !== null)
+        return undefined;
+      if (![...decisions(dir, base, history).values()].every(settled)) return undefined;
       return result;
     });
   } catch {

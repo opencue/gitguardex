@@ -2382,3 +2382,75 @@ test('repeated future reads and superseded revisions keep one current receipt', 
   }
   assert.strictEqual(fs.readdirSync(path.join(dir, 'observed', 'incidents-' + BASE)).length, 1);
 });
+test('split READY cannot mature from a rejected future revision or disappear during a wait', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (const missing of ['.incident', '.json']) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    const id = require('node:crypto').randomUUID();
+    publishV2(dir, id, 2, 'READY');
+    fs.unlinkSync(path.join(dir, BASE + missing));
+    const result = await waitForMainHealth({
+      dir,
+      base: BASE,
+      attempts: 1,
+      readTip() {
+        cleanup(dir);
+        return BASE;
+      }
+    });
+    assert.strictEqual(result, 'blocked');
+    fs.mkdirSync(dir, { recursive: true });
+    publishV2(dir, id, 2, 'READY');
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    publishV2(dir, id, 3, 'RECHECK');
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    const updatedAt = now + 1000;
+    publishV2(dir, id, 4, 'READY', { updatedAt });
+    fs.unlinkSync(path.join(dir, BASE + missing));
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    now += 1001;
+    publishV2(dir, id, 4, 'READY', { updatedAt });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    publishV2(dir, id, 5, 'READY');
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  }
+});
+
+test('legacy denial survives removal after the locked observation', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  const open = fs.openSync;
+  let removed = false;
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    const fd = open(file, ...args);
+    if (!removed && file === path.join(dir, BASE + '.json')) {
+      removed = true;
+      fs.unlinkSync(file);
+    }
+    return fd;
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a failed replica read cannot shorten a higher denial', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(path.join(dir, 'observed'));
+  const read = fs.readdirSync;
+  const mock = t.mock.method(fs, 'readdirSync', (folder, ...args) => {
+    if (folder.startsWith(cache)) throw new Error('offline');
+    return read(folder, ...args);
+  });
+  publishV2(dir, id, 2, 'MAIN_BLOCKED', { updatedAt: Date.now() - 7200100 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 3, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
