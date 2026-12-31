@@ -367,12 +367,16 @@ function scan(dir, base) {
   }
   // A broken seal cannot be broadened on replay. Only deny its own
   // decision, and only if neither replica supplied a valid snapshot.
-  for (const time of damaged) if (!seals.has(time)) rejected.add(time);
+  if (!incomplete) for (const time of damaged) if (!seals.has(time)) rejected.add(time);
   // A legacy pending file represents one outage. Read-only cleanup must not mint
   // a different blocker on every retry or invalidate its subsequent repair.
   if (!incomplete)
-    for (const [file, at] of pending) {
-      const key = at + '.' + pendingId(file) + '.blocked';
+    for (const [file, updatedAt] of pending) {
+      const id = pendingId(file);
+      const now = Date.now();
+      const at = anchor(dir, { base, updatedAt }, now, id, now);
+      if (now - at > FRESH_MS) continue;
+      const key = at + '.' + id + '.blocked';
       persist(dir, base + '.' + key);
       blockers.add(key);
       newest = Math.max(newest, at);
@@ -589,6 +593,48 @@ function serialized(run) {
   }
 }
 
+// Read the names before the unlocked snapshot. Only decisions already
+// present at that point can be invalidated by a repeated publication.
+// A concurrent repair committed after the snapshot remains untouched.
+function priorDecisions(dir, base) {
+  const prior = [];
+  for (const folder of folders(dir)) {
+    try {
+      if (!directory(folder)) continue;
+      for (const name of fs.readdirSync(folder)) {
+        if (
+          !name.startsWith(base + '.') ||
+          !(name.endsWith('.coverage') || name.endsWith('.blocked.resolved'))
+        )
+          continue;
+        const time = Number(name.split('.')[1]);
+        if (Number.isSafeInteger(time) && time > 0 && Date.now() - time <= FRESH_MS)
+          prior.push({ folder, name, time });
+      }
+    } catch {
+      /* the other store may still contain the decision */
+    }
+  }
+  return prior;
+}
+
+function invalidateRepeat(dir, record, prior) {
+  const key = record.updatedAt + '.' + identity(record, record[publication]) + '.blocked';
+  for (const { folder, name, time } of prior) {
+    if (time <= record.updatedAt) continue;
+    const prefix = record.base + '.' + time;
+    try {
+      if (
+        name === prefix + '.' + key + '.resolved' ||
+        (name === prefix + '.coverage' && readCoverage(path.join(folder, name))?.has(key))
+      )
+        persist(dir, prefix + '.ready.rejected');
+    } catch {
+      /* a missing copy cannot authorize progress */
+    }
+  }
+}
+
 function observed(dir, base, branch) {
   let entered = false;
   try {
@@ -615,13 +661,17 @@ function observed(dir, base, branch) {
     // approval and recovery always require the serialized observation.
     if (!entered)
       try {
+        const prior = priorDecisions(dir, base);
         const current = directory(dir) ? readIncident(dir, base) : null;
         const now = Date.now();
         if (active(current, base)) {
           // Use exactly the same publication key as the lock holder. A late
           // write must be idempotent even if READY was committed in between.
           current.updatedAt = blockerTime(dir, current, now);
-          if (active(current, base)) remember(dir, current);
+          if (active(current, base)) {
+            remember(dir, current);
+            invalidateRepeat(dir, current, prior);
+          }
         } else if (current?.status === 'READY' && current.updatedAt > now) {
           persist(dir, base + '.' + current.updatedAt + '.future.rejected');
           blockerTime(dir, current, now);
@@ -738,7 +788,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
       }
       // Replaying the same READY must never expand its original coverage.
       if (ready.includes(record.updatedAt)) {
-        if (resolved !== record.updatedAt) return undefined;
+        if (resolved !== record.updatedAt) return newest ? missing() : undefined;
         return record;
       }
       const current = readIncident(dir, base);
@@ -819,7 +869,8 @@ async function waitForMainHealth({
       for (const [oid, incident] of known) {
         if (active(incident, oid)) {
           try {
-            serialized(() => remember(dir, incident));
+            // Replaying the same immutable denial requires no approval lock.
+            remember(dir, incident);
           } catch {
             // A failed refresh must keep its original error. A different
             // healthy base is independent of this tip's storage failure.

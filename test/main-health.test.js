@@ -1777,3 +1777,102 @@ test('a late timeout cannot invent a blocker after a concurrent repair', (t) => 
   assert.strictEqual(approved, true);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+
+test('a failed restore keeps the old hold after publisher and replica cleanup', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  const id = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  let lock;
+  await assert.rejects(
+    waitForMainHealth({
+      dir,
+      base: BASE,
+      readTip() {
+        cleanup(dir);
+        cleanup(path.join(cache, 'gitguardex', 'health-' + id));
+        lock = denyLock(t);
+        throw new Error('offline');
+      }
+    }),
+    /offline/
+  );
+  lock.mock.restore();
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('contended repeat publication on a coarse clock invalidates prior coverage', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  const stat = fs.fstatSync;
+  t.mock.method(fs, 'fstatSync', (fd, opts) =>
+    opts?.bigint ? { dev: 1n, ino: 2n, ctimeNs: 3n, mtimeNs: 4n } : stat(fd, opts)
+  );
+  writeIncident(dir, { updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY', updatedAt: now });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  writeIncident(dir, { updatedAt: now - 1000 });
+  const lock = denyLock(t);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  lock.mock.restore();
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a damaged seal waits for an unreadable replica before rejecting a repair', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  writeIncident(dir, { status: 'READY', updatedAt: now });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  fs.writeFileSync(path.join(dir, 'observed', BASE + '.' + now + '.coverage'), '{');
+  const read = fs.readdirSync;
+  const mock = t.mock.method(fs, 'readdirSync', (folder, ...args) => {
+    if (folder.startsWith(cache)) throw new Error('busy');
+    return read(folder, ...args);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a pending marker from the future expires from first sight', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  fs.mkdirSync(path.join(dir, 'observed'));
+  fs.writeFileSync(
+    path.join(dir, 'observed', BASE + '.' + (now + 86400000) + '.pending'),
+    'a'.repeat(64)
+  );
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 7200001);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('an uncovered replay keeps polling for a subsequent repair', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  writeIncident(dir, { status: 'READY', updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  writeIncident(dir, { updatedAt: now - 2000 });
+  let polls = 0;
+  assert.strictEqual(
+    await waitForMainHealth({
+      dir,
+      base: BASE,
+      sleep: 0,
+      attempts: 2,
+      readTip() {
+        writeIncident(dir, { status: 'READY', updatedAt: ++polls === 1 ? now - 1000 : now });
+        return BASE;
+      }
+    }),
+    'proceed'
+  );
+  assert.strictEqual(polls, 2);
+});
