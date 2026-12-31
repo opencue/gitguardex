@@ -1358,3 +1358,32 @@ test('a rejected replay restores the original seal before the only copy disappea
   fs.unlinkSync(path.join(cache, 'gitguardex', 'health-' + id, name));
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('after storage recovery a retained blocker is replicated without a live report', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  const id = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  cleanup(path.join(cache, 'gitguardex', 'health-' + id));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a concurrent blocker discovered on the READY reread survives report removal', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir, { status: 'READY' });
+  const file = path.join(dir, BASE + '.json');
+  const open = fs.openSync;
+  let reads = 0;
+  const mock = t.mock.method(fs, 'openSync', (name, ...args) => {
+    if (name === file && ++reads === 2) writeIncident(dir);
+    return open(name, ...args);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  fs.unlinkSync(file);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});

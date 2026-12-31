@@ -188,6 +188,7 @@ function anchor(dir, record, now, id, start) {
   const name = record.base + '.' + record.updatedAt + '.' + id + '.first';
   let first = record.updatedAt;
   let stored = false;
+  const missing = [];
   for (const folder of [...folders(dir), dir]) {
     try {
       if (!directory(folder)) {
@@ -196,22 +197,30 @@ function anchor(dir, record, now, id, start) {
         if (!directory(folder)) continue;
       }
       const file = path.join(folder, folder === dir ? '.gx-hold-' + name : name);
-      if (record.updatedAt > now && (folder !== dir || !stored)) {
-        try {
-          fs.writeFileSync(file, String(start), { flag: 'wx', mode: 0o600 });
-        } catch (error) {
-          if (error.code !== 'EEXIST') throw error;
-        }
-      }
       const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-      if (!stat?.isFile() || stat.size > 16) continue;
+      if (!stat) {
+        missing.push(file);
+        continue;
+      }
+      if (!stat.isFile() || stat.size > 16) continue;
       const seen = Number(fs.readFileSync(file, 'utf8'));
       if (Number.isSafeInteger(seen) && seen > 0 && seen <= record.updatedAt) {
         first = Math.min(first, seen);
         stored = true;
       }
     } catch {
-      /* the independent copy may still be readable */
+      /* consult remaining copies */
+    }
+  }
+  if (record.updatedAt > now || stored) {
+    if (!stored) first = start;
+    for (const file of missing) {
+      try {
+        fs.writeFileSync(file, String(first), { flag: 'wx', mode: 0o600 });
+        stored = true;
+      } catch {
+        /* use surviving anchor */
+      }
     }
   }
   if (!stored && record.updatedAt > now) {
@@ -373,20 +382,52 @@ function sealCoverage(dir, base, time, blockers) {
   return saved;
 }
 
+// Without flock, use per-process tickets instead of a lock that can be
+// orphaned on crash. A chooser is visible before it picks its position.
+function withTicket(run) {
+  const root = path.join(os.homedir(), '.gx-main-health-tickets');
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (!directory(root)) throw new Error('Invalid ticket directory');
+  const id = process.pid + '-' + require('node:crypto').randomUUID();
+  const others = () =>
+    fs.readdirSync(root).flatMap((name) => {
+      const m = /^(\d+)-([a-f0-9-]+)\.(\d+)$/.exec(name);
+      if (!m || name.startsWith(id + '.')) return [];
+      try {
+        process.kill(Number(m[1]), 0);
+      } catch (error) {
+        if (error.code === 'ESRCH') return [];
+        throw error;
+      }
+      return [{ id: name.split('.')[0], ticket: Number(m[3]) }];
+    });
+  let file = path.join(root, id + '.0');
+  fs.closeSync(fs.openSync(file, 'wx', 0o600));
+  try {
+    const ticket = others().reduce((n, item) => Math.max(n, item.ticket), 0) + 1;
+    const next = path.join(root, id + '.' + ticket);
+    fs.renameSync(file, next);
+    file = next;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (let i = 0; i < 150; i++) {
+      if (
+        !others().some((item) => item.ticket < ticket || (item.ticket === ticket && item.id < id))
+      )
+        return run();
+      Atomics.wait(wait, 0, 0, 20);
+    }
+    throw new Error('Health observation busy');
+  } finally {
+    fs.unlinkSync(file);
+  }
+}
+
 // The Haszno monitor runs on Linux. Serialize each short observation across
 // GX processes, not the network refresh or the sleep between polls. The fd
 // stays open in the parent and the kernel releases it on exit, even on crash.
 function serialized(run) {
-  if (typeof process.getuid !== 'function' || !fs.existsSync('/usr/bin/flock')) {
-    const name = path.join(os.homedir(), '.gx-main-health.exclusive');
-    const handle = fs.openSync(name, 'wx', 0o600);
-    try {
-      return run();
-    } finally {
-      fs.closeSync(handle);
-      fs.unlinkSync(name);
-    }
-  }
+  if (typeof process.getuid !== 'function' || !fs.existsSync('/usr/bin/flock'))
+    return withTicket(run);
   const fd = fs.openSync(
     path.join(os.homedir(), '.gx-main-health.lock'),
     fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
@@ -415,8 +456,14 @@ function observed(dir, base, branch) {
   }
 }
 
-function inspectIncident(dir, base, branch) {
-  let record = directory(dir) ? readIncident(dir, base) : null;
+function inspectIncident(
+  dir,
+  base,
+  branch,
+  initial = directory(dir) ? readIncident(dir, base) : null,
+  retry = false
+) {
+  let record = initial;
   const now = Date.now();
   if (record && active(record, base)) {
     // An untrusted future date may not extend a hold beyond the freshness window.
@@ -458,9 +505,13 @@ function inspectIncident(dir, base, branch) {
     kind: 'missing update',
     [retained]: [...blockers]
   });
+  if (newest) remember(dir, missing());
   const ack = (time, blocked) => base + '.' + time + '.' + blocked + '.resolved';
   let resolved = 0;
-  for (const time of new Set(ready)) {
+  // Interrupted publications may already have written acknowledgements.
+  const candidates = new Set(ready);
+  for (const name of acknowledgements) candidates.add(Number(name.split('.')[1]));
+  for (const time of candidates) {
     if (rejected.has(time)) continue;
     // The publisher is active again. Even a byte-identical publication on a
     // coarse filesystem must invalidate its earlier acknowledgement.
@@ -474,7 +525,7 @@ function inspectIncident(dir, base, branch) {
       persist(dir, base + '.' + time + '.ready.rejected');
       continue;
     }
-    if (time > now || time <= newest) continue;
+    if (!ready.includes(time) || time > now || time <= newest) continue;
     if ([...blockers].every((at) => acknowledgements.has(ack(time, at))))
       resolved = Math.max(resolved, time);
   }
@@ -501,7 +552,15 @@ function inspectIncident(dir, base, branch) {
         return record;
       }
       const current = readIncident(dir, base);
-      if (current?.status !== 'READY' || current.updatedAt !== record.updatedAt) return undefined;
+      if (current?.status !== 'READY' || current.updatedAt !== record.updatedAt) {
+        if (
+          active(current, base) ||
+          (current?.status === 'READY' && current.updatedAt > Date.now()) ||
+          (!retry && current?.status === 'READY')
+        )
+          inspectIncident(dir, base, branch, current, true);
+        return undefined;
+      }
       if (!sealCoverage(dir, base, record.updatedAt, blockers))
         return resolved > newest ? { base, status: 'READY', updatedAt: resolved } : undefined;
       // Publish READY last: interrupted coverage writes can be retried.
