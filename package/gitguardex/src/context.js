@@ -534,6 +534,48 @@ const CLI_COMMAND_HELP = {
     ],
     examples: ['gx queue', 'gx queue --watch'],
   },
+  batch: {
+    usage: 'gx batch [--max 5] [--base main] [--only 12,15] [--dry-run] [--json]',
+    summary: 'Check several ready pull requests together once, then squash-merge them one after another. A red batch is split to find the one that breaks it.',
+    flags: [
+      ['--max <n>', 'At most this many in one batch (default 5)'],
+      ['--base <branch>', 'The branch they go to (default: the base of this clone)'],
+      ['--only <n,n>', 'Only these pull requests; they need the label too'],
+      ['--dry-run', 'Show what would be checked and what is left out; push, check and merge nothing'],
+      ['--json', 'The result as JSON on stdout, the progress on stderr'],
+    ],
+    examples: ['gx batch --dry-run', 'gx batch --only 12,15'],
+    notes: [
+      'Only pull requests with the label gx-ready (git config guardex.batchLabel) take part. Set it after the review and remove it on every push: the command cannot tell whether the newest commit was reviewed.',
+      'Settings: guardex.landCheck, landSerial, landStatus, landScriptsRunner, batchLabel, batchTries (default 4).',
+    ],
+  },
+  ready: {
+    usage: 'gx ready [--repo owner/name]... [--port N] [--no-open] [--json] [--lang en|hu]',
+    summary: 'Open a local page of the open pull requests in plain words. Only one with a green proof on its newest commit has a merge button.',
+    flags: [
+      ['--repo <owner/name>', 'Show this repository; repeat it for several (default: the one of this folder)'],
+      ['--port <n>', 'Listen on this port of 127.0.0.1 (default: a free one)'],
+      ['--no-open', 'Only print the address, do not open the browser'],
+      ['--json', 'Print the list once and end; exit 1 when GitHub did not answer'],
+      ['--lang <en|hu>', 'Language of the page (default: the one of the browser, else English)'],
+    ],
+    examples: ['gx ready', 'gx ready --repo acme/shop --repo acme/api'],
+    notes: ['The printed address can merge while the command runs: keep it to yourself.'],
+  },
+  'merge-guard': {
+    usage: 'gx merge-guard install|check|remove|status|add <owner/name>|drop <owner/name>',
+    summary: 'Put a small guard before the gh in PATH. In the repositories you choose, a merge goes on only when the newest proof of its head commit is green, and only for that commit. Everything else reaches gh unchanged.',
+    flags: [
+      ['--dir <folder>', 'A folder of your own, earlier in PATH, when you cannot write to the folder of gh'],
+      ['--replace', 'Take the place of another guard and keep its real gh'],
+      ['--status <name>', 'The commit status that counts (default gx/gate)'],
+      ['--gate <command>', 'What a refusal tells people to run (default gx land)'],
+      ['--json', 'Status for programs'],
+    ],
+    examples: ['gx merge-guard add acme/shop --gate "gx land"', 'gx merge-guard install', 'gx merge-guard check'],
+    notes: ['It stops mistakes, not intent: only branch protection on GitHub is a real lock.'],
+  },
   land: {
     usage: 'gx land [options]',
     summary: 'Land the current branch: take in the base, run the checks of this clone and an independent review on the same commit at the same time, then open the PR and squash-merge exactly that commit. Branches that change a guardex.landSerial path go one after another.',
