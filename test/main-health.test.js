@@ -1259,3 +1259,45 @@ test('failed persistence of an earlier tip never masks a fetch error or healthy 
     }
   }
 });
+
+test('a stale READY on successive polls still waits for a new repair', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  writeIncident(dir, { updatedAt: now - 1000 });
+  let polls = 0;
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    sleep: 0,
+    attempts: 3,
+    readTip: () => {
+      writeIncident(dir, { status: 'READY', updatedAt: ++polls < 3 ? now - 2000 : now });
+      return BASE;
+    }
+  });
+  assert.strictEqual(result, 'proceed');
+  assert.strictEqual(polls, 3);
+});
+
+test('a coarse file clock cannot revive an earlier acknowledgement', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const stat = fs.fstatSync;
+  t.mock.method(fs, 'fstatSync', (fd, opts) =>
+    opts?.bigint ? { dev: 1n, ino: 2n, ctimeNs: 3n, mtimeNs: 4n } : stat(fd, opts)
+  );
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 1000);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  Date.now.mock.mockImplementation(() => now);
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  Date.now.mock.mockImplementation(() => now + 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});

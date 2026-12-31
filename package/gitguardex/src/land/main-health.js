@@ -2,7 +2,7 @@
 
 // gx land: do not touch the base while an inherited main incident is open.
 // The incident state lives outside the clone, in XDG state, so this waits on
-// a state file and an injected tip reader: no git, no GitHub, no commands.
+// a state file and an injected tip reader: no git or GitHub calls.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -322,8 +322,26 @@ function scan(dir, base) {
 // writes. A retry may finish those writes but cannot add a later incident.
 function sealCoverage(dir, base, time, blockers) {
   const name = base + '.' + time + '.coverage';
+  const stores = folders(dir);
+  let snapshot;
+  // Inspect every surviving copy before writing anything to a recovered store.
+  for (const folder of stores) {
+    if (!directory(folder)) continue;
+    const file = path.join(folder, name);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (!stat.isFile()) return false;
+    const entries = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!Array.isArray(entries)) return false;
+    const covered = new Set(entries);
+    for (const at of blockers) if (!covered.has(at)) return false;
+    if (snapshot && (snapshot.size !== covered.size || entries.some((at) => !snapshot.has(at))))
+      return false;
+    snapshot = covered;
+  }
+  const contents = JSON.stringify([...(snapshot ?? blockers)].sort());
   let saved = false;
-  for (const folder of folders(dir)) {
+  for (const folder of stores) {
     const file = path.join(folder, name);
     if (!directory(folder)) {
       try {
@@ -336,7 +354,7 @@ function sealCoverage(dir, base, time, blockers) {
     if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
       const tmp = file + '.' + require('node:crypto').randomUUID();
       try {
-        fs.writeFileSync(tmp, JSON.stringify([...blockers]), { flag: 'wx', mode: 0o600 });
+        fs.writeFileSync(tmp, contents, { flag: 'wx', mode: 0o600 });
         fs.linkSync(tmp, file);
       } catch (error) {
         if (error.code !== 'EEXIST') continue;
@@ -345,18 +363,38 @@ function sealCoverage(dir, base, time, blockers) {
       }
     }
     if (!fs.lstatSync(file).isFile()) return false;
-    const entries = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!Array.isArray(entries)) return false;
-    const covered = new Set(entries);
-    for (const at of blockers) if (!covered.has(at)) return false;
+    if (fs.readFileSync(file, 'utf8') !== contents) return false;
     saved = true;
   }
   return saved;
 }
 
+// The Haszno monitor runs on Linux. Serialize each short observation across
+// GX processes, not the network refresh or the sleep between polls. The fd
+// stays open in the parent and the kernel releases it on exit, even on crash.
+function serialized(run) {
+  const fd = fs.openSync(
+    path.join(os.homedir(), '.gx-main-health.lock'),
+    fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    0o600
+  );
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid()) throw new Error('Invalid health lock');
+    require('node:child_process').execFileSync('/usr/bin/flock', ['-w', '3', '3'], {
+      stdio: ['ignore', 'ignore', 'ignore', fd],
+      timeout: 4000
+    });
+    return run();
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function observed(dir, base, branch) {
   try {
-    return inspectIncident(dir, base, branch);
+    if (!directory(dir) && !directory(folders(dir)[1])) return null;
+    return serialized(() => inspectIncident(dir, base, branch));
   } catch {
     // Inaccessible or redirected evidence must not authorize landing.
     return undefined;
@@ -402,7 +440,20 @@ function inspectIncident(dir, base, branch) {
   const ack = (time, blocked) => base + '.' + time + '.' + blocked + '.resolved';
   let resolved = 0;
   for (const time of new Set(ready)) {
-    if (rejected.has(time) || time > now || time <= newest) continue;
+    if (rejected.has(time)) continue;
+    // The publisher is active again. Even a byte-identical publication on a
+    // coarse filesystem must invalidate its earlier acknowledgement.
+    if (
+      active(record, base) &&
+      time > record.updatedAt &&
+      acknowledgements.has(
+        ack(time, record.updatedAt + '.' + identity(record, record[publication]) + '.blocked')
+      )
+    ) {
+      persist(dir, base + '.' + time + '.ready.rejected');
+      continue;
+    }
+    if (time > now || time <= newest) continue;
     if ([...blockers].every((at) => acknowledgements.has(ack(time, at))))
       resolved = Math.max(resolved, time);
   }
@@ -412,6 +463,7 @@ function inspectIncident(dir, base, branch) {
     const age = Date.now() - record.updatedAt;
     if (age < 0) return undefined;
     if (age <= FRESH_MS && record.status === 'READY') {
+      if (record.updatedAt <= newest) return missing();
       if (rejected.has(record.updatedAt)) {
         if (now - blockerTime(dir, record, now) <= FRESH_MS) return undefined;
         return newest > 0 && newest >= resolved ? missing() : null;
@@ -490,7 +542,7 @@ async function waitForMainHealth({
       for (const [oid, incident] of known) {
         if (active(incident, oid)) {
           try {
-            remember(dir, incident);
+            serialized(() => remember(dir, incident));
           } catch {
             // A failed refresh must keep its original error. A different
             // healthy base is independent of this tip's storage failure.
