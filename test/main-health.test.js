@@ -1431,3 +1431,58 @@ test('restore only acknowledgements covered by the original committed seal', (t)
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
   assert.ok(fs.existsSync(path.join(folder, ack)));
 });
+
+test('a concurrent blocker supersedes a cached READY with or without a live report', (t) => {
+  for (const removed of [false, true]) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    writeIncident(dir, { status: 'READY' });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    const file = path.join(dir, BASE + '.json');
+    if (removed) fs.unlinkSync(file);
+    const read = fs.readdirSync;
+    let published = false;
+    const mock = t.mock.method(fs, 'readdirSync', (folder, ...args) => {
+      if (folder === dir && !published) {
+        published = true;
+        writeIncident(dir);
+      }
+      return read(folder, ...args);
+    });
+    try {
+      assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    } finally {
+      mock.mock.restore();
+    }
+    fs.unlinkSync(file);
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  }
+});
+
+test('orphaned acknowledgements cannot authorize additional rollback blockers', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { updatedAt: now - 2000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to.endsWith(BASE + '.' + now + '.resolved')) throw new Error('interrupted');
+    return rename(from, to);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  const id = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  for (const folder of [
+    path.join(cache, 'gitguardex', 'health-' + id),
+    path.join(dir, 'observed')
+  ]) {
+    fs.unlinkSync(path.join(folder, BASE + '.' + now + '.coverage'));
+  }
+  writeIncident(dir, { updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});

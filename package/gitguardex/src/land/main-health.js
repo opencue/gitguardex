@@ -496,20 +496,29 @@ function serialized(run) {
 function observed(dir, base, branch) {
   try {
     if (!directory(dir) && !directory(folders(dir)[1])) return null;
-    return serialized(() => inspectIncident(dir, base, branch));
+    return serialized(() => {
+      const read = () => (directory(dir) ? readIncident(dir, base) : null);
+      const snapshot = read();
+      const version = snapshot && identity(snapshot, snapshot[publication]);
+      const result = inspectIncident(dir, base, branch, snapshot);
+      if (result === undefined || active(result, base)) return result;
+      // A cached approval, owner exemption and missing report all authorize
+      // progress. Check the publication again after all evidence repairs.
+      const current = read();
+      if (current === undefined) return undefined;
+      if (version !== (current && identity(current, current[publication]))) {
+        if (current) inspectIncident(dir, base, branch, current, true);
+        return undefined;
+      }
+      return result;
+    });
   } catch {
     // Inaccessible or redirected evidence must not authorize landing.
     return undefined;
   }
 }
 
-function inspectIncident(
-  dir,
-  base,
-  branch,
-  initial = directory(dir) ? readIncident(dir, base) : null,
-  retry = false
-) {
+function inspectIncident(dir, base, branch, initial, retry = false) {
   let record = initial;
   const now = Date.now();
   if (record && active(record, base)) {
@@ -577,6 +586,13 @@ function inspectIncident(
         ))
     ) {
       persist(dir, base + '.' + time + '.ready.rejected');
+      continue;
+    }
+    // Surviving acknowledgements prove validation began, not that any
+    // extra blockers belonged to it. Never re-seal with a broader set.
+    if (!seals.has(time) && [...blockers].some((at) => !acknowledgements.has(ack(time, at)))) {
+      persist(dir, base + '.' + time + '.ready.rejected');
+      rejected.add(time);
       continue;
     }
     const sealed = seals.has(time) && sealCoverage(dir, base, time, blockers);
