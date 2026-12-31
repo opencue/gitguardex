@@ -55,7 +55,14 @@ function readIncident(dir, base) {
       // Atomic replacement or a rewrite is a new publication even if the
       // publisher's wall clock and all incident fields repeat.
       const stat = fs.fstatSync(fd, { bigint: true });
-      record[publication] = [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs].join(':');
+      record[publication] = [
+        stat.dev,
+        stat.ino,
+        stat.ctimeNs,
+        stat.mtimeNs,
+        stat.birthtimeNs,
+        record.signature
+      ].join(':');
     } finally {
       fs.closeSync(fd);
     }
@@ -87,8 +94,6 @@ function persist(dir, name) {
   directory(dir);
   // A waiter may be replaying a previously validated receipt after rollback.
   const at = Math.max(Date.now(), Number(name.split('.')[1]));
-  const pending = name.endsWith('.pending');
-  const nonce = pending ? require('node:crypto').randomBytes(32).toString('hex') : '';
   let failure;
   let stored = false;
   for (const folder of folders(dir)) {
@@ -100,16 +105,13 @@ function persist(dir, name) {
       if (!name.endsWith('.rejected')) {
         // Commit the observation time atomically. Directory mtime can be coarse
         // or change during cleanup, and is not proof of when a tip was checked.
-        if (
-          old?.isFile() &&
-          (pending ? pendingId(file) : receipt(file, Number(name.split('.')[1])))
-        ) {
+        if (old?.isFile() && receipt(file, Number(name.split('.')[1]))) {
           stored = true;
           continue;
         }
         if (old && !old.isFile()) quarantine(file);
         const tmp = file + '.' + require('node:crypto').randomUUID();
-        fs.writeFileSync(tmp, nonce || String(at), { flag: 'wx', mode: 0o600 });
+        fs.writeFileSync(tmp, String(at), { flag: 'wx', mode: 0o600 });
         try {
           fs.renameSync(tmp, file);
         } finally {
@@ -135,7 +137,7 @@ function persist(dir, name) {
   if (!name.endsWith('.resolved')) {
     const hold = path.join(dir, '.gx-hold-' + name);
     try {
-      fs.writeFileSync(hold, nonce, { flag: 'wx', mode: 0o600 });
+      fs.writeFileSync(hold, '', { flag: 'wx', mode: 0o600 });
       return;
     } catch (error) {
       if (error.code === 'EEXIST') return;
@@ -253,6 +255,7 @@ function anchor(dir, record, now, id, start) {
 // Only denied observations go to the inbox. Ignore other tips, and do
 // not let a failed retry on one base hold a healthy replacement base.
 function scan(dir, base) {
+  const damaged = new Set();
   const rejected = new Set();
   const future = new Set();
   const ready = [];
@@ -315,16 +318,12 @@ function scan(dir, base) {
         } else if (match[3] === '.pending') {
           if (match[1] === base) pending.set(file, time);
         } else if (match[3] === '.coverage' || match[3]?.endsWith('.first')) {
-          if (match[1] === base && match[3] === '.coverage' && fs.lstatSync(file).isFile()) {
-            const entries = JSON.parse(fs.readFileSync(file, 'utf8'));
-            if (!Array.isArray(entries)) throw new Error('Invalid coverage');
+          if (match[1] === base && match[3] === '.coverage') {
+            const entries = readCoverage(file);
             const prior = seals.get(time);
-            if (
-              prior &&
-              (prior.size !== entries.length || entries.some((name) => !prior.has(name)))
-            )
-              throw new Error('Conflicting coverage');
-            seals.set(time, new Set(entries));
+            if (!entries) damaged.add(time);
+            else if (prior && !sameCoverage(prior, entries)) rejected.add(time);
+            else seals.set(time, entries);
           }
           continue;
         } else if (match[4]) {
@@ -366,7 +365,10 @@ function scan(dir, base) {
       incomplete = true;
     }
   }
-  // A pending file represents one outage. Read-only cleanup must not mint
+  // A broken seal cannot be broadened on replay. Only deny its own
+  // decision, and only if neither replica supplied a valid snapshot.
+  for (const time of damaged) if (!seals.has(time)) rejected.add(time);
+  // A legacy pending file represents one outage. Read-only cleanup must not mint
   // a different blocker on every retry or invalidate its subsequent repair.
   if (!incomplete)
     for (const [file, at] of pending) {
@@ -390,11 +392,36 @@ function scan(dir, base) {
   return { newest, ready, rejected, incomplete, blockers, acknowledgements, seals };
 }
 
+// Distinguish invalid seal contents from I/O failures. An unreadable
+// store can still contain unseen blockers and must fail closed.
+function readCoverage(file) {
+  if (!fs.lstatSync(file).isFile()) return null;
+  const raw = fs.readFileSync(file, 'utf8');
+  try {
+    const entries = JSON.parse(raw);
+    if (
+      !Array.isArray(entries) ||
+      !entries.every(
+        (item) => typeof item === 'string' && /^\d+\.(?:[a-f0-9]{64}\.)?blocked$/.test(item)
+      )
+    )
+      return null;
+    return new Set(entries);
+  } catch {
+    return null;
+  }
+}
+
+function sameCoverage(a, b) {
+  return a.size === b.size && [...a].every((item) => b.has(item));
+}
+
 // Bind the first validation to an immutable set before any per-blocker
 // writes. A retry may finish those writes but cannot add a later incident.
 function sealCoverage(dir, base, time, blockers) {
   const name = base + '.' + time + '.coverage';
   const stores = folders(dir);
+  const damaged = new Set();
   let snapshot;
   // Inspect every surviving copy before writing anything to a recovered store.
   for (const folder of stores) {
@@ -402,14 +429,15 @@ function sealCoverage(dir, base, time, blockers) {
     const file = path.join(folder, name);
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!stat) continue;
-    if (!stat.isFile()) return false;
-    const entries = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!Array.isArray(entries)) return false;
-    const covered = new Set(entries);
-    if (snapshot && (snapshot.size !== covered.size || entries.some((at) => !snapshot.has(at))))
-      return false;
+    const covered = readCoverage(file);
+    if (!covered) {
+      damaged.add(file);
+      continue;
+    }
+    if (snapshot && !sameCoverage(snapshot, covered)) return false;
     snapshot = covered;
   }
+  if (damaged.size && !snapshot) return false;
   const contents = JSON.stringify([...(snapshot ?? blockers)].sort());
   let saved = false;
   for (const folder of stores) {
@@ -422,19 +450,23 @@ function sealCoverage(dir, base, time, blockers) {
       }
       if (!directory(folder)) continue;
     }
-    if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+    const repair = damaged.has(file);
+    if (repair && !fs.lstatSync(file).isFile()) continue;
+    if (repair || !fs.lstatSync(file, { throwIfNoEntry: false })) {
       const tmp = file + '.' + require('node:crypto').randomUUID();
       try {
         fs.writeFileSync(tmp, contents, { flag: 'wx', mode: 0o600 });
-        fs.linkSync(tmp, file);
+        // Only replace damaged content when an intact peer supplied it.
+        if (repair) fs.renameSync(tmp, file);
+        else fs.linkSync(tmp, file);
       } catch (error) {
         if (error.code !== 'EEXIST') continue;
       } finally {
         fs.rmSync(tmp, { force: true });
       }
     }
-    if (!fs.lstatSync(file).isFile()) return false;
-    if (fs.readFileSync(file, 'utf8') !== contents) return false;
+    const savedCoverage = readCoverage(file);
+    if (!savedCoverage || !sameCoverage(savedCoverage, snapshot ?? blockers)) return false;
     saved = true;
   }
   // A rejected replay must also restore the original (narrower) seal.
@@ -522,9 +554,17 @@ function withTicket(run) {
 // GX processes, not the network refresh or the sleep between polls. The fd
 // stays open in the parent and the kernel releases it on exit, even on crash.
 function lockRoot() {
-  const root = process.env.XDG_CACHE_HOME || os.homedir();
+  // One private namespace per user, independent of the permissions or
+  // availability of either replica. Never switch locks on a write failure.
+  const uid = process.getuid?.();
+  const root =
+    uid === undefined
+      ? path.join(os.tmpdir(), 'gx-main-health')
+      : path.join('/tmp', '.gx-main-health-' + uid);
   if (!directory(root)) fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  if (!directory(root)) throw new Error('Invalid health lock directory');
+  const stat = fs.lstatSync(root);
+  if (!stat.isDirectory() || (uid !== undefined && (stat.uid !== uid || stat.mode & 0o077)))
+    throw new Error('Invalid health lock directory');
   return root;
 }
 
@@ -578,8 +618,10 @@ function observed(dir, base, branch) {
         const current = directory(dir) ? readIncident(dir, base) : null;
         const now = Date.now();
         if (active(current, base)) {
-          const at = blockerTime(dir, current, now);
-          if (now - at <= FRESH_MS) persist(dir, base + '.' + at + '.pending');
+          // Use exactly the same publication key as the lock holder. A late
+          // write must be idempotent even if READY was committed in between.
+          current.updatedAt = blockerTime(dir, current, now);
+          if (active(current, base)) remember(dir, current);
         } else if (current?.status === 'READY' && current.updatedAt > now) {
           persist(dir, base + '.' + current.updatedAt + '.future.rejected');
           blockerTime(dir, current, now);
@@ -618,7 +660,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     dir,
     base
   );
-  if (incomplete && active(record, base)) persist(dir, base + '.' + record.updatedAt + '.pending');
+
   // Wall time alone cannot order observations across a clock rollback.
   // A cached READY only covers blockers actually seen during that check.
   const missing = () => ({
@@ -786,13 +828,12 @@ async function waitForMainHealth({
         }
       }
     }
-    if (failedRestore) return 'blocked';
     if (typeof tip !== 'string' || !BASE_OID.test(tip))
       throw new Error('Cannot resolve base during health check');
     let next = observed(dir, tip, branch);
     // Missing or unreadable data for a known incident is not proof of resolution.
     const prior = known.get(tip);
-    if (next === undefined) return 'blocked';
+    if (failedRestore || next === undefined) return 'blocked';
     if (
       next?.status !== 'EXEMPT' &&
       active(prior, tip) &&
