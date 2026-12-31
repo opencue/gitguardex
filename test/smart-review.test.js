@@ -266,6 +266,13 @@ test('external review uses only anonymously verified published source and a free
   await assert.rejects(publicReview(job, request), /Incomplete OpenRouter review/);
 });
 
+function gateDirectory(t) {
+  const fs = require('node:fs');
+  const dir = fs.mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'smart-gate-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
 test('repair publication requires the same open revision after the comment write', () => {
   const { mergeEvidence } = require('../package/gitguardex/src/pull-request/evidence');
   const pr = {
@@ -404,13 +411,14 @@ test('ordinary repairs update the card; the final review has no inline comments'
     assert.throws(() => runPrReview(opts, { ...deps, run }), /Cannot verify PR URL/);
   }
   assert.throws(() => runPrReview(opts, { ...deps, publishEvidence: () => ({}) }), /publication/);
-  assert.throws(() => gate(dir, { tree: 'c'.repeat(40), clean: true }), /already blocked/);
+  const { rejectedTrees } = require('../package/gitguardex/src/review/smart');
+  assert.ok(rejectedTrees(dir, 42).has('c'.repeat(40)));
   const other = gateDirectory(t);
   assert.throws(
     () => runPrReview({ ...opts, artifact: other }, { ...deps, commonGitDirectory: () => other }),
     /EISDIR|EPERM/
   );
-  assert.throws(() => gate(other, { tree: 'c'.repeat(40), clean: true }), /already blocked/);
+  assert.ok(rejectedTrees(other, 42).has('c'.repeat(40)));
   const landingDiff = 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-old\n+new\n';
   assert.ok(
     runPrReview(opts, {
