@@ -157,10 +157,27 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.match(retry.stdout, /Possible orphan .*leftover/);
   });
 
+  test('orphan-only inspections leave the first linked worktree eligible for a full sweep', () => {
+    const root = realRoot();
+    const empty = makeRepo(root, 'empty');
+    const managed = makeRepo(root, 'managed');
+    fs.mkdirSync(path.join(managed, '.omx', 'agent-worktrees', 'leftover'), { recursive: true });
+    const env = { GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: root };
+    const res = runNodeWithEnv(['cleanup', '--discover', '--root', root, '--max-depth', '1', '--apply'], root, env);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /Summary: repos=2, failed=0/);
+    const { cleanupSchedule } = require('../package/gitguardex/src/finish/cleanup-timer');
+    for (const repo of [empty, managed]) {
+      git(['worktree', 'add', '-q', '--detach', path.join(repo, 'lane')], repo);
+      assert.equal(cleanupSchedule(true, env, Date.now(), [repo], 1).pressureOnly, false);
+    }
+  });
+
   test('orphan inspection skips symlink loops at both managed path levels', () => {
     const repo = realRoot();
     fs.symlinkSync('.omx', path.join(repo, '.omx'), 'dir');
     fs.mkdirSync(path.join(repo, '.omc'));
+    assert.doesNotThrow(() => reportOrphans(repo));
     fs.symlinkSync('agent-worktrees', path.join(repo, '.omc', 'agent-worktrees'), 'dir');
     assert.doesNotThrow(() => reportOrphans(repo));
   });

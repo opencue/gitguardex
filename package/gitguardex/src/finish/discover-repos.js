@@ -78,7 +78,8 @@ function reportOrphans(repo) {
   for (const owner of ['.omx', '.omc']) {
     const parent = path.join(checkout, owner);
     if (fs.lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
-      roots.add(path.join(parent, 'agent-worktrees'));
+      const root = path.join(parent, 'agent-worktrees');
+      if (fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) roots.add(root);
     }
   }
   if (!roots.size) return;
