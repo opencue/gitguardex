@@ -388,7 +388,10 @@ function runDiscoverCleanup(options, activeCwd) {
   });
   if (schedule.scheduled) args.push('--preserve-open-prs');
 
-  const repos = discoverReposWithWorktrees(roots, { maxDepth: options.maxDepth, onRepo: reportOrphans });
+  const repos = discoverReposWithWorktrees(roots, {
+    maxDepth: options.maxDepth,
+    onRepo: schedule.extra ? undefined : reportOrphans,
+  });
   console.log(
     `[${SHORT_TOOL_NAME} cleanup --discover] ${repos.length} repo(s) with linked worktrees under ${roots.join(', ')}` +
       `${dryRun ? ' (dry run)' : ''}; idle >= ${options.idleMinutes} min, merged lanes only, remote branches kept.`
@@ -410,6 +413,7 @@ function runDiscoverCleanup(options, activeCwd) {
         env: {
           GUARDEX_PRUNE_ACTIVE_CWD: activeCwd,
           GUARDEX_PRUNE_DISCOVER: '1',
+          GUARDEX_PRUNE_PRESSURE_ONLY: schedule.extra ? '1' : '0',
           GUARDEX_PRUNE_LOW: low,
           GUARDEX_PRUNE_CRITICAL: critical,
         },

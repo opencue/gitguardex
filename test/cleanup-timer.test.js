@@ -57,7 +57,10 @@ test('pressure follows linked paths, not their parent filesystem', () => {
       bsize: 1e9
     }));
   assert.deepEqual(pressurePaths(listing, probe), { low: '/mnt/low space', critical: '/critical' });
-  assert.deepEqual(pressurePaths('worktree /healthy', probe), { low: '', critical: '' });
+  assert.deepEqual(pressurePaths('worktree /critical\0worktree /healthy', probe), {
+    low: '',
+    critical: ''
+  });
 });
 
 function harness(t) {

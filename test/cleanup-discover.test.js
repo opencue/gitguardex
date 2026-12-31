@@ -44,7 +44,7 @@ defineSpawnSuite('gx cleanup --discover', () => {
   test('scheduled discovery accelerates only the exact PR on the pressured mount', () => {
     const root = realRoot();
     const repo = makeRepo(root, 'repo');
-    const paths = ['healthy', 'critical'].map((name) => {
+    const paths = ['healthy', 'critical', 'open', 'no-pr'].map((name) => {
       const dir = path.join(repo, '.omx', 'agent-worktrees', name);
       git(['worktree', 'add', '-q', '-b', 'agent/' + name, dir, 'main'], repo);
       return dir;
@@ -54,11 +54,14 @@ defineSpawnSuite('gx cleanup --discover', () => {
       `if [[ "$*" == *"--state merged"* ]]; then
         echo "agent/healthy ${tip}"
         echo "agent/critical ${tip}"
+        echo "agent/open ${tip}"
+      elif [[ "$*" == *"--state open"* ]]; then
+        echo "agent/open"
       fi\n`
     );
     const probe = path.join(root, 'pressure.cjs');
     fs.writeFileSync(probe, `require('node:fs').statfsSync = dir => ({
-      bsize: 1e9, bavail: dir === ${JSON.stringify(paths[1])} ? 5 : 50
+      bsize: 1e9, bavail: ${JSON.stringify(paths.slice(1))}.includes(dir) ? 5 : 50
     });`);
     const args = ['cleanup', '--discover', '--root', root, '--apply'];
     const env = {
@@ -74,7 +77,18 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.equal(timer.status, 0, timer.stderr);
     assert.ok(fs.existsSync(paths[0]), timer.stdout);
     assert.ok(!fs.existsSync(paths[1]), timer.stdout);
+    assert.ok(fs.existsSync(paths[2]), timer.stdout);
     assert.match(timer.stdout, /Disk pressure: exact merged PR/);
+    git(['branch', 'agent/branch-only', 'main'], repo);
+    const extra = runNodeWithEnv(args, root, {
+      ...env,
+      GUARDEX_CLEANUP_TIMER: '1',
+      GUARDEX_PRUNE_NOW_EPOCH: String(Math.floor(Date.now() / 1000) + 7200)
+    });
+    assert.equal(extra.status, 0, extra.stderr);
+    assert.match(extra.stdout, /Skipping open-PR worktree/);
+    for (const dir of [paths[0], paths[2], paths[3]]) assert.ok(fs.existsSync(dir), extra.stdout);
+    git(['rev-parse', '--verify', 'agent/branch-only'], repo);
   });
 
   test('reports unregistered agent directories even without linked lanes, never removes them', () => {

@@ -58,7 +58,8 @@ function pressurePaths(listing, probe = diskPressure) {
   const low = [];
   const critical = [];
   let size = 0;
-  for (const field of listing.split('\0')) {
+  // Git lists the main checkout first; it is never a cleanup candidate.
+  for (const field of listing.split('\0').slice(1)) {
     if (!field.startsWith('worktree ')) continue;
     const dir = field.slice(9);
     if (!path.isAbsolute(dir) || dir.includes('\n')) continue;
