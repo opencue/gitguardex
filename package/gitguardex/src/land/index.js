@@ -19,7 +19,6 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: sleep } = require('node:timers/promises');
-const { bugHunterEnabled } = require('../review/bug-hunter');
 const { currentBranchName, readProtectedBranches, resolveBaseBranch } = require('../git');
 const { github, inCloudSession } = require('./github');
 const cloud = require('./cloud');
@@ -37,7 +36,8 @@ const NO_RESULT = 96;
 /** A check that ends with one of these did not run to its end. */
 const NOT_RUN = new Set([75, NO_RESULT]);
 const ROUNDS = 5;
-const MAX_SMART_REPAIRS = 64;
+/** Markers of the former --smart mode can hold this many. */
+const MAX_REPAIR_HISTORY = 64;
 const CHECK_TRIES = 3;
 const BACKGROUND_TRIES = 12;
 /** Files nobody reads in a diff. Anything else that cannot be shown stops gx land. */
@@ -101,7 +101,9 @@ function parseArgs(args) {
     throw new Stop(USAGE_ERROR, '--cloud uses the server checks and reviewer; do not pass local commands');
   if (options.smart && (options.cloud || options.queue))
     throw new Stop(USAGE_ERROR, '--smart requires a local landing session, not a cloud handoff or queue query');
+  // One bounded repair loop for both names: a loop that does not end in a merge only costs tokens.
   if (options.smart) options.autofix = true;
+  delete options.smart;
   return options;
 }
 
@@ -333,51 +335,35 @@ const reviewSettings = () =>
     .sort();
 
 /** The review of this diff by this reviewer. A clean one is kept, so a new round does not pay again. */
-async function runReview({ root, state, head, baseRef, config, draft, worker, smart }) {
-  const bugHunter = Boolean(worker) || draft || bugHunterEnabled();
-  // Smart mode issues a complete PR review, never a filtered review receipt.
-  const diff = smart ? '' : reviewText(root, baseRef, head, config.skip);
+async function runReview({ root, state, head, baseRef, config, draft, worker }) {
+  const diff = reviewText(root, baseRef, head, config.skip);
   const log = path.join(state, 'review.log');
   fs.rmSync(log, { force: true });
-  if (!smart && !diff.trim()) return bugHunter
-    ? { clean: false, findings: [], hunter: 'no reviewable diff; check guardex.landReviewSkip', log }
-    : { clean: true, findings: [], log };
-  const context = smart ? undefined : reviewContext(root, baseRef, head, config);
+  if (!diff.trim()) {
+    if (!draft && !worker) return { clean: true, findings: [], log };
+    // Nobody watches a background landing, so it never merges what no reviewer could read.
+    fs.writeFileSync(log, 'no reviewable diff; check guardex.landReviewSkip\n');
+    return { failed: true, clean: false, findings: [], log };
+  }
+  const context = reviewContext(root, baseRef, head, config);
   const key = crypto
     .createHash('sha256')
-    .update(JSON.stringify([config.reviewer, reviewSettings(), bugHunter, bugHunter && head, diff, context]))
+    .update(JSON.stringify([config.reviewer, reviewSettings(), diff, context]))
     .digest('hex');
   const kept = path.join(state, `review-${key.slice(0, 24)}.json`);
-  if (!smart && fs.existsSync(kept)) {
+  if (fs.existsSync(kept)) {
     say('the review of the same diff was clean already');
     return { ...JSON.parse(fs.readFileSync(kept, 'utf8')), log };
   }
   const job = path.join(state, 'review-job.json');
-  fs.writeFileSync(job, JSON.stringify({ repoRoot: root, diff, context, provider: config.reviewer, smart, bugHunter: smart && bugHunter }));
-  // Both provider calls block. Give each its own tracked process and output, but the same input.
-  const pass = async (name) => {
-    const out = path.join(state, `${name}-result.json`);
-    fs.rmSync(out, { force: true });
-    const args = [path.join(__dirname, 'review.js'), job, name, out];
-    const code = await execute(process.execPath, args, { cwd: root, log });
-    if (code !== 0 || !fs.existsSync(out)) return null;
-    return JSON.parse(fs.readFileSync(out, 'utf8'));
-  };
-  if (smart) {
-    const result = await pass('smart');
-    if (!result || typeof result.clean !== 'boolean' || !Array.isArray(result.findings))
-      return { failed: true, clean: false, findings: [], log };
-    return { ...result, primaryBlocked: !result.clean, log };
-  }
-  const [primary, hunter] = await Promise.all([pass('review'), bugHunter && pass('hunter')]);
-  const result = {
-    clean: primary?.clean === true && (!bugHunter || hunter?.hunter === 'clean'),
-    failed: !primary || (bugHunter && !hunter),
-    findings: [...(primary?.findings ?? []), ...(hunter?.findings ?? [])],
-    ...(bugHunter && { hunter: hunter?.hunter ?? 'unavailable' }),
-    primaryBlocked: primary?.clean === false
-  };
-  if (result.clean) {
+  const out = path.join(state, 'review-result.json');
+  fs.writeFileSync(job, JSON.stringify({ repoRoot: root, diff, context, provider: config.reviewer }));
+  fs.rmSync(out, { force: true });
+  const code = await execute(process.execPath, [path.join(__dirname, 'review.js'), job, out], { cwd: root, log });
+  if (code !== 0 || !fs.existsSync(out)) return { failed: true, clean: false, findings: [], log };
+  const { clean, findings } = JSON.parse(fs.readFileSync(out, 'utf8'));
+  const result = { clean, findings, primaryBlocked: !clean };
+  if (clean) {
     const tmp = path.join(state, 'review-clean.tmp');
     fs.writeFileSync(tmp, JSON.stringify(result));
     fs.renameSync(tmp, kept);
@@ -453,14 +439,7 @@ function openPullRequest(context) {
       pr.autoMergeRequest ||
       pr.isDraft === Boolean(context.worker.promoted)))
     throw new Stop(NEEDS_WORK, 'cloud PR changed; refusing to publish or merge');
-  const boundPr = context.smart?.pr ?? context.rejectionPr;
-  if (boundPr && pr?.number !== boundPr)
-    throw new Stop(NEEDS_WORK, 'The smart review PR closed or changed');
   if (!pr) return undefined;
-  if (context.options?.smart && pr.autoMergeRequest)
-    throw new Stop(NEEDS_WORK, 'Disable auto-merge before smart landing');
-  if (context.options?.smart && pr.reviewDecision === 'CHANGES_REQUESTED')
-    throw new Stop(NEEDS_WORK, 'Requested changes must be resolved before smart landing');
   if (context.submitOnly && (!pr.isDraft || pr.autoMergeRequest || pr.reviewDecision === 'CHANGES_REQUESTED'))
     throw new Stop(NEEDS_WORK, 'cloud handoff needs a draft without auto-merge or requested changes');
   if (pr.baseRefName !== base)
@@ -539,15 +518,6 @@ async function bringUpToDate(context) {
     context.worker.pushing = git(root, ['rev-parse', 'HEAD']).out;
     context.checkpoint();
   }
-  if (context.rejectedTrees) {
-    const tree = git(root, ['rev-parse', 'HEAD^{tree}']).out;
-    // An already pushed head may still be reviewed to obtain a repair.
-    if (context.rejectedTrees.has(tree) ||
-        ((context.unresolved.has(tree) || context.sharedRejections?.has(tree) ||
-          (!existing && context.previousRejections?.has(tree))) &&
-          existing?.headRefOid !== git(root, ['rev-parse', 'HEAD']).out))
-      throw new Stop(NEEDS_WORK, 'Smart landing would repeat a rejected tree');
-  }
   // Keep the old head plus push intent on disk until GitHub confirms it.
   return pushBranch(root, branch);
 }
@@ -605,17 +575,6 @@ async function mergePullRequest(context, checkedBase, head) {
     if (!pr) throw new Error('the new pull request was not found');
   }
   let merge = { ok: false };
-  const tree = context.sharedRejections && git(root, ['rev-parse', head + '^{tree}']).out;
-  const assertReviewedBase = () => {
-    fetchBase(root, base);
-    context.assertHealthy();
-    if (git(root, ['rev-parse', baseRef]).out !== checkedBase)
-      throw new Stop(NEEDS_WORK, 'The reviewed PR base changed before merge');
-  };
-  const assertAccepted = () => {
-    if (context.sharedRejections?.has(tree))
-      throw new Stop(NEEDS_WORK, 'A previous review rejected this content; a matching change is required');
-  };
   // GitHub needs a moment before it can merge a new pull request, and another to say that it did.
   for (let refused = 0, asked = 0, pending = 0; ; ) {
     if (!merge.ok) {
@@ -624,15 +583,11 @@ async function mergePullRequest(context, checkedBase, head) {
       await assertGoing();
       // Also after an hour of waiting: somebody may have put it on hold or sent it elsewhere.
       const now = openPullRequest(context);
-      if (options.smart && now?.headRefOid !== head)
-        throw new Stop(NEEDS_WORK, 'The reviewed PR head changed before merge');
       if (now?.isDraft) {
-        if (options.smart) assertReviewedBase();
         if (context.worker) {
           context.worker.promoting = true;
           context.checkpoint();
         }
-        assertAccepted();
         try {
           hub.ready(pr.number);
         } catch (error) {
@@ -644,13 +599,6 @@ async function mergePullRequest(context, checkedBase, head) {
         context.draft = false;
       }
       if (context.worker) openPullRequest(context);
-      if (options.smart) {
-        const latest = openPullRequest(context);
-        if (latest?.headRefOid !== head || latest.isDraft)
-          throw new Stop(NEEDS_WORK, 'The reviewed PR changed before merge');
-        assertReviewedBase();
-      }
-      assertAccepted();
       merge = hub.merge(pr.number, head);
     }
     const now = hub.view(pr.number);
@@ -696,15 +644,12 @@ function report(checks, review) {
   else say(`review: ${review.clean ? 'clean' : 'blocked'}, ${review.findings.length} finding(s)`);
   for (const { severity, path: file, line, message } of review.findings)
     console.log(`  ${severity} ${file}:${line} ${message}`);
-  if (review.hunter) say(`BugHunter: ${review.hunter}`);
   if (review.primaryBlocked) problems.push('the review found a critical or high problem');
-  if (review.hunter && review.hunter !== 'clean') problems.push(`BugHunter: ${review.hunter}`);
   if (!problems.length) return;
   if (checks.some(({ code, remote }) => remote && code === 78))
     throw new Stop(78, `not merged.\n${problems.join('\n')}`);
-  const hunterBlocked = review.hunter && !['clean', 'unavailable'].includes(review.hunter);
   const red = checks.some(({ code }) => code !== 0 && !NOT_RUN.has(code));
-  const code = red || review.primaryBlocked || hunterBlocked ? RED : NO_RESULT;
+  const code = red || review.primaryBlocked ? RED : NO_RESULT;
   throw new Stop(code, `not merged.\n${problems.join('\n')}`);
 }
 
@@ -742,10 +687,8 @@ function writeRepairMarker(marker, value) {
   fs.renameSync(tmp, marker);
 }
 
-function repair(context, base, head, checks, review, requiredFocus, repairs, previous, parentTree) {
-  const { root, branch, config, state, worker, checkpoint, rejectedTrees } = context;
-  // Failed checks can be transient. Only a review verdict rejects content for good.
-  const reviewRejected = review.primaryBlocked || (review.hunter && review.hunter !== 'clean');
+function repair(context, base, head, checks, review, requiredFocus, repairs, previous) {
+  const { root, branch, config, state, worker, checkpoint } = context;
   const { runProviderReview } = require('../review/pull-request');
   const { DEFAULT_FIX_TIMEOUT_MS } = require('../review/fix');
   const paths = ['.', ...config.skip.map((spec) => `:(top,exclude)${spec}`)];
@@ -810,9 +753,6 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
     for (const [file, text] of expected) fs.writeFileSync(path.join(dir, file), text);
     git(dir, ['add', '-u']);
     const tree = git(dir, ['write-tree']).out;
-    if (rejectedTrees?.has(tree) || context.unresolved?.has(tree) ||
-        context.sharedRejections?.has(tree))
-      throw new Stop(NEEDS_WORK, 'Repair would repeat a rejected tree');
     const changes = git(dir, ['diff', '-z', '--raw', '--no-renames', head, tree]).out.split('\0');
     if (changes.length !== 2 * expected.size + 1) return false;
     for (let i = 0; i < changes.length - 1; i += 2) {
@@ -826,16 +766,9 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
     const fixed = git(dir, ['rev-parse', 'HEAD']).out;
     if (git(dir, ['show', '-s', '--format=%T %P', fixed]).out !== `${tree} ${head}`) return false;
     assertUntouched(root, worker ? '' : branch, head);
-    if (context.smart && openPullRequest(context)?.headRefOid !== head)
-      throw new Stop(NEEDS_WORK, 'The PR head changed during repair');
     const marker = path.join(state, 'fix.log');
     // Keep the prior marker until HEAD proves the new repair was applied.
     const record = { fixed, repairs, retained: [...requiredFocus].map(focusKey), previous };
-    if (!reviewRejected) record.checksOnly = true;
-    if (context.smart) {
-      record.smart = true;
-      record.pr = context.smart.pr;
-    }
     writeRepairMarker(marker, { ...record, pendingAt: head });
     const priorCount = worker?.repairs ?? 0;
     // Charge a validated repair commit before applying it to the disposable
@@ -847,7 +780,6 @@ function repair(context, base, head, checks, review, requiredFocus, repairs, pre
     }
     try {
       git(root, ['merge', '--ff-only', fixed]);
-      if (reviewRejected) context.sharedRejections?.add(parentTree);
       writeRepairMarker(marker, record);
       if (worker) {
         delete worker.repairPending;
@@ -929,13 +861,12 @@ function handOver({ root, branch, base, baseRef, state, hub, options, slug }) {
   const args = [
     ...options.checks.flatMap((check) => ['--check', check]),
     ...(options.autofix ? ['--autofix'] : []),
-    ...(options.smart ? ['--smart'] : []),
     ...(options.reviewer ? ['--reviewer', options.reviewer] : []),
     ...(options.base ? ['--base', options.base] : [])
   ];
   spawn(process.execPath, [process.argv[1], 'land', '--background', ...args], {
     cwd: root,
-    env: { ...process.env, GUARDEX_REVIEW_BUG_HUNTER: '1' },
+    env: process.env,
     stdio: ['ignore', file, file],
     detached: true
   }).unref();
@@ -1080,7 +1011,7 @@ async function landBranch(options, cwd = process.cwd()) {
       );
     for (const check of focusedChecks({ root, config }, fork(), 'HEAD')) say(`focus: ${check}`);
     for (const check of config.checks) say(`check: ${check}`);
-    say(options.smart ? 'review: smart (parallel PR review with automatic repair)' : `review: ${config.reviewer}`);
+    say(`review: ${config.reviewer}`);
     return;
   }
   // New commits on a branch that was merged before never reach the base by themselves.
@@ -1176,7 +1107,7 @@ async function landBranch(options, cwd = process.cwd()) {
     const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks, assertHealthy,
       worker: options.worker, checkpoint: options.checkpoint };
     const configuredLimit = configList(root, 'landFixLimit').at(-1);
-    const limit = configuredLimit ?? (options.smart ? Infinity : 1);
+    const limit = configuredLimit ?? 1;
     if (options.autofix && configuredLimit !== undefined && !/^[123]$/.test(configuredLimit))
       throw new Stop(USAGE_ERROR, 'guardex.landFixLimit must be 1, 2 or 3');
     let used = options.worker?.repairs ?? 0;
@@ -1188,50 +1119,12 @@ async function landBranch(options, cwd = process.cwd()) {
     let history = record;
     let incompleteHead;
     const ancestors = new Set();
-    const rejectionMarker = path.join(state, 'rejected.log');
-    const parents = [];
-    if (options.smart) {
-      const saved = fs.existsSync(rejectionMarker) ? JSON.parse(fs.readFileSync(rejectionMarker, 'utf8')) : [];
-      const trees = Array.isArray(saved) ? saved : saved?.trees;
-      if (!Array.isArray(saved) && (!Number.isSafeInteger(saved?.pr) || saved.pr < 1))
-        throw new Stop(NEEDS_WORK, 'invalid rejected tree marker');
-      if (!Array.isArray(trees) || trees.some((tree) => typeof tree !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)))
-        throw new Stop(NEEDS_WORK, 'invalid rejected tree marker');
-      // Repaired parents cannot recur. An unresolved review can be retried
-      // after a failed fixer, but a later clean verdict alone cannot clear it.
-      context.rejectedTrees = new Set();
-      context.unresolved = new Set(trees);
-      if (saved.pr) context.previousRejections = require('../review/smart').rejectedTrees(common, saved.pr);
-      context.bindRejections = (number) => {
-        if (context.sharedRejections) {
-          if (context.rejectionPr !== number) throw new Stop(NEEDS_WORK, 'The smart review PR changed');
-          return;
-        }
-        context.rejectionPr = number;
-        context.sharedRejections = require('../review/smart').rejectedTrees(common, number);
-        // Legacy arrays belong to the first bound PR. Only discard another PR's entries.
-        if (saved.pr && saved.pr !== number) context.unresolved.clear();
-        for (const tree of context.unresolved) context.sharedRejections.add(tree);
-        context.rejectedTrees.clear();
-        let boundLegacy = false;
-        for (const parent of parents) {
-          if (parent.record.pr === undefined) {
-            parent.record.pr = saved.pr ?? number;
-            boundLegacy = true;
-          }
-          if (parent.record.pr !== number) continue;
-          context.rejectedTrees.add(parent.tree);
-          context.sharedRejections.add(parent.tree);
-        }
-        if (boundLegacy) writeRepairMarker(marker, history);
-      };
-    }
     let historySize = 0;
     while (record !== undefined) {
       if (!record || typeof record !== 'object' || !Array.isArray(record.retained))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
       const { fixed, retained, repairs = 1 } = record;
-      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > (record.smart === true ? MAX_SMART_REPAIRS : 3))
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(fixed) || !Number.isInteger(repairs) || repairs < 1 || repairs > (record.smart === true ? MAX_REPAIR_HISTORY : 3))
         throw new Stop(NEEDS_WORK, 'invalid repair marker');
       // HEAD can have been rewound after applying a pending repair. Keep
       // its marker for a later restore, but only charge reachable commits.
@@ -1258,13 +1151,6 @@ async function landBranch(options, cwd = process.cwd()) {
             git(root, ['cat-file', '-e', fixed], { allowFailure: true }).ok)
           throw new Stop(NEEDS_WORK, 'cannot establish the ancestry of the previous repair');
       }
-      // Older markers only identify the rejected tree through the repair's
-      // parent. A rewind changes the budget, but not that rejection.
-      if (context.rejectedTrees && record.checksOnly !== true && (ancestry.ok || (ancestry.status === 1 && !record.pendingAt))) {
-        const tree = git(root, ['rev-parse', fixed + '^1^{tree}']).out;
-        parents.push({ tree, record });
-        context.rejectedTrees.add(tree);
-      }
       if (ancestry.ok) {
         if (record === history && record.pendingAt) {
           delete record.pendingAt;
@@ -1285,26 +1171,6 @@ async function landBranch(options, cwd = process.cwd()) {
       const head = await bringUpToDate(context);
       // Not origin/main as it is now: another session may have fetched a newer one since the merge.
       const checkedBase = git(root, ['merge-base', baseRef, head]).out;
-      if (options.smart) {
-        let pr = openPullRequest(context);
-        if (!pr && !context.smart) {
-          hub.create({ base, branch, title: options.title, bodyFile: options.bodyFile,
-            fill: () => textOfCommits(root, baseRef, branch), draft: true });
-          pr = openPullRequest(context);
-        }
-        // GitHub can still show the previous head for a moment after a push.
-        for (let tries = 0; tries < 10 && pr && pr.headRefOid !== head; tries += 1) {
-          await wait(3_000);
-          pr = openPullRequest(context);
-        }
-        if (!pr || pr.headRefOid !== head || (context.smart && context.smart.pr !== pr.number))
-          throw new Stop(NO_RESULT, 'Smart review needs the same open PR at the pushed head');
-        context.bindRejections(pr.number);
-        // Keep the link even if review records a rejection but cannot publish its report.
-        writeRepairMarker(rejectionMarker, { pr: pr.number, trees: [...context.unresolved] });
-        context.smart = { pr: pr.number, expectedHeadSha: head, expectedBaseSha: checkedBase,
-          baseBranch: base, repairRound: used + 1 };
-      }
       say(
         `${branch} ${head.slice(0, 12)}: ${config.checks.length} check(s) and the review by ${config.reviewer}, logs in ${state}`
       );
@@ -1318,36 +1184,24 @@ async function landBranch(options, cwd = process.cwd()) {
           checkGroup(context, checkedBase, head, config.checks.filter((command) => !requiredFocus.has(command)), 'check')
         ]);
       }
-      const tree = options.smart && git(root, ['rev-parse', head + '^{tree}']).out;
-      if (options.smart && review.primaryBlocked) {
-        context.sharedRejections.add(tree);
-        context.unresolved.add(tree);
-        writeRepairMarker(rejectionMarker, { pr: context.rejectionPr, trees: [...context.unresolved] });
-      }
       try {
         report(checks, review);
       } catch (error) {
-        if (!options.autofix || !(used < Number(limit)) || (!options.smart && round === ROUNDS) || error.code !== RED || review.failed ||
-            review.hunter === 'unavailable' || checks.some(({ code }) => NOT_RUN.has(code))) throw error;
+        if (!options.autofix || !(used < Number(limit)) || round === ROUNDS || error.code !== RED || review.failed ||
+            checks.some(({ code }) => NOT_RUN.has(code))) throw error;
         assertUntouched(root, checkoutBranch, head);
-        const current = openPullRequest(context); // Also checks holds.
-        if (context.smart && current?.headRefOid !== head)
-          throw new Stop(NEEDS_WORK, 'The PR head changed before repair');
+        openPullRequest(context); // Checks holds.
         // A restored branch must retain its checks and budget. Bound growth
         // across rewrites without evicting any lineage or blocking manual fixes.
-        if (historySize >= MAX_SMART_REPAIRS || used >= MAX_SMART_REPAIRS)
+        if (historySize >= MAX_REPAIR_HISTORY || used >= MAX_REPAIR_HISTORY)
           throw new Stop(NEEDS_WORK, 'repair history full; fix manually and land without --autofix');
-        history = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, history, tree);
+        history = repair(context, checkedBase, head, checks, review, requiredFocus, used + 1, history);
         historySize++;
         if (!history) throw error;
-        context.rejectedTrees?.add(tree); // Stops a repair cycle in this run only.
         used++;
-        if (options.smart) round--; // A repair is not a base-movement retry.
         say('agent repaired the branch; checking the new commit from the start');
         continue;
       }
-      if (context.sharedRejections?.has(tree))
-        throw new Stop(NEEDS_WORK, 'A previous review rejected this content; a matching change is required');
       // What was checked is what gets merged, also when somebody went on in the worktree.
       assertUntouched(root, checkoutBranch, head);
       await enterMerge(head);
@@ -1357,7 +1211,6 @@ async function landBranch(options, cwd = process.cwd()) {
       if (!moved) {
         try {
           fs.rmSync(marker, { force: true });
-          fs.rmSync(rejectionMarker, { force: true });
         } catch {
           console.error('Merged, but could not remove repair marker: ' + marker);
         }
