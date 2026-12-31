@@ -418,7 +418,10 @@ test('add, drop and status keep the settings', (t) => {
   const it = setup(t, { repos: null });
   const added = ok(it.gx('add', 'Acme/Shop', '--gate', 'make gate'));
   assert.match(added, /gx\/gate/);
-  assert.match(added, /^gh-guard: gx batch writes .*or a script .*every merge is refused\.$/m);
+  assert.match(
+    added,
+    /^gh-guard: gx land and gx batch write .*or a script .*every merge is refused\.$/m
+  );
   ok(it.gx('add', 'acme/shop', '--status', 'ci/all'));
   ok(it.gx('add', 'acme/tools'));
   const read = () => JSON.parse(fs.readFileSync(it.settings, 'utf8'));

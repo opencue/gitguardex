@@ -339,6 +339,37 @@ test('a refusal says what is missing, the gate, who can merge, and that there is
     assert.match(text, part);
 });
 
+test('the default refusal names a way that works, and no merge after a command that merges by itself', () => {
+  const refused = (config, args = ['pr', 'merge', '7'], gate) => {
+    const it = world({ settings: () => ({ repos: { 'acme/shop': { gate } } }) });
+    const git = it.git;
+    it.git = (list) => (/^guardex\./.test(list[2]) ? (config[list[2]] ?? '') : git(list));
+    try {
+      guard(args, it);
+    } catch (error) {
+      return refusalText(error, it);
+    }
+  };
+  const byLabel = refused({});
+  assert.match(byLabel, /label gx-ready, .*gx batch --only 7$/m);
+  assert.match(refused({ 'guardex.batchLabel': 'good\n' }), /label good, /);
+  const byLand = refused({ 'guardex.landStatus': 'gx/gate\n' });
+  assert.match(byLand, /gx land$/m);
+  assert.doesNotMatch(byLand, /gx batch/);
+  // The settings of this folder say nothing about another repository.
+  const elsewhere = world({ origin: 'https://github.com/else/where.git' });
+  elsewhere.repos = chosenRepos(() => ({ repos: { 'acme/shop': {} } }));
+  const git = elsewhere.git;
+  elsewhere.git = (list) => (/^guardex\./.test(list[2]) ? 'x\n' : git(list));
+  assert.throws(
+    () => guard(['pr', 'merge', '7', '-R', 'acme/shop', '--auto'], elsewhere),
+    (error) => /label gx-ready, .*--only <number>/.test(refusalText(error, elsewhere))
+  );
+  for (const text of [byLabel, byLand, refused({}, undefined, 'gx batch')])
+    assert.doesNotMatch(text, /gh pr merge/);
+  assert.match(refused({}, undefined, 'make gate'), /make gate\n.*Then: {2}gh pr merge 7 /);
+});
+
 test('arguments of gx merge-guard', () => {
   assert.deepEqual(parseArgs(['add', 'a/b', '--status', 's', '--gate', 'make -j 2']).options, {
     ...{ slug: 'a/b', status: 's' },

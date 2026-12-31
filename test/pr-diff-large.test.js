@@ -183,6 +183,57 @@ test('a real binary file stays one line, beside a text file that attributes hide
   assert.match(diff, /\+new/);
 });
 
+test('only small files that show as binary are rendered as text; a large hidden text is, a large picture is not', (t) => {
+  const { clone, origin, save } = fixture(t);
+  git(origin, 'checkout', '-q', '--detach', 'refs/pull/7/head');
+  const big = 1024 * 1024 + 1;
+  fs.writeFileSync(path.join(origin, 'big.bin'), Buffer.alloc(big));
+  fs.writeFileSync(path.join(origin, 'small.bin'), Buffer.from([1, 0, 2]));
+  write(origin, 'large.txt', 'word\n'.repeat(big / 4));
+  fs.rmSync(path.join(origin, 'keep.txt'));
+  fs.symlinkSync('added.txt', path.join(origin, 'keep.txt'));
+  const head = commit(origin, 'binary');
+  git(origin, 'update-ref', 'refs/pull/7/head', head);
+  const view = JSON.parse(fs.readFileSync(process.env.FAKE_GH, 'utf8')).view;
+  save({ view: { ...view, headRefOid: head } });
+  write(clone, '.git/info/attributes', '*.txt -diff\n');
+  const texts = [];
+  const diff = localPrDiff(7, clone, (cmd, args, options) => {
+    if (args.includes('--text')) texts.push(args.slice(args.indexOf('--') + 1).join(' '));
+    return run(cmd, args, options);
+  });
+  assert.deepEqual(diff.match(/^Binary files .*$/gm), [
+    'Binary files /dev/null and b/big.bin differ',
+    'Binary files /dev/null and b/small.bin differ'
+  ]);
+  assert.match(diff, /^\+word$/m);
+  assert.match(diff, /^\+new$/m);
+  assert.match(diff, /^rename from moved\.txt$/m);
+  assert.equal(texts.length, 1);
+  assert.match(texts[0], /small\.bin/);
+  assert.doesNotMatch(texts[0], /big\.bin/);
+});
+
+test('a large binary that shows by itself does not excuse a hidden text file', (t) => {
+  const { origin, clone, state, save } = fixture(t);
+  write(origin, 'old.bin', Buffer.alloc(1024 * 1024 + 1));
+  const base = commit(origin, 'picture');
+  git(origin, 'checkout', '-qb', 'more');
+  fs.rmSync(path.join(origin, 'old.bin'));
+  write(clone, '.git/info/attributes', 'hidden.txt binary\n');
+  write(origin, 'hidden.txt', 'secret change\n');
+  const head = commit(origin, 'hide');
+  git(origin, 'update-ref', 'refs/pull/7/head', head);
+  git(origin, 'checkout', '-q', 'main');
+  save({ view: { ...state.view, baseRefOid: base, headRefOid: head } });
+  const diff = localPrDiff(7, clone, run);
+  assert.match(diff, /\+secret change/);
+  // As if git could not show the hidden one as text: the deleted picture is in the diff, it is no spare place.
+  const blind = (cmd, args, options) =>
+    args.includes('--text') ? { status: 0, stdout: '', stderr: '' } : run(cmd, args, options);
+  assert.throws(() => localPrDiff(7, clone, blind), /text files that git calls binary/);
+});
+
 test('an inherited GIT_DIR does not lead to another repository', (t) => {
   const { clone, origin } = fixture(t);
   const plain = localPrDiff(7, clone, run);

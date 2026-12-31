@@ -15,6 +15,8 @@ const { compactReviewPrompt } = require('../package/gitguardex/src/review/pull-r
 const GH = `#!/usr/bin/env node
 const fs = require('fs'); const { execFileSync } = require('child_process');
 const args = process.argv.slice(2); const file = process.env.FAKE_GH;
+// A look at the pull request is ended with the checks: finish first, or the lock stays for ever.
+process.on('SIGTERM', () => {});
 const lock = file + '.lock';
 const delay = new Int32Array(new SharedArrayBuffer(4));
 for (let i = 0; ; i++) {
@@ -38,7 +40,7 @@ if (process.env.CLAUDE_CODE_REMOTE === 'true') {
   const method = args.includes('-X') ? value('-X') : 'GET';
   const url = new URL('https://x/' + args.find((a) => a.startsWith('repos/')));
   const route = method + ' ' + url.pathname.replace('/repos/acme/shop/', '');
-  const body = args.includes('--input') ? JSON.parse(fs.readFileSync(0, 'utf8')) : {};
+  const body = args.includes('--input') ? JSON.parse(fs.readFileSync(0, 'utf8')) : Object.fromEntries(args.flatMap((arg, i) => (args[i - 1] === '-f' ? [arg.split('=')] : [])));
   const page = Number(url.searchParams.get('page') || 1);
   const show = (p) => ({
     number: p.number, state: p.state === 'OPEN' ? 'open' : 'closed', merged: p.state === 'MERGED',
