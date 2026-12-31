@@ -14,7 +14,7 @@ const {
   createFakeGhScript,
   defineSpawnSuite
 } = require('./helpers/install-test-helpers');
-const { discoverReposWithWorktrees } = require('../package/gitguardex/src/finish/discover-repos');
+const { discoverReposWithWorktrees, reportOrphans } = require('../package/gitguardex/src/finish/discover-repos');
 const { parseCleanupArgs } = require('../package/gitguardex/src/cli/args');
 
 function git(args, cwd) {
@@ -60,7 +60,8 @@ defineSpawnSuite('gx cleanup --discover', () => {
       fi\n`
     );
     const probe = path.join(root, 'pressure.cjs');
-    fs.writeFileSync(probe, `require('node:fs').statfsSync = dir => ({
+    fs.writeFileSync(probe, `Date.now = () => ${Date.now()};
+    require('node:fs').statfsSync = dir => ({
       bsize: 1e9, bavail: ${JSON.stringify(paths.slice(1))}.includes(dir) ? 5 : 50
     });`);
     const args = ['cleanup', '--discover', '--root', root, '--apply'];
@@ -80,15 +81,38 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.ok(fs.existsSync(paths[2]), timer.stdout);
     assert.match(timer.stdout, /Disk pressure: exact merged PR/);
     git(['branch', 'agent/branch-only', 'main'], repo);
-    const extra = runNodeWithEnv(args, root, {
+    const extraEnv = {
       ...env,
       GUARDEX_CLEANUP_TIMER: '1',
       GUARDEX_PRUNE_NOW_EPOCH: String(Math.floor(Date.now() / 1000) + 7200)
-    });
+    };
+    const extra = runNodeWithEnv(args, root, extraEnv);
     assert.equal(extra.status, 0, extra.stderr);
     assert.match(extra.stdout, /Skipping open-PR worktree/);
     for (const dir of [paths[0], paths[2], paths[3]]) assert.ok(fs.existsSync(dir), extra.stdout);
     git(['rev-parse', '--verify', 'agent/branch-only'], repo);
+
+    // Discovery sees worktree metadata, but Git cannot list this invalid repo.
+    const broken = path.join(root, 'broken');
+    fs.mkdirSync(path.join(broken, '.git', 'worktrees', 'lane'), { recursive: true });
+    const failed = runNodeWithEnv(args, root, extraEnv);
+    assert.equal(failed.status, 1, failed.stdout);
+    assert.match(failed.stderr, /git worktree list .* failed/);
+    assert.match(failed.stdout, /Summary: repos=2, failed=1/);
+    assert.match(failed.stdout, /Skipping open-PR worktree/);
+  });
+
+  test('orphan reporting keeps registered groups distinct from similarly named siblings', (t) => {
+    const repo = makeRepo(realRoot(), 'repo');
+    const root = path.join(repo, '.omx', 'agent-worktrees');
+    git(['worktree', 'add', '-q', '--detach', path.join(root, 'group', 'lane')], repo);
+    git(['worktree', 'add', '-q', '--detach', path.join(root, 'direct')], repo);
+    const orphan = path.join(root, 'gro');
+    fs.mkdirSync(orphan);
+    const log = t.mock.method(console, 'log', () => {});
+    reportOrphans(repo);
+    assert.equal(log.mock.callCount(), 1);
+    assert.ok(log.mock.calls[0].arguments[0].includes(JSON.stringify(orphan)));
   });
 
   test('reports unregistered agent directories even without linked lanes, never removes them', () => {

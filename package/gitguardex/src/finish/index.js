@@ -402,7 +402,7 @@ function runDiscoverCleanup(options, activeCwd) {
     let status = 1;
     try {
       const listing = schedule.scheduled
-        ? gitRun(repo, ['worktree', 'list', '--porcelain', '-z'], { allowFailure: true })
+        ? gitRun(repo, ['worktree', 'list', '--porcelain', '-z'], { allowFailure: !schedule.extra })
         : null;
       const { low, critical } = pressurePaths(listing?.status === 0 ? listing.stdout : '');
       if (schedule.extra && !low && !critical) continue;

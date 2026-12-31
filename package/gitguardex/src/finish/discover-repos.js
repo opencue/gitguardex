@@ -90,9 +90,10 @@ function reportOrphans(repo) {
     allowFailure: true
   });
   if (result.status !== 0 || !result.stdout.startsWith('worktree ')) return;
-  const registered = new Set(result.stdout.split('\0'));
+  const registered = result.stdout.split('\0').filter((field) => field.startsWith('worktree '));
   for (const dir of candidates) {
-    if (!registered.has('worktree ' + dir)) {
+    const entry = 'worktree ' + dir;
+    if (!registered.some((field) => field === entry || field.startsWith(entry + path.sep))) {
       console.log(`[gx] Possible orphan (kept, not registered): ${JSON.stringify(dir)}`);
     }
   }
