@@ -376,15 +376,9 @@ function buildPruneArgs(options) {
  */
 function runDiscoverCleanup(options, activeCwd) {
   const { discoverReposWithWorktrees, reportOrphans } = require('./discover-repos');
-  const { diskPressure } = require('./cleanup-timer');
-  const scheduled = process.env.GUARDEX_CLEANUP_TIMER === '1' && options.apply;
-  let roots = options.roots.length > 0 ? options.roots : [require('node:os').homedir()];
-  // Avoid a full home walk on healthy quarter-hour ticks.
-  const extra = scheduled && new Date().getMinutes() >= 15;
-  if (extra) {
-    roots = roots.filter((root) => diskPressure(root) !== 'normal');
-    if (!roots.length) return 0;
-  }
+  const { cleanupSchedule, pressurePaths } = require('./cleanup-timer');
+  const schedule = cleanupSchedule(options.apply);
+  const roots = options.roots.length > 0 ? options.roots : [require('node:os').homedir()];
   const dryRun = !options.apply;
   const args = buildPruneArgs({
     ...options,
@@ -392,6 +386,7 @@ function runDiscoverCleanup(options, activeCwd) {
     includeMergedLinkedWorktrees: true,
     keepRemote: true,
   });
+  if (schedule.scheduled) args.push('--preserve-open-prs');
 
   const repos = discoverReposWithWorktrees(roots, { maxDepth: options.maxDepth, onRepo: reportOrphans });
   console.log(
@@ -401,16 +396,23 @@ function runDiscoverCleanup(options, activeCwd) {
 
   const failed = [];
   for (const repo of repos) {
-    const pressure = scheduled ? diskPressure(repo) : 'normal';
-    if (extra && pressure === 'normal') continue;
-    console.log(`\n── ${repo}`);
-    if (pressure !== 'normal') console.log(`[gx] Disk pressure: ${pressure}; exact merged agent PR idle: ${pressure === 'critical' ? 1 : 15} min`);
     let status = 1;
     try {
+      const listing = schedule.scheduled
+        ? gitRun(repo, ['worktree', 'list', '--porcelain', '-z'], { allowFailure: true })
+        : null;
+      const { low, critical } = pressurePaths(listing?.status === 0 ? listing.stdout : '');
+      if (schedule.extra && !low && !critical) continue;
+      console.log(`\n── ${repo}`);
       status = runPackageAsset('worktreePrune', args, {
         cwd: repo,
         stdio: 'inherit',
-        env: { GUARDEX_PRUNE_ACTIVE_CWD: activeCwd, GUARDEX_PRUNE_DISCOVER: '1', GUARDEX_PRUNE_PRESSURE: pressure },
+        env: {
+          GUARDEX_PRUNE_ACTIVE_CWD: activeCwd,
+          GUARDEX_PRUNE_DISCOVER: '1',
+          GUARDEX_PRUNE_LOW: low,
+          GUARDEX_PRUNE_CRITICAL: critical,
+        },
       }).status;
     } catch (error) {
       console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
@@ -425,6 +427,7 @@ function runDiscoverCleanup(options, activeCwd) {
   if (dryRun && repos.length > 0) {
     console.log(`Nothing was removed. Run \`${SHORT_TOOL_NAME} cleanup --discover --apply\` (same roots) to prune.`);
   }
+  if (failed.length === 0) schedule.complete();
   return failed.length > 0 ? 1 : 0;
 }
 

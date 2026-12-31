@@ -41,6 +41,42 @@ function realRoot() {
 }
 
 defineSpawnSuite('gx cleanup --discover', () => {
+  test('scheduled discovery accelerates only the exact PR on the pressured mount', () => {
+    const root = realRoot();
+    const repo = makeRepo(root, 'repo');
+    const paths = ['healthy', 'critical'].map((name) => {
+      const dir = path.join(repo, '.omx', 'agent-worktrees', name);
+      git(['worktree', 'add', '-q', '-b', 'agent/' + name, dir, 'main'], repo);
+      return dir;
+    });
+    const tip = git(['rev-parse', 'HEAD'], repo).stdout.trim();
+    const { fakeBin } = createFakeGhScript(
+      `if [[ "$*" == *"--state merged"* ]]; then
+        echo "agent/healthy ${tip}"
+        echo "agent/critical ${tip}"
+      fi\n`
+    );
+    const probe = path.join(root, 'pressure.cjs');
+    fs.writeFileSync(probe, `require('node:fs').statfsSync = dir => ({
+      bsize: 1e9, bavail: dir === ${JSON.stringify(paths[1])} ? 5 : 50
+    });`);
+    const args = ['cleanup', '--discover', '--root', root, '--apply'];
+    const env = {
+      GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+      GUARDEX_PRUNE_NOW_EPOCH: String(Math.floor(Date.now() / 1000) + 300),
+      NODE_OPTIONS: '--require=' + JSON.stringify(probe),
+      CACHE_DIRECTORY: root
+    };
+    const manual = runNodeWithEnv(args, root, env);
+    assert.equal(manual.status, 0, manual.stderr);
+    assert.ok(paths.every((dir) => fs.existsSync(dir)), manual.stdout);
+    const timer = runNodeWithEnv(args, root, { ...env, GUARDEX_CLEANUP_TIMER: '1' });
+    assert.equal(timer.status, 0, timer.stderr);
+    assert.ok(fs.existsSync(paths[0]), timer.stdout);
+    assert.ok(!fs.existsSync(paths[1]), timer.stdout);
+    assert.match(timer.stdout, /Disk pressure: exact merged PR/);
+  });
+
   test('reports unregistered agent directories even without linked lanes, never removes them', () => {
     const root = realRoot();
     const repo = makeRepo(root, 'repo');

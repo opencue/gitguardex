@@ -72,25 +72,35 @@ defineSpawnSuite('agent-worktree-prune — merged PR worktrees', () => {
     const branch = 'agent/test/pressure';
     const wt = makeWorktree(repo, branch);
     const other = makeWorktree(repo, 'agent/test/not-a-pr');
+    const reused = makeWorktree(repo, 'agent/test/reused');
+    const bare = 'agent/test/branch-only';
+    assert.equal(runHumanCmd('git', ['branch', bare], repo).status, 0);
     const tip = runHumanCmd('git', ['rev-parse', 'HEAD'], wt).stdout.trim();
     const { fakeBin } = createFakeGhScript(
-      `if [[ "$*" == *"--state merged"* ]]; then echo '${branch} ${tip}'; fi\n`,
+      `if [[ "$*" == *"--state merged"* ]]; then
+        echo '${branch} ${tip}'
+        echo '${bare} ${tip}'
+        echo 'agent/test/reused ${'a'.repeat(40)}'
+      fi\n`,
     );
-    function sweep(level) {
+    function sweep(level, seconds = 300) {
       const res = runWorktreePrune(
         ['--base', 'main', '--include-pr-merged', '--idle-minutes', '60', '--delete-branches'],
         repo,
         {
           GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
-          GUARDEX_PRUNE_NOW_EPOCH: String(Math.floor(Date.now() / 1000) + 300),
+          GUARDEX_PRUNE_NOW_EPOCH: String(Math.floor(Date.now() / 1000) + seconds),
           GUARDEX_PRUNE_DISCOVER: '1',
-          GUARDEX_PRUNE_PRESSURE: level,
+          [`GUARDEX_PRUNE_${level.toUpperCase()}`]: [wt, other, reused].join('\n'),
         },
       );
       assert.equal(res.status, 0, res.stderr || res.stdout);
       assert.ok(fs.existsSync(other), res.stdout);
+      assert.ok(fs.existsSync(reused), res.stdout);
+      assert.equal(runHumanCmd('git', ['rev-parse', '--verify', bare], repo).status, 0);
       return res.stdout;
     }
+    assert.match(sweep('critical', 0), /idle=\d+s < 60s/);
     assert.match(sweep('low'), /idle=\d+s < 900s/);
     fs.writeFileSync(path.join(wt, 'local-work'), 'keep');
     assert.match(sweep('critical'), /Skipping dirty worktree/);

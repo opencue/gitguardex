@@ -1403,14 +1403,18 @@ branch_idle_gate() {
     idle_age=0
   fi
   # Never accelerate branch-only deletion, a reused PR branch or plain ancestry.
-  local required="$IDLE_SECONDS"
+  local required="$IDLE_SECONDS" grace=0
   if [[ "$idle_age" -lt "$required" && "${GUARDEX_PRUNE_DISCOVER:-}" == 1 &&
-        "${GUARDEX_PRUNE_PRESSURE:-normal}" =~ ^(low|critical)$ &&
-        "$reason" =~ ^merged-agent-(pr|branch)$ && -n "$wt" ]] &&
-      branch_is_exact_merged_pr_head "$branch"; then
-    local grace=900
-    if [[ "$GUARDEX_PRUNE_PRESSURE" == critical ]]; then grace=60; fi
-    if [[ "$grace" -lt "$required" ]]; then required="$grace"; fi
+        "$reason" =~ ^merged-agent-(pr|branch)$ && -n "$wt" && "$wt" != *$'\n'* ]]; then
+    if [[ $'\n'"${GUARDEX_PRUNE_CRITICAL:-}"$'\n' == *$'\n'"$wt"$'\n'* ]]; then
+      grace=60
+    elif [[ $'\n'"${GUARDEX_PRUNE_LOW:-}"$'\n' == *$'\n'"$wt"$'\n'* ]]; then
+      grace=900
+    fi
+    if (( grace > 0 && grace < required )) && branch_is_exact_merged_pr_head "$branch"; then
+      required="$grace"
+      echo "[agent-worktree-prune] Disk pressure: exact merged PR, idle gate ${required}s: ${wt}"
+    fi
   fi
   if [[ "$idle_age" -lt "$required" ]]; then
     skipped_recent=$((skipped_recent + 1))

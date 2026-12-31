@@ -9,6 +9,8 @@ const path = require('node:path');
 const {
   installCleanupTimer,
   diskPressure,
+  cleanupSchedule,
+  pressurePaths,
   uninstallCleanupTimer,
   cleanupTimerCommand
 } = require('../package/gitguardex/src/finish/cleanup-timer');
@@ -20,7 +22,42 @@ test('pressure uses available bytes and fails closed on a probe error', () => {
   assert.equal(pressure(10000000), 'low');
   assert.equal(pressure(9999999), 'critical');
   assert.equal(pressure(-1), 'normal');
-  assert.equal(diskPressure('/', () => { throw new Error('inaccessible'); }), 'normal');
+  assert.equal(
+    diskPressure('/', () => {
+      throw new Error('inaccessible');
+    }),
+    'normal'
+  );
+});
+
+test('only completed full timer sweeps suppress healthy retries, not delayed hourly runs', (t) => {
+  const { home } = harness(t);
+  const env = { GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: home };
+  const late = Date.UTC(2026, 11, 31, 10, 35);
+  assert.equal(cleanupSchedule(false, env, late).scheduled, false);
+  assert.equal(cleanupSchedule(true, {}, late).scheduled, false);
+  const full = cleanupSchedule(true, env, late);
+  assert.equal(full.extra, false);
+  full.complete();
+  assert.equal(cleanupSchedule(true, env, late + 600000).extra, true);
+  assert.equal(cleanupSchedule(true, env, late + 3600000).extra, false);
+});
+
+test('pressure follows linked paths, not their parent filesystem', () => {
+  const listing = [
+    'worktree /healthy',
+    'HEAD abc',
+    'worktree /mnt/low space',
+    'worktree /critical',
+    'worktree /line\nbreak'
+  ].join('\0');
+  const probe = (dir) =>
+    diskPressure(dir, () => ({
+      bavail: dir === '/healthy' ? 50 : dir === '/critical' ? 5 : 20,
+      bsize: 1e9
+    }));
+  assert.deepEqual(pressurePaths(listing, probe), { low: '/mnt/low space', critical: '/critical' });
+  assert.deepEqual(pressurePaths('worktree /healthy', probe), { low: '', critical: '' });
 });
 
 function harness(t) {

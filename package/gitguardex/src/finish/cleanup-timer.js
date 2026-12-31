@@ -23,6 +23,54 @@ function diskPressure(dir, statfs = fs.statfsSync) {
   return 'normal';
 }
 
+// Persistent timers can fire late. Only skip an ordinary sweep if one actually
+// completed in this hour. The cache is private to the systemd user unit.
+function cleanupSchedule(apply, env = process.env, now = Date.now()) {
+  const scheduled = apply && env.GUARDEX_CLEANUP_TIMER === '1';
+  const stamp = scheduled && env.CACHE_DIRECTORY && path.join(env.CACHE_DIRECTORY, 'last-full');
+  let extra = false;
+  if (stamp) {
+    try {
+      const last = fs.lstatSync(stamp);
+      extra = last.isDirectory() && Math.floor(last.mtimeMs / 36e5) === Math.floor(now / 36e5);
+    } catch {
+      // First tick after install or cache eviction.
+    }
+  }
+  return {
+    scheduled,
+    extra,
+    complete() {
+      if (!stamp || extra) return;
+      try {
+        fs.mkdirSync(stamp, { recursive: true });
+        fs.lutimesSync(stamp, new Date(now), new Date(now));
+      } catch {
+        console.warn('[gx] Could not record full cleanup; next sweep will run normally.');
+      }
+    }
+  };
+}
+
+// Only send exact paths, not a repo-wide override: worktrees can live on
+// different mounts. Newline paths and oversized lists keep the ordinary grace.
+function pressurePaths(listing, probe = diskPressure) {
+  const low = [];
+  const critical = [];
+  let size = 0;
+  for (const field of listing.split('\0')) {
+    if (!field.startsWith('worktree ')) continue;
+    const dir = field.slice(9);
+    if (!path.isAbsolute(dir) || dir.includes('\n')) continue;
+    const level = probe(dir);
+    if (level === 'normal') continue;
+    size += Buffer.byteLength(dir) + 1;
+    if (size > 60000) break;
+    (level === 'critical' ? critical : low).push(dir);
+  }
+  return { low: low.join('\n'), critical: critical.join('\n') };
+}
+
 const systemctlUser = (...args) =>
   spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8', timeout: 10000 });
 
@@ -58,6 +106,7 @@ function cleanupUnits({
       'Nice=10',
       'IOSchedulingClass=idle',
       'Environment=GUARDEX_CLEANUP_TIMER=1',
+      'CacheDirectory=gx-worktree-cleanup',
       // gh (merged-PR detection) and git must resolve as they do in the shell that installed the timer.
       // Environment= expands specifiers (%) but not $, so only % is escaped here.
       `Environment=${JSON.stringify(`PATH=${envPath}`).replace(/%/g, '%%')}`,
@@ -178,6 +227,8 @@ function cleanupTimerCommand(rawArgs, deps = {}) {
 }
 
 module.exports = {
+  cleanupSchedule,
+  pressurePaths,
   diskPressure,
   UNIT,
   cleanupUnits,
