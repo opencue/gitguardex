@@ -1387,3 +1387,47 @@ test('a concurrent blocker discovered on the READY reread survives report remova
   fs.unlinkSync(file);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('a seal alone cannot approve a later identical publication', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const stat = fs.fstatSync;
+  t.mock.method(fs, 'fstatSync', (fd, opts) =>
+    opts?.bigint ? { dev: 1n, ino: 2n, ctimeNs: 3n, mtimeNs: 4n } : stat(fd, opts)
+  );
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 1000);
+  writeIncident(dir, { status: 'READY' });
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to.endsWith('.resolved')) throw new Error('interrupted');
+    return rename(from, to);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  Date.now.mock.mockImplementation(() => now);
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 1000);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('restore only acknowledgements covered by the original committed seal', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir, { updatedAt: Date.now() - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  const id = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  cleanup(path.join(cache, 'gitguardex', 'health-' + id));
+  const folder = path.join(dir, 'observed');
+  const ack = fs.readdirSync(folder).find((name) => name.endsWith('.blocked.resolved'));
+  fs.unlinkSync(path.join(folder, ack));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  assert.ok(fs.existsSync(path.join(folder, ack)));
+});

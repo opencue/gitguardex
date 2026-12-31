@@ -238,6 +238,7 @@ function scan(dir, base) {
   const ready = [];
   const blockers = new Set();
   const acknowledgements = new Set();
+  const seals = new Map();
   let newest = 0;
 
   for (const name of directory(dir) ? fs.readdirSync(dir) : []) {
@@ -288,6 +289,17 @@ function scan(dir, base) {
             /* expired regardless of cleanup */
           }
         } else if (match[3] === '.coverage' || match[3]?.endsWith('.first')) {
+          if (match[1] === base && match[3] === '.coverage' && fs.lstatSync(file).isFile()) {
+            const entries = JSON.parse(fs.readFileSync(file, 'utf8'));
+            if (!Array.isArray(entries)) throw new Error('Invalid coverage');
+            const prior = seals.get(time);
+            if (
+              prior &&
+              (prior.size !== entries.length || entries.some((name) => !prior.has(name)))
+            )
+              throw new Error('Conflicting coverage');
+            seals.set(time, new Set(entries));
+          }
           continue;
         } else if (match[4]) {
           if (match[1] === base && match[3] === '.ready') rejected.add(time);
@@ -327,7 +339,7 @@ function scan(dir, base) {
       incomplete = true;
     }
   }
-  return { newest, ready, rejected, incomplete, blockers, acknowledgements };
+  return { newest, ready, rejected, incomplete, blockers, acknowledgements, seals };
 }
 
 // Bind the first validation to an immutable set before any per-blocker
@@ -384,19 +396,54 @@ function sealCoverage(dir, base, time, blockers) {
 
 // Without flock, use per-process tickets instead of a lock that can be
 // orphaned on crash. A chooser is visible before it picks its position.
+function ticketOwner(pid) {
+  let start;
+  if (process.platform === 'linux') {
+    const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
+    start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  } else if (process.platform === 'win32') {
+    const shell = path.join(
+      process.env.SystemRoot,
+      'System32',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe'
+    );
+    start = require('node:child_process').execFileSync(
+      shell,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '(Get-Process -Id ' + Number(pid) + ').StartTime.Ticks'
+      ],
+      { timeout: 3000 }
+    );
+  } else {
+    start = require('node:child_process').execFileSync(
+      '/bin/ps',
+      ['-p', String(pid), '-o', 'lstart='],
+      { timeout: 3000, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }
+    );
+  }
+  return require('node:crypto').createHash('sha256').update(start).digest('hex');
+}
+
 function withTicket(run) {
   const root = path.join(os.homedir(), '.gx-main-health-tickets');
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   if (!directory(root)) throw new Error('Invalid ticket directory');
-  const id = process.pid + '-' + require('node:crypto').randomUUID();
+  const id =
+    process.pid + '-' + ticketOwner(process.pid) + '-' + require('node:crypto').randomUUID();
   const others = () =>
     fs.readdirSync(root).flatMap((name) => {
       const m = /^(\d+)-([a-f0-9-]+)\.(\d+)$/.exec(name);
       if (!m || name.startsWith(id + '.')) return [];
       try {
         process.kill(Number(m[1]), 0);
+        if (!m[2].startsWith(ticketOwner(Number(m[1])) + '-')) return [];
       } catch (error) {
-        if (error.code === 'ESRCH') return [];
+        if (error.code === 'ESRCH' || error.code === 'ENOENT') return [];
         throw error;
       }
       return [{ id: name.split('.')[0], ticket: Number(m[3]) }];
@@ -486,7 +533,11 @@ function inspectIncident(
     if (now - blockerTime(dir, record, now) <= FRESH_MS) return undefined;
     record = null;
   }
-  const { newest, ready, rejected, incomplete, blockers, acknowledgements } = scan(dir, base);
+  const { newest, ready, rejected, incomplete, blockers, acknowledgements, seals } = scan(
+    dir,
+    base
+  );
+  for (const time of rejected) persist(dir, base + '.' + time + '.ready.rejected');
   if (record === undefined) return undefined;
   if (incomplete) {
     // A hidden store can contain a previous approval of this same coarse
@@ -509,7 +560,7 @@ function inspectIncident(
   const ack = (time, blocked) => base + '.' + time + '.' + blocked + '.resolved';
   let resolved = 0;
   // Interrupted publications may already have written acknowledgements.
-  const candidates = new Set(ready);
+  const candidates = new Set([...ready, ...seals.keys()]);
   for (const name of acknowledgements) candidates.add(Number(name.split('.')[1]));
   for (const time of candidates) {
     if (rejected.has(time)) continue;
@@ -518,16 +569,24 @@ function inspectIncident(
     if (
       active(record, base) &&
       time > record.updatedAt &&
-      acknowledgements.has(
-        ack(time, record.updatedAt + '.' + identity(record, record[publication]) + '.blocked')
-      )
+      (seals
+        .get(time)
+        ?.has(record.updatedAt + '.' + identity(record, record[publication]) + '.blocked') ||
+        acknowledgements.has(
+          ack(time, record.updatedAt + '.' + identity(record, record[publication]) + '.blocked')
+        ))
     ) {
       persist(dir, base + '.' + time + '.ready.rejected');
       continue;
     }
+    const sealed = seals.has(time) && sealCoverage(dir, base, time, blockers);
     if (!ready.includes(time) || time > now || time <= newest) continue;
-    if ([...blockers].every((at) => acknowledgements.has(ack(time, at))))
+    if (sealed || [...blockers].every((at) => acknowledgements.has(ack(time, at)))) {
+      // Restore only the original, sealed decision, never a broader approval.
+      for (const at of blockers) persist(dir, ack(time, at));
+      remember(dir, { base, status: 'READY', updatedAt: time });
       resolved = Math.max(resolved, time);
+    }
   }
   if (
     !active(record, base) &&
