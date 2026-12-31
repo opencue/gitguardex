@@ -3,8 +3,9 @@
 // What `gx land` asks of GitHub, in two ways with the same answers. The porcelain of gh (`gh pr ...`)
 // speaks GraphQL, and a Claude Code cloud session refuses that: there the same goes over REST.
 
-const { spawnSync } = require('node:child_process');
+const { execFile, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const { promisify } = require('node:util');
 const { GH_BIN } = require('../context');
 
 const PAGE = 100;
@@ -115,15 +116,20 @@ function rest(root, slug, worker) {
         : fill();
       send('POST', 'pulls', { base, head: branch, ...text, ...(draft ? { draft: true } : {}) });
     },
-    ready: worker ? (number) => send('POST', `pulls/${number}/ccr/ready_for_review`, {}) : undefined,
+    ready: worker
+      ? (number) => send('POST', `pulls/${number}/ccr/ready_for_review`, {})
+      : undefined,
     comment: (number, body) => send('POST', `issues/${number}/comments`, { body }),
     disableAutoMerge: (number) =>
       gh(root, ['api', '-X', 'DELETE', `${repo}/pulls/${number}/ccr/auto_merge`]),
+    // As fields: gx merge-guard reads the commit from them, not from an input.
     merge: (number, head) =>
-      send(
-        'PUT',
-        `pulls/${number}/merge`,
-        { merge_method: 'squash', sha: head },
+      gh(
+        root,
+        [
+          ...['api', '-X', 'PUT', `${repo}/pulls/${number}/merge`],
+          ...['-f', 'merge_method=squash', '-f', `sha=${head}`]
+        ],
         { allowFailure: true }
       ),
     view(number) {
@@ -152,6 +158,24 @@ function rest(root, slug, worker) {
 const inCloudSession = () => process.env.CLAUDE_CODE_REMOTE === 'true';
 
 /** The GitHub of one repository, by the way that works where this runs. */
-const github = (root, slug, worker) => (inCloudSession() ? rest : porcelain)(root, slug, worker);
+const github = (root, slug, worker) => ({
+  ...(inCloudSession() ? rest : porcelain)(root, slug, worker),
+  api: (args, input) => gh(root, ['api', ...args], { input }).out,
+  /** Like `view`, but without holding up the process: for a look while the checks run. */
+  async look(number, signal) {
+    const args = ['api', `repos/${slug}/pulls/${number}`];
+    const options = { cwd: root, signal, timeout: 30_000, maxBuffer: 64 * 1024 * 1024 };
+    const { stdout } = await promisify(execFile)(GH_BIN, args, options);
+    const pr = JSON.parse(stdout);
+    if (!pr.head?.sha || !['open', 'closed'].includes(pr.state)) throw new Error('no pull request');
+    return {
+      merged: Boolean(pr.merged),
+      closed: pr.state === 'closed',
+      headRefOid: pr.head.sha,
+      url: pr.html_url,
+      commit: pr.merge_commit_sha
+    };
+  }
+});
 
 module.exports = { github, inCloudSession };

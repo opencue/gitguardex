@@ -20,7 +20,7 @@ const USAGE = `Usage: gx merge-guard <command>
   status [--json]
   add <owner/name> [--status <name>] [--gate <command>]
   drop <owner/name>
-gx batch writes the status, or a script of the repository; without one of them every merge is refused.`;
+gx land and gx batch write the status, or a script of the repository; without one of them every merge is refused.`;
 const HOME = '.gx-merge-guard';
 
 const say = (text) => console.log(`gh-guard: ${text}`);
@@ -363,7 +363,7 @@ function add({ slug, status, gate }) {
     repos[name] = entry;
     say(`${name}: a merge needs a green ${entry.context} on its newest commit.`);
     say(
-      'gx batch writes that status, or a script of the repository; without one of them every merge is refused.'
+      'gx land and gx batch write that status, or a script of the repository; without one of them every merge is refused.'
     );
   });
   if (!inspect().active) say('the guard itself is not active yet:  gx merge-guard install');

@@ -12,6 +12,8 @@
 //   guardex.landReviewer    codex or claude (without it codex, in a Claude Code cloud session claude)
 //   guardex.landReviewSkip  generated files the review leaves out
 //   guardex.landReviewRules a file of the base with the project's rules for the reviewer
+//   guardex.landStatus      the name of a commit status: the result of the checks, on GitHub (see proof.js).
+//                           The settings of gx merge-guard for the repository go first.
 
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
@@ -22,6 +24,8 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { currentBranchName, readProtectedBranches, resolveBaseBranch } = require('../git');
 const { github, inCloudSession } = require('./github');
 const cloud = require('./cloud');
+const { contextOf, readProof, writeProof } = require('./proof');
+const { readSettings, settingsFile } = require('../merge-guard/decide');
 const { readTickets, takeTicket } = require('./queue');
 const { waitForMainHealth, mainBlocked } = require('./main-health');
 const { heavyInvocation, remoteOnly } = require('../heavy');
@@ -35,6 +39,8 @@ const NEEDS_WORK = 3;
 const NO_RESULT = 96;
 /** A check that ends with one of these did not run to its end. */
 const NOT_RUN = new Set([75, NO_RESULT]);
+/** These and a signal (above 128) say nothing about the commit. */
+const UNPROVEN = new Set([...NOT_RUN, 78, 124]);
 const ROUNDS = 5;
 /** Markers of the former --smart mode can hold this many. */
 const MAX_REPAIR_HISTORY = 64;
@@ -52,7 +58,7 @@ class Stop extends Error {
 }
 
 const say = (text) => console.log(`[gx land] ${text}`);
-const wait = (ms) => sleep(Number(process.env.GUARDEX_LAND_POLL_MS) || ms);
+const wait = (ms, signal) => sleep(Number(process.env.GUARDEX_LAND_POLL_MS) || ms, undefined, { signal });
 
 function parseArgs(args) {
   const options = { checks: [] };
@@ -152,6 +158,10 @@ function settings(root, options) {
 /** Children get a process group, so a stopped `gx land` leaves no check running. */
 const running = new Set();
 let stopping = false;
+/** A signal ends the process: then no further attempt begins. */
+let exiting = false;
+/** Ends the looks at the pull request while the checks run. */
+let watching;
 function killAll(signal = 'SIGTERM') {
   for (const child of running) {
     try {
@@ -165,6 +175,7 @@ function killAll(signal = 'SIGTERM') {
 
 /** Runs a command into a log and gives its own exit code; a signal or a failed start is no result. */
 function execute(command, args, { cwd, log, env }) {
+  if (stopping) return Promise.resolve(NO_RESULT);
   return new Promise((resolve) => {
     const file = fs.openSync(log, 'a');
     const child = spawn(command, args, {
@@ -263,6 +274,8 @@ async function runCheck(root, base, head, command, log) {
         }
       }
     }
+    // Whatever a stopped check ends with, it is no result.
+    if (stopping) code = NO_RESULT;
     if (stopping || !NOT_RUN.has(code) || attempt === CHECK_TRIES)
       return { command, code, log, remote: call.command !== 'bash' };
     say(`no result yet (exit ${code}), again: ${command}`);
@@ -459,7 +472,7 @@ async function bringUpToDate(context) {
   const { root, branch, baseRef, base, config, serial, state } = context;
   const checkoutBranch = context.worker ? '' : branch;
   assertUntouched(root, checkoutBranch);
-  openPullRequest(context);
+  context.existing = openPullRequest(context);
   fetchBase(root, base);
   context.assertHealthy();
   assertUntouched(root, checkoutBranch);
@@ -548,6 +561,101 @@ async function assertGoing() {
   if (stopping) throw new Stop(NO_RESULT, 'stopped');
 }
 
+/**
+ * The name of the status, as gx ready finds it: the one gx merge-guard has for the repository, else
+ * guardex.landStatus of this clone. Without both it is undefined.
+ */
+function statusName(root, slug) {
+  let repos;
+  try {
+    ({ repos } = readSettings());
+  } catch (error) {
+    throw new Stop(USAGE_ERROR, `${settingsFile()} cannot be read (${error.message}). Repair it first.`);
+  }
+  const chosen = Object.entries(repos).find(([name]) => name.toLowerCase() === slug.toLowerCase());
+  return chosen ? contextOf(chosen[1].context) : configList(root, 'landStatus').at(-1)?.trim() || undefined;
+}
+
+/** Writes the result of the checks of `head` to GitHub, if there is a name for the status. */
+function prove(context, head, state, description) {
+  const { hub, slug, status: name } = context;
+  if (!name || (state === 'success' && context.proven === head)) return;
+  const proof = { slug, sha: head, context: name };
+  let before;
+  try {
+    if (state === 'success') before = readProof(hub.api, proof)?.state;
+  } catch {
+    // Then it is written once more.
+  }
+  try {
+    if (before !== 'success') writeProof(hub.api, { ...proof, state, description });
+    context.proven = state === 'success' ? head : undefined;
+    context.unproven = undefined;
+  } catch (error) {
+    const why = `the status "${name}" could not be written: ${error.message}`;
+    if (!context.warned) say(why);
+    context.warned = true;
+    context.unproven = why;
+  }
+}
+
+/** A check that ended red goes on GitHub by its name. Its output may hold what does not belong there. */
+async function proveRed(context, head, checks) {
+  await sleep(0);
+  const red = checks.find(({ code }) => code !== 0 && code <= 128 && !UNPROVEN.has(code));
+  if (!red || stopping) return;
+  try {
+    assertUntouched(context.root, context.worker ? '' : context.branch, head);
+  } catch {
+    return; // Somebody went on in the worktree: what ran was not exactly this commit.
+  }
+  const command = red.command.replaceAll(context.root, '.').replaceAll(os.homedir(), '~');
+  prove(context, head, 'failure', `failed: ${command}`);
+}
+
+/** The commit of a merged pull request, once it really is on the base. */
+function assertOnBase({ root, base, baseRef }, { url, commit }) {
+  fetchBase(root, base);
+  if (!commit || !git(root, ['merge-base', '--is-ancestor', commit, baseRef], { allowFailure: true }).ok)
+    throw new Stop(RED, `GitHub says ${url} is merged, but it is not on ${base}`);
+  return commit;
+}
+
+/**
+ * Runs `work` and looks once a minute whether the open pull request still waits for it. Gives {gone}
+ * when it was merged or closed, or its head moved: then the children were ended. No answer is no reason.
+ */
+async function whileWanted({ hub, existing }, head, endChildren, work) {
+  if (!existing) return { result: await work() };
+  const { signal } = (watching = new AbortController());
+  let gone;
+  const watch = async () => {
+    // For a moment after the push GitHub can still show the head from before.
+    let before = existing.headRefOid;
+    while (!signal.aborted) {
+      let now;
+      try {
+        await wait(60_000, signal);
+        now = await hub.look(existing.number, signal);
+      } catch {
+        continue;
+      }
+      if (signal.aborted) return;
+      if (now.headRefOid === head) before = head;
+      if (!now.closed && [head, before].includes(now.headRefOid)) continue;
+      gone = now;
+      await endChildren();
+    }
+  };
+  const looking = watch();
+  const [done] = await Promise.allSettled([work()]);
+  watching.abort();
+  await looking;
+  if (gone) return { gone };
+  if (done.status === 'rejected') throw done.reason;
+  return { result: done.value };
+}
+
 /** What the base changed since the checks in the files of this branch, or in the ones that take turns. */
 function movedUnder({ root, base, baseRef, config, serial, assertHealthy }, checkedBase, head) {
   fetchBase(root, base);
@@ -596,6 +704,8 @@ async function mergePullRequest(context, checkedBase, head) {
         }
         context.draft = false;
       }
+      prove(context, head, 'success', 'gx land: every check passed');
+      // The last look at the pull request stays right before the merge.
       if (context.worker) openPullRequest(context);
       merge = hub.merge(pr.number, head);
     }
@@ -603,13 +713,7 @@ async function mergePullRequest(context, checkedBase, head) {
     if (now.state === 'MERGED') {
       if (now.headRefOid !== head)
         throw new Stop(RED, `${pr.url} was merged by somebody else with other commits`);
-      fetchBase(root, base);
-      const { commit } = now;
-      const onBase =
-        commit &&
-        git(root, ['merge-base', '--is-ancestor', commit, baseRef], { allowFailure: true }).ok;
-      if (!onBase) throw new Stop(RED, `GitHub says ${pr.url} is merged, but it is not on ${base}`);
-      return { url: pr.url, commit };
+      return { url: pr.url, commit: assertOnBase(context, { url: pr.url, commit: now.commit }) };
     }
     if (now.state === 'CLOSED') throw new Stop(RED, `${pr.url} was closed, not merged`);
     // The base can require checks on GitHub.
@@ -626,7 +730,11 @@ async function mergePullRequest(context, checkedBase, head) {
     else refused += 1;
     if (asked === 24)
       throw new Stop(NO_RESULT, `${pr.url} is accepted but not merged yet; look at it on GitHub`);
-    if (refused === 4) throw new Stop(RED, `${pr.url} is open, not merged: ${merge.err}`);
+    if (refused === 4)
+      throw new Stop(
+        RED,
+        `${pr.url} is open, not merged: ${[merge.err, context.unproven].filter(Boolean).join('\n')}`
+      );
     await wait(5_000);
   }
 }
@@ -852,7 +960,8 @@ function handOver({ root, branch, base, baseRef, state, hub, options, slug }) {
     const head = git(root, ['rev-parse', 'HEAD']).out;
     if (!pr.isDraft || pr.headRefOid !== head)
       throw new Stop(NEEDS_WORK, 'cloud handoff requires a draft at the pushed head; publish changes to existing drafts explicitly');
-    cloud.submit(options.destination, { repo: slug, branch, base, head, number: pr.number, autofix: !!options.autofix });
+    cloud.submit(options.destination, { repo: slug, branch, base, head, number: pr.number, autofix: !!options.autofix,
+      status: statusName(root, slug) });
     say(`${pr.url} queued on the server at ${head.slice(0, 12)}; no local worker started`);
     return;
   }
@@ -982,6 +1091,7 @@ async function landBranch(options, cwd = process.cwd()) {
     git(root, ['config', '--get', 'remote.origin.url'], { allowFailure: true }).out
   );
   if (!slug) throw new Stop(USAGE_ERROR, 'origin is not a GitHub repository.');
+  const status = statusName(root, slug) || options.status;
   if (options.bodyFile) options.bodyFile = path.resolve(options.bodyFile);
   if (options.bodyFile && !(options.title && fs.existsSync(options.bodyFile)))
     throw new Stop(USAGE_ERROR, '--body-file needs an existing file and --title');
@@ -1042,27 +1152,10 @@ async function landBranch(options, cwd = process.cwd()) {
   }
   // Wait outside the queue so the repair can land. This never approves a PR:
   // bringUpToDate fetches again and all normal checks still apply.
-  // This state channel is published only by the Haszno main monitor.
-  const monitored = base === 'main' && slug.toLowerCase() === 'haszno-labs/haszno';
-  const tip = () => git(root, ['rev-parse', '--verify', baseRef]).out;
-  const assertHealthy = () => {
-    if (monitored && mainBlocked(tip(), branch)) throw new MainChanged();
-  };
-  if (monitored) {
-    // fetchBase already ran above. Observe shared local ref updates between remote refreshes.
-    let refreshAt = Date.now() + 60_000;
-    const outcome = await waitForMainHealth({
-      base: tip(), branch, say,
-      readTip() {
-        if (Date.now() >= refreshAt) {
-          fetchBase(root, base);
-          refreshAt = Date.now() + 60_000;
-        }
-        return tip();
-      }
-    });
-    if (outcome === 'blocked') throw new Stop(NO_RESULT, 'MAIN_BLOCKED: shared repair still pending; retry land');
-  }
+  const { assertHealthy, waitUntilHealthy } = mainHealth({ slug, base, branch, root, say });
+  await waitUntilHealthy();
+  // The attempt before this one ended its children; this one starts its own.
+  stopping = exiting;
   // One gx land per branch: two would write into the same worktree.
   const mine = takeTicket(path.join(state, 'runs'), branch);
   let turn;
@@ -1075,11 +1168,13 @@ async function landBranch(options, cwd = process.cwd()) {
   // The turn is given on only when the checks are really gone.
   const endChildren = async () => {
     stopping = true;
+    watching?.abort();
     killAll();
     for (let tries = 0; running.size && tries < 50; tries += 1) await sleep(100);
     killAll('SIGKILL');
   };
   const stop = (code) => async () => {
+    exiting = true;
     await endChildren();
     release();
     process.exit(code);
@@ -1106,7 +1201,7 @@ async function landBranch(options, cwd = process.cwd()) {
       await wait(15_000);
       await enterMerge(head);
     };
-    const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks, assertHealthy,
+    const context = { root, slug, status, branch, base, baseRef, config, serial, state, hub, options, waitForChecks, assertHealthy,
       worker: options.worker, checkpoint: options.checkpoint };
     const configuredLimit = configList(root, 'landFixLimit').at(-1);
     const limit = configuredLimit ?? 1;
@@ -1177,15 +1272,31 @@ async function landBranch(options, cwd = process.cwd()) {
         `${branch} ${head.slice(0, 12)}: ${config.checks.length} check(s) and the review by ${config.reviewer}, logs in ${state}`
       );
       for (const command of focusedChecks(context, checkedBase, head)) requiredFocus.add(command);
-      let checks = await checkGroup(context, checkedBase, head, [...requiredFocus], 'focus');
+      let checks = [];
       let review = { skipped: true, findings: [] };
-      if (checks.every(({ code }) => code === 0)) {
+      const { gone } = await whileWanted(context, head, endChildren, async () => {
+        checks = await checkGroup(context, checkedBase, head, [...requiredFocus], 'focus');
+        if (stopping || checks.some(({ code }) => code !== 0)) return;
         assertUntouched(root, checkoutBranch, head);
         [review, checks] = await settleAll([
           runReview({ ...context, baseRef: checkedBase, head }),
           checkGroup(context, checkedBase, head, config.checks.filter((command) => !requiredFocus.has(command)), 'check')
         ]);
+      });
+      if (gone) {
+        const { url, merged, headRefOid } = gone;
+        if (headRefOid !== head)
+          throw new Stop(NEEDS_WORK, `stopped: ${url} has other commits now (${headRefOid.slice(0, 12)})${merged ? ' and was merged with them' : ''}`);
+        if (!merged) throw new Stop(NEEDS_WORK, `stopped: ${url} was closed, not merged`);
+        const commit = assertOnBase(context, gone);
+        say(`merged meanwhile: ${url} as ${commit.slice(0, 12)} on ${base}, by somebody else.`);
+        for (const { code, command } of checks) if (code !== NO_RESULT) say(`${code === 0 ? 'green' : `exit ${code}`}: ${command}`);
+        say(!review.skipped && checks.every(({ code }) => code === 0)
+          ? 'The checks here were green, the review was not finished.'
+          : 'It was merged without a finished check: nothing here shows that this commit is green.');
+        return;
       }
+      await proveRed(context, head, checks);
       try {
         report(checks, review);
       } catch (error) {
@@ -1234,17 +1345,52 @@ class MainChanged extends Error {
   constructor() { super('MAIN_BLOCKED: base changed while queued; retry land'); }
 }
 
+// This state channel is published only by the monitor of this one main.
+const MONITORED = 'haszno-labs/haszno';
+
+/** What an open incident of the base means for `branch`, for gx land and gx batch. Needs a fetched base. */
+function mainHealth({ slug, base, branch, root, say, going = () => {} }) {
+  const monitored = base === 'main' && slug.toLowerCase() === MONITORED;
+  const tip = () => git(root, ['rev-parse', '--verify', `refs/remotes/origin/${base}`]).out;
+  return {
+    assertHealthy() {
+      if (monitored && mainBlocked(tip(), branch)) throw new MainChanged();
+    },
+    async waitUntilHealthy() {
+      if (!monitored) return;
+      // Observe shared local ref updates between remote refreshes.
+      let refreshAt = Date.now() + 60_000;
+      const outcome = await waitForMainHealth({
+        base: tip(), branch, say, sleep: Number(process.env.GUARDEX_LAND_POLL_MS) || undefined,
+        readTip() {
+          going();
+          if (Date.now() >= refreshAt) {
+            fetchBase(root, base);
+            refreshAt = Date.now() + 60_000;
+          }
+          return tip();
+        }
+      });
+      if (outcome === 'blocked') throw new Stop(NO_RESULT, 'MAIN_BLOCKED: shared repair still pending; retry land');
+    }
+  };
+}
+
+/** Once more from the start when the base got an incident meanwhile: by then every turn was given back. */
+async function retryLanding(attempt) {
+  for (let retry = 0; ; retry++) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!(error instanceof MainChanged) || retry >= 2) throw error;
+    }
+  }
+}
+
 async function land(args) {
   try {
     // landBranch's finally releases both turns before we wait for a repair.
-    for (let retry = 0; ; retry++) {
-      try {
-        await landBranch(parseArgs(args));
-        break;
-      } catch (error) {
-        if (!(error instanceof MainChanged) || retry >= 2) throw error;
-      }
-    }
+    await retryLanding(() => landBranch(parseArgs(args)));
   } catch (error) {
     console.error(`[gx land] ${error.message}`);
     // Git or GitHub did not answer: that says nothing about the branch.
@@ -1252,4 +1398,4 @@ async function land(args) {
   }
 }
 
-module.exports = { land, parseArgs, repoSlug };
+module.exports = { MONITORED, land, mainHealth, parseArgs, repoSlug, retryLanding, statusName };

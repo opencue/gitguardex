@@ -10,7 +10,6 @@ const path = require('node:path');
 const { contextOf, readProof } = require('../land/proof');
 
 const SLUG = /^[\w.-]+\/[\w.-]+$/;
-const DEFAULT_GATE = 'gx batch';
 /** Not 1: that is also what node gives when it fails, and then the guard has not decided. */
 const REFUSED = 10;
 
@@ -52,7 +51,7 @@ function chosenRepos(read) {
     repos = new Map(
       Object.entries(read().repos).map(([name, entry]) => [
         name.toLowerCase(),
-        { name, context: contextOf(entry.context), gate: entry.gate || DEFAULT_GATE }
+        { name, context: contextOf(entry.context), gate: entry.gate }
       ])
     );
   } catch (error) {
@@ -496,7 +495,30 @@ function guard(given, world) {
   return next === args ? given : next;
 }
 
-function refusalText({ message, repo, pr }) {
+/** What leads to a green status and a merge. gx land and gx batch merge by themselves: then nothing is left to do. */
+function wayOut({ repo, pr }, world) {
+  if (repo.gate && !/^\s*gx (land|batch)\b/.test(repo.gate))
+    return [
+      `Run first:  ${repo.gate}`,
+      `Then:  gh pr merge ${pr ?? '<number>'} --repo ${repo.name} --squash`
+    ];
+  if (repo.gate) return [`Run:  ${repo.gate}`, 'It writes the status and merges by itself.'];
+  const setting = (key) => world.git(['config', '--get', `guardex.${key}`]).trim();
+  // The settings of this folder count only for its own repository.
+  const own = currentRepo(world).repo === repo.name.toLowerCase();
+  if (own && setting('landStatus'))
+    return [
+      'Run in the worktree of its branch:  gx land',
+      'It writes the status and merges by itself.'
+    ];
+  return [
+    `After its review give it the label ${(own && setting('batchLabel')) || 'gx-ready'}, then run in a clone of ${repo.name}:  gx batch --only ${pr ?? '<number>'}`,
+    'It writes the status and merges by itself.'
+  ];
+}
+
+function refusalText(refusal, world) {
+  const { message, repo, pr } = refusal;
   const name = repo?.name;
   const lines = [`NOT MERGED. ${message}`];
   if (repo?.broken)
@@ -506,8 +528,7 @@ function refusalText({ message, repo, pr }) {
   else if (name)
     lines.push(
       `Nothing is merged into ${name} without a green ${repo.context} on exactly the commit that is merged.`,
-      `Run first:  ${repo.gate}`,
-      `Then:  gh pr merge ${pr ?? '<number>'} --repo ${name} --squash`
+      ...wayOut(refusal, world)
     );
   else
     lines.push(
@@ -585,7 +606,7 @@ function guardMain([real, folder, ...args]) {
     fs.writeFileSync(path.join(folder, 'args'), next.map((arg) => `${arg}\0`).join(''));
   } catch (error) {
     if (!(error instanceof Refusal)) throw error;
-    console.error(refusalText(error));
+    console.error(refusalText(error, world));
     process.exitCode = REFUSED;
   }
 }

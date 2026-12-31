@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
+const { MONITORED } = require('../package/gitguardex/src/land/index');
 const plan = require('../package/gitguardex/src/land/batch-plan');
 const { parseArgs } = require('../package/gitguardex/src/land/batch');
 const { readTickets, takeTicket } = require('../package/gitguardex/src/land/queue');
@@ -28,11 +29,11 @@ const sha = (p) => (p.state === 'MERGED' ? p.headRefOid : git('rev-parse', 'refs
 const show = (p) => ({ number: p.number, title: p.branch, state: p.state === 'OPEN' ? 'open' : 'closed',
   html_url: 'https://github.com/acme/shop/pull/' + p.number, body: p.body ?? null, draft: p.draft ?? false,
   auto_merge: p.auto ?? null, labels: (p.labels ?? ['gx-ready']).map((name) => ({ name })),
-  head: { ref: p.branch, sha: sha(p), repo: { full_name: p.fork ?? 'acme/shop' } },
-  base: { ref: p.base ?? 'main', repo: { full_name: 'acme/shop' } } });
+  head: { ref: p.branch, sha: sha(p), repo: { full_name: p.fork ?? process.env.SLUG } },
+  base: { ref: p.base ?? 'main', repo: { full_name: process.env.SLUG } } });
 if (args[0] === 'api') {
   const url = new URL('https://x/' + args.find((a) => a.startsWith('repos/')));
-  const route = url.pathname.replace('/repos/acme/shop/', '');
+  const route = url.pathname.split('/').slice(4).join('/');
   if (route.startsWith('statuses/')) {
     const { state, context } = JSON.parse(fs.readFileSync(0, 'utf8'));
     all.contexts = [...(all.contexts ?? []), context]; all.proofs.push([route.slice(9), state]); save(); console.log('{}');
@@ -44,7 +45,7 @@ if (args[0] === 'api') {
   } else fail('HTTP 404: ' + route);
   process.exit(0);
 }
-if (value('--repo') !== 'acme/shop') fail('wrong repository');
+if (value('--repo') !== process.env.SLUG) fail('wrong repository');
 const pr = all.prs.find((p) => String(p.number) === args[2]);
 if (args[1] === 'list') console.log(JSON.stringify(all.prs.filter((p) => p.branch === value('--head') && p.state === 'OPEN')
   .map((p) => ({ number: p.number, reviewDecision: p.decision ?? '' }))));
@@ -62,7 +63,7 @@ if (args[1] === 'merge') {
 }
 `;
 
-function fixture(t, prs, extra = {}) {
+function fixture(t, prs, extra = {}, slug = 'acme/shop') {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-batch-test-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const at = (...parts) => path.join(dir, ...parts);
@@ -73,9 +74,11 @@ function fixture(t, prs, extra = {}) {
     FAKE_GH: at('gh.json'),
     FAKE_ORIGIN: at('origin.git'),
     RUNS: at('runs'),
+    SLUG: slug,
     GUARDEX_GH_BIN: at('bin/gh'),
     TMPDIR: at('tmp'),
     XDG_CONFIG_HOME: at('config'),
+    XDG_STATE_HOME: at('state'),
     GUARDEX_HEAVY_LOCAL: '1',
     GUARDEX_LAND_POLL_MS: '20',
     CLAUDE_CODE_REMOTE: '',
@@ -98,8 +101,8 @@ function fixture(t, prs, extra = {}) {
   };
   git('init', '-q', '--bare', '-b', 'main', at('origin.git'));
   git('init', '-q', '-b', 'main', repo);
-  git('config', `url.${at('origin.git')}.insteadOf`, 'https://github.com/acme/shop.git');
-  git('remote', 'add', 'origin', 'https://github.com/acme/shop.git');
+  git('config', `url.${at('origin.git')}.insteadOf`, `https://github.com/${slug}.git`);
+  git('remote', 'add', 'origin', `https://github.com/${slug}.git`);
   const push = (branch, files, from = 'main') => {
     git('checkout', '-q', '-B', branch, from);
     for (const [file, text] of Object.entries(files)) {
@@ -241,6 +244,108 @@ test('without guardex.landStatus the proof has the default name', (t) => {
   assert.equal(f.batch().status, 0);
   assert.deepEqual(f.proofs(1), ['success']);
   assert.deepEqual(f.hub().contexts, ['gx/gate']);
+});
+
+test('the settings of the guard name the status before guardex.landStatus', (t) => {
+  const f = fixture(t, [{}]);
+  fs.mkdirSync(f.at('config/gitguardex'), { recursive: true });
+  const file = f.at('config/gitguardex/merge-guard.json');
+  fs.writeFileSync(file, '{"repos":{"Acme/Shop":{"context":"guard/gate"}}}');
+  assert.equal(f.batch().status, 0);
+  assert.deepEqual(f.hub().contexts, ['guard/gate']);
+});
+
+test('red only because the base is red, while another one repairs it: no failure proof', (t) => {
+  const f = fixture(t, [{}, { files: { fixed: 'x' } }, { files: { broken: 'x' } }]);
+  f.checkIs('test -e fixed && test ! -e broken');
+  const result = f.batch();
+  assert.equal(result.status, 1, result.err);
+  assert.deepEqual([f.merged(), result.red, result.unclear], [[2], [[3]], [1]]);
+  assert.deepEqual([f.proofs(1), f.proofs(3)], [[], ['failure']]);
+  assert.doesNotMatch(result.err, /\] red: #1/);
+  f.assertClean();
+});
+
+test('when only the base was red, the rest is no result and nobody is blamed', (t) => {
+  const f = fixture(t, [{}, { files: { fixed: 'x' } }, { files: { broken: 'x' } }]);
+  f.checkIs('test -e fixed');
+  const result = f.batch('--only', '1,2');
+  assert.equal(result.status, 0, result.err); // together they are green
+  const g = fixture(t, [{ files: { old: 'x' } }, { files: { fixed: 'x' } }]);
+  g.checkIs('test -e fixed && test ! -e old');
+  const other = g.batch();
+  assert.equal(other.status, 96, other.err);
+  assert.match(other.err, /main was red by itself, so nobody is blamed: #1; merged: #2/);
+  assert.deepEqual([other.red, other.unclear, g.proofs(1)], [[], [1], []]);
+});
+
+test('the first of a batch is blamed once the green base was checked alone', (t) => {
+  const f = fixture(t, [{ files: { broken: 'x' } }, {}]);
+  const result = f.batch();
+  assert.equal(result.status, 1, result.err);
+  assert.deepEqual([f.merged(), result.red, result.unclear], [[2], [[1]], []]);
+  assert.deepEqual(f.proofs(1), ['failure']);
+  assert.equal(result.checkRuns, 4);
+  f.assertClean();
+});
+
+/** An incident of the base in the channel of the monitor. */
+function incidents(f) {
+  const base = f.git('rev-parse', 'origin/main');
+  const file = f.at('state/gitguardex/main-health', `${base}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let at = Date.now() - 1000;
+  return {
+    file,
+    report: (status) =>
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ base, status, kind: 'gate', owner: 'ci', updatedAt: (at += 1) })
+      )
+  };
+}
+
+test('an open incident of main is waited for before any check, and stops the batch when it stays', async (t) => {
+  const f = fixture(t, [{}, {}], {}, MONITORED);
+  const main = incidents(f);
+  main.report('MAIN_BLOCKED');
+  const stays = f.batch();
+  assert.equal(stays.status, 96, stays.err);
+  assert.match(stays.err, /MAIN_BLOCKED: shared repair still pending/);
+  assert.deepEqual([f.runs(), f.merged()], [0, []]);
+  f.assertClean();
+
+  const child = spawn(process.execPath, [cli, 'batch'], { cwd: f.repo, env: f.env });
+  const ended = new Promise((resolve) => child.on('close', resolve));
+  let out = '';
+  child.stdout.on('data', (data) => {
+    out += data;
+    if (/main health: .* is MAIN_BLOCKED/.test(out)) main.report('READY');
+  });
+  assert.equal(await ended, 0, out);
+  assert.deepEqual([f.runs(), f.merged()], [1, [1, 2]]);
+});
+
+test('an incident that begins during the check merges nothing', (t) => {
+  const f = fixture(t, [{}], {}, MONITORED);
+  const main = incidents(f);
+  main.report('MAIN_BLOCKED');
+  fs.renameSync(main.file, f.at('incident'));
+  f.checkIs(`cp "${f.at('incident')}" "${main.file}"`);
+  const result = f.batch();
+  assert.equal(result.status, 96, result.err);
+  assert.deepEqual([f.runs(), f.merged(), f.hub().proofs], [1, [], []]);
+  f.assertClean();
+});
+
+test('SIGTERM ends the wait for an incident', async (t) => {
+  const f = fixture(t, [{}], {}, MONITORED);
+  f.env.GUARDEX_LAND_POLL_MS = '200';
+  incidents(f).report('MAIN_BLOCKED');
+  const child = spawn(process.execPath, [cli, 'batch'], { cwd: f.repo, env: f.env });
+  child.stdout.on('data', (data) => /MAIN_BLOCKED/.test(data) && child.kill('SIGTERM'));
+  assert.equal(await new Promise((resolve) => child.on('close', resolve)), 143);
+  f.assertClean();
 });
 
 test('an inherited GIT_DIR and its like reach neither git nor the checks', (t) => {

@@ -22,6 +22,45 @@ const sections = (diff) => diff.split(/(?<=\n)(?=diff --git )/);
 /** Without its lines. In a section with lines each of them begins with a sign, so this is never one of them. */
 const isBinary = (section) => /\nBinary files [^\n]* differ\n$/.test(section);
 
+/** The file and its kind of change: a file that became a link has two sections. */
+const keyOf = (section) => section.split('\n', 2).join('\n');
+
+/** A real binary above this size stays one line without being rendered as text first. */
+const MAX_BINARY = 1024 * 1024;
+
+/** The files [{from, file}] that `--numstat -z` counts no lines for. A rename has its two names behind the counts. */
+function binaryFiles(numstat) {
+  const found = [];
+  const fields = numstat.split('\0');
+  for (let i = 0; i < fields.length - 1; i += 1) {
+    const [, added, name] = /^(\S+)\t\S+\t([\s\S]*)$/.exec(fields[i]);
+    const [from, file] = name ? [name, name] : [fields[++i], fields[++i]];
+    if (added === '-') found.push({ from, file });
+  }
+  return found;
+}
+
+/** The files of a commit by name: {oid, size}. */
+function blobs(git, rev, names) {
+  const found = new Map();
+  for (let i = 0; i < names.length; i += 200) {
+    const args = ['ls-tree', '-lz', '--full-tree', rev, '--', ...names.slice(i, i + 200)];
+    for (const entry of git('`git ls-tree` failed.', args).split('\0').filter(Boolean)) {
+      const [, oid, size, name] = /^\d+ \w+ (\w+) +(\S+)\t([\s\S]*)$/.exec(entry);
+      found.set(name, { oid, size: Number(size) });
+    }
+  }
+  return found;
+}
+
+/** A NUL byte in the first bytes, as git decides it. Only those are read: the rest is cut off. */
+function startsBinary(exec, oid) {
+  const args = ['--no-replace-objects', 'cat-file', 'blob', oid];
+  return String(exec('git', args, undefined, 64 * 1024).stdout || '')
+    .slice(0, 8000)
+    .includes('\0');
+}
+
 const isDiffTooLarge = (stderr) => TOO_LARGE.test(String(stderr || ''));
 
 function localPrDiff(pr, repoRoot, runner) {
@@ -32,8 +71,8 @@ function localPrDiff(pr, repoRoot, runner) {
         (detail ? `\n${detail}` : '')
     );
   };
-  const exec = (cmd, args, timeout = 120_000) =>
-    runner(cmd, args, { cwd: repoRoot, timeout, maxBuffer: 512 * 1024 * 1024, env: NOT_INHERITED });
+  const exec = (cmd, args, timeout = 120_000, maxBuffer = 512 * 1024 * 1024) =>
+    runner(cmd, args, { cwd: repoRoot, timeout, maxBuffer, env: NOT_INHERITED });
   const git = (reason, args, timeout) => {
     const result = exec('git', ['--no-replace-objects', ...args], timeout);
     if (result.status !== 0) fail(reason, result);
@@ -113,7 +152,7 @@ function localPrDiff(pr, repoRoot, runner) {
   }
 
   // Every setting that would change the text is pinned, so the user's git config cannot.
-  const render = (...more) =>
+  const render = (more = [], paths = [], format = ['--unified=3']) =>
     git(
       '`git diff` failed.',
       [
@@ -140,7 +179,7 @@ function localPrDiff(pr, repoRoot, runner) {
         '--find-renames',
         '-l100000',
         '--irreversible-delete',
-        '--unified=3',
+        ...format,
         '--inter-hunk-context=0',
         '--diff-algorithm=myers',
         '--indent-heuristic',
@@ -150,19 +189,50 @@ function localPrDiff(pr, repoRoot, runner) {
         '--dst-prefix=b/',
         mergeBase,
         head,
-        '--'
+        '--',
+        ...paths
       ],
       600_000
     );
   let diff = render();
   // Attributes of the clone or of the tree can call a text file binary. What has no NUL byte is text, as git sees it.
+  // Only such files are rendered again: as text a large picture would be megabytes of nothing.
   const shown = sections(diff);
-  if (shown.some(isBinary)) {
-    const asText = sections(render('--text'));
-    if (asText.length !== shown.length) fail('text files that git calls binary cannot be shown.');
+  const hidden = shown.filter(isBinary).length;
+  if (hidden) {
+    const files = binaryFiles(render([], [], ['--numstat', '-z']));
+    const sizes = (rev, names) => blobs(git, rev, names);
+    const before = sizes(
+      mergeBase,
+      files.map(({ from }) => from)
+    );
+    const after = sizes(
+      head,
+      files.map(({ file }) => file)
+    );
+    const large = files.filter(({ from, file }) =>
+      [before.get(from), after.get(file)].some(
+        (blob) => blob?.size > MAX_BINARY && startsBinary(exec, blob.oid)
+      )
+    );
+    const asText = new Map();
+    const small = files.filter((one) => !large.includes(one) && after.has(one.file));
+    for (let i = 0; i < small.length; i += 200) {
+      const paths = small.slice(i, i + 200).flatMap(({ from, file }) => [from, file]);
+      const literal = [...new Set(paths)].map((name) => `:(top,literal)${name}`);
+      for (const section of sections(render(['--text'], literal)))
+        asText.set(keyOf(section), section);
+    }
+    let missing = 0;
     diff = shown
-      .map((section, i) => (isBinary(section) && !asText[i].includes('\0') ? asText[i] : section))
+      .map((section) => {
+        if (!isBinary(section)) return section;
+        const text = asText.get(keyOf(section));
+        if (!text) missing += 1;
+        return text && !text.includes('\0') ? text : section;
+      })
       .join('');
+    if (missing > large.length) fail('text files that git calls binary cannot be shown.');
   }
   const files = diff.match(/^diff --git /gm)?.length || 0;
   if (!files) fail('the local diff is empty although GitHub found it too large.');

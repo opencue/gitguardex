@@ -38,7 +38,7 @@ if (process.env.CLAUDE_CODE_REMOTE === 'true') {
   const method = args.includes('-X') ? value('-X') : 'GET';
   const url = new URL('https://x/' + args.find((a) => a.startsWith('repos/')));
   const route = method + ' ' + url.pathname.replace('/repos/acme/shop/', '');
-  const body = args.includes('--input') ? JSON.parse(fs.readFileSync(0, 'utf8')) : {};
+  const body = args.includes('--input') ? JSON.parse(fs.readFileSync(0, 'utf8')) : Object.fromEntries(args.flatMap((arg, i) => (args[i - 1] === '-f' ? [arg.split('=')] : [])));
   const page = Number(url.searchParams.get('page') || 1);
   const show = (p) => ({
     number: p.number, state: p.state === 'OPEN' ? 'open' : 'closed', merged: p.state === 'MERGED',
