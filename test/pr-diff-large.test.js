@@ -29,11 +29,17 @@ const { isDiffTooLarge, localPrDiff } = require(`${source}/review/pr-diff`);
 const { parseDiffLineMap } = require(`${source}/review/diff`);
 const { runPrReview } = require(`${source}/review/pull-request`);
 
-const BY_FILES = 'could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of files (300).\nPullRequest.diff too_large';
-const BY_LINES = 'could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)';
+const BY_FILES =
+  'could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of files (300).\nPullRequest.diff too_large';
+const BY_LINES =
+  'could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)';
 
 function git(cwd, ...args) {
-  const result = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-C', cwd, ...args], { encoding: 'utf8' });
+  const result = spawnSync(
+    'git',
+    ['-c', 'user.name=t', '-c', 'user.email=t@t', '-C', cwd, ...args],
+    { encoding: 'utf8' }
+  );
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
 }
@@ -73,9 +79,16 @@ function fixture(t, { deletion = false, shallow = false } = {}) {
   git(clone, 'config', `url.file://${origin}.insteadOf`, url);
   const state = {
     origin,
-    view: { number: 7, url: 'https://github.com/acme/shop/pull/7', baseRefName: 'main', baseRefOid: base, headRefOid: head }
+    view: {
+      number: 7,
+      url: 'https://github.com/acme/shop/pull/7',
+      baseRefName: 'main',
+      baseRefOid: base,
+      headRefOid: head
+    }
   };
-  const save = (change = {}) => fs.writeFileSync(process.env.FAKE_GH, JSON.stringify(Object.assign(state, change)));
+  const save = (change = {}) =>
+    fs.writeFileSync(process.env.FAKE_GH, JSON.stringify(Object.assign(state, change)));
   save();
   const notes = [];
   t.mock.method(process.stderr, 'write', (text) => notes.push(String(text)) > 0);
@@ -104,7 +117,10 @@ const untouched = (clone) => ({
   fetchHead: fs.existsSync(path.join(clone, '.git', 'FETCH_HEAD'))
 });
 
-for (const [name, refuse] of [['files', BY_FILES], ['lines', BY_LINES]]) {
+for (const [name, refuse] of [
+  ['files', BY_FILES],
+  ['lines', BY_LINES]
+]) {
   test(`too many ${name}: the local diff of a fork is reviewed and no ref moves`, (t) => {
     const { origin, clone, save, notes, head } = fixture(t);
     assert.notEqual(run('git', ['-C', clone, 'cat-file', '-e', head]).status, 0);
@@ -205,7 +221,10 @@ test('a clone of another repository fails clearly', (t) => {
 test('an unreachable remote fails clearly', (t) => {
   const { origin, clone } = fixture(t);
   fs.rmSync(origin, { recursive: true });
-  assert.throws(() => localPrDiff(7, clone, run), /cannot fetch from remote "origin"; check the network/);
+  assert.throws(
+    () => localPrDiff(7, clone, run),
+    /cannot fetch from remote "origin"; check the network/
+  );
 });
 
 test('a shallow clone without the merge base fails clearly', (t) => {
@@ -216,7 +235,10 @@ test('a shallow clone without the merge base fails clearly', (t) => {
 test('other failures of gh pr diff stay errors', (t) => {
   const { clone, save, notes } = fixture(t);
   save({ refuse: 'HTTP 404: Not Found' });
-  assert.throws(() => runPrReview({ pr: 7, target: clone, prLens: false }, { run, env: {} }), /gh pr diff 7 failed\nHTTP 404/);
+  assert.throws(
+    () => runPrReview({ pr: 7, target: clone, prLens: false }, { run, env: {} }),
+    /gh pr diff 7 failed\nHTTP 404/
+  );
   assert.doesNotMatch(notes.join(''), /local diff/);
   assert.equal(isDiffTooLarge('HTTP 406: Not Acceptable'), false);
 });

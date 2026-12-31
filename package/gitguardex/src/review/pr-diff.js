@@ -12,7 +12,10 @@ const TOO_LARGE = /too_large|diff exceeded the maximum number of (?:files|lines)
 
 // A hook or an outer git may name another repository; undefined takes the name out of the environment.
 const NOT_INHERITED = Object.fromEntries(
-  ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR'].map((name) => [name, undefined])
+  ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR'].map((name) => [
+    name,
+    undefined
+  ])
 );
 
 const sections = (diff) => diff.split(/(?<=\n)(?=diff --git )/);
@@ -38,8 +41,15 @@ function localPrDiff(pr, repoRoot, runner) {
   };
   const has = (sha) => exec('git', ['cat-file', '-e', `${sha}^{commit}`]).status === 0;
 
-  const view = exec(GH_BIN, ['pr', 'view', String(pr), '--json', 'number,url,baseRefName,baseRefOid,headRefOid']);
-  if (view.status !== 0) fail('cannot read the pull request; check `gh` and the network, then rerun.', view);
+  const view = exec(GH_BIN, [
+    'pr',
+    'view',
+    String(pr),
+    '--json',
+    'number,url,baseRefName,baseRefOid,headRefOid'
+  ]);
+  if (view.status !== 0)
+    fail('cannot read the pull request; check `gh` and the network, then rerun.', view);
   const { number, url, baseRefName, baseRefOid: base, headRefOid: head } = JSON.parse(view.stdout);
   const slug = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/\d+/.exec(url || '')?.[1]?.toLowerCase();
   if (!slug || !Number.isInteger(number) || !baseRefName || !SHA.test(base) || !SHA.test(head)) {
@@ -51,13 +61,22 @@ function localPrDiff(pr, repoRoot, runner) {
     .split('\n')
     .filter(Boolean);
   const matches = (value) =>
-    value.trim().replace(/\/+$/, '').replace(/\.git$/i, '').split(/[/:]/).slice(-2).join('/').toLowerCase() === slug;
+    value
+      .trim()
+      .replace(/\/+$/, '')
+      .replace(/\.git$/i, '')
+      .split(/[/:]/)
+      .slice(-2)
+      .join('/')
+      .toLowerCase() === slug;
   const remote = remotes.find((name) =>
-    [['config', '--get', `remote.${name}.url`], ['remote', 'get-url', name]].some((args) =>
-      matches(exec('git', args).stdout || '')
-    )
+    [
+      ['config', '--get', `remote.${name}.url`],
+      ['remote', 'get-url', name]
+    ].some((args) => matches(exec('git', args).stdout || ''))
   );
-  if (!remote) fail(`this clone has no remote for ${slug}; run from a clone of that repository (--target).`);
+  if (!remote)
+    fail(`this clone has no remote for ${slug}; run from a clone of that repository (--target).`);
 
   const headRef = `refs/pull/${number}/head`;
   const offline = `cannot fetch from remote "${remote}"; check the network and your access, then rerun.`;
@@ -66,11 +85,20 @@ function localPrDiff(pr, repoRoot, runner) {
   const moved = `the head of the pull request moved (GitHub names ${head}); rerun the review.`;
   if (listed !== head) fail(moved);
   // An empty --refmap keeps remote-tracking branches as they are.
-  const fetch = ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules',
-    '--no-prune', '--refmap=', remote];
+  const fetch = [
+    'fetch',
+    '--quiet',
+    '--no-tags',
+    '--no-write-fetch-head',
+    '--no-recurse-submodules',
+    '--no-prune',
+    '--refmap=',
+    remote
+  ];
   git(offline, [...fetch, `refs/heads/${baseRefName}`, headRef], 600_000);
   if (!has(head)) fail(moved);
-  if (!has(base)) git(`cannot fetch the base commit ${base}; rerun the review.`, [...fetch, base], 600_000);
+  if (!has(base))
+    git(`cannot fetch the base commit ${base}; rerun the review.`, [...fetch, base], 600_000);
 
   const found = exec('git', ['--no-replace-objects', 'merge-base', base, head]);
   const mergeBase = String(found.stdout || '').trim();
@@ -85,15 +113,47 @@ function localPrDiff(pr, repoRoot, runner) {
   }
 
   // Every setting that would change the text is pinned, so the user's git config cannot.
-  const render = (...more) => git('`git diff` failed.', [
-    '-c', 'core.quotepath=true', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false',
-    '-c', 'diff.suppressBlankEmpty=false', '-c', `diff.orderFile=${os.devNull}`,
-    '-c', `core.attributesFile=${os.devNull}`, '-c', 'core.bigFileThreshold=1g',
-    'diff', ...more, '--no-color', '--no-ext-diff', '--no-textconv', '--no-relative', '--find-renames', '-l100000',
-    '--irreversible-delete', '--unified=3', '--inter-hunk-context=0', '--diff-algorithm=myers',
-    '--indent-heuristic', '--submodule=short', '--ignore-submodules=none', '--src-prefix=a/', '--dst-prefix=b/',
-    mergeBase, head, '--'
-  ], 600_000);
+  const render = (...more) =>
+    git(
+      '`git diff` failed.',
+      [
+        '-c',
+        'core.quotepath=true',
+        '-c',
+        'diff.noprefix=false',
+        '-c',
+        'diff.mnemonicPrefix=false',
+        '-c',
+        'diff.suppressBlankEmpty=false',
+        '-c',
+        `diff.orderFile=${os.devNull}`,
+        '-c',
+        `core.attributesFile=${os.devNull}`,
+        '-c',
+        'core.bigFileThreshold=1g',
+        'diff',
+        ...more,
+        '--no-color',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--no-relative',
+        '--find-renames',
+        '-l100000',
+        '--irreversible-delete',
+        '--unified=3',
+        '--inter-hunk-context=0',
+        '--diff-algorithm=myers',
+        '--indent-heuristic',
+        '--submodule=short',
+        '--ignore-submodules=none',
+        '--src-prefix=a/',
+        '--dst-prefix=b/',
+        mergeBase,
+        head,
+        '--'
+      ],
+      600_000
+    );
   let diff = render();
   // Attributes of the clone or of the tree can call a text file binary. What has no NUL byte is text, as git sees it.
   const shown = sections(diff);

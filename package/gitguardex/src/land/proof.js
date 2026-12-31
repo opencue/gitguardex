@@ -14,7 +14,11 @@ const contextOf = (configured) => String(configured || '').trim() || DEFAULT_CON
 function writeProof(api, { slug, sha, state, description, context }) {
   if (!SHA.test(sha)) throw new Error('a proof needs the full commit');
   if (!['success', 'failure', 'pending'].includes(state)) throw new Error(`unknown state ${state}`);
-  const body = { state, context: contextOf(context), description: String(description || '').slice(0, 140) };
+  const body = {
+    state,
+    context: contextOf(context),
+    description: String(description || '').slice(0, 140)
+  };
   api(['-X', 'POST', `repos/${slug}/statuses/${sha}`, '--input', '-'], JSON.stringify(body));
 }
 
@@ -23,7 +27,9 @@ function readProof(api, { slug, sha, context }) {
   if (!SHA.test(sha)) throw new Error('a proof needs the full commit');
   const name = contextOf(context);
   for (let page = 1; page <= 10; page += 1) {
-    const list = JSON.parse(api([`repos/${slug}/commits/${sha}/statuses?per_page=100&page=${page}`]));
+    const list = JSON.parse(
+      api([`repos/${slug}/commits/${sha}/statuses?per_page=100&page=${page}`])
+    );
     const found = list.find((status) => status.context === name); // GitHub lists the newest first
     if (found) return { state: found.state, description: found.description, at: found.created_at };
     if (list.length < 100) return null;
