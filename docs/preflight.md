@@ -20,7 +20,7 @@ or globally with `GUARDEX_FINISH_PREFLIGHT=0`.
 For a simple change that has already passed targeted local verification,
 `gx branch finish --fast` is the explicit speed-over-local-gates profile. It
 forces the PR path (which uses squash merge) and disables both pre-flight and
-the AI review/autofix gate. GitHub branch protection and required CI checks are
+the local wait for green CI. GitHub branch protection and required CI checks are
 not bypassed. Conflicting flags such as `--gate-review`, `--preflight`, or
 `--direct-only` are rejected instead of producing a mixed policy.
 

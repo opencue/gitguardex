@@ -54,7 +54,7 @@
 
    # deliver through a gated PR against the same base
    gx branch finish --branch "<agent-branch>" --base "<base>" \
-     --via-pr --wait-for-merge --cleanup --gate-review --gate-autofix
+     --via-pr --wait-for-merge --cleanup --gate-review
    ```
 
    Enter the worktree printed by `gx branch start` before claiming files or editing.

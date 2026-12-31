@@ -32,66 +32,33 @@ test('two PRs can retry finish after a worker is killed at different gates', (t)
     assert.ok(read(number).events.every((event) => !event.startsWith('merge:')));
   };
   const initial = { head: 'head-1', base: 'base-1', draft: true, events: [] };
-  write(41, { ...initial, visibleHead: initial.head, needsFix: true, ci: 'green' });
+  write(41, { ...initial, visibleHead: 'head-0', ci: 'green' });
   write(42, { ...initial, ci: 'pending' });
 
-  // PR 41 has a pushed repair but has not yet been independently re-reviewed.
+  // PR 41 is killed after its push, before GitHub shows the new head.
   const first = run(41, 'after-push');
   assert.equal(first.signal, 'SIGKILL', first.stderr);
-  assert.deepEqual(read(41).events, ['review:head-1:base-1', 'fix', 'push:repair-1']);
-  assert.equal(read(41).visibleHead, 'head-1', 'GitHub has not seen the push yet');
-
-  // PR 42 already has a receipt on disk while the checks are still pending.
-  const second = run(42, 'during-ci');
-  assert.equal(second.signal, 'SIGKILL', second.stderr);
-  assert.deepEqual(read(42).events, ['review:head-1:base-1', 'ready', 'test:head-1', 'ci:pending']);
-
+  assert.deepEqual(read(41).events, []);
   succeeds(41);
   assert.deepEqual(read(41).events, [
-    'review:head-1:base-1',
-    'fix',
-    'push:repair-1',
-    'seen:repair-1',
-    'review:repair-1:base-1',
+    'seen:head-1',
     'ready',
-    'test:repair-1',
+    'test:head-1',
     'ci:green',
-    'merge:repair-1:base-1'
+    'merge:head-1:base-1'
   ]);
 
-  // Green checks cannot override a manual approval requirement. The unchanged
-  // revision should reuse the posted review without promoting or reviewing again.
-  const afterInterruption = read(42).events.length;
+  // PR 42 is killed while its checks run. A retry does not promote it again.
+  assert.equal(run(42, 'during-ci').signal, 'SIGKILL');
+  assert.deepEqual(read(42).events, ['ready', 'test:head-1', 'ci:pending']);
+
+  // Green checks cannot override a manual approval requirement.
   update(42, { ci: 'approval-required' });
   blocks(42, /required reviews or conversations are unresolved/);
-  assert.deepEqual(read(42).events.slice(afterInterruption), [
-    'test:head-1',
-    'ci:approval-required'
-  ]);
 
-  // Either side of the reviewed revision moving makes the old approval unusable.
-  update(42, { head: 'head-2', ci: 'green', reviewUnavailable: true });
-  blocks(42, /Independent reviewer unavailable/);
-  assert.equal(read(42).events.at(-1), 'review-unavailable:base-1');
-  update(42, { head: 'head-1', base: 'base-2' });
-  blocks(42, /Independent reviewer unavailable/);
-  assert.equal(read(42).events.at(-1), 'review-unavailable:base-2');
-
-  update(42, { reviewUnavailable: false, ci: 'pending' });
-  assert.equal(run(42, 'during-ci').signal, 'SIGKILL');
-  update(42, { ci: 'green' });
+  // A new head and base need their own checks, not another round of anything.
+  update(42, { head: 'head-2', base: 'base-2', ci: 'green' });
   succeeds(42);
-  assert.deepEqual(read(42).events.slice(-7), [
-    'review:head-1:base-2',
-    'ready',
-    'test:head-1',
-    'ci:pending',
-    'test:head-1',
-    'ci:green',
-    'merge:head-1:base-2'
-  ]);
-  assert.deepEqual(
-    read(42).events.filter((event) => event.startsWith('merge:')),
-    ['merge:head-1:base-2']
-  );
+  assert.deepEqual(read(42).events.slice(-3), ['test:head-2', 'ci:green', 'merge:head-2:base-2']);
+  assert.equal(read(42).events.filter((event) => event.startsWith('merge:')).length, 1);
 });

@@ -5,7 +5,6 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { reviewReceipt } = require('../package/gitguardex/src/finish/review-receipt');
-const { runReviewGate } = require('../package/gitguardex/src/finish/review-gate');
 const {
   evaluateReviewGate,
   runPrReview
@@ -199,30 +198,6 @@ test('BugHunter uses its own timeout and reports its budget without leaking prov
     const fallback = mockedReview({ timeoutMs: 90_000, hunterTimeout });
     assert.deepEqual(fallback.calls.map(({ timeout }) => timeout), [90_000, 90_000]);
   }
-});
-
-test('gated finish reports the BugHunter timeout to progress and never proceeds to CI', () => {
-  const { result } = mockedReview({
-    hunterResponse: { status: null, error: { code: 'ETIMEDOUT' } }
-  });
-  const failures = [];
-  assert.throws(() => runReviewGate({
-    repoRoot: '/r',
-    branch: 'agent/codex/fix',
-    baseBranch: 'main',
-    options: { gateAutofix: true },
-    progress: { fail: (stage, detail) => failures.push({ stage, detail }) }
-  }, {
-    openPullRequest: () => ({ pr: { number: 42 } }),
-    readHeadSha: () => 'current-sha',
-    readBaseSha: () => 'base-sha',
-    waitForPullRequestHead: () => ({ status: 'current' }),
-    runPrReview: () => result,
-    runReviewFix: () => assert.fail('must not autofix a missing verdict'),
-    waitForGreenCi: () => assert.fail('must not proceed to CI without a verdict')
-  }), /timed out after 120000 ms.*Refusing to merge/);
-  assert.equal(failures[0].stage, 'review');
-  assert.match(failures[0].detail, /timed out after 120000 ms/);
 });
 
 test('BugHunter disabled does not add a provider call or PR section', () => {

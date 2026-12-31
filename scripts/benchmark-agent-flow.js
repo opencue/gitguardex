@@ -21,8 +21,7 @@ function gateFixture(scenario, agentQuiet) {
   const lines = [];
   const events = [];
   const calls = [];
-  let head = 'head-1';
-  let reviewed = false;
+  const head = 'head-1';
   let clock = 0;
   const original = console.log;
   const input = {
@@ -30,7 +29,7 @@ function gateFixture(scenario, agentQuiet) {
     worktreePath: '/fixture',
     branch: 'agent/test/benchmark',
     baseBranch: 'main',
-    options: { agentQuiet, gateAutofix: scenario === 'autofix' },
+    options: { agentQuiet },
     progress: Object.fromEntries(
       ['start', 'complete', 'skip', 'fail'].map((method) => [
         method,
@@ -49,38 +48,11 @@ function gateFixture(scenario, agentQuiet) {
       calls.push('pr-head-poll');
       return { status: 'current', pr: { headSha: head } };
     },
-    runPrReview: () => {
-      calls.push('review');
-      const blocked = scenario === 'blocked-review' || (scenario === 'autofix' && !reviewed);
-      reviewed = true;
-      return {
-        posted: true,
-        findings: blocked
-          ? [
-              {
-                path: 'src/auth.js',
-                line: 1,
-                severity: 'critical',
-                message: 'missing validation'
-              }
-            ]
-          : []
-      };
-    },
-    runReviewFix: () => {
-      calls.push('autofix');
-      head = 'head-2';
-      return { status: 'fixed', changedFiles: ['src/auth.js'] };
-    },
-    pushBranch: () => {
-      calls.push('push');
-      return { ok: true };
-    },
     markPullRequestReady: () => {
       calls.push('ready');
       return { ok: true };
     },
-    resolveOutdatedReviewThreads: () => ({ ok: true, resolved: 0 }),
+    resolveOwnReviewThreads: () => ({ ok: true, resolved: 0 }),
     waitForGreenCi: () =>
       waitForGreenCi('/fixture', input.branch, {
         expectHeadSha: head,
@@ -98,9 +70,9 @@ function gateFixture(scenario, agentQuiet) {
             mergeStateStatus: 'CLEAN',
             checks: {
               total: 1,
-              success: pending ? 0 : 1,
+              success: pending || scenario === 'failed-ci' ? 0 : 1,
               pending: pending ? 1 : 0,
-              failed: 0,
+              failed: Number(scenario === 'failed-ci'),
               cancelled: 0
             }
           };
@@ -305,7 +277,7 @@ async function adoptionFixtures() {
 
 async function main() {
   const gate = {};
-  for (const scenario of ['success', 'blocked-review', 'autofix', 'late-ci']) {
+  for (const scenario of ['success', 'failed-ci', 'late-ci']) {
     const runs = { narrative: [], quiet: [] };
     for (let round = 0; round < rounds; round++) {
       for (const mode of round % 2 ? ['quiet', 'narrative'] : ['narrative', 'quiet']) {
@@ -316,7 +288,7 @@ async function main() {
       assert.deepEqual(b.result, a.result);
       assert.deepEqual(b.events, a.events);
       assert.deepEqual(b.calls, a.calls);
-      assert.equal(Boolean(b.result.error), scenario === 'blocked-review');
+      assert.equal(Boolean(b.result.error), scenario === 'failed-ci');
     }
     gate[scenario] = Object.fromEntries(
       Object.entries(runs).map(([mode, results]) => [

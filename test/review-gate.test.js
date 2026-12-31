@@ -56,6 +56,26 @@ test('waitForGreenCi returns green when settled + mergeable + has checks', () =>
   assert.equal(r.status, 'green');
 });
 
+test('waitForGreenCi lets checks register before it accepts green or BLOCKED', () => {
+  const pending = { ...GREEN, checks: { failed: 0, pending: 1, total: 2 }, mergeStateStatus: 'BLOCKED' };
+  const failed = { ...GREEN, checks: { failed: 1, pending: 0, total: 2 }, mergeStateStatus: 'UNSTABLE' };
+  const early = [GREEN, { ...GREEN, mergeStateStatus: 'BLOCKED' }];
+  for (const first of early) {
+    for (const [last, status] of [[GREEN, 'green'], [failed, 'checks-failed']]) {
+      const r = waitForGreenCi('repo', 'br', {
+        ...makeClock(), pollSeconds: 15, registrationSeconds: 60, getStatus: seqStatus([first, pending, last]),
+      });
+      assert.equal(r.status, status);
+    }
+  }
+  const c = makeClock();
+  const blocked = waitForGreenCi('repo', 'br', {
+    ...c, pollSeconds: 15, registrationSeconds: 60, getStatus: constStatus(early[1]),
+  });
+  assert.equal(blocked.status, 'merge-blocked');
+  assert.equal(c.now(), 60_000);
+});
+
 test('waitForGreenCi fails closed on failed checks', () => {
   const c = makeClock();
   const r = waitForGreenCi('repo', 'br', {
@@ -407,27 +427,28 @@ function gateDeps(over = {}) {
     waitForPullRequestHead: (_repoRoot, _branch, expectedHeadSha) => ({
       status: 'current', pr: { headSha: expectedHeadSha },
     }),
-    runPrReview: () => ({ findings: [], posted: true }),
+    runPrReview: () => assert.fail('finish must not start an AI review'),
+    runReviewFix: () => assert.fail('finish must not edit the branch'),
     markPullRequestReady: () => {},
-    resolveOutdatedReviewThreads: () => ({ ok: true, resolved: 0 }),
-    evaluateReviewGate, // real
+    resolveOwnReviewThreads: () => ({ ok: true, resolved: 0 }),
     waitForGreenCi: () => ({ status: 'green', pr: { mergeStateStatus: 'CLEAN' } }),
     ...over,
   };
 }
 const gateArgs = { repoRoot: '/r', branch: 'agent/x/y', baseBranch: 'main', options: {} };
 
-test('runReviewGate passes when review clean + CI green', () => {
+test('runReviewGate passes on green CI without a review', () => {
   assert.deepEqual(runReviewGate(gateArgs, gateDeps()), {
     prNumber: 42, reviewedHeadSha: 'initial-sha', reviewedBaseSha: 'base-sha',
   });
 });
 
-test('runReviewGate pins CI even when no autofix was needed', () => {
+test('runReviewGate pins CI to the pushed commit and waits for checks to register', () => {
   let expected;
   runReviewGate(gateArgs, gateDeps({
     waitForGreenCi: (_repo, _branch, options) => {
       expected = options.expectHeadSha;
+      assert.equal(options.registrationSeconds, 60);
       return { status: 'green', pr: { mergeStateStatus: 'CLEAN' } };
     },
   }));
@@ -458,12 +479,12 @@ test('gated finish refreshes one PR status before CI and at the end without depe
 
   assert.throws(() => runReviewGate(gateArgs, gateDeps({
     publishEvidence,
-    runPrReview: () => { throw new Error('provider unavailable'); },
-  })), /provider unavailable/);
+    markPullRequestReady: () => { throw new Error('GitHub unavailable'); },
+  })), /GitHub unavailable/);
   assert.deepEqual(events, [['/r', '42', 'initial-sha', 'base-sha', 'main', 'paused', undefined]]);
 });
 
-test('runReviewGate refuses missing base and source/base drift during review', () => {
+test('runReviewGate refuses missing base and source/base drift while CI runs', () => {
   let publications = 0;
   assert.throws(() => runReviewGate(gateArgs, gateDeps({
     readBaseSha: () => '',
@@ -478,70 +499,50 @@ test('runReviewGate refuses missing base and source/base drift during review', (
   }
 });
 
-test('runReviewGate waits for the pushed PR head before its first review', () => {
-  const calls = [];
-  const deps = gateDeps({
-    openPullRequest: () => ({ pr: { number: 42, baseRefName: 'main', headRefOid: 'previous-sha' } }),
-    readHeadSha: () => 'pushed-sha',
-    waitForPullRequestHead: (_repoRoot, _branch, expectedHeadSha) => {
-      calls.push(`head:${expectedHeadSha}`);
-      return { status: 'current', pr: { headSha: expectedHeadSha } };
-    },
-    runPrReview: () => {
-      calls.push('review');
-      return { findings: [], posted: true };
-    },
-  });
-
-  runReviewGate(gateArgs, deps);
-  assert.deepEqual(calls.slice(0, 2), ['head:pushed-sha', 'review']);
+test('one pass: close own threads, mark ready, preflight, CI; review flags change nothing', () => {
+  for (const options of [
+    {},
+    { smart: true, gateAutofix: true, gateAutofixRounds: Infinity, reviewProvider: 'codex', reviewModel: 'x' },
+  ]) {
+    for (const isDraft of [true, false]) {
+      const calls = [];
+      runReviewGate({ ...gateArgs, options, preflight: () => calls.push('preflight') }, gateDeps({
+        openPullRequest: () => {
+          calls.push('pr');
+          return { pr: { number: 42, isDraft, baseRefName: 'main', headRefOid: 'initial-sha' } };
+        },
+        waitForPullRequestHead: () => assert.fail('no extra poll for an already confirmed head'),
+        resolveOwnReviewThreads: (number) => {
+          calls.push(`threads ${number}`);
+          return { ok: true, resolved: 175 };
+        },
+        markPullRequestReady: () => { calls.push('ready'); },
+        waitForGreenCi: () => { calls.push('ci'); return { status: 'green', pr: {} }; },
+      }));
+      assert.deepEqual(calls, ['pr', 'threads 42', ...(isDraft ? ['ready'] : []), 'preflight', 'ci']);
+    }
+  }
 });
 
-test('runReviewGate reuses a matching PR snapshot and pins the review to its head', () => {
-  const deps = gateDeps({
-    openPullRequest: () => ({ pr: { number: 42, baseRefName: 'main', headRefOid: 'initial-sha' } }),
-    waitForPullRequestHead: () => assert.fail('no extra poll for an already confirmed head'),
-    runPrReview: ({ expectedHeadSha }) => {
-      assert.equal(expectedHeadSha, 'initial-sha');
-      return { findings: [], posted: true };
-    },
+test('a failure to close review threads leaves the decision to GitHub', () => {
+  const deps = (status) => gateDeps({
+    resolveOwnReviewThreads: () => ({ ok: false, resolved: 3, output: 'rate limited' }),
+    waitForGreenCi: () => ({ status, pr: { mergeStateStatus: status === 'green' ? 'CLEAN' : 'BLOCKED' } }),
   });
-  assert.equal(runReviewGate(gateArgs, deps).reviewedHeadSha, 'initial-sha');
+  assert.equal(runReviewGate(gateArgs, deps('green')).prNumber, 42);
+  assert.throws(() => runReviewGate(gateArgs, deps('merge-blocked')), /mergeStateStatus=BLOCKED/);
 });
 
-test('runReviewGate blocks before first review when GitHub still exposes the previous head', () => {
-  let reviewed = false;
-  const deps = gateDeps({
-    readHeadSha: () => 'pushed-sha',
+test('runReviewGate never waits for CI on a stale head or a PR it could not mark ready', () => {
+  const waitForGreenCi = () => assert.fail('must not reach CI');
+  assert.throws(() => runReviewGate(gateArgs, gateDeps({
+    waitForGreenCi,
     waitForPullRequestHead: () => ({ status: 'stale-head', pr: { headSha: 'previous-sha' } }),
-    runPrReview: () => {
-      reviewed = true;
-      return { findings: [], posted: true };
-    },
-  });
-
-  assert.throws(
-    () => runReviewGate(gateArgs, deps),
-    /still reports head previous-sha.*pushed-sha/s,
-  );
-  assert.equal(reviewed, false, 'a stale GitHub diff must never reach the first review');
-});
-
-test('runReviewGate resolves outdated GitGuardex threads after a clean review', () => {
-  const calls = [];
-  const advisory = { severity: 'medium', path: 'a.js', line: 4, message: 'advisory' };
-  const deps = gateDeps({
-    runPrReview: () => ({ findings: [advisory], posted: true }),
-    resolveOutdatedReviewThreads: (prNumber, _repoRoot, findings) => {
-      calls.push({ prNumber, findings });
-      return { ok: true, resolved: 2 };
-    },
-  });
-
-  assert.deepEqual(runReviewGate(gateArgs, deps), {
-    prNumber: 42, reviewedHeadSha: 'initial-sha', reviewedBaseSha: 'base-sha',
-  });
-  assert.deepEqual(calls, [{ prNumber: 42, findings: [advisory] }]);
+  })), /still reports head previous-sha.*initial-sha/s);
+  assert.throws(() => runReviewGate(gateArgs, gateDeps({
+    waitForGreenCi,
+    markPullRequestReady: () => ({ ok: false, output: 'ready failed' }),
+  })), /could not mark PR #42 ready[\s\S]*ready failed/);
 });
 
 test('runReviewGate reports billing-waived checks so callers can require local preflight', () => {
@@ -579,121 +580,9 @@ test('runReviewGate returns the reviewed revision and requires local preflight w
   });
 });
 
-test('runReviewGate fails CLOSED when the AI review provider throws', () => {
-  const deps = gateDeps({ runPrReview: () => { throw new Error('codex not found'); } });
-  assert.throws(() => runReviewGate(gateArgs, deps), /AI review did not complete/);
-});
-
-test('runReviewGate blocks on a high/critical finding', () => {
-  const deps = gateDeps({
-    runPrReview: () => ({ findings: [{ severity: 'high', path: 'a.js', line: 5, message: 'bug' }], posted: true }),
-  });
-  assert.throws(() => runReviewGate(gateArgs, deps), /blocking finding/);
-});
-
-test('required PR improvements reach autofix and need a fresh verification before CI', () => {
-  const item = { id: 'improvement-example', label: 'Add a replay fixture that verifies both numeric headings' };
-  for (const confirmed of [false, true]) {
-    let head = 'initial-sha';
-    const opts = { ...gateArgs, options: { gateAutofix: true } };
-    const deps = gateDeps({
-      readHeadSha: () => head,
-      runPrReview: ({ pendingImprovements = [], expectedHeadSha }) => {
-        assert.equal(expectedHeadSha, head);
-        if (head === 'initial-sha') return { posted: true, findings: [], pendingImprovements: [item] };
-        assert.deepEqual(pendingImprovements, [item]);
-        return { posted: true, findings: [], pendingImprovements: confirmed ? [] : [item] };
-      },
-      runReviewFix: ({ findings }) => {
-        assert.equal(findings[0]?.message, item.label);
-        return { status: 'fixed', changedFiles: ['test/pr-review.test.js'] };
-      },
-      pushBranch: () => { head = 'fixed-sha'; return { ok: true }; },
-      ...(confirmed ? {} : { waitForGreenCi: () => assert.fail('unverified suggestions still block CI') }),
-    });
-    if (confirmed) assert.equal(runReviewGate(opts, deps).reviewedHeadSha, 'fixed-sha');
-    else assert.throws(() => runReviewGate(opts, deps), /blocking finding[\s\S]*Add a replay fixture/);
-  }
-});
-
-const hunterFinding = { severity: 'medium', path: 'value.js', line: 110, message: 'drops a distinct risk' };
-
-test('BugHunter medium and low findings block before CI', () => {
-  for (const severity of ['medium', 'low']) {
-    const deps = gateDeps({
-      runPrReview: () => ({
-        posted: true, findings: [],
-        bugHunter: { status: 'findings', findings: [{ ...hunterFinding, severity }] },
-      }),
-      markPullRequestReady: () => assert.fail('must not promote a blocked PR'),
-      waitForGreenCi: () => assert.fail('must not start CI on a blocked PR'),
-    });
-    assert.throws(() => runReviewGate(gateArgs, deps), /blocking finding[\s\S]*value\.js:110/);
-  }
-});
-
-test('an enabled BugHunter pass without a complete verdict cannot clear the gate', () => {
-  for (const status of ['unavailable', 'partial']) {
-    const deps = gateDeps({
-      runPrReview: () => ({ posted: true, findings: [], bugHunter: { status, findings: [] } }),
-      runReviewFix: () => assert.fail('no validated findings to fix'),
-      waitForGreenCi: () => assert.fail('must not start CI without a verdict'),
-    });
-    const opts = { ...gateArgs, options: { gateAutofix: true } };
-    assert.throws(() => runReviewGate(opts, deps), /BugHunter.*did not complete/);
-  }
-});
-
-test('BugHunter autofix accounts for existing findings without blocking unrelated ones on the same line', () => {
-  const clean = { status: 'clean', findings: [] };
-  for (const [bugHunter, findings, changedPath, failure] of [
-    [clean, [], 'value.js', null],
-    [clean, [{ ...hunterFinding, severity: 'low' }], 'value.js', /still reports a previous BugHunter finding/],
-    [clean, [{ ...hunterFinding, message: 'unrelated advisory' }], 'value.js', null],
-    [clean, [], 'unrelated.js', /earlier blocking finding.*disappeared/],
-    [undefined, [], 'value.js', /BugHunter.*did not complete/]
-  ]) {
-    const opts = { ...gateArgs, options: { gateAutofix: true } };
-    let round = 0;
-    let head = 'initial-sha';
-    const deps = gateDeps({
-      readHeadSha: () => head,
-      runPrReview: ({ expectedHeadSha }) => {
-        assert.equal(expectedHeadSha, head);
-        return round++ === 0
-          ? { posted: true, findings: [], bugHunter: { status: 'findings', findings: [hunterFinding] } }
-          : { posted: true, findings, bugHunter };
-      },
-      runReviewFix: ({ findings }) => {
-        assert.deepEqual(findings, [hunterFinding]);
-        return { status: 'fixed', changedFiles: [changedPath] };
-      },
-      pushBranch: () => { head = 'fixed-sha'; return { ok: true }; },
-    });
-    if (!failure) {
-      assert.equal(runReviewGate(opts, deps).reviewedHeadSha, 'fixed-sha');
-    } else {
-      assert.throws(() => runReviewGate(opts, deps), failure);
-    }
-    assert.equal(round, 2);
-  }
-});
-
 test('runReviewGate blocks when CI checks fail', () => {
   const deps = gateDeps({ waitForGreenCi: () => ({ status: 'checks-failed', pr: {} }) });
   assert.throws(() => runReviewGate(gateArgs, deps), /CI checks failed/);
-});
-
-test('an improvement published while CI was running invalidates a clean verdict', () => {
-  let pending = [];
-  const deps = gateDeps({
-    readPendingImprovements: () => pending,
-    waitForGreenCi: () => {
-      pending = [{ id: 'improvement-new', label: 'Concurrent review requirement' }];
-      return { status: 'green', pr: GREEN };
-    }
-  });
-  assert.throws(() => runReviewGate(gateArgs, deps), /improvement history changed/);
 });
 
 test('runReviewGate blocks when GitHub reports the PR not mergeable', () => {
@@ -772,246 +661,7 @@ test('parseFinishArgs: CI waits for review by default; --no-gate-serial-ci opts 
   assert.equal(parseFinishArgs(['--gate-serial-ci', '--no-gate-serial-ci']).gateSerialCi, false);
 });
 
-test('runReviewGate refuses to merge when the review was not posted', () => {
-  // A verdict that never reached the PR leaves no evidence the diff was read,
-  // and an empty-findings result from a provider that silently returned
-  // nothing is indistinguishable from a genuine clean pass.
-  const deps = gateDeps({ runPrReview: () => ({ findings: [], posted: false }) });
-  assert.throws(() => runReviewGate(gateArgs, deps), /was not posted/);
-});
-
-test('runReviewGate names the auth cause and the artifact when nothing was posted', () => {
-  const deps = gateDeps({
-    runPrReview: () => ({
-      findings: [],
-      posted: false,
-      reason: 'github-auth-unavailable',
-      artifactPath: '/tmp/pr-1.md',
-    }),
-  });
-  assert.throws(
-    () => runReviewGate(gateArgs, deps),
-    (err) => /GitHub auth was unavailable/.test(err.message)
-      && /\/tmp\/pr-1\.md/.test(err.message),
-  );
-});
-
-test('runReviewGate does not merge on an unposted review even with zero findings', () => {
-  let waited = false;
-  const deps = gateDeps({
-    runPrReview: () => ({ findings: [], posted: undefined }),
-    waitForGreenCi: () => { waited = true; return { status: 'green', pr: {} }; },
-  });
-  assert.throws(() => runReviewGate(gateArgs, deps));
-  // What must hold is that an unposted review never reaches the merge: the run
-  // throws before the CI wait, and runReviewGate returning is the only thing
-  // that lets a merge run.
-  assert.equal(waited, false, 'an unposted review must not reach the CI wait');
-});
-
-test('runReviewGate in serial mode does not promote a PR whose review was never posted', () => {
-  let promoted = false;
-  const deps = gateDeps({
-    runPrReview: () => ({ findings: [], posted: undefined }),
-    markPullRequestReady: () => { promoted = true; },
-  });
-  assert.throws(() => runReviewGate({ ...gateArgs, options: { gateSerialCi: true } }, deps));
-  assert.equal(promoted, false, '--gate-serial-ci spends no CI on a review that never landed');
-});
-
-// ---- CI/review overlap --------------------------------------------------
-
-/** A runPrReview that returns each review in turn, then repeats the last. */
-function seqReviews(reviews) {
-  let i = 0;
-  return () => reviews[Math.min(i++, reviews.length - 1)];
-}
-
-/** Deps that record the order of the calls the overlap changes. */
-function orderedDeps(over = {}) {
-  const calls = [];
-  const deps = gateDeps({
-    markPullRequestDraft: () => { calls.push('draft'); return { ok: true }; },
-    markPullRequestReady: () => { calls.push('ready'); },
-    runPrReview: () => { calls.push('review'); return { findings: [], posted: true }; },
-    waitForGreenCi: () => { calls.push('wait'); return { status: 'green', pr: {} }; },
-    ...over,
-  });
-  return { calls, deps };
-}
-
-test('runReviewGate holds CI until the review is clean by default', () => {
-  const { calls, deps } = orderedDeps();
-  runReviewGate(gateArgs, deps);
-  assert.deepEqual(calls, ['review', 'ready', 'wait']);
-});
-
-test('runReviewGate redrafts an existing ready PR while the default serial review runs', () => {
-  const { calls, deps } = orderedDeps();
-  deps.openPullRequest = () => ({ pr: { number: 42, isDraft: false } });
-  runReviewGate(gateArgs, deps);
-  assert.deepEqual(calls, ['draft', 'review', 'ready', 'wait']);
-});
-
-test('runReviewGate fails closed when it cannot redraft before a serial review', () => {
-  let reviewed = false;
-  let waited = false;
-  const deps = gateDeps({
-    openPullRequest: () => ({ pr: { number: 42, isDraft: false } }),
-    markPullRequestDraft: () => ({ ok: false, output: 'draft failed' }),
-    runPrReview: () => {
-      reviewed = true;
-      return { findings: [], posted: true };
-    },
-    waitForGreenCi: () => {
-      waited = true;
-      return { status: 'green', pr: {} };
-    },
-  });
-
-  assert.throws(
-    () => runReviewGate(gateArgs, deps),
-    /could not hold PR #42 as draft before review[\s\S]*draft failed/,
-  );
-  assert.equal(reviewed, false);
-  assert.equal(waited, false);
-});
-
-test('runReviewGate with --no-gate-serial-ci promotes before the review', () => {
-  const { calls, deps } = orderedDeps();
-  runReviewGate({ ...gateArgs, options: { gateSerialCi: false } }, deps);
-  assert.deepEqual(calls, ['ready', 'review', 'wait']);
-});
-
-test('runReviewGate fails closed when it cannot promote before an overlapping review', () => {
-  let reviewed = false;
-  let waited = false;
-  const deps = gateDeps({
-    markPullRequestReady: () => ({ ok: false, output: 'ready failed' }),
-    runPrReview: () => {
-      reviewed = true;
-      return { findings: [], posted: true };
-    },
-    waitForGreenCi: () => {
-      waited = true;
-      return { status: 'green', pr: {} };
-    },
-  });
-
-  assert.throws(
-    () => runReviewGate({ ...gateArgs, options: { gateSerialCi: false } }, deps),
-    /could not promote PR #42 before review[\s\S]*ready failed/,
-  );
-  assert.equal(reviewed, false);
-  assert.equal(waited, false);
-});
-
-test('runReviewGate still blocks a dirty review after promoting early', () => {
-  const { calls, deps } = orderedDeps({
-    runPrReview: () => {
-      calls.push('review');
-      return { findings: [{ severity: 'high', path: 'a.js', line: 5, message: 'bug' }], posted: true };
-    },
-  });
-  assert.throws(() => runReviewGate({ ...gateArgs, options: { gateSerialCi: false } }, deps), /blocking finding/);
-  assert.deepEqual(calls, ['ready', 'review'], 'promoted, reviewed, then blocked before the CI wait');
-});
-
-test('runReviewGate pins the CI wait to the commit an auto-fix pushed', () => {
-  let seenExpect = null;
-  let reviewCalls = 0;
-  let syncedBeforeSecondReview = false;
-  let headReads = 0;
-  const deps = gateDeps({
-    runPrReview: () => {
-      reviewCalls += 1;
-      if (reviewCalls === 2) assert.equal(syncedBeforeSecondReview, true);
-      return reviewCalls === 1
-        ? { findings: [{ severity: 'high', path: 'a.js', line: 1, message: 'bug' }], posted: true }
-        : { findings: [], posted: true };
-    },
-    runReviewFix: () => ({ status: 'fixed', changedFiles: ['a.js'] }),
-    pushBranch: () => ({ ok: true }),
-    readHeadSha: () => (headReads++ === 0 ? 'initial-sha' : 'sha-after-fix'),
-    waitForPullRequestHead: (_r, _b, expectedHeadSha) => {
-      if (expectedHeadSha === 'sha-after-fix') syncedBeforeSecondReview = true;
-      return { status: 'current', pr: { headSha: expectedHeadSha } };
-    },
-    waitForGreenCi: (_r, _b, opts) => { seenExpect = opts.expectHeadSha; return { status: 'green', pr: {} }; },
-  });
-  runReviewGate({ ...gateArgs, options: { gateAutofix: true } }, deps);
-  assert.equal(seenExpect, 'sha-after-fix');
-});
-
-test('runReviewGate uses the fallback provider for the fix and reviews the new revision', () => {
-  const calls = [];
-  let sha = 'initial-sha';
-  const deps = gateDeps({
-    runPrReview: (options) => {
-      calls.push(['review', options.provider, options.expectedHeadSha, options.agentQuiet]);
-      const findings = options.expectedHeadSha === 'initial-sha'
-        ? [{ severity: 'high', path: 'a.js', line: 1, message: 'bug' }] : [];
-      return { provider: 'claude', posted: true, findings };
-    },
-    runReviewFix: (options) => {
-      calls.push(['fix', options.provider, options.model, options.agentQuiet]);
-      sha = 'repaired-sha';
-      return { status: 'fixed', changedFiles: ['a.js'] };
-    },
-    pushBranch: () => ({ ok: true }),
-    readHeadSha: () => sha,
-    waitForPullRequestHead: (_r, _b, headSha) => ({ status: 'current', pr: { headSha } }),
-  });
-  runReviewGate({ ...gateArgs, options: { gateAutofix: true, agentQuiet: true } }, deps);
-  assert.deepEqual(calls, [
-    ['review', undefined, 'initial-sha', true],
-    ['fix', 'claude', null, true],
-    ['review', undefined, 'repaired-sha', true],
-  ]);
-});
-
-test('runReviewGate blocks before re-review when GitHub still exposes the pre-fix head', () => {
-  let reviewCalls = 0;
-  let headReads = 0;
-  const deps = gateDeps({
-    runPrReview: () => {
-      reviewCalls += 1;
-      return { findings: [{ severity: 'high', path: 'a.js', line: 1, message: 'bug' }], posted: true };
-    },
-    runReviewFix: () => ({ status: 'fixed', changedFiles: ['a.js'] }),
-    pushBranch: () => ({ ok: true }),
-    readHeadSha: () => (headReads++ === 0 ? 'initial-sha' : 'sha-after-fix'),
-    waitForPullRequestHead: (_r, _b, expectedHeadSha) => (
-      expectedHeadSha === 'initial-sha'
-        ? { status: 'current', pr: { headSha: expectedHeadSha } }
-        : { status: 'stale-head', pr: { headSha: 'sha-before-fix' } }
-    ),
-  });
-
-  assert.throws(
-    () => runReviewGate({ ...gateArgs, options: { gateAutofix: true } }, deps),
-    /still reports head sha-before-fix.*sha-after-fix/s,
-  );
-  assert.equal(reviewCalls, 1, 'a stale GitHub diff must never reach the second review');
-});
-
-test('runReviewGate passes review model and timeout through to the provider runner', () => {
-  let seen = null;
-  const deps = gateDeps({
-    runPrReview: (args) => {
-      seen = args;
-      return { findings: [], posted: true };
-    },
-  });
-  runReviewGate({
-    ...gateArgs,
-    options: { reviewModel: 'sonnet', reviewTimeoutMs: 60_000 },
-  }, deps);
-  assert.equal(seen.model, 'sonnet');
-  assert.equal(seen.timeoutMs, 60_000);
-});
-
-test('runReviewGate blocks when the PR head never catches up to the auto-fix commit', () => {
+test('runReviewGate blocks when the PR head never catches up to the pushed commit', () => {
   const deps = gateDeps({ waitForGreenCi: () => ({ status: 'stale-head', pr: { headSha: 'old-sha' } }) });
   assert.throws(() => runReviewGate(gateArgs, deps), /still reports head old-sha/);
 });
@@ -1044,28 +694,3 @@ test('waitForGreenCi passes without a GitHub verdict when checks are all success
   assert.equal(r.status, 'green');
 });
 
-test('runReviewGate throws on push failure after auto-fix (not the misleading "did not clear" message)', () => {
-  let reviewCalls = 0;
-  let headReads = 0;
-  const deps = gateDeps({
-    runPrReview: () => {
-      reviewCalls += 1;
-      return { findings: [{ severity: 'high', path: 'a.js', line: 1, message: 'bug' }], posted: true };
-    },
-    runReviewFix: () => ({ status: 'fixed', changedFiles: ['a.js'] }),
-    pushBranch: () => ({ ok: false, output: 'remote: Permission denied' }),
-    readHeadSha: () => (headReads++ === 0 ? 'initial-sha' : 'sha-after-fix'),
-  });
-
-  assert.throws(
-    () => runReviewGate({ ...gateArgs, options: { gateAutofix: true } }, deps),
-    (err) => {
-      assert.match(err.message, /push after auto-fix failed/);
-      assert.match(err.message, /remote: Permission denied/);
-      // Must NOT say "Auto-fix did not clear them" — that hides the real cause
-      assert.doesNotMatch(err.message, /Auto-fix did not clear/);
-      return true;
-    },
-  );
-  assert.equal(reviewCalls, 1, 'only one review round before the push error is surfaced');
-});

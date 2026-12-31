@@ -14,8 +14,7 @@ function cleanGateDeps() {
     readHeadSha: () => 'head-sha',
     readBaseSha: () => 'base-sha',
     waitForPullRequestHead: () => ({ status: 'current', pr: { headSha: 'head-sha' } }),
-    runPrReview: () => ({ findings: [], posted: true }),
-    resolveOutdatedReviewThreads: () => ({ ok: true, resolved: 0 }),
+    resolveOwnReviewThreads: () => ({ ok: true, resolved: 0 }),
     markPullRequestReady: () => ({ ok: true }),
     waitForGreenCi: () => ({ status: 'green', pr: { mergeStateStatus: 'CLEAN' } }),
   };
@@ -347,21 +346,14 @@ test('agent-quiet gate removes only successful narration, not decisions or block
     assert.deepEqual(output, []);
     assert.throws(() => runReviewGate({ ...input, options: { agentQuiet: true } }, {
       ...cleanGateDeps(),
-      runPrReview: () => ({
-        posted: true,
-        findings: [{ severity: 'critical', path: 'auth.js', line: 1, message: 'missing check' }],
-      }),
-    }), /missing check/);
-    assert.throws(() => runReviewGate({ ...input, options: { agentQuiet: true } }, {
-      ...cleanGateDeps(),
-      runPrReview: () => ({ posted: false, findings: [] }),
-    }), /not posted/);
+      waitForGreenCi: () => ({ status: 'checks-failed', pr: {} }),
+    }), /CI checks failed/);
   } finally {
     console.log = originalLog;
   }
 });
 
-test('review gate reports PR, review, autofix, and CI checklist transitions', () => {
+test('merge gate reports PR and CI, and skips review and autofix', () => {
   const events = [];
   const progress = {
     start: (stage) => events.push(`start:${stage}`),
@@ -380,8 +372,7 @@ test('review gate reports PR, review, autofix, and CI checklist transitions', ()
   assert.deepEqual(events, [
     'start:pr',
     'complete:pr',
-    'start:review',
-    'complete:review',
+    'skip:review',
     'skip:autofix',
     'start:ci',
     'complete:ci',

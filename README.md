@@ -33,10 +33,10 @@ claims its files, and ships a PR. None of them touches `main`.
 ```sh
 gx branch start "Add checkout validation" "me"   # branch + worktree; cd into the printed path
 gx locks claim --branch "$(git branch --show-current)" src/checkout.ts   # claim the files you will edit
-gx ship                                          # commit, PR, AI review, merge, clean up
+gx ship                                          # commit, PR, green checks, merge, clean up
 ```
 
-`gx ship` merges only after a clean review and green checks. No review CLI? `gx ship --no-gate-review`.
+`gx ship` merges only after green checks, in one pass.
 
 ![Simulated GitGuardex PR: claim files in a worktree, open the PR, fix a blocking review finding, and squash-merge after checks pass.](./docs/images/pr-workflow.svg)
 
@@ -72,15 +72,16 @@ starts by itself, run `gx mem-doctor --install-hooks` from a gitguardex checkout
 
 `gx --help` lists everything.
 
-## Code-assist review gate
+## Code-assist review
 
 ```sh
-gx branch finish --via-pr --wait-for-merge --cleanup --gate-review --gate-autofix
+gx branch finish --via-pr --wait-for-merge --cleanup --gate-review   # green CI, then merge
+gx pr-review --pr 123 --post                                         # optional AI review
 ```
 
-High and critical findings block the merge; `--gate-autofix` fixes them and re-reviews.
-`GUARDEX_REVIEW_BUG_HUNTER=1` adds a stricter BugHunter pass. A green CI run does not
-replace a clean review. [Preflight setup](./docs/preflight.md) · [Impact Assist](./docs/impact-assist.md)
+Finishing is one pass: push, PR, green checks, merge. No AI review runs in it, and review threads
+GitGuardex left open earlier are closed; threads people started still count.
+[Preflight setup](./docs/preflight.md) · [Impact Assist](./docs/impact-assist.md)
 
 ![A GitGuardex review showing severity, file locations, and findings](https://raw.githubusercontent.com/recodeee/gitguardex/main/docs/images/code-assist-review-gate.png)
 

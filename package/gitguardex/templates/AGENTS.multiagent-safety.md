@@ -119,67 +119,25 @@ gx branch finish --branch "<agent-branch>" --via-pr --wait-for-merge --cleanup
 gx finish --all
 ```
 
-**Default to the self-repairing gated ship.** Unless the user says keep-local, end
-a task with the gate armed so review findings are fixed and re-verified before the
-merge, instead of leaving a PR open for a human to chase:
+**Ship in one pass.** Unless the user says keep-local, end a task with the gate:
 
 ```bash
 gx branch finish --branch "<agent-branch>" --base <base> \
-  --via-pr --wait-for-merge --cleanup \
-  --gate-review --gate-autofix
+  --via-pr --wait-for-merge --cleanup --gate-review
 ```
 
-What each flag buys, and why they are not optional in an unattended run:
-
-- `--gate-review` — fail-CLOSED. Blocks the merge on any HIGH/CRITICAL finding, on
-  red CI, and on GitHub reporting the PR unmergeable. A provider error or timeout
-  also blocks; it is never read as clean.
-- `--gate-autofix` — on a blocking verdict, repairs the findings in the worktree,
-  pushes, and RE-REVIEWS with a fresh provider run before deciding. Bounded by
-  `--gate-autofix-rounds N` (1-5, default 1). A repair round that changes nothing
-  stops the loop rather than spinning.
+- `--gate-review` — fail-CLOSED. Waits for CI and blocks the merge on red or
+  missing checks and on GitHub reporting the PR unmergeable. It runs no AI review
+  and edits nothing.
 - `--gate-baseline` — add this only in a repo whose base branch CI is already red.
   It gates on "this change adds no NEW failing check" instead of absolute green,
   comparing against the base branch and the last merged PR.
 
-Three knobs for how long the gate takes without removing a gate:
+`gx pr-review` stays available when someone asks for a review. It posts and exits;
+it never holds a merge, and finish closes the threads it left open.
 
-- CI waits for the review by default: the PR remains draft while the provider
-  runs, preserving GitHub's hard "draft PRs cannot merge" barrier until the
-  verdict is clean. `--no-gate-serial-ci` opts into promoting before review so
-  CI overlaps the review — faster, but it leaves a ready PR while the review is
-  still pending.
-- Codex review and fix agents default to bounded `medium` reasoning effort instead
-  of inheriting an interactive session's potentially slow `xhigh`; set
-  `GUARDEX_REVIEW_CODEX_EFFORT=low|medium|high|xhigh` to override it.
-- Before a default (Codex) review, gx reads the signed-in Codex account's quota
-  from the same `wham/usage` endpoint as Codex `/status`; when a window is at
-  100% the review runs on Claude straight away. Unknown quota keeps Codex, and an
-  explicit `--provider codex` is honoured. `GX_CODEX_QUOTA_CHECK=0` turns the
-  check off.
-- `--review-model <name>` (or `GUARDEX_REVIEW_MODEL`) picks the review model, and
-  `GUARDEX_REVIEW_CLAUDE_BIN` / `GUARDEX_REVIEW_CODEX_BIN` name the binary to run
-  — useful when the provider's name on PATH resolves to a launcher whose startup
-  is charged to every review round.
-
-Two things the gate deliberately will NOT do, so do not expect them:
-
-- **It never accepts a finding's disappearance as a fix.** A file that carried a
-  blocking finding must either still be under review or have actually been edited
-  by a repair round; otherwise the merge blocks. Review providers are
-  nondeterministic, and a HIGH that simply fails to reappear is not a fixed HIGH.
-- **It never lets the fixer grade its own work.** Every repair is judged by a
-  separate review invocation.
-
-**Review and merge without asking.** The AI review and the gated merge are part of
-finishing, not a separate decision: never stop to ask the user "should I run the
-review?" or "should I merge?". Run the review automatically on every finished
-lane; if it is clean (no HIGH/CRITICAL) and the change adds no new failing check,
-merge. Stop and report only when the gate blocks, or the user said keep-local.
-
-Posting a review is NOT merging. `gx pr-review` / `gx review` post findings and
-exit; only `gx branch finish` (or `gx ship`) merges. A PR sitting open with a
-clean review means the finish flow was never run.
+**Merge without asking.** The gated merge is part of finishing, not a separate
+decision. Stop only when the gate blocks or the user said keep-local.
 
 When an explicit task scaffold exists, its final section must end with PR merge + sandbox cleanup and record PR URL + final `MERGED` evidence. Routine work does not need a scaffold.
 

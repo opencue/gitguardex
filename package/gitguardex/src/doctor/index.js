@@ -864,7 +864,7 @@ function syncDoctorLockRegistryAfterMerge(repoRoot, sandboxLockContent) {
 }
 
 // When GUARDEX_AUTO_SHIP is on, the unattended auto-finish sweep must honor the
-// same merge gate as `gx finish` (clean AI review + green CI + GitHub-mergeable)
+// same merge gate as `gx finish` (green CI + GitHub-mergeable)
 // before merging an agent branch to base. The gate only applies to the PR path;
 // the direct/local fallbacks have no PR or CI to gate, so they pass through
 // unchanged. `runReviewGate` is injectable via `deps.runReviewGate` for tests.

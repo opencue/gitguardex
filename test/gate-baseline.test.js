@@ -211,7 +211,7 @@ function gateDeps(overrides = {}) {
     readHeadSha: () => 'head-sha',
     readBaseSha: () => 'base-sha',
     waitForPullRequestHead: () => ({ status: 'current', pr: { headSha: 'head-sha' } }),
-    runPrReview: () => ({ findings: [], posted: true }),
+    resolveOwnReviewThreads: () => ({ ok: true, resolved: 0 }),
     markPullRequestReady: () => {},
     ...overrides,
   };
