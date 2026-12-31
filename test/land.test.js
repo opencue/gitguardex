@@ -1895,6 +1895,7 @@ test('a main incident appearing during checks releases the merge turn before ret
   const url = 'https://github.com/' + slug + '.git';
   f.env.GIT_ALLOW_PROTOCOL = 'file';
   f.env.XDG_STATE_HOME = f.at('state');
+  f.env.XDG_CACHE_HOME = f.at('cache');
   f.git(f.repo, 'config', '--add', 'url.' + f.at('origin.git') + '.insteadOf', url);
   f.git(f.repo, 'remote', 'set-url', 'origin', url);
   fs.writeFileSync(f.at('bin/gh'), GH.replaceAll('acme/shop', slug));

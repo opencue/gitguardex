@@ -78,7 +78,8 @@ function quarantine(file) {
 // A marker is immutable; independent waiters never replace a newer observation.
 function persist(dir, name) {
   directory(dir);
-  const at = Date.now();
+  // A waiter may be replaying a previously validated receipt after rollback.
+  const at = Math.max(Date.now(), Number(name.split('.')[1]));
   let failure;
   let stored = false;
   for (const folder of folders(dir)) {
@@ -152,7 +153,7 @@ function scan(dir, base) {
   const rejected = new Set();
   const ready = [];
   let newest = 0;
-  const confirmed = new Set();
+
   for (const name of directory(dir) ? fs.readdirSync(dir) : []) {
     const hold =
       /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.(blocked|ready\.rejected)$/.exec(name);
@@ -203,7 +204,6 @@ function scan(dir, base) {
         }
         if (match[3] === '.blocked') newest = Math.max(newest, time);
         else {
-          confirmed.add(time);
           if (age >= 0) ready.push(time);
         }
       } else if (age < 0) {
@@ -223,7 +223,7 @@ function scan(dir, base) {
   }
   let resolved = 0;
   for (const time of ready) if (!rejected.has(time)) resolved = Math.max(resolved, time);
-  return { newest, resolved, rejected, confirmed };
+  return { newest, resolved, rejected };
 }
 
 function observed(dir, base, branch) {
@@ -237,14 +237,29 @@ function observed(dir, base, branch) {
 
 function inspectIncident(dir, base, branch) {
   const record = directory(dir) ? readIncident(dir, base) : null;
-  if (record && active(record, base) && record.updatedAt <= Date.now()) remember(dir, record);
-  const { newest, resolved, rejected, confirmed } = scan(dir, base);
-  if (record?.status === 'READY' && record.updatedAt > Date.now()) {
-    if (!confirmed.has(record.updatedAt))
-      persist(dir, base + '.' + record.updatedAt + '.ready.rejected');
+  const now = Date.now();
+  if (record && active(record, base)) {
+    // An untrusted future date may not extend a hold beyond the freshness window.
+    remember(dir, { ...record, updatedAt: Math.min(now, record.updatedAt) });
+  }
+  if (record?.status === 'READY' && record.updatedAt > now) {
+    // Check direct receipts before the general scan. A broken store must not
+    // prevent the other one recording the denial.
+    const key = base + '.' + record.updatedAt;
+    const validated = folders(dir).some((folder) => {
+      try {
+        return directory(folder) && receipt(path.join(folder, key + '.resolved'), record.updatedAt);
+      } catch {
+        return false;
+      }
+    });
+    if (!validated) persist(dir, key + '.ready.rejected');
     return undefined;
   }
+  const { newest, resolved, rejected } = scan(dir, base);
   if (record === undefined) return undefined;
+  if (resolved > newest && resolved > (record?.updatedAt ?? 0))
+    return { base, status: 'READY', updatedAt: resolved };
   if (record) {
     const age = Date.now() - record.updatedAt;
     if (age < 0) return undefined;
@@ -253,8 +268,6 @@ function inspectIncident(dir, base, branch) {
       remember(dir, record);
     }
   }
-  if (resolved > newest && resolved > (record?.updatedAt ?? 0))
-    return { base, status: 'READY', updatedAt: resolved };
   if (
     newest > (record?.updatedAt ?? 0) ||
     (record?.status === 'READY' && newest === record.updatedAt)

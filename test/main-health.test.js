@@ -834,3 +834,37 @@ test('a validated READY file is not permanently rejected on clock rollback', (t)
   Date.now.mock.mockImplementation(() => now + 1);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+
+test('a redirected folder cannot prevent rejecting a future READY update', (t) => {
+  const dir = makeDir();
+  const outside = makeDir();
+  t.after(() => {
+    cleanup(dir);
+    cleanup(outside);
+  });
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  fs.symlinkSync(outside, path.join(dir, 'observed'), 'junction');
+  writeIncident(dir, { status: 'READY', updatedAt: now + 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, 'observed'));
+  Date.now.mock.mockImplementation(() => now + 2000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY', updatedAt: now + 2000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  writeIncident(dir, { status: 'READY', updatedAt: now + 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a future blocker leaves a bounded hold even after the report is removed', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { updatedAt: now + 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 7200001);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
