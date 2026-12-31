@@ -879,7 +879,11 @@ function retainObservation(dir, base, history, record) {
     const updatedAt = blockerTime(dir, record, Date.now());
     if (Date.now() - updatedAt <= FRESH_MS) {
       const hold = { ...record, updatedAt };
+      // A mixed publication may never reach the legacy lock. Revoke
+      // identical earlier coverage while the actual blocker is still known.
+      const prior = priorDecisions(dir, base);
       remember(dir, hold);
+      invalidateRepeat(dir, hold, prior);
       return hold;
     }
   } else if (record.status === 'READY' && record.updatedAt > Date.now()) {
@@ -917,7 +921,12 @@ function published(dir, base, branch, history, orphan) {
   const mirror = orphan ?? readIncident(dir, base, true, '.json', true);
   const record = journal ?? orphan;
   if (!validRevision(record)) {
-    return retainObservation(dir, base, history, mirror);
+    try {
+      return retainObservation(dir, base, history, mirror);
+    } finally {
+      // Invalid input is still a chance to repair the surviving replica.
+      decisions(dir, base, history);
+    }
   }
   const ready = record.status === 'READY';
   const agrees = journal && mirror && sameReport(mirror, journal);
@@ -926,7 +935,10 @@ function published(dir, base, branch, history, orphan) {
     const legacy = retainPair(dir, base, history, mirror, journal);
     if (legacy) return legacy;
   }
-  if (ready && (record.resolves !== record.incidentId || record.revision < 2)) return undefined;
+  if (ready && (record.resolves !== record.incidentId || record.revision < 2)) {
+    decisions(dir, base, history);
+    return undefined;
+  }
   if (!ready && record.resolves !== undefined) {
     retainObservation(dir, base, history, record);
     return undefined;
@@ -1158,7 +1170,11 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     }
   }
   if (incomplete || record === undefined) return undefined;
-  if (!record && ready.some((time) => time > now && !rejected.has(time))) return undefined;
+  if (
+    (!record || now - record.updatedAt > FRESH_MS) &&
+    ready.some((time) => time > now && !rejected.has(time))
+  )
+    return undefined;
   // A decision that does not cover the current blockers cannot be allowed
   // to extend its scope after both replica directories are reset.
   if (active(record, base)) {
