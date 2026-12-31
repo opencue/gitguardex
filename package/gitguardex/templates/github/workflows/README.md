@@ -12,11 +12,10 @@ multi-agent repo. The trims below cut that cost without giving up
 correctness coverage.
 
 No AI-code-review workflow is scaffolded. `gx` drives review from the
-CLI side (`gx review`, `gx branch finish --gate-review`), so a
+CLI side on request (`gx review`, `gx pr-review`), so a
 per-PR review workflow was a second, unconfigured copy of the same
 gate: without an `OPENAI_API_KEY` repo secret it reported a green
-check that had reviewed nothing. Wire review into the finish gate
-instead, where a missing provider fails closed.
+check that had reviewed nothing.
 
 ## What's trimmed and why
 
@@ -58,7 +57,7 @@ provider blocks the merge instead of reporting a green check:
 
 - `gx review --only-pr <n> --once` — review an open PR on demand.
 - `gx branch finish --gate-review` — fail-closed gate; refuses to
-  merge unless the review comes back clean.
+  merge unless CI is green. It runs no AI review.
 
 A `cr.yml`-style workflow was scaffolded here until it proved to be
 the wrong shape: repos without an `OPENAI_API_KEY` secret got a

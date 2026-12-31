@@ -12,12 +12,12 @@ function literal(value) {
   return safe ? `\`${safe}\`` : 'not reported';
 }
 
-function status(pr, checks, failedNames, receipt, gatePhase) {
+function status(pr, checks, failedNames, gatePhase) {
   if (pr.state === 'MERGED') return ['Merged', 'No action needed.'];
   if (pr.state !== 'OPEN') return ['Closed', 'No action needed.'];
   if (pr.isDraft) {
     return gatePhase === 'paused'
-      ? ['GitGuardex gate paused', 'Check the review or finish output and address the blocker.']
+      ? ['GitGuardex gate paused', 'Check the finish output and address the blocker.']
       : ['Draft', 'Mark ready when the changes are ready for review.'];
   }
   if (pr.mergeable === 'CONFLICTING')
@@ -38,7 +38,7 @@ function status(pr, checks, failedNames, receipt, gatePhase) {
   if (gatePhase === 'paused')
     return [
       'GitGuardex gate paused',
-      'Check the review, checks, or local finish output for the blocker.'
+      'Check the checks or local finish output for the blocker.'
     ];
   if (checks.pending) return ['Checks pending', 'Wait for GitHub checks to finish.'];
   if (pr.mergeStateStatus === 'BLOCKED')
@@ -50,16 +50,12 @@ function status(pr, checks, failedNames, receipt, gatePhase) {
     return ['GitHub status not confirmed', 'Refresh or inspect the GitHub merge box.'];
   if (!checks.success || checks.other)
     return ['CI not confirmed', 'Confirm a complete passing run.'];
-  if (!receipt)
-    return gatePhase === 'checked'
-      ? ['Gate completed', 'The passing run is not backed by a reusable review receipt.']
-      : ['Review not verified', 'Run GitGuardex gated finish to verify the review.'];
   return ['No blocker shown', 'GitHub and the merge gate still decide.'];
 }
 
 function evidenceCard(pr, report, receipt, dismissals, observed, gatePhase) {
   const { summary: checks, failedNames } = summarizeStatusCheckRollup(pr.statusCheckRollup);
-  const [heading, next] = status(pr, checks, failedNames, receipt, gatePhase);
+  const [heading, next] = status(pr, checks, failedNames, gatePhase);
   const counts = [
     [checks.success, 'passed'],
     [checks.failed + checks.cancelled, 'failed/cancelled'],

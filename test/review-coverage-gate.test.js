@@ -3,7 +3,6 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { runReviewGate } = require('../package/gitguardex/src/finish/review-gate');
 const {
   evaluateReviewGate,
   runPrReview
@@ -562,43 +561,6 @@ test('gated PR review posts no review if a batch has no verdict or the base move
   assert.throws(stale.run, /changed before posting/i);
   assert.equal(stale.seen.length, 2);
   assert.deepEqual(stale.posts, []);
-});
-
-test('the merge gate rejects an oversized diff before launching the provider or waiting for CI', () => {
-  const calls = [];
-  const deps = {
-    openPullRequest: () => ({ pr: { number: 42, headRefOid: 'head-sha', baseRefName: 'main' } }),
-    readHeadSha: () => 'head-sha',
-    readBaseSha: () => 'base-sha',
-    runPrReview: (options) =>
-      runPrReview(
-        { ...options, prLens: false },
-        {
-          run(_cmd, [group, command]) {
-            calls.push([group, command]);
-            if (group === 'pr' && command === 'view') return { status: 0, stdout: 'head-sha' };
-            if (group === 'pr' && command === 'diff')
-              return { status: 0, stdout: 'x'.repeat(220_001) };
-            assert.fail('the provider must not run on an incomplete diff');
-          }
-        }
-      ),
-    markPullRequestReady: () => assert.fail('the partial review must not promote the PR'),
-    waitForGreenCi: () => assert.fail('the partial review must not reach CI')
-  };
-
-  assert.throws(
-    () =>
-      runReviewGate(
-        { repoRoot: '/fixture', branch: 'agent/test/coverage', baseBranch: 'main', options: {} },
-        deps
-      ),
-    /review diff exceeds the 220000 character limit.*Refusing to merge/
-  );
-  assert.deepEqual(calls, [
-    ['pr', 'view'],
-    ['pr', 'diff']
-  ]);
 });
 
 test('standalone CLI reviews request complete coverage even without a gate', (t) => {

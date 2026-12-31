@@ -323,16 +323,12 @@ if [[ "$dirty" -eq 0 && "$ahead" -eq 0 ]]; then
 fi
 
 # --gate-review is not optional here. This hook fires unattended at the end of
-# every agent turn, so a bare --via-pr lands the work with NOTHING having read
-# it: the merge runs as soon as the *required* checks pass, and a repo without
-# branch protection has none. Measured on opencue/gitguardex #700 —
-# ready_for_review at 22:05:56Z, merged at 22:06:00Z, four seconds later, zero
-# reviews on the PR, while a separately launched gated run was still reviewing
-# that very branch.
+# every agent turn, and a bare --via-pr merges as soon as the *required* checks
+# pass: a repo without branch protection has none (opencue/gitguardex #700
+# merged four seconds after ready_for_review, before any check had run).
 #
-# The gate is fail-closed: a CRITICAL/HIGH finding, red CI, or a PR GitHub will
-# not merge each abort before the merge runs. Auto-landing unreviewed agent work
-# is the outcome this tool exists to prevent.
+# The gate is fail-closed: red or missing CI, or a PR GitHub will not merge,
+# aborts before the merge runs. It starts no AI review.
 finish_cmd=(
   branch finish --branch "$branch" --base "$base_branch" --via-pr
   --gate-review

@@ -5,7 +5,6 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { reviewReceipt } = require('../package/gitguardex/src/finish/review-receipt');
-const { runReviewGate } = require('../package/gitguardex/src/finish/review-gate');
 
 test('a verified receipt is reusable only for the same revision, policy and posted review', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-review-receipt-'));
@@ -83,102 +82,4 @@ test('a verified receipt is reusable only for the same revision, policy and post
   assert.equal(receipt().read(), null);
   posted = null;
   assert.equal(receipt().read(), null);
-});
-
-test('a started CI run survives retry; preflight still precedes the merge verdict', () => {
-  const events = [];
-  const clean = { posted: true, findings: [] };
-  const revision = { reviewedHeadSha: 'head-1', reviewedBaseSha: 'base-1' };
-  const args = {
-    repoRoot: '/repo',
-    worktreePath: '/repo',
-    branch: 'agent/test',
-    baseBranch: 'main',
-    options: { agentQuiet: true },
-    preflight: (identity) => {
-      assert.deepEqual(identity, revision);
-      events.push('preflight');
-    }
-  };
-  let ready = false;
-  let saved;
-  let base = 'base-1';
-  let moveBaseDuringReview = false;
-  let ci = 'timeout';
-  let supersedeDuringCi = false;
-  const deps = {
-    openPullRequest: () => ({
-      pr: {
-        url: 'https://github.com/owner/repo/pull/42',
-        number: 42,
-        isDraft: !ready,
-        headRefOid: 'head-1',
-        baseRefName: 'main'
-      }
-    }),
-    readHeadSha: () => 'head-1',
-    readBaseSha: () => base,
-    runPrReview: () => {
-      events.push('review');
-      if (moveBaseDuringReview) base = 'base-2';
-      return clean;
-    },
-    reviewReceipt: (_repo, { head, base }) => {
-      assert.equal(head, 'head-1');
-      assert.equal(base, 'base-1');
-      return {
-        read: () => saved,
-        write: (review) => {
-          assert.equal(review, clean);
-          saved = { id: 123, count: 0 };
-        }
-      };
-    },
-    resolveOutdatedReviewThreads: () => ({ ok: true, resolved: 0 }),
-    markPullRequestReady: () => {
-      events.push('ready');
-      ready = true;
-    },
-    markPullRequestDraft: () => {
-      events.push('draft');
-      ready = false;
-    },
-    waitForGreenCi: () => {
-      events.push('ci');
-      if (supersedeDuringCi) saved = null;
-      return { status: ci, pr: { mergeStateStatus: 'CLEAN' } };
-    }
-  };
-  moveBaseDuringReview = true;
-  assert.throws(() => runReviewGate(args, deps), /source or base changed during review/i);
-  assert.equal(saved, undefined, 'a review spanning a base change is not reusable');
-  assert.deepEqual(events.splice(0), ['review'], 'do not promote the PR on a stale verdict');
-  moveBaseDuringReview = false;
-  base = 'base-1';
-  assert.throws(() => runReviewGate(args, deps), /timed out/i);
-  assert.deepEqual(events.splice(0), ['review', 'ready', 'preflight', 'ci']);
-  ci = 'green';
-  assert.throws(
-    () =>
-      runReviewGate(
-        {
-          ...args,
-          preflight: () => {
-            throw new Error('preflight failure');
-          }
-        },
-        deps
-      ),
-    /preflight failure/
-  );
-  assert.deepEqual(
-    events.splice(0),
-    [],
-    'no draft/review/CI wait if resumed local verification fails'
-  );
-  assert.deepEqual(runReviewGate(args, deps), { prNumber: 42, ...revision });
-  assert.deepEqual(events.splice(0), ['preflight', 'ci'], 'same review reused, CI still verified');
-  supersedeDuringCi = true;
-  assert.throws(() => runReviewGate(args, deps), /saved Codex review changed/i);
-  assert.deepEqual(events, ['preflight', 'ci']);
 });

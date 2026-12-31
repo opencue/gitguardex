@@ -48,15 +48,10 @@ PUBLISH AND MERGE
   --keep-remote-branch        Preserve the remote branch after merge
 
 VERIFICATION
-  --gate-review               Require AI review and green CI before merge
-  --smart                     Parallel reviews, one repair at a time until clean, one status card
-  --gate-autofix              Repair blocking review findings and review again
-  --gate-autofix-rounds <n>   Limit repair rounds to 1-5 (default: 3, unlimited in smart mode)
+  --gate-review               Require green CI and a mergeable PR before merge (no AI review)
   --gate-baseline             Ignore failures already present on the base branch
-  --no-gate-abide             Skip abide's AGENTS.md rule verdicts in the review gate
-  --review-provider <name>    Pin codex|claude (default: Codex, Claude if Codex cannot launch)
-  --review-model <name>       Model used by the review provider
-  --review-timeout-ms <n>     Positive review timeout in milliseconds
+                              Accepted without effect, from the removed AI review:
+                              --smart, --gate-autofix[-rounds], --review-*, --no-gate-abide
   --no-preflight              Skip the repository preflight script
   --preflight                 Run the repository preflight script
                               Without either flag, a PR finish waits for the checks named in
@@ -398,7 +393,7 @@ function branch(rawArgs) {
       'prepare',
       commitState.committed ? 'pending changes auto-committed' : 'branch and base resolved',
     );
-    // Fail-closed: runReviewGate throws on a dirty review, red CI, or a PR
+    // Fail-closed: runReviewGate throws on red CI or a PR
     // GitHub will not merge. Throwing here means the script never runs, so
     // the merge never happens.
     let gateResult;
@@ -550,7 +545,7 @@ function ship(rawArgs) {
   ensureFlag('--via-pr');
   ensureFlag('--wait-for-merge');
   ensureFlag('--cleanup');
-  // `gx ship` enforces the merge gate (clean review + green CI) by default;
+  // `gx ship` enforces the merge gate (green CI + mergeable) by default;
   // an explicit --no-gate-review / --skip-review-gate opts back out.
   if (
     !args.includes('--fast')

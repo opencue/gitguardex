@@ -1384,7 +1384,7 @@ function shouldHoldPr(args, gateReview) {
 function parseFinishArgs(rawArgs, defaults = {}) {
   // `GUARDEX_AUTO_SHIP=1` (opt-in) makes a bare `gx finish` / `gx branch finish`
   // behave like `gx ship`: open a PR from the worktree, wait for merge, clean up,
-  // and enforce the merge gate (clean AI review + green CI) before merging to base.
+  // and enforce the merge gate (green CI + GitHub-mergeable) before merging to base.
   // via-pr / wait-for-merge / cleanup are already the defaults, so the only delta
   // is flipping the gate-review default on. Explicit flags (e.g. --no-gate-review)
   // still override below.
