@@ -1,9 +1,10 @@
 'use strict';
 
 // The proof that a commit passed the checks of this clone: a commit status on GitHub. `gx batch`
-// writes it, `gx merge-guard` and `gx ready` read it. Only the newest one of a commit counts. `gx land` does
-// not write it yet.
-//   guardex.landStatus   the name of the status (default gx/gate); a script of the repository may write it too
+// and `gx land` write it, `gx merge-guard` and `gx ready` read it. Only the newest one of a commit counts.
+//   guardex.landStatus   the name of the status (default gx/gate); a script of the repository may write it too.
+//                        The settings of gx merge-guard for the repository go first. Without either of them
+//                        gx land writes nothing; gx batch then takes the default.
 
 const DEFAULT_CONTEXT = 'gx/gate';
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;

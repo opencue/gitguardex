@@ -7,7 +7,8 @@
 // The checks run in a fresh worktree: each one installs its own dependencies.
 //
 // Settings in the clone's git config, beside the ones of gx land (landCheck, landSerial):
-//   guardex.landStatus   the name of the status that every merged one gets (default gx/gate)
+//   guardex.landStatus   the name of the status that every merged one gets (default gx/gate). The settings
+//                        of gx merge-guard for the repository go first.
 //   guardex.batchLabel   the label that says a pull request was reviewed (default gx-ready)
 //   guardex.batchTries   how many further checks may look for a red one (default 4)
 
@@ -22,7 +23,7 @@ const { resolveBaseBranch } = require('../git');
 const { heavyInvocation, remoteOnly } = require('../heavy');
 const { inOrder, refusal, search, stillTrue, verdict } = require('./batch-plan');
 const { github } = require('./github');
-const { repoSlug } = require('./index');
+const { mainHealth, repoSlug, retryLanding, statusName } = require('./index');
 const { contextOf, writeProof } = require('./proof');
 const { readTickets, takeTicket } = require('./queue');
 
@@ -209,6 +210,10 @@ function lifetime() {
   };
   return {
     going,
+    /** The same between two waits of somebody else. */
+    assertGoing() {
+      if (code) throw new Stop(code, 'stopped');
+    },
     async wait(ms) {
       await sleep(Number(process.env.GUARDEX_LAND_POLL_MS) || ms, undefined, {
         signal: halt.signal
@@ -276,7 +281,7 @@ async function runBatch(options, result, say) {
   const tries = Number(configList(root, 'batchTries').at(-1) ?? 4);
   if (!Number.isSafeInteger(tries) || tries < 0)
     throw new Stop(USAGE_ERROR, 'guardex.batchTries must be a number');
-  const context = contextOf(configList(root, 'landStatus').at(-1));
+  const context = contextOf(statusName(root, slug));
   const base = resolveBaseBranch(root, options.base);
   const baseRef = `refs/remotes/origin/${base}`;
   const api = ghApi(root);
@@ -356,6 +361,12 @@ async function runBatch(options, result, say) {
     await life.going();
 
     fetchBase();
+    // Only the repair itself may land on a broken base, and only alone.
+    const health = mainHealth({
+      ...{ slug, base, root, say, going: life.assertGoing },
+      branch: ready.length === 1 ? ready[0].branch : 'gx batch'
+    });
+    if (!options.dryRun && ready.length) await health.waitUntilHealthy();
     const start = git(root, ['rev-parse', baseRef]).out;
     temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-batch-')));
     const tree = path.join(temp, 'checkout');
@@ -472,21 +483,36 @@ async function runBatch(options, result, say) {
         NO_RESULT,
         'the base itself is red, or the checks do not run in a fresh worktree; nothing was written or merged'
       );
-    result.red = red.map(({ members }) => members.map(({ number }) => number));
-    for (const { members } of red) say(`red: ${names(members)}`);
-    if (unclear.length) {
-      result.unclear = unclear.map(({ number }) => number);
+    // Red right on the start, while others of the batch are green there: perhaps the start is red and one of
+    // those repairs it. The start is asked after the merges, so that they do not wait for it.
+    const alone = plan.members.length ? red.filter(({ on }) => !on.length) : [];
+    let blamed = red.filter((one) => !alone.includes(one));
+    const tell = (some) => {
+      result.red.push(...some.map(({ members }) => members.map(({ number }) => number)));
+      for (const { members } of some) say(`red: ${names(members)}`);
+    };
+    tell(blamed);
+    result.unclear = [...unclear, ...alone.flatMap(({ members }) => members)].map(
+      ({ number }) => number
+    );
+    if (unclear.length)
       say(`not checked any more after ${tries} further checks: ${names(unclear)}`);
-    }
 
     if (plan.members.length) {
-      tickets.push(takeTicket(merges, 'gx batch'));
-      await waitForTurn(merges, tickets.at(-1), life, say);
+      const turn = takeTicket(merges, 'gx batch');
+      tickets.push(turn);
+      await waitForTurn(merges, turn, life, say);
       await mergeAll();
+      turn.release();
+    }
+    if (alone.length && (await check(await build([])))) {
+      blamed = red;
+      result.unclear = unclear.map(({ number }) => number);
+      tell(alone);
     }
     // Red on top of others is only true once these are in.
     const merged = new Set(result.merged.map(({ number }) => number));
-    for (const { members, on } of red) {
+    for (const { members, on } of blamed) {
       if (members.length > 1 || !on.every(({ number }) => merged.has(number))) continue;
       try {
         prove(
@@ -498,10 +524,16 @@ async function runBatch(options, result, say) {
         console.error(`[gx batch] ${names(members)} got no failure proof: ${error.message}`);
       }
     }
-    if (red.length)
+    const landed = `merged: ${names(result.merged) || 'none'}`;
+    if (blamed.length)
       throw new Stop(
         RED,
-        `red: ${red.map(({ members }) => names(members)).join('; ')}; merged: ${names(result.merged) || 'none'}`
+        `red: ${blamed.map(({ members }) => names(members)).join('; ')}; ${landed}`
+      );
+    if (alone.length)
+      throw new Stop(
+        NO_RESULT,
+        `${base} was red by itself, so nobody is blamed: ${alone.map(({ members }) => names(members)).join('; ')}; ${landed}. Run gx batch again for the rest`
       );
 
     async function mergeAll() {
@@ -528,6 +560,13 @@ async function runBatch(options, result, say) {
         fetchBase();
         if (!stillTrue(plan, result.merged.length, treeOf(root, baseRef)))
           stop(NO_RESULT, `${base} is not what was checked, it moved meanwhile`);
+        try {
+          if (result.merged.length < members.length) health.assertHealthy();
+        } catch (error) {
+          // Nothing is merged yet: once more from the start, as gx land does.
+          if (!result.merged.length) error.told = true;
+          throw error;
+        }
       };
       // Without one of them the last tree is never reached: then it is better not to begin.
       assertBase();
@@ -617,7 +656,7 @@ async function runBatch(options, result, say) {
 }
 
 async function batch(args) {
-  const result = {
+  const empty = () => ({
     batch: [],
     merged: [],
     notMerged: [],
@@ -625,7 +664,8 @@ async function batch(args) {
     unclear: [],
     leftOut: [],
     checkRuns: 0
-  };
+  });
+  let result = empty();
   let options = {};
   // With --json only the result goes to stdout.
   const say = (text) => (options.json ? console.error : console.log)(`[gx batch] ${text}`);
@@ -633,7 +673,10 @@ async function batch(args) {
   for (const name of INHERITED) delete process.env[name];
   try {
     options = parseArgs(args);
-    await runBatch(options, result, say);
+    await retryLanding(() => {
+      result = empty();
+      return runBatch(options, result, say);
+    });
   } catch (error) {
     console.error(`[gx batch] ${error.message}`);
     // Git or GitHub did not answer: that says nothing about the pull requests.
