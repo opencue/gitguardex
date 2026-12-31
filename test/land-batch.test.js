@@ -35,9 +35,11 @@ if (args[0] === 'api') {
   const url = new URL('https://x/' + args.find((a) => a.startsWith('repos/')));
   const route = url.pathname.split('/').slice(4).join('/');
   if (route.startsWith('statuses/')) {
-    const { state, context } = JSON.parse(fs.readFileSync(0, 'utf8'));
+    const { state, context, description } = JSON.parse(fs.readFileSync(0, 'utf8'));
+    all.status = { ...all.status, [route.slice(9)]: { state, context, description } };
     all.contexts = [...(all.contexts ?? []), context]; all.proofs.push([route.slice(9), state]); save(); console.log('{}');
-  } else if (route === 'pulls') console.log(JSON.stringify(all.prs.filter((p) => p.state === 'OPEN').map(show)));
+  } else if (/^commits.*statuses$/.test(route)) console.log(JSON.stringify([all.status?.[route.split('/')[1]]].filter(Boolean)));
+  else if (route === 'pulls') console.log(JSON.stringify(all.prs.filter((p) => p.state === 'OPEN').map(show)));
   else if (/^pulls\\/\\d+$/.test(route)) console.log(JSON.stringify(show(all.prs.find((p) => 'pulls/' + p.number === route))));
   else if (/^issues\\/\\d+\\/events$/.test(route)) {
     const pr = all.prs.find((p) => 'issues/' + p.number + '/events' === route);
@@ -131,11 +133,24 @@ function fixture(t, prs, extra = {}, slug = 'acme/shop') {
   const checkIs = (script) => git('config', 'guardex.landCheck', `echo x >> "$RUNS"; ${script}`);
   checkIs('test ! -e broken');
   const hub = () => JSON.parse(fs.readFileSync(at('gh.json'), 'utf8'));
+  /** A status that another gate gave. */
+  const status = (number, state, context = 'gx/gate', description = 'from elsewhere') => {
+    const all = hub();
+    all.status = { ...all.status, [heads[number]]: { state, context, description } };
+    fs.writeFileSync(at('gh.json'), JSON.stringify(all));
+  };
+  const guard = (entry) => {
+    fs.mkdirSync(at('config/gitguardex'), { recursive: true });
+    const settings = JSON.stringify({ repos: { 'Acme/Shop': entry } });
+    fs.writeFileSync(at('config/gitguardex/merge-guard.json'), settings);
+  };
   return {
     at,
     env,
     git,
     hub,
+    status,
+    guard,
     heads,
     push,
     checkIs,
@@ -211,20 +226,23 @@ test('a red group that was not split further gets no failure proof', (t) => {
   assert.equal(f.runs(), 2); // the second one: is the base green by itself?
 });
 
-for (const [name, script] of [
-  ['is red', 'exit 1'],
-  ['lacks a dependency', 'test -d node_modules'],
-  ['has no result', 'ls f*.txt > /dev/null 2>&1 || exit 96; exit 1']
+const BASE_RED = /the base itself is red, or the checks do not run in a fresh worktree/;
+for (const [name, script, text] of [
+  ['is red', 'exit 1', BASE_RED],
+  ['lacks a dependency', 'test -d node_modules', BASE_RED],
+  [
+    'has no result',
+    'ls f*.txt > /dev/null 2>&1 || exit 96; exit 1',
+    /the check of the base alone gave no result; nothing was written/
+  ]
 ])
   test(`a base that ${name}: nobody is blamed, nothing is written or merged`, (t) => {
     const f = fixture(t, [{}, {}]);
     f.checkIs(script);
     const result = f.batch();
     assert.equal(result.status, 96, result.err);
-    assert.match(
-      result.err,
-      /the base itself is red, or the checks do not run in a fresh worktree/
-    );
+    assert.match(result.err, text);
+    if (text !== BASE_RED) assert.doesNotMatch(result.err, /is red|was red/);
     assert.doesNotMatch(result.err, /\] red: /);
     assert.deepEqual([result.red, f.merged(), f.hub().proofs], [[], [], []]);
     f.assertClean();
@@ -248,11 +266,106 @@ test('without guardex.landStatus the proof has the default name', (t) => {
 
 test('the settings of the guard name the status before guardex.landStatus', (t) => {
   const f = fixture(t, [{}]);
-  fs.mkdirSync(f.at('config/gitguardex'), { recursive: true });
-  const file = f.at('config/gitguardex/merge-guard.json');
-  fs.writeFileSync(file, '{"repos":{"Acme/Shop":{"context":"guard/gate"}}}');
+  f.guard({ context: 'guard/gate' });
   assert.equal(f.batch().status, 0);
   assert.deepEqual(f.hub().contexts, ['guard/gate']);
+});
+
+test('a gate of its own gives the status: only what is green there is merged, and nothing is written', (t) => {
+  const f = fixture(t, [{}, {}, {}, {}]);
+  f.guard({ context: 'guard/gate', gate: 'make gate' });
+  f.status(1, 'success', 'guard/gate');
+  f.status(2, 'pending', 'guard/gate');
+  f.status(3, 'success', 'other/gate');
+  const result = f.batch();
+  assert.equal(result.status, 0, result.err);
+  assert.deepEqual([f.merged(), numbers(result.leftOut)], [[1], [2, 3, 4]]);
+  assert.match(result.leftOut[0].reason, /"guard\/gate" is not green .* make gate/);
+  assert.deepEqual(f.hub().proofs, []);
+  assert.ok(result.err.indexOf('gx does not write it: make gate') < result.err.indexOf('checking'));
+  f.assertClean();
+
+  // A refused merge takes nothing back that is not ours, and a red one is not written either.
+  for (const change of [{ refuse: 1 }, {}]) {
+    const g = fixture(t, [{ files: change.refuse ? undefined : { broken: 'x' } }], change);
+    g.guard({ gate: 'make gate' });
+    g.git('config', '--unset', 'guardex.landStatus');
+    g.status(1, 'success');
+    assert.equal(g.batch().status, 1);
+    assert.deepEqual([g.merged(), g.hub().proofs], [[], []]);
+  }
+});
+
+test('gx writes the status of the guard when its gate is gx, or the clone names it too', (t) => {
+  for (const [context, gate] of [
+    ['guard/gate', 'gx batch --only 1'],
+    ['gx/gate', 'make gate']
+  ]) {
+    const f = fixture(t, [{}]);
+    f.guard({ context, gate });
+    const result = f.batch();
+    assert.equal(result.status, 0, result.err);
+    assert.deepEqual([f.proofs(1), f.hub().contexts], [['success'], [context]]);
+  }
+});
+
+test('a red status of another gate is never overwritten, a pending one and our own are', (t) => {
+  const f = fixture(t, [{}, {}, {}, {}]);
+  f.status(1, 'failure');
+  f.status(2, 'error');
+  f.status(3, 'pending');
+  f.status(4, 'failure', 'gx/gate', 'gx batch: red');
+  const result = f.batch();
+  assert.equal(result.status, 0, result.err);
+  assert.deepEqual(
+    [f.merged(), numbers(result.leftOut)],
+    [
+      [3, 4],
+      [1, 2]
+    ]
+  );
+  assert.match(result.leftOut[0].reason, /"failure" \(from elsewhere\) and not from gx/);
+  assert.deepEqual([f.proofs(1), f.proofs(2)], [[], []]);
+  assert.deepEqual([f.proofs(3), f.proofs(4)], [['success'], ['success']]);
+
+  const only = fixture(t, [{}]);
+  only.status(1, 'failure');
+  assert.equal(only.batch().status, 3);
+});
+
+test('a red status that another gate gives during the check stops with 3 before any merge', (t) => {
+  const f = fixture(t, [{}, {}]);
+  const red = { state: 'failure', context: 'gx/gate', description: null };
+  const script = `const fs = require('fs'); const all = JSON.parse(fs.readFileSync(process.env.FAKE_GH));
+all.status = { '${f.heads[2]}': ${JSON.stringify(red)} }; fs.writeFileSync(process.env.FAKE_GH, JSON.stringify(all));`;
+  fs.writeFileSync(f.at('red.js'), script);
+  f.checkIs(`node "${f.at('red.js')}"`);
+  const result = f.batch();
+  assert.equal(result.status, 3, result.err);
+  assert.deepEqual([f.merged(), f.hub().proofs, result.notMerged], [[], [], [1, 2]]);
+  f.assertClean();
+});
+
+test('the focus checks for the paths of the batch run before the full ones', (t) => {
+  const f = fixture(t, [{ files: { 'web/a.txt': 'a' } }, {}, { files: { 'web/bad': 'x' } }]);
+  f.git('config', '--add', 'guardex.landFocus', 'web echo f >> "$RUNS"; test ! -e web/bad');
+  f.git('config', '--add', 'guardex.landFocus', 'api exit 1');
+  const result = f.batch();
+  assert.equal(result.status, 1, result.err);
+  assert.deepEqual([f.merged(), result.red, f.proofs(3)], [[1, 2], [[3]], ['failure']]);
+  const order = fs.readFileSync(f.at('runs'), 'utf8').replaceAll('\n', '');
+  // All: red at once. 1: green. 1+2+3 is red again, so 1+2, and 3 on top of them.
+  assert.match(order, /^ffx/);
+  f.assertClean();
+});
+
+test('a focus check that is red on the base alone blames nobody', (t) => {
+  const f = fixture(t, [{ files: { 'web/a.txt': 'a' } }]);
+  f.git('config', 'guardex.landFocus', 'web exit 1');
+  const result = f.batch();
+  assert.equal(result.status, 96, result.err);
+  assert.match(result.err, BASE_RED);
+  assert.deepEqual([result.red, f.hub().proofs, f.runs()], [[], [], 0]);
 });
 
 test('red only because the base is red, while another one repairs it: no failure proof', (t) => {
@@ -277,6 +390,11 @@ test('when only the base was red, the rest is no result and nobody is blamed', (
   assert.equal(other.status, 96, other.err);
   assert.match(other.err, /main was red by itself, so nobody is blamed: #1; merged: #2/);
   assert.deepEqual([other.red, other.unclear, g.proofs(1)], [[], [1], []]);
+  const h = fixture(t, [{ files: { old: 'x' } }, { files: { fixed: 'x' } }]);
+  h.checkIs('test ! -e old || exit 1; test -e fixed || exit 75');
+  const none = h.batch();
+  assert.equal(none.status, 96, none.err);
+  assert.match(none.err, /main gave no result by itself, so nobody is blamed: #1; merged: #2/);
 });
 
 test('the first of a batch is blamed once the green base was checked alone', (t) => {
@@ -469,7 +587,7 @@ test('SIGTERM leaves no worktree, branch or ticket', async (t) => {
 test('a check without a result merges nothing', (t) => {
   const f = fixture(t, [{}, {}]);
   let runs = 0;
-  for (const code of [96, 75, 78, 124, 137]) {
+  for (const code of [96, 75, 78, 124, 126, 127, 137]) {
     f.checkIs(`exit ${code}`);
     const result = f.batch();
     assert.equal(result.status, 96, result.err);

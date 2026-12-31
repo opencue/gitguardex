@@ -9,6 +9,7 @@ const path = require('node:path');
 
 const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
 const { MONITORED } = require('../package/gitguardex/src/land/index');
+const { publicCommand } = require('../package/gitguardex/src/land/proof');
 const { chosenRepos, guard } = require('../package/gitguardex/src/merge-guard/decide');
 
 // A GitHub of one JSON file. `calls` is a file of its own: the checks change the state meanwhile.
@@ -33,6 +34,7 @@ const merge = (pr) => {
 const pr = all.prs[0];
 if (args[0] === 'act') {
   if (args[1] === 'merged') merge(pr);
+  if (args[1] === 'red') { all.statuses = [{ context: 'team/gate', state: 'error', description: null }]; save(); }
   if (args[1] === 'closed') { Object.assign(pr, { headRefOid: headOf(pr), state: 'CLOSED' }); save(); }
   if (args[1] === 'moved') git('update-ref', 'refs/heads/' + pr.branch, git('commit-tree', 'main^{tree}', '-p', pr.branch, '-m', 'x'));
   process.exit(0);
@@ -259,6 +261,70 @@ describe('gx land and the proof on GitHub', { concurrency: 4 }, () => {
     }
   });
 
+  test('a gate of its own gives the status: gx says so first, writes nothing and needs its success', async (t) => {
+    const entry = { context: 'guard/gate', gate: 'make gate' };
+    for (const [state, code] of [
+      ['success', 0],
+      ['pending', 3],
+      [null, 3]
+    ]) {
+      const statuses = state ? [{ context: 'guard/gate', state }] : [];
+      const f = fixture(t, { state: { statuses } });
+      f.guardSettings(JSON.stringify({ repos: { 'acme/shop': entry } }));
+      const { status, out } = await f.start().ended;
+      assert.equal(status, code, out);
+      assert.ok(out.indexOf('gx does not write it: make gate') < out.indexOf('1 check(s)'), out);
+      assert.ok(out.includes('gx does not write it: make gate'));
+      if (code) assert.match(out, /not merged: the status "guard\/gate" is not green/);
+      assert.deepEqual([f.written().length, f.merges().length], [0, code ? 0 : 1]);
+    }
+    const red = fixture(t, { check: 'false' });
+    red.guardSettings(JSON.stringify({ repos: { 'acme/shop': entry } }));
+    assert.equal((await red.start().ended).status, 1);
+    assert.deepEqual(red.written(), []);
+    red.git('config', 'guardex.landCloud', 'claude');
+    const cloud = await red.start('--cloud').ended;
+    assert.equal(cloud.status, 2, cloud.out);
+    assert.ok(!fs.existsSync(red.at('worker')));
+  });
+
+  test('gx writes the status of the guard when its gate is gx, or the clone names it too', async (t) => {
+    for (const entry of [
+      { context: 'guard/gate', gate: 'gx land' },
+      { context: 'team/gate', gate: 'make gate' }
+    ]) {
+      const f = fixture(t);
+      f.guardSettings(JSON.stringify({ repos: { 'acme/shop': entry } }));
+      const { status, out } = await f.start().ended;
+      assert.equal(status, 0, out);
+      assert.deepEqual(
+        f.written().map(({ body }) => [body.state, body.context]),
+        [['success', entry.context]]
+      );
+    }
+  });
+
+  test('a red status of another gate is not overwritten and stops the merge with 3', async (t) => {
+    for (const [state, description, code] of [
+      ['failure', 'e2e failed', 3],
+      ['error', null, 3],
+      ['pending', 'runs', 0],
+      ['failure', 'gx land: failed: npm test', 0]
+    ]) {
+      const f = fixture(t, {
+        state: { statuses: [{ context: 'team/gate', state, description }] }
+      });
+      const { status, out } = await f.start().ended;
+      assert.equal(status, code, out);
+      if (code) assert.match(out, /not merged: the status "team\/gate" is .* not from gx/);
+      assert.deepEqual([f.written().length, f.merges().length], code ? [0, 0] : [1, 1]);
+    }
+    const f = fixture(t, { check: '"$GUARDEX_GH_BIN" act red; exit 1', open: true });
+    const { status, out } = await f.start().ended;
+    assert.equal(status, 1, out);
+    assert.deepEqual(f.written(), []);
+  });
+
   test('settings of the guard that cannot be read stop before any check', async (t) => {
     const f = fixture(t, { check: 'touch ../ran' });
     f.guardSettings('{');
@@ -329,10 +395,41 @@ if (fs.readFileSync('../runs', 'utf8') === 'x')
     assert.deepEqual(body, {
       state: 'failure',
       context: 'team/gate',
-      description: 'failed: cat ../secret; exit 1'
+      description: 'gx land: failed: cat ../secret; exit 1'
     });
     assert.deepEqual(f.merges(), []);
   });
+
+  test('the public command has no variables and no credentials', () => {
+    for (const [command, shown] of [
+      ['A=1 B="x y" npm test', 'npm test'],
+      ["env A='s p' make gate && C=$(cat key) run", 'env make gate && run'],
+      ['bash -c "KEY=abc npm test"', 'bash -c "npm test"'],
+      ['curl https://me:pa/ss@host/x', 'curl ***@host/x'],
+      [
+        'run --token abc --password="d e" --api-key=k all',
+        'run --token *** --password=*** --api-key=*** all'
+      ],
+      ['node check-secrets.js --all && npm run a:b', 'node check-secrets.js --all && npm run a:b']
+    ])
+      assert.equal(publicCommand(command), shown);
+  });
+
+  test('a red check with a secret in its command is public without it', async (t) => {
+    const f = fixture(t, { check: 'KEY=hidden-a false --token hidden-b' });
+    assert.equal((await f.start().ended).status, 1);
+    assert.equal(f.written()[0].body.description, 'gx land: failed: false --token ***');
+  });
+
+  for (const code of [126, 127])
+    test(`exit ${code}: the check could not run, which is no result`, async (t) => {
+      const f = fixture(t, { check: `echo x >> ../runs; exit ${code}` });
+      const { status, out } = await f.start().ended;
+      assert.equal(status, 96, out);
+      assert.match(out, /could not run/);
+      assert.equal(fs.readFileSync(f.at('runs'), 'utf8'), 'x\n');
+      assert.deepEqual([f.written(), f.merges()], [[], []]);
+    });
 
   for (const code of [75, 78, 96, 124, 137])
     test(`exit ${code} is no result and writes nothing`, async (t) => {
@@ -410,6 +507,47 @@ describe('gx land stops when its checks are for nothing', { concurrency: 4 }, ()
       assert.deepEqual([f.written(), f.merges()], [[], []]);
       f.assertGone();
     });
+
+  test('merged by somebody else after a check ended red: red on GitHub and by its name', async (t) => {
+    const f = fixture(t, { check: 'echo why; exit 1', open: true });
+    f.git('config', '--add', 'guardex.landCheck', `sleep 1; ${long('merged')}`);
+    const { status, out } = await f.start().ended;
+    assert.equal(status, 0, out);
+    assert.match(
+      out,
+      /exit 1: echo why; exit 1[\s\S]*merged meanwhile[\s\S]*It is red here: echo why; exit 1\./
+    );
+    assert.doesNotMatch(out, /without a finished check/);
+    assert.deepEqual(
+      f.written().map(({ body }) => [body.state, body.description]),
+      [['failure', 'gx land: failed: echo why; exit 1']]
+    );
+    f.assertGone();
+  });
+
+  test('merged by somebody else: the findings of a finished review are shown', async (t) => {
+    const f = fixture(t, { check: `sleep 2; ${long('merged')}`, open: true });
+    const finding = { severity: 'high', path: 'b.txt', line: 1, message: 'loses data' };
+    const answer = JSON.stringify({ findings: [finding] });
+    fs.writeFileSync(f.at('bin/claude'), `#!/bin/sh\ncat > /dev/null\necho '${answer}'\n`);
+    const { status, out } = await f.start().ended;
+    assert.equal(status, 0, out);
+    assert.match(out, /review: blocked, 1 finding[\s\S]*high b\.txt:1 loses data/);
+    assert.match(out, /without a finished check/);
+    assert.deepEqual(f.written(), []);
+  });
+
+  test('merged by somebody else while only the review ran: green checks are called green', async (t) => {
+    const f = fixture(t, { open: true });
+    fs.writeFileSync(
+      f.at('bin/claude'),
+      `#!/bin/sh\nsleep 1\ncd "${f.at('repo')}"\n${long('merged')}\n`
+    );
+    const { status, out } = await f.start().ended;
+    assert.equal(status, 0, out);
+    assert.match(out, /The checks here were green, the review was not finished\./);
+    f.assertGone();
+  });
 
   test('a remote launcher in its temporary worktree is ended too', async (t) => {
     const f = fixture(t, { check: launcher, open: true, env: { GUARDEX_HEAVY_LOCAL: '0' } });

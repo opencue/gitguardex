@@ -3,8 +3,8 @@
 // What `gx batch` decides, without git and without the network: who is in, in which order, which part is
 // checked next when the whole is red, and whether the base is still what the check was about.
 
-/** Exit codes of a check that say nothing about the code. */
-const NO_VERDICT = new Set([75, 78, 96, 124]);
+/** Exit codes of a check that say nothing about the code; 126 and 127: it could not be started. */
+const NO_VERDICT = new Set([75, 78, 96, 124, 126, 127]);
 
 /** green, red, or none: one command without a result leaves the whole run without one. */
 function verdict(codes) {
