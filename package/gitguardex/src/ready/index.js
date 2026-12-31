@@ -310,14 +310,26 @@ function openBrowser(address) {
     }
   };
   const file = () => path.join(folder, 'open.html');
-  try {
-    folder = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-ready-')); // 0700
-    const html = `<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url=${address}"><title>gx ready</title>\n`;
-    fs.writeFileSync(file(), html, { mode: 0o600, flag: 'wx' });
-  } catch {
-    clear();
-    return clear;
+  const html = `<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url=${address}"><title>gx ready</title>\n`;
+  // A Snap or Flatpak browser has a temporary folder of its own and does not see the one of this computer.
+  const cache = process.env.XDG_CACHE_HOME;
+  for (const base of [
+    path.join(
+      path.isAbsolute(cache || '') ? cache : path.join(os.homedir(), '.cache'),
+      'gitguardex'
+    ),
+    os.tmpdir()
+  ]) {
+    try {
+      if (base !== os.tmpdir()) fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+      folder = fs.mkdtempSync(path.join(base, 'gx-ready-')); // 0700
+      fs.writeFileSync(file(), html, { mode: 0o600, flag: 'wx' });
+      break;
+    } catch {
+      clear();
+    }
   }
+  if (!folder) return clear;
   process.on('exit', clear);
   for (const [signal, code] of Object.entries({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }))
     process.on(signal, () => process.exit(code));
@@ -348,7 +360,10 @@ async function ready(argv) {
   const { address } = await serve({ ...options, repos, contextFor, onOpen: () => clear() });
   console.log(`[gx ready] ${repos.join(', ')}: ${address}`);
   console.log('[gx ready] This address can merge: keep it to yourself. Ctrl+C ends it.');
-  if (options.open) clear = openBrowser(address);
+  if (options.open) {
+    clear = openBrowser(address);
+    console.log('[gx ready] Nothing opened? Use the address above.');
+  }
 }
 
 module.exports = { parseArgs, ready, serve, stateOf };

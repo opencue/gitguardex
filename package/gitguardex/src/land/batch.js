@@ -6,9 +6,10 @@
 //
 // The checks run in a fresh worktree: each one installs its own dependencies.
 //
-// Settings in the clone's git config, beside the ones of gx land (landCheck, landSerial):
+// Settings in the clone's git config, beside the ones of gx land (landCheck, landFocus, landSerial):
 //   guardex.landStatus   the name of the status that every merged one gets (default gx/gate). The settings
-//                        of gx merge-guard for the repository go first.
+//                        of gx merge-guard for the repository go first; when they name another gate, each
+//                        pull request needs its green status already.
 //   guardex.batchLabel   the label that says a pull request was reviewed (default gx-ready)
 //   guardex.batchTries   how many further checks may look for a red one (default 4)
 
@@ -23,8 +24,16 @@ const { resolveBaseBranch } = require('../git');
 const { heavyInvocation, remoteOnly } = require('../heavy');
 const { inOrder, refusal, search, stillTrue, verdict } = require('./batch-plan');
 const { github } = require('./github');
-const { mainHealth, repoSlug, retryLanding, statusName } = require('./index');
-const { contextOf, writeProof } = require('./proof');
+const {
+  focusedChecks,
+  focusRules,
+  foreignGate,
+  mainHealth,
+  repoSlug,
+  retryLanding,
+  statusOf
+} = require('./index');
+const { contextOf, objection, offerProof } = require('./proof');
 const { readTickets, takeTicket } = require('./queue');
 
 const USAGE = 'Usage: gx batch [--max 5] [--base main] [--only 12,15] [--dry-run] [--json]';
@@ -281,7 +290,9 @@ async function runBatch(options, result, say) {
   const tries = Number(configList(root, 'batchTries').at(-1) ?? 4);
   if (!Number.isSafeInteger(tries) || tries < 0)
     throw new Stop(USAGE_ERROR, 'guardex.batchTries must be a number');
-  const context = contextOf(statusName(root, slug));
+  const { name, gate } = statusOf(root, slug);
+  const context = contextOf(name);
+  const focus = focusRules(root);
   const base = resolveBaseBranch(root, options.base);
   const baseRef = `refs/remotes/origin/${base}`;
   const api = ghApi(root);
@@ -299,8 +310,10 @@ async function runBatch(options, result, say) {
     key.length <= 240 ? key : `%${crypto.createHash('sha256').update(base).digest('hex')}`
   );
   const fetchBase = () => git(root, ['fetch', '-q', 'origin', `+refs/heads/${base}:${baseRef}`]);
+  const proofOf = (sha) => ({ slug, sha, context, gate });
+  /** Gives the reason when another gate says no. */
   const prove = (sha, state, description) =>
-    writeProof(api, { slug, sha, state, description, context });
+    offerProof(api, { ...proofOf(sha), state, description: `gx batch: ${description}` });
 
   const life = lifetime();
   const branch = `gx-batch/${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
@@ -323,6 +336,7 @@ async function runBatch(options, result, say) {
       result.leftOut.push({ number, reason });
       say(`left out #${number}: ${reason}`);
     };
+    if (gate) say(foreignGate({ name, gate }));
     const rules = { base, label };
     let found = pages(api, `repos/${slug}/pulls?state=open`);
     if (options.only) {
@@ -336,7 +350,8 @@ async function runBatch(options, result, say) {
     const ready = [];
     for (const pr of found) {
       // Asks for the reviews only where nothing else speaks against it: a fork has no branch here.
-      const reason = refusal(pr, rules) || refusal(decided(pr), rules);
+      const reason =
+        refusal(pr, rules) || refusal(decided(pr), rules) || objection(api, proofOf(pr.head.sha));
       if (reason) {
         leaveOut(pr.number, reason);
         continue;
@@ -440,30 +455,47 @@ async function runBatch(options, result, say) {
 
     const logs = path.join(land, 'batch-logs');
     fs.mkdirSync(logs, { recursive: true });
+    const focused = new Set();
     const check = async (members) => {
       result.checkRuns += 1;
       // A remote runner takes the commit from GitHub.
       pushed = true;
       git(tree, [...PLAIN, 'push', '-q', '--force', 'origin', `HEAD:refs/heads/${branch}`]);
-      const calls = checks.map((command) => invocation(tree, start, command));
-      await life.going();
-      const runs = checks.map((_, index) =>
-        path.join(logs, `check-${result.checkRuns}-${index + 1}.log`)
-      );
-      const codes = await Promise.all(
-        calls.map((call, index) => life.execute(call, tree, runs[index]))
-      );
-      await life.going();
-      codes.forEach((code, index) =>
-        say(`${code === 0 ? 'green' : `exit ${code} (${runs[index]})`}: ${checks[index]}`)
-      );
+      const run = async (commands, prefix) => {
+        const calls = commands.map((command) => invocation(tree, start, command));
+        await life.going();
+        const runs = commands.map((_, index) =>
+          path.join(logs, `${prefix}-${result.checkRuns}-${index + 1}.log`)
+        );
+        const codes = await Promise.all(
+          calls.map((call, index) => life.execute(call, tree, runs[index]))
+        );
+        await life.going();
+        codes.forEach((code, index) =>
+          say(`${code === 0 ? 'green' : `exit ${code} (${runs[index]})`}: ${commands[index]}`)
+        );
+        return codes;
+      };
+      // The start alone changes no path: it has to pass what the pull requests were asked for.
+      const first = members.length
+        ? focusedChecks({ root: tree, config: { focus } }, start, 'HEAD')
+        : [...focused];
+      for (const command of first) focused.add(command);
+      const codes = await run(first, 'focus');
+      if (codes.every((code) => code === 0))
+        codes.push(
+          ...(await run(
+            checks.filter((command) => !first.includes(command)),
+            'check'
+          ))
+        );
       const answer = verdict(codes);
       say(
         `check ${result.checkRuns}, ${names(members) || `${base} alone`}: ${answer === 'none' ? 'no result' : answer}`
       );
       if (answer === 'none' && members.length)
         throw new Stop(NO_RESULT, 'a check gave no result; nothing was merged');
-      return answer === 'green';
+      return answer;
     };
 
     let plan = { start: treeOf(root, start), members: [] };
@@ -472,17 +504,20 @@ async function runBatch(options, result, say) {
     for (let known = first; !step.done; known = undefined) {
       const members = known ?? (await build(step.value));
       // Without a new member it is the tree that is green already.
-      const green = members.length === plan.members.length || (await check(members));
+      const green = members.length === plan.members.length || (await check(members)) === 'green';
       if (green) plan = { ...plan, members };
       step = looking.next({ green, members });
     }
     const { red, unclear } = step.value;
     // Nothing was green on this start: before anybody is blamed, the start has to be green by itself.
-    if (red.length && !plan.members.length && !(await check(await build([]))))
-      throw new Stop(
-        NO_RESULT,
-        'the base itself is red, or the checks do not run in a fresh worktree; nothing was written or merged'
-      );
+    if (red.length && !plan.members.length) {
+      const answer = await check(await build([]));
+      if (answer !== 'green')
+        throw new Stop(
+          NO_RESULT,
+          `${answer === 'none' ? 'the check of the base alone gave no result' : 'the base itself is red, or the checks do not run in a fresh worktree'}; nothing was written or merged`
+        );
+    }
     // Red right on the start, while others of the batch are green there: perhaps the start is red and one of
     // those repairs it. The start is asked after the merges, so that they do not wait for it.
     const alone = plan.members.length ? red.filter(({ on }) => !on.length) : [];
@@ -505,7 +540,8 @@ async function runBatch(options, result, say) {
       await mergeAll();
       turn.release();
     }
-    if (alone.length && (await check(await build([])))) {
+    const itself = alone.length ? await check(await build([])) : '';
+    if (itself === 'green') {
       blamed = red;
       result.unclear = unclear.map(({ number }) => number);
       tell(alone);
@@ -515,11 +551,12 @@ async function runBatch(options, result, say) {
     for (const { members, on } of blamed) {
       if (members.length > 1 || !on.every(({ number }) => merged.has(number))) continue;
       try {
-        prove(
+        const kept = prove(
           members[0].head,
           'failure',
-          on.length ? `gx batch: red on top of ${names(on)}` : 'gx batch: red'
+          on.length ? `red on top of ${names(on)}` : 'red'
         );
+        if (kept) say(`${names(members)}: ${kept}`);
       } catch (error) {
         console.error(`[gx batch] ${names(members)} got no failure proof: ${error.message}`);
       }
@@ -533,7 +570,7 @@ async function runBatch(options, result, say) {
     if (alone.length)
       throw new Stop(
         NO_RESULT,
-        `${base} was red by itself, so nobody is blamed: ${alone.map(({ members }) => names(members)).join('; ')}; ${landed}. Run gx batch again for the rest`
+        `${base} ${itself === 'none' ? 'gave no result' : 'was red'} by itself, so nobody is blamed: ${alone.map(({ members }) => names(members)).join('; ')}; ${landed}. Run gx batch again for the rest`
       );
 
     async function mergeAll() {
@@ -571,6 +608,10 @@ async function runBatch(options, result, say) {
       // Without one of them the last tree is never reached: then it is better not to begin.
       assertBase();
       assertReady(members);
+      for (const { number, head } of members) {
+        const no = objection(api, proofOf(head));
+        if (no) stop(NEEDS_WORK, `#${number}: ${no}`);
+      }
       for (const member of members) {
         const { number, head, url } = member;
         let proven = false;
@@ -579,7 +620,8 @@ async function runBatch(options, result, say) {
           assertBase();
           assertReady([member]);
           proven = true;
-          prove(head, 'success', `gx batch: checked together as ${names(members)}`);
+          const no = prove(head, 'success', `checked together as ${names(members)}`);
+          if (no) stop(NEEDS_WORK, `#${number}: ${no}`);
           let merge = { ok: false };
           // GitHub needs a moment for the proof, and another one to say that it merged.
           for (let asked = 0; ; asked += 1) {
@@ -619,7 +661,7 @@ async function runBatch(options, result, say) {
         } catch (error) {
           if (proven) {
             try {
-              prove(head, 'pending', 'gx batch: not merged');
+              prove(head, 'pending', 'not merged');
             } catch (failure) {
               console.error(
                 `[gx batch] #${number} still carries a success that is not true: ${failure.message}`

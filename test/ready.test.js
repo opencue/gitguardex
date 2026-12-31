@@ -576,17 +576,23 @@ process.exit(Number(process.env.OPENER_EXIT || 0));
     }
     throw new Error(`waited for ${what}`);
   };
+  const cache = path.join(dir, 'cache');
   const open = async (env = {}) => {
     fs.rmSync(seen, { force: true });
     const child = spawn(process.execPath, [cli, 'ready'], {
       cwd,
-      env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, ...env }
+      env: {
+        ...process.env,
+        PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+        XDG_CACHE_HOME: cache,
+        ...env
+      }
     });
     t.after(() => child.kill('SIGKILL'));
     const ended = new Promise((resolve) => child.on('close', resolve));
     let out = '';
     child.stdout.on('data', (chunk) => (out += chunk));
-    await until(() => /Ctrl\+C/.test(out));
+    await until(() => /Nothing opened\? Use the address above\./.test(out));
     return { child, ended, address: /http:\/\/127\S+/.exec(out)[0] };
   };
   const opened = async (env) => {
@@ -599,6 +605,8 @@ process.exit(Number(process.env.OPENER_EXIT || 0));
   const [origin, token] = used.address.split('/#');
   assert.ok(!used.args.join(' ').includes(token));
   assert.deepEqual([used.mode, used.folder], [0o600, 0o700]);
+  // Not in the temporary folder: a Snap browser has its own.
+  assert.equal(path.dirname(path.dirname(used.args.at(-1))), path.join(cache, 'gitguardex'));
   assert.ok(used.text.includes(`url=${used.address}"`));
   const folder = path.dirname(used.args.at(-1));
   await fetch(`${origin}/`);
@@ -618,7 +626,23 @@ process.exit(Number(process.env.OPENER_EXIT || 0));
   await until(() => !fs.existsSync(path.dirname(failed.args.at(-1))));
   failed.child.kill();
 
-  const without = await open({ TMPDIR: path.join(dir, 'gone') });
+  // A file where the folder should be: then the temporary folder.
+  const blocked = path.join(dir, 'blocked');
+  fs.writeFileSync(blocked, '');
+  const home = path.join(dir, 'home');
+  for (const [env, folder] of [
+    [{ XDG_CACHE_HOME: blocked, TMPDIR: dir }, dir],
+    [{ XDG_CACHE_HOME: '', HOME: home }, path.join(home, '.cache/gitguardex')]
+  ]) {
+    const other = await opened(env);
+    assert.equal(path.dirname(path.dirname(other.args.at(-1))), folder);
+    assert.deepEqual([other.mode, other.folder], [0o600, 0o700]);
+    other.child.kill();
+    await other.ended;
+    assert.equal(fs.existsSync(path.dirname(other.args.at(-1))), false);
+  }
+
+  const without = await open({ XDG_CACHE_HOME: blocked, TMPDIR: path.join(dir, 'gone') });
   await fetch(`${without.address.split('/#')[0]}/`);
   assert.equal(fs.existsSync(seen), false);
   without.child.kill();

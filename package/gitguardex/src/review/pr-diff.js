@@ -215,24 +215,28 @@ function localPrDiff(pr, repoRoot, runner) {
         (blob) => blob?.size > MAX_BINARY && startsBinary(exec, blob.oid)
       )
     );
-    const asText = new Map();
+    const sectionsOf = (some, more) => {
+      const found = new Map();
+      for (let i = 0; i < some.length; i += 200) {
+        const paths = some.slice(i, i + 200).flatMap(({ from, file }) => [from, file]);
+        const literal = [...new Set(paths)].map((name) => `:(top,literal)${name}`);
+        for (const section of sections(render(more, literal))) found.set(keyOf(section), section);
+      }
+      return found;
+    };
     const small = files.filter((one) => !large.includes(one) && after.has(one.file));
-    for (let i = 0; i < small.length; i += 200) {
-      const paths = small.slice(i, i + 200).flatMap(({ from, file }) => [from, file]);
-      const literal = [...new Set(paths)].map((name) => `:(top,literal)${name}`);
-      for (const section of sections(render(['--text'], literal)))
-        asText.set(keyOf(section), section);
-    }
-    let missing = 0;
+    const asText = sectionsOf(small, ['--text']);
+    const mayHide = sectionsOf(large, []);
+    let missing = false;
     diff = shown
       .map((section) => {
         if (!isBinary(section)) return section;
         const text = asText.get(keyOf(section));
-        if (!text) missing += 1;
+        if (!text && !mayHide.has(keyOf(section))) missing = true;
         return text && !text.includes('\0') ? text : section;
       })
       .join('');
-    if (missing > large.length) fail('text files that git calls binary cannot be shown.');
+    if (missing) fail('text files that git calls binary cannot be shown.');
   }
   const files = diff.match(/^diff --git /gm)?.length || 0;
   if (!files) fail('the local diff is empty although GitHub found it too large.');
