@@ -65,6 +65,40 @@ fi
 }
 
 defineSpawnSuite('agent-worktree-prune — merged PR worktrees', () => {
+  test('only exact merged agent heads get a shorter timer grace under disk pressure', () => {
+    const repo = initRepo({ branch: 'main' });
+    seedCommit(repo);
+    attachFakeOrigin(repo);
+    const branch = 'agent/test/pressure';
+    const wt = makeWorktree(repo, branch);
+    const other = makeWorktree(repo, 'agent/test/not-a-pr');
+    const tip = runHumanCmd('git', ['rev-parse', 'HEAD'], wt).stdout.trim();
+    const { fakeBin } = createFakeGhScript(
+      `if [[ "$*" == *"--state merged"* ]]; then echo '${branch} ${tip}'; fi\n`,
+    );
+    function sweep(level) {
+      const res = runWorktreePrune(
+        ['--base', 'main', '--include-pr-merged', '--idle-minutes', '60', '--delete-branches'],
+        repo,
+        {
+          GUARDEX_GH_BIN: path.join(fakeBin, 'gh'),
+          GUARDEX_PRUNE_NOW_EPOCH: String(Math.floor(Date.now() / 1000) + 300),
+          GUARDEX_PRUNE_DISCOVER: '1',
+          GUARDEX_PRUNE_PRESSURE: level,
+        },
+      );
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+      assert.ok(fs.existsSync(other), res.stdout);
+      return res.stdout;
+    }
+    assert.match(sweep('low'), /idle=\d+s < 900s/);
+    fs.writeFileSync(path.join(wt, 'local-work'), 'keep');
+    assert.match(sweep('critical'), /Skipping dirty worktree/);
+    fs.unlinkSync(path.join(wt, 'local-work'));
+    const output = sweep('critical');
+    assert.ok(!fs.existsSync(wt), output);
+  });
+
   test('dirty merged worktree is skipped (not removed)', () => {
     // A worktree whose branch shows as merged by gh but has uncommitted
     // changes must be preserved — we never throw away unfinished work.

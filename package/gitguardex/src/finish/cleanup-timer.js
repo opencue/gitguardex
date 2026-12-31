@@ -10,6 +10,19 @@ const { spawnSync } = require('node:child_process');
 const UNIT = 'gx-worktree-cleanup';
 const CLI = path.join(__dirname, '..', '..', 'bin', 'multiagent-safety.js');
 
+function diskPressure(dir, statfs = fs.statfsSync) {
+  try {
+    const { bavail, bsize } = statfs(dir);
+    const bytes = bavail * bsize;
+    if (!Number.isFinite(bytes) || bytes < 0 || bsize <= 0) return 'normal';
+    if (bytes < 10e9) return 'critical';
+    if (bytes < 30e9) return 'low';
+  } catch {
+    // A failed probe must never shorten the grace period.
+  }
+  return 'normal';
+}
+
 const systemctlUser = (...args) =>
   spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8', timeout: 10000 });
 
@@ -44,6 +57,7 @@ function cleanupUnits({
       'TimeoutStartSec=30min',
       'Nice=10',
       'IOSchedulingClass=idle',
+      'Environment=GUARDEX_CLEANUP_TIMER=1',
       // gh (merged-PR detection) and git must resolve as they do in the shell that installed the timer.
       // Environment= expands specifiers (%) but not $, so only % is escaped here.
       `Environment=${JSON.stringify(`PATH=${envPath}`).replace(/%/g, '%%')}`,
@@ -56,6 +70,7 @@ function cleanupUnits({
       '',
       '[Timer]',
       'OnCalendar=hourly',
+      'OnCalendar=*-*-* *:15,30,45:00',
       'RandomizedDelaySec=5min',
       'Persistent=true',
       `Unit=${UNIT}.service`,
@@ -154,7 +169,7 @@ function cleanupTimerCommand(rawArgs, deps = {}) {
       ` under ${roots.length ? roots.join(', ') : '$HOME'}.`
   );
   console.log(
-    '[gx] It removes worktrees and local branches of merged lanes idle >= 60 min; dirty worktrees,'
+    '[gx] Extra checks every 15 min: below 30/10 GB, exact merged agent PRs need 15/1 min idle. Other lanes keep 60 min; dirty worktrees,'
   );
   console.log(
     '[gx] open PRs and remote branches are kept. Log: journalctl --user -u ' + `${UNIT}.service`
@@ -163,6 +178,7 @@ function cleanupTimerCommand(rawArgs, deps = {}) {
 }
 
 module.exports = {
+  diskPressure,
   UNIT,
   cleanupUnits,
   installCleanupTimer,

@@ -1402,9 +1402,19 @@ branch_idle_gate() {
   if [[ "$idle_age" -lt 0 ]]; then
     idle_age=0
   fi
-  if [[ "$idle_age" -lt "$IDLE_SECONDS" ]]; then
+  # Never accelerate branch-only deletion, a reused PR branch or plain ancestry.
+  local required="$IDLE_SECONDS"
+  if [[ "$idle_age" -lt "$required" && "${GUARDEX_PRUNE_DISCOVER:-}" == 1 &&
+        "${GUARDEX_PRUNE_PRESSURE:-normal}" =~ ^(low|critical)$ &&
+        "$reason" =~ ^merged-agent-(pr|branch)$ && -n "$wt" ]] &&
+      branch_is_exact_merged_pr_head "$branch"; then
+    local grace=900
+    if [[ "$GUARDEX_PRUNE_PRESSURE" == critical ]]; then grace=60; fi
+    if [[ "$grace" -lt "$required" ]]; then required="$grace"; fi
+  fi
+  if [[ "$idle_age" -lt "$required" ]]; then
     skipped_recent=$((skipped_recent + 1))
-    echo "[agent-worktree-prune] Skipping recent branch (${reason}): ${branch} (idle=${idle_age}s < ${IDLE_SECONDS}s)"
+    echo "[agent-worktree-prune] Skipping recent branch (${reason}): ${branch} (idle=${idle_age}s < ${required}s)"
     return 1
   fi
   return 0

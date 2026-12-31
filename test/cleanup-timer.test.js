@@ -8,9 +8,20 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const {
   installCleanupTimer,
+  diskPressure,
   uninstallCleanupTimer,
   cleanupTimerCommand
 } = require('../package/gitguardex/src/finish/cleanup-timer');
+
+test('pressure uses available bytes and fails closed on a probe error', () => {
+  const pressure = (bavail) => diskPressure('/', () => ({ bavail, bsize: 1000 }));
+  assert.equal(pressure(30000000), 'normal');
+  assert.equal(pressure(29999999), 'low');
+  assert.equal(pressure(10000000), 'low');
+  assert.equal(pressure(9999999), 'critical');
+  assert.equal(pressure(-1), 'normal');
+  assert.equal(diskPressure('/', () => { throw new Error('inaccessible'); }), 'normal');
+});
 
 function harness(t) {
   const home = mkdtempSync(path.join(tmpdir(), 'gx-cleanup-timer-'));
@@ -51,6 +62,8 @@ test('install-timer writes the hourly discover cleanup units once and enables th
   assert.ok(service.includes('Environment="PATH=/opt/bin:/usr/bin"'), service);
   const timer = readFileSync(path.join(unitDir, 'gx-worktree-cleanup.timer'), 'utf8');
   assert.match(timer, /OnCalendar=hourly/);
+  assert.match(timer, /OnCalendar=\*-\*-\* \*:15,30,45:00/);
+  assert.match(service, /Environment=GUARDEX_CLEANUP_TIMER=1/);
   assert.match(timer, /Persistent=true/);
 
   const second = installCleanupTimer({

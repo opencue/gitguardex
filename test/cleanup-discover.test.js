@@ -41,6 +41,20 @@ function realRoot() {
 }
 
 defineSpawnSuite('gx cleanup --discover', () => {
+  test('reports unregistered agent directories even without linked lanes, never removes them', () => {
+    const root = realRoot();
+    const repo = makeRepo(root, 'repo');
+    const orphan = path.join(repo, '.omx', 'agent-worktrees', 'leftover');
+    fs.mkdirSync(orphan, { recursive: true });
+    fs.writeFileSync(path.join(orphan, 'work'), 'keep');
+    fs.symlinkSync(orphan, path.join(repo, '.omc'), 'dir');
+    const res = runNodeWithEnv(['cleanup', '--discover', '--root', root, '--apply'], root, {});
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /Possible orphan .*leftover/);
+    assert.match(res.stdout, /0 repo\(s\)/);
+    assert.equal(fs.readFileSync(path.join(orphan, 'work'), 'utf8'), 'keep');
+  });
+
   test('discovers repos and submodules with linked worktrees, skipping the rest', () => {
     const root = realRoot();
     const withWt = makeRepo(root, 'projects/with-wt');

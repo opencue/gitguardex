@@ -375,8 +375,16 @@ function buildPruneArgs(options) {
  * @returns {number} Process exit code: 1 when any repo failed.
  */
 function runDiscoverCleanup(options, activeCwd) {
-  const { discoverReposWithWorktrees } = require('./discover-repos');
-  const roots = options.roots.length > 0 ? options.roots : [require('node:os').homedir()];
+  const { discoverReposWithWorktrees, reportOrphans } = require('./discover-repos');
+  const { diskPressure } = require('./cleanup-timer');
+  const scheduled = process.env.GUARDEX_CLEANUP_TIMER === '1' && options.apply;
+  let roots = options.roots.length > 0 ? options.roots : [require('node:os').homedir()];
+  // Avoid a full home walk on healthy quarter-hour ticks.
+  const extra = scheduled && new Date().getMinutes() >= 15;
+  if (extra) {
+    roots = roots.filter((root) => diskPressure(root) !== 'normal');
+    if (!roots.length) return 0;
+  }
   const dryRun = !options.apply;
   const args = buildPruneArgs({
     ...options,
@@ -385,7 +393,7 @@ function runDiscoverCleanup(options, activeCwd) {
     keepRemote: true,
   });
 
-  const repos = discoverReposWithWorktrees(roots, { maxDepth: options.maxDepth });
+  const repos = discoverReposWithWorktrees(roots, { maxDepth: options.maxDepth, onRepo: reportOrphans });
   console.log(
     `[${SHORT_TOOL_NAME} cleanup --discover] ${repos.length} repo(s) with linked worktrees under ${roots.join(', ')}` +
       `${dryRun ? ' (dry run)' : ''}; idle >= ${options.idleMinutes} min, merged lanes only, remote branches kept.`
@@ -393,13 +401,16 @@ function runDiscoverCleanup(options, activeCwd) {
 
   const failed = [];
   for (const repo of repos) {
+    const pressure = scheduled ? diskPressure(repo) : 'normal';
+    if (extra && pressure === 'normal') continue;
     console.log(`\n── ${repo}`);
+    if (pressure !== 'normal') console.log(`[gx] Disk pressure: ${pressure}; exact merged agent PR idle: ${pressure === 'critical' ? 1 : 15} min`);
     let status = 1;
     try {
       status = runPackageAsset('worktreePrune', args, {
         cwd: repo,
         stdio: 'inherit',
-        env: { GUARDEX_PRUNE_ACTIVE_CWD: activeCwd, GUARDEX_PRUNE_DISCOVER: '1' },
+        env: { GUARDEX_PRUNE_ACTIVE_CWD: activeCwd, GUARDEX_PRUNE_DISCOVER: '1', GUARDEX_PRUNE_PRESSURE: pressure },
       }).status;
     } catch (error) {
       console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
@@ -465,7 +476,8 @@ OPTIONS
   --max-depth <n>          Directory depth searched below each root (default: 6)
   --apply                  With --discover, actually prune (default is a dry run)
   --install-timer          Install a systemd user timer that runs \`cleanup --discover --apply\`
-                           every hour (add --root <dir> to limit it; default: \$HOME)
+                           hourly plus 15-minute checks (<30/10 GB: exact merged
+                           agent PRs idle 15/1 min); --root limits scope (default: \$HOME)
   --uninstall-timer        Disable and remove that timer
   -h, --help               Show this help`);
     process.exitCode = 0;

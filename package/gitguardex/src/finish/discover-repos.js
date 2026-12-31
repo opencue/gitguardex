@@ -69,6 +69,35 @@ function readGitDir(checkoutDir) {
   return { gitDir, linked };
 }
 
+/** Report only: unregistered directories may hold the last copy of local work.
+ * @param {string} repo
+ */
+function reportOrphans(repo) {
+  const candidates = [];
+  for (const owner of ['.omx', '.omc']) {
+    const root = path.join(repo, owner, 'agent-worktrees');
+    try {
+      if (fs.realpathSync(root) !== root) continue;
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (entry.isDirectory()) candidates.push(path.join(root, entry.name));
+      }
+    } catch {
+      // Absent or inaccessible managed directory.
+    }
+  }
+  if (!candidates.length) return;
+  const result = require('../git').gitRun(repo, ['worktree', 'list', '--porcelain', '-z'], {
+    allowFailure: true
+  });
+  if (result.status !== 0 || !result.stdout.startsWith('worktree ')) return;
+  const registered = new Set(result.stdout.split('\0'));
+  for (const dir of candidates) {
+    if (!registered.has('worktree ' + dir)) {
+      console.log(`[gx] Possible orphan (kept, not registered): ${JSON.stringify(dir)}`);
+    }
+  }
+}
+
 /**
  * Find every git checkout under `roots` whose repository has linked worktrees:
  * main repositories (`.git` directory) and submodule checkouts (`.git` file
@@ -77,7 +106,7 @@ function readGitDir(checkoutDir) {
  * directories are skipped, and results are deduplicated by git directory.
  *
  * @param {ReadonlyArray<string>} roots Directories to search.
- * @param {{ maxDepth?: number }} [options]
+ * @param {{ maxDepth?: number, onRepo?: (repo: string) => void }} [options]
  * @returns {string[]} Absolute checkout paths, sorted.
  */
 function discoverReposWithWorktrees(roots, options = {}) {
@@ -91,6 +120,7 @@ function discoverReposWithWorktrees(roots, options = {}) {
    */
   const walk = (dir, depth) => {
     const info = readGitDir(dir);
+    if (info && !info.linked) options.onRepo?.(dir);
     if (info && !info.linked && hasEntries(path.join(info.gitDir, 'worktrees'))) {
       let key = info.gitDir;
       try {
@@ -127,6 +157,7 @@ function discoverReposWithWorktrees(roots, options = {}) {
 }
 
 module.exports = {
+  reportOrphans,
   DEFAULT_DISCOVER_MAX_DEPTH,
   SKIP_DIR_NAMES,
   discoverReposWithWorktrees
