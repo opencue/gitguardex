@@ -801,14 +801,21 @@ function decisions(dir, base, states, record, decision) {
   }
   replicate(dir, base, states);
   if (failure) throw failure;
-  // Only compact the entries we actually read, after the replacement is
-  // durable in this same replica. Never remove a concurrent writer's revision.
+  // Only compact entries we actually read. The emergency inbox is
+  // denial-only: retire its old copy once a normal replica holds the repair.
+  const inbox = path.join(dir, 'incidents-' + base);
   for (const { folder, name, id, revision, kind, time } of entries) {
     const current = states.get(id);
     if (current.revision === revision && current.variants.get(kind) === time) continue;
     try {
-      const copied = [...current.variants].every(([key, at]) =>
-        directory(path.join(folder, id + '.' + current.revision + '.' + key + '.' + at))
+      const destinations =
+        folder === inbox && released(current)
+          ? folders(dir).map((root) => path.join(root, 'incidents-' + base))
+          : [folder];
+      const copied = destinations.some((destination) =>
+        [...current.variants].every(([key, at]) =>
+          directory(path.join(destination, id + '.' + current.revision + '.' + key + '.' + at))
+        )
       );
       if (copied) fs.rmdirSync(path.join(folder, name));
     } catch {
@@ -823,9 +830,9 @@ function released(state) {
 }
 
 function settled(state) {
-  return (
-    released(state) || [...state.variants.values()].every((time) => Date.now() - time > FRESH_MS)
-  );
+  const now = Date.now();
+  if (released(state)) return state.variants.get('ready') <= now;
+  return [...state.variants.values()].every((time) => now - time > FRESH_MS);
 }
 
 function retainObservation(dir, base, history, record) {
@@ -904,9 +911,8 @@ function published(dir, base, branch, history, orphan) {
     decision === 'ready';
   if (partial && !cleaned && own.revision <= record.revision) {
     if (mirror === undefined) return undefined;
-    const updatedAt = blockerTime(dir, record, Date.now());
-    if (Date.now() - updatedAt <= FRESH_MS) return { ...record, status: 'RECHECK', updatedAt };
-    if (own && !settled(own)) return undefined;
+    // Losing a half does not create a new revision or a second deadline.
+    if (!settled(own)) return undefined;
     expired = true;
   } else {
     // Replayed lower revisions cannot reopen a terminal decision. They
@@ -924,6 +930,7 @@ function published(dir, base, branch, history, orphan) {
       return undefined;
   }
   if (ready || expired || repairOwner(record, branch)) {
+    if (ready && !settled(own)) return undefined;
     const legacy = scan(dir, base);
     if (legacy.incomplete) return undefined;
     if (legacy.newest) {
@@ -1208,12 +1215,29 @@ async function waitForMainHealth({
 
   const initial = base;
   const histories = new Map();
+  const known = new Map();
   const observe = (oid) => {
     if (!histories.has(oid)) histories.set(oid, new Map());
-    return observed(dir, oid, branch, histories.get(oid));
+    const history = histories.get(oid);
+    const report = observed(dir, oid, branch, history);
+    if (!history.size || (report !== undefined && !active(report, oid))) return report;
+    // Keep both protocols independently, before the caller handles polling
+    // or a failed restore. A journal can hide a legacy blocker, and a mixed
+    // pair carries only the raw mirror, not its superseded approvals.
+    const live = active(report, oid) && !report.incidentId ? report : null;
+    if (live) known.set(oid, live);
+    try {
+      if (!live && !scan(dir, oid).newest) return report;
+      const legacy = serialized(() => inspectIncident(dir, oid, null, live));
+      if (active(legacy, oid)) known.set(oid, legacy);
+      else if (legacy?.status === 'READY') known.delete(oid);
+      if (live && active(legacy, oid)) return legacy;
+    } catch {
+      return undefined;
+    }
+    return report;
   };
   const current = observe(base);
-  const known = new Map();
   if (current === undefined) {
     if (!histories.get(base).size) return 'blocked';
   } else {
