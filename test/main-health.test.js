@@ -7,6 +7,15 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 const { waitForMainHealth, mainBlocked } = require('../package/gitguardex/src/land/main-health');
 
+const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'gx-health-cache-'));
+const previousCache = process.env.XDG_CACHE_HOME;
+process.env.XDG_CACHE_HOME = cache;
+test.after(() => {
+  if (previousCache === undefined) delete process.env.XDG_CACHE_HOME;
+  else process.env.XDG_CACHE_HOME = previousCache;
+  cleanup(cache);
+});
+
 const BASE = 'a'.repeat(40);
 const OTHER = 'b'.repeat(40);
 const MOVED = 'c'.repeat(40);
@@ -629,4 +638,71 @@ test('all blocked tips survive a state reset while polling a different tip', asy
   );
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
   assert.strictEqual(mainBlocked(MOVED, 'ordinary', dir), true);
+});
+
+test('a failed refresh after cleanup still leaves evidence for the next run', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  await assert.rejects(
+    waitForMainHealth({
+      dir,
+      base: BASE,
+      readTip() {
+        cleanup(dir);
+        throw new Error('offline');
+      }
+    }),
+    /offline/
+  );
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a symlinked observation folder cannot redirect marker cleanup', (t) => {
+  const dir = makeDir();
+  const outside = makeDir();
+  t.after(() => {
+    cleanup(dir);
+    cleanup(outside);
+  });
+  fs.symlinkSync(outside, path.join(dir, 'observed'), 'junction');
+  const unrelated = path.join(outside, BASE + '.1');
+  fs.mkdirSync(unrelated);
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.deepEqual(fs.readdirSync(outside), [BASE + '.1']);
+});
+
+test('a malformed report does not hide a future READY marker from inspection', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { updatedAt: now - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  const file = path.join(dir, BASE + '.json');
+  fs.writeFileSync(file, '{');
+  fs.mkdirSync(path.join(dir, 'observed', BASE + '.' + (now + 1000) + '.ready'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(file);
+  Date.now.mock.mockImplementation(() => now + 2000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('read-only monitor storage permits READY and the named repair using independent cache', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const owner = 'agent/me/main-health-repair-123';
+  writeIncident(dir, { owner, updatedAt: Date.now() - 1000 });
+  const mkdir = fs.mkdirSync;
+  const mock = t.mock.method(fs, 'mkdirSync', (file, options) => {
+    if (file.startsWith(dir + path.sep))
+      throw Object.assign(new Error('read-only'), { code: 'EROFS' });
+    return mkdir(file, options);
+  });
+  assert.strictEqual(mainBlocked(BASE, owner, dir), false);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  mock.mock.restore();
 });

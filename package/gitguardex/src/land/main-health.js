@@ -27,41 +27,27 @@ function sanitize(text) {
     .slice(0, 180);
 }
 
-// The monitor can publish while the observations folder is read-only.
-// Keep the rejection in an independent location in that case.
-function rejectionPaths(dir, name) {
-  return [path.join(dir, 'observed', name + '.rejected'), path.join(dir, name + '.rejected')];
+// If the monitor's state is read-only, use a separate user cache. Both
+// locations share the same expiry rules. Never follow a redirected marker root.
+function folders(dir) {
+  const cache = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
+  const key = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  return [path.join(dir, 'observed'), path.join(cache, 'gitguardex', 'health-' + key)];
 }
 
-function rejectFuture(dir, name) {
-  const [primary, fallback] = rejectionPaths(dir, name);
-  try {
-    fs.mkdirSync(primary, { recursive: true, mode: 0o700 });
-  } catch {
-    try {
-      fs.writeFileSync(fallback, '', { flag: 'wx', mode: 0o600 });
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
-  }
-}
-
-function rejected(dir, name) {
-  return rejectionPaths(dir, name).some((file) => fs.lstatSync(file, { throwIfNoEntry: false }));
+function directory(folder) {
+  const stat = fs.lstatSync(folder, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw new Error('Invalid health state directory');
+  return !!stat;
 }
 
 function readIncident(dir, base) {
-  let source;
   try {
-    source = fs.readFileSync(path.join(dir, base + '.json'), 'utf8');
-  } catch (error) {
-    return error.code === 'ENOENT' ? null : undefined;
-  }
-  try {
-    const record = JSON.parse(source);
+    const file = path.join(dir, base + '.json');
+    if (!fs.lstatSync(file).isFile()) return undefined;
+    const record = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (
-      typeof record?.base !== 'string' ||
-      record.base !== base ||
+      record?.base !== base ||
       !STATUSES.has(record.status) ||
       (record.owner !== undefined && typeof record.owner !== 'string') ||
       (record.kind !== undefined && typeof record.kind !== 'string') ||
@@ -69,90 +55,121 @@ function readIncident(dir, base) {
       record.updatedAt <= 0
     )
       return undefined;
-    const age = Date.now() - record.updatedAt;
-    const name = base + '.' + record.updatedAt + '.ready';
-    if (age < 0) {
-      if (record.status === 'READY') rejectFuture(dir, name);
-      return undefined;
-    }
-    if (age <= FRESH_MS && record.status === 'READY' && rejected(dir, name)) return undefined;
     return record;
-  } catch {
-    return undefined;
+  } catch (error) {
+    return error.code === 'ENOENT' ? null : undefined;
   }
 }
 
-// Record observed blockers outside the monitor's file. Distinct timestamp markers
-// prevent competing land processes overwriting each other's newer evidence.
-function remember(dir, record) {
-  const folder = path.join(dir, 'observed');
-  const marker = record.base + '.' + record.updatedAt + (record.status === 'READY' ? '.ready' : '');
-  fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-  const file = path.join(folder, marker);
-  const existing = fs.lstatSync(file, { throwIfNoEntry: false });
-  if (existing && !existing.isDirectory()) {
+function quarantine(file) {
+  try {
+    fs.renameSync(file, file + '.invalid-' + require('node:crypto').randomUUID());
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+// A marker is immutable; independent waiters never replace a newer observation.
+function persist(dir, name) {
+  directory(dir);
+  let failure;
+  for (const folder of folders(dir)) {
     try {
-      fs.renameSync(file, file + '.invalid-' + require('node:crypto').randomUUID());
+      if (!directory(folder)) fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+      if (!directory(folder)) continue;
+      const file = path.join(folder, name);
+      const old = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (old?.isDirectory()) return;
+      if (old) quarantine(file);
+      fs.mkdirSync(file, { recursive: true, mode: 0o700 });
+      if (directory(file)) return;
     } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
+      failure = error;
     }
   }
-  fs.mkdirSync(file, { recursive: true, mode: 0o700 });
-  if (!fs.lstatSync(file).isDirectory()) throw new Error('Invalid main health marker');
+  throw failure || new Error('Cannot persist health evidence');
 }
 
-function observed(dir, base, branch) {
-  const record = readIncident(dir, base);
-  if (record === undefined) return undefined;
-  const folder = path.join(dir, 'observed');
-  // Keep the resolution watermark as long as any earlier observation can be
-  // fresh. A suspended reader can still publish its old marker after READY.
-  if (record && Date.now() - record.updatedAt <= FRESH_MS) {
-    remember(dir, record);
-  }
+function remember(dir, record) {
+  persist(dir, record.base + '.' + record.updatedAt + (record.status === 'READY' ? '.ready' : ''));
+}
+
+// Scan even if the primary JSON is unreadable: future markers cannot become
+// valid just because another tip or an invalid report hid them on the first poll.
+function scan(dir, base) {
+  const rejected = new Set();
+  const ready = [];
   let newest = 0;
-  let resolved = 0;
-  try {
+  for (const folder of folders(dir)) {
+    if (!directory(folder)) continue;
     for (const name of fs.readdirSync(folder)) {
       const match = /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.ready)?(\.rejected)?$/.exec(name);
       if (!match) continue;
       const time = Number(match[2]);
       const age = Date.now() - time;
-      if (match[4] && age <= FRESH_MS) continue;
-      if (age >= 0 && age <= FRESH_MS) {
-        if (match[1] !== base) continue;
-        const stat = fs.lstatSync(path.join(folder, name), { throwIfNoEntry: false });
-        if (!stat?.isDirectory() || match[4]) continue;
-        if (match[3] && rejected(dir, name)) continue;
-        if (match[3]) resolved = Math.max(resolved, time);
-        else newest = Math.max(newest, time);
-      } else {
+      const file = path.join(folder, name);
+      if (age > FRESH_MS) {
         try {
-          fs.rmdirSync(path.join(folder, name));
+          fs.rmdirSync(file);
+        } catch {
+          /* expired regardless of cleanup */
+        }
+      } else if (match[4]) {
+        if (match[1] === base && match[3]) rejected.add(time);
+      } else if (age < 0) {
+        if (match[3] && fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory()) {
+          persist(dir, name + '.rejected');
+          if (match[1] === base) rejected.add(time);
+        }
+        try {
+          fs.rmdirSync(file);
         } catch (error) {
-          // Expired evidence can never become fresh. Quarantine unexpected
-          // future entries without deleting any contents they may contain.
-          if (age < 0 && error.code !== 'ENOENT') {
+          if (error.code !== 'ENOENT') {
             try {
-              fs.renameSync(
-                path.join(folder, name),
-                path.join(folder, name + '.invalid-' + require('node:crypto').randomUUID())
-              );
-            } catch (failure) {
-              if (failure.code !== 'ENOENT') {
-                try {
-                  rejectFuture(dir, name);
-                } catch (rejectionError) {
-                  if (match[1] === base) throw rejectionError;
-                }
-              }
+              quarantine(file);
+            } catch {
+              /* rejection already persisted */
             }
           }
         }
+      } else if (
+        match[1] === base &&
+        fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory()
+      ) {
+        if (match[3]) ready.push(time);
+        else newest = Math.max(newest, time);
       }
     }
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+  }
+  let resolved = 0;
+  for (const time of ready) if (!rejected.has(time)) resolved = Math.max(resolved, time);
+  return { newest, resolved, rejected };
+}
+
+function observed(dir, base, branch) {
+  try {
+    return inspectIncident(dir, base, branch);
+  } catch {
+    // Inaccessible or redirected evidence must not authorize landing.
+    return undefined;
+  }
+}
+
+function inspectIncident(dir, base, branch) {
+  const record = directory(dir) ? readIncident(dir, base) : null;
+  const { newest, resolved, rejected } = scan(dir, base);
+  if (record === undefined) return undefined;
+  if (record) {
+    const age = Date.now() - record.updatedAt;
+    if (age < 0) {
+      if (record.status === 'READY')
+        persist(dir, base + '.' + record.updatedAt + '.ready.rejected');
+      return undefined;
+    }
+    if (age <= FRESH_MS) {
+      if (record.status === 'READY' && rejected.has(record.updatedAt)) return undefined;
+      remember(dir, record);
+    }
   }
   if (resolved > newest && resolved > (record?.updatedAt ?? 0))
     return { base, status: 'READY', updatedAt: resolved };
@@ -207,10 +224,14 @@ async function waitForMainHealth({
 
   const known = new Map([[base, current]]);
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    const tip = readTip();
-    // A monitor restart can clear the entire shared directory between polls.
-    for (const [oid, incident] of known) {
-      if (active(incident, oid)) remember(dir, incident);
+    let tip;
+    try {
+      tip = readTip();
+    } finally {
+      // A failed fetch must not lose any remembered blocker after a state reset.
+      for (const [oid, incident] of known) {
+        if (active(incident, oid)) remember(dir, incident);
+      }
     }
     if (typeof tip !== 'string' || !BASE_OID.test(tip))
       throw new Error('Cannot resolve base during health check');
