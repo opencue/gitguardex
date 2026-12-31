@@ -24,6 +24,7 @@ const { currentBranchName, readProtectedBranches, resolveBaseBranch } = require(
 const { github, inCloudSession } = require('./github');
 const cloud = require('./cloud');
 const { readTickets, takeTicket } = require('./queue');
+const { waitForMainHealth, mainBlocked } = require('./main-health');
 const { heavyInvocation, remoteOnly } = require('../heavy');
 
 const USAGE =
@@ -483,6 +484,7 @@ async function bringUpToDate(context) {
   const existing = openPullRequest(context);
   if (existing) context.bindRejections?.(existing.number);
   fetchBase(root, base);
+  context.assertHealthy();
   assertUntouched(root, checkoutBranch);
   if (serial && config.prepare) {
     const log = path.join(state, 'prepare.log');
@@ -579,8 +581,9 @@ async function assertGoing() {
 }
 
 /** What the base changed since the checks in the files of this branch, or in the ones that take turns. */
-function movedUnder({ root, base, baseRef, config, serial }, checkedBase, head) {
+function movedUnder({ root, base, baseRef, config, serial, assertHealthy }, checkedBase, head) {
   fetchBase(root, base);
+  assertHealthy();
   const own = new Set(changedFiles(root, checkedBase, head));
   return [
     ...changedFiles(root, checkedBase, baseRef).filter((file) => own.has(file)),
@@ -605,6 +608,7 @@ async function mergePullRequest(context, checkedBase, head) {
   const tree = context.sharedRejections && git(root, ['rev-parse', head + '^{tree}']).out;
   const assertReviewedBase = () => {
     fetchBase(root, base);
+    context.assertHealthy();
     if (git(root, ['rev-parse', baseRef]).out !== checkedBase)
       throw new Stop(NEEDS_WORK, 'The reviewed PR base changed before merge');
   };
@@ -1103,6 +1107,29 @@ async function landBranch(options, cwd = process.cwd()) {
     handOver({ root, branch, base, baseRef, state, hub, options, slug });
     return;
   }
+  // Wait outside the queue so the repair can land. This never approves a PR:
+  // bringUpToDate fetches again and all normal checks still apply.
+  // This state channel is published only by the Haszno main monitor.
+  const monitored = base === 'main' && slug.toLowerCase() === 'haszno-labs/haszno';
+  const tip = () => git(root, ['rev-parse', '--verify', baseRef]).out;
+  const assertHealthy = () => {
+    if (monitored && mainBlocked(tip(), branch)) throw new MainChanged();
+  };
+  if (monitored) {
+    // fetchBase already ran above. Observe shared local ref updates between remote refreshes.
+    let refreshAt = Date.now() + 60_000;
+    const outcome = await waitForMainHealth({
+      base: tip(), branch, say,
+      readTip() {
+        if (Date.now() >= refreshAt) {
+          fetchBase(root, base);
+          refreshAt = Date.now() + 60_000;
+        }
+        return tip();
+      }
+    });
+    if (outcome === 'blocked') throw new Stop(NO_RESULT, 'MAIN_BLOCKED: shared repair still pending; retry land');
+  }
   // One gx land per branch: two would write into the same worktree.
   const mine = takeTicket(path.join(state, 'runs'), branch);
   let turn;
@@ -1133,10 +1160,12 @@ async function landBranch(options, cwd = process.cwd()) {
     if (serial) {
       turn = takeTicket(turns, branch);
       await waitForTurn(turns, turn);
+      assertHealthy();
     }
     const enterMerge = async (head) => {
       mergeTurn = takeTicket(merges, branch);
       await waitForTurn(merges, mergeTurn, 50);
+      assertHealthy();
       assertUntouched(root, checkoutBranch, head);
     };
     const waitForChecks = async (head) => {
@@ -1144,7 +1173,7 @@ async function landBranch(options, cwd = process.cwd()) {
       await wait(15_000);
       await enterMerge(head);
     };
-    const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks,
+    const context = { root, branch, base, baseRef, config, serial, state, hub, options, waitForChecks, assertHealthy,
       worker: options.worker, checkpoint: options.checkpoint };
     const configuredLimit = configList(root, 'landFixLimit').at(-1);
     const limit = configuredLimit ?? (options.smart ? Infinity : 1);
@@ -1346,9 +1375,21 @@ async function landBranch(options, cwd = process.cwd()) {
   }
 }
 
+class MainChanged extends Error {
+  constructor() { super('MAIN_BLOCKED: base changed while queued; retry land'); }
+}
+
 async function land(args) {
   try {
-    await landBranch(parseArgs(args));
+    // landBranch's finally releases both turns before we wait for a repair.
+    for (let retry = 0; ; retry++) {
+      try {
+        await landBranch(parseArgs(args));
+        break;
+      } catch (error) {
+        if (!(error instanceof MainChanged) || retry >= 2) throw error;
+      }
+    }
   } catch (error) {
     console.error(`[gx land] ${error.message}`);
     // Git or GitHub did not answer: that says nothing about the branch.
