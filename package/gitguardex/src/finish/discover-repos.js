@@ -69,6 +69,21 @@ function readGitDir(checkoutDir) {
   return { gitDir, linked };
 }
 
+/**
+ * @param {string} dir
+ * @param {string} parent
+ */
+function isAtOrBelow(dir, parent) {
+  if (dir.length !== parent.length && dir[parent.length] !== path.sep) return false;
+  const prefix = dir.slice(0, parent.length);
+  if (prefix === parent) return true;
+  // Case sensitivity varies by volume, even on the same host.
+  if (prefix.toLowerCase() !== parent.toLowerCase()) return false;
+  const a = fs.lstatSync(prefix, { bigint: true, throwIfNoEntry: false });
+  const b = fs.lstatSync(parent, { bigint: true, throwIfNoEntry: false });
+  return !!a && !!b && a.dev === b.dev && a.ino === b.ino;
+}
+
 /** Report only: unregistered directories may hold the last copy of local work.
  * @param {string} repo
  */
@@ -91,8 +106,8 @@ function reportOrphans(repo) {
     .map((field) => path.normalize(field.slice('worktree '.length)));
   const candidates = [...roots];
   for (const dir of candidates) {
-    if (registered.some((worktree) => dir === worktree || dir.startsWith(worktree + path.sep))) continue;
-    if (!roots.has(dir) && !registered.some((worktree) => worktree.startsWith(dir + path.sep))) {
+    if (registered.some((worktree) => isAtOrBelow(dir, worktree))) continue;
+    if (!roots.has(dir) && !registered.some((worktree) => isAtOrBelow(worktree, dir))) {
       console.log(`[gx] Possible orphan (kept, not registered): ${JSON.stringify(dir)}`);
       continue;
     }

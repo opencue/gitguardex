@@ -217,6 +217,36 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.ok(log.mock.calls[0].arguments[0].includes(JSON.stringify(orphan)));
   });
 
+  test('orphan reporting matches case variants only when they identify the same directory', (t) => {
+    const repo = realRoot();
+    const root = path.join(repo, '.omx', 'agent-worktrees');
+    const lane = path.join(root, 'Group', 'Lane');
+    const sibling = path.join(root, 'Group', 'Leftover');
+    const direct = path.join(root, 'Direct');
+    for (const dir of [lane, sibling, direct]) fs.mkdirSync(dir, { recursive: true });
+    const recorded = path.join(root, 'group', 'lane');
+    const recordedDirect = path.join(root, 'direct');
+    t.mock.method(require('../package/gitguardex/src/git'), 'gitRun', () => ({
+      stdout: `worktree ${repo}\0\0worktree ${recorded}\0\0worktree ${recordedDirect}\0\0`
+    }));
+    const stat = fs.lstatSync;
+    const aliases = new Map([
+      [path.dirname(recorded), path.dirname(lane)],
+      [recorded, lane],
+      [recordedDirect, direct]
+    ]);
+    t.mock.method(fs, 'lstatSync', (dir, options) => stat(aliases.get(dir) ?? dir, options));
+    const log = t.mock.method(console, 'log', () => {});
+    reportOrphans(repo);
+    assert.equal(log.mock.callCount(), 1);
+    assert.ok(log.mock.calls[0].arguments[0].includes(JSON.stringify(sibling)));
+
+    aliases.set(recorded, realRoot());
+    log.mock.resetCalls();
+    reportOrphans(repo);
+    assert.ok(log.mock.calls.some((call) => call.arguments[0].includes(JSON.stringify(lane))));
+  });
+
   test('orphan reporting keeps registered groups distinct through a symlinked ancestor', (t) => {
     const parent = realRoot();
     const repo = makeRepo(parent, 'projects/repo');
