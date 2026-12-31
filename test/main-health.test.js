@@ -447,3 +447,30 @@ test('an unrelated nonempty expired marker does not break health checks', (t) =>
   fs.mkdirSync(path.join(dir, 'observed', OTHER + '.1', 'unrelated'), { recursive: true });
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+
+test('a live waiter remembers its blocker across complete state removal', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    attempts: 1,
+    readTip() {
+      cleanup(dir);
+      return BASE;
+    }
+  });
+  assert.strictEqual(result, 'blocked');
+});
+
+test('future marker files are removed before their timestamps become valid', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  for (const suffix of ['', '.ready']) {
+    const marker = path.join(dir, 'observed', BASE + '.' + (Date.now() + 60000) + suffix);
+    fs.mkdirSync(marker, { recursive: true });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    assert.strictEqual(fs.existsSync(marker), false);
+  }
+});

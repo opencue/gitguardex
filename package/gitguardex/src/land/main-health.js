@@ -67,8 +67,7 @@ function observed(dir, base, branch) {
       if (!match) continue;
       const time = Number(match[2]);
       const age = Date.now() - time;
-      if (age < 0) continue;
-      if (age <= FRESH_MS) {
+      if (age >= 0 && age <= FRESH_MS) {
         if (match[1] !== base) continue;
         if (match[3]) resolved = Math.max(resolved, time);
         else newest = Math.max(newest, time);
@@ -83,7 +82,8 @@ function observed(dir, base, branch) {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  if (resolved && resolved > newest && resolved > (record?.updatedAt ?? 0)) return null;
+  if (resolved && resolved > newest && resolved > (record?.updatedAt ?? 0))
+    return { base, status: 'READY', updatedAt: resolved };
   if (
     newest > (record?.updatedAt ?? 0) ||
     (record?.status === 'READY' && newest === record.updatedAt)
@@ -96,7 +96,7 @@ function observed(dir, base, branch) {
       kind: 'missing update'
     };
   if (branch && record?.owner === branch && /^agent\/[^/]+\/main-health-repair-/.test(branch))
-    return null;
+    return { ...record, status: 'EXEMPT' };
   return record;
 }
 
@@ -133,14 +133,24 @@ async function waitForMainHealth({
   if (!active(current, base)) return 'proceed';
   log(`main health: ${base.slice(0, 12)} is ${current.status} (${current.kind}, ${current.owner})`);
 
+  const known = new Map([[base, current]]);
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const tip = readTip();
     if (typeof tip !== 'string' || !BASE_OID.test(tip))
       throw new Error('Cannot resolve base during health check');
-    const next = observed(dir, tip, branch);
+    let next = observed(dir, tip, branch);
     // Missing or unreadable data for a known incident is not proof of resolution.
     if (next === undefined) return 'blocked';
+    const prior = known.get(tip);
+    if (
+      active(prior, tip) &&
+      (!next ||
+        next.updatedAt < prior.updatedAt ||
+        (next.status === 'READY' && next.updatedAt === prior.updatedAt))
+    )
+      next = prior;
     if (!active(next, tip)) return tip === initial ? 'proceed' : 'moved';
+    known.set(tip, next);
     if (tip !== base) {
       base = tip;
       log(`main health: ${base.slice(0, 12)} is ${next.status} (${next.kind}, ${next.owner})`);
