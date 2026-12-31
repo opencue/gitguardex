@@ -321,6 +321,7 @@ async function browse(t, page, language = 'en-US') {
   };
   document.createElement = (tag) => Object.assign(new Node(tag), { owner: document });
   let refresh;
+  const open = new Set();
   const { body } = await page.ask('/');
   document.documentElement.dataset.lang = /data-lang="(\w*)"/.exec(body)[1];
   const world = {
@@ -331,9 +332,26 @@ async function browse(t, page, language = 'en-US') {
     setInterval: (work) => {
       refresh = work;
     },
-    fetch: (route, { headers, ...rest }) =>
-      fetch(page.origin + route, { ...rest, headers: { ...headers, origin: page.origin } })
+    fetch: (route, { headers, ...rest }) => {
+      const asked = fetch(page.origin + route, {
+        ...rest,
+        headers: { ...headers, origin: page.origin }
+      });
+      const done = asked.then(
+        () => open.delete(done),
+        () => open.delete(done)
+      );
+      open.add(done);
+      return asked;
+    }
   };
+  // The page asks again after a merge. That answer must not come in the next test and be counted there.
+  t.after(async () => {
+    while (open.size) {
+      await Promise.all(open);
+      await new Promise(setImmediate);
+    }
+  });
   vm.runInNewContext(/<script>([\s\S]*)<\/script>/.exec(body)[1], world);
   const until = async (what) => {
     for (let i = 0; i < 400; i += 1) {
