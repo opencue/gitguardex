@@ -566,3 +566,67 @@ test('a future READY report cannot mature into a valid resolution', (t) => {
   Date.now.mock.mockImplementation(() => now + 2000);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
 });
+
+test('a mismatched future report cannot poison the requested tip', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const updatedAt = now + 1000;
+  writeIncident(dir, { base: OTHER, status: 'READY', updatedAt });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => updatedAt + 1);
+  writeIncident(dir, { status: 'READY', updatedAt });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a rejected report survives a read-only observation folder but expires', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const updatedAt = now + 1000;
+  writeIncident(dir, { status: 'READY', updatedAt });
+  const mkdir = fs.mkdirSync;
+  const mock = t.mock.method(fs, 'mkdirSync', (file, options) => {
+    if (file.startsWith(path.join(dir, 'observed')))
+      throw Object.assign(new Error('read-only'), { code: 'EROFS' });
+    return mkdir(file, options);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  Date.now.mock.mockImplementation(() => updatedAt + 1);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => updatedAt + 7200001);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('all blocked tips survive a state reset while polling a different tip', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  fs.writeFileSync(
+    path.join(dir, MOVED + '.json'),
+    JSON.stringify({
+      base: MOVED,
+      status: 'MAIN_BLOCKED',
+      updatedAt: Date.now()
+    })
+  );
+  let poll = 0;
+  assert.strictEqual(
+    await waitForMainHealth({
+      dir,
+      base: BASE,
+      attempts: 2,
+      sleep: 0,
+      readTip() {
+        if (++poll === 2) cleanup(dir);
+        return MOVED;
+      }
+    }),
+    'blocked'
+  );
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.strictEqual(mainBlocked(MOVED, 'ordinary', dir), true);
+});
