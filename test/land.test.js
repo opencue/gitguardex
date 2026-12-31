@@ -959,6 +959,20 @@ test('remote-only land never falls back to running the check locally', (t) => {
   assert.doesNotMatch(result.stdout, /requesting suggested repairs/);
 });
 
+test('a full repair history of the former smart mode is still read and stops further repairs', (t) => {
+  const f = fixture(t);
+  const work = f.branch('work', { 'src/latest.js': 'broken' });
+  const head = f.git(work, 'rev-parse', 'HEAD');
+  const key = require('node:crypto').createHash('sha256').update('work').digest('hex').slice(0, 16);
+  const marker = path.join(f.repo, '.git/guardex/land', key, 'fix.log');
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  fs.writeFileSync(marker, JSON.stringify({ fixed: head, retained: [], smart: true, repairs: 64 }));
+  const result = f.land(work, '--smart', '--check', 'false');
+  assert.equal(result.status, 1, result.stderr);
+  assert.doesNotMatch(result.stdout + result.stderr, /invalid repair marker|requesting suggested repairs/);
+  assert.equal(f.main('rev-parse', 'work'), head);
+});
+
 test('three repairs each require another check and cannot be refilled by restarting', (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'src/latest.js': 'b' });
@@ -1219,15 +1233,17 @@ test('--draft returns before the checks end, and the merge follows', async (t) =
   assert.equal(f.github().prs[0].comment, undefined);
 });
 
-test('--draft cannot land an entirely excluded diff', async (t) => {
+for (const ready of [false, true]) test('--draft cannot land an entirely excluded diff, ready PR=' + ready, async (t) => {
   const f = fixture(t);
   const work = f.branch('work', { 'b.txt': 'b\n' });
+  if (ready) fs.writeFileSync(f.at('gh.json'), JSON.stringify({ calls: [],
+    prs: [{ number: 1, branch: 'work', state: 'OPEN', baseRefName: 'main', url: 'u', isDraft: false }] }));
   f.git(work, 'config', 'guardex.landReviewSkip', 'b.txt');
   assert.equal(f.land(work, '--draft').status, 0);
   await until(() => f.github().prs[0].comment);
   await ended(f);
   assert.match(f.github().prs[0].comment, /no reviewable diff/);
-  assert.equal(f.github().prs[0].isDraft, true);
+  assert.deepEqual([f.github().prs[0].state, f.github().prs[0].isDraft], ['OPEN', !ready]);
 });
 
 test('what stops a background landing is written on the pull request, without the output of the check', async (t) => {

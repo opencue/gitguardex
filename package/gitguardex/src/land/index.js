@@ -340,10 +340,9 @@ async function runReview({ root, state, head, baseRef, config, draft, worker }) 
   const log = path.join(state, 'review.log');
   fs.rmSync(log, { force: true });
   if (!diff.trim()) {
-    if (!draft && !worker) return { clean: true, findings: [], log };
     // Nobody watches a background landing, so it never merges what no reviewer could read.
-    fs.writeFileSync(log, 'no reviewable diff; check guardex.landReviewSkip\n');
-    return { failed: true, clean: false, findings: [], log };
+    const unread = Boolean(draft || worker || process.env.GUARDEX_LAND_UNATTENDED);
+    return { clean: !unread, unread, findings: [], log };
   }
   const context = reviewContext(root, baseRef, head, config);
   const key = crypto
@@ -460,8 +459,7 @@ async function bringUpToDate(context) {
   const { root, branch, baseRef, base, config, serial, state } = context;
   const checkoutBranch = context.worker ? '' : branch;
   assertUntouched(root, checkoutBranch);
-  const existing = openPullRequest(context);
-  if (existing) context.bindRejections?.(existing.number);
+  openPullRequest(context);
   fetchBase(root, base);
   context.assertHealthy();
   assertUntouched(root, checkoutBranch);
@@ -644,12 +642,16 @@ function report(checks, review) {
   else say(`review: ${review.clean ? 'clean' : 'blocked'}, ${review.findings.length} finding(s)`);
   for (const { severity, path: file, line, message } of review.findings)
     console.log(`  ${severity} ${file}:${line} ${message}`);
+  if (review.unread) {
+    say('no reviewable diff; check guardex.landReviewSkip');
+    problems.push('nothing was left for the review');
+  }
   if (review.primaryBlocked) problems.push('the review found a critical or high problem');
   if (!problems.length) return;
   if (checks.some(({ code, remote }) => remote && code === 78))
     throw new Stop(78, `not merged.\n${problems.join('\n')}`);
   const red = checks.some(({ code }) => code !== 0 && !NOT_RUN.has(code));
-  const code = red || review.primaryBlocked ? RED : NO_RESULT;
+  const code = red || review.primaryBlocked || review.unread ? RED : NO_RESULT;
   throw new Stop(code, `not merged.\n${problems.join('\n')}`);
 }
 
@@ -866,7 +868,7 @@ function handOver({ root, branch, base, baseRef, state, hub, options, slug }) {
   ];
   spawn(process.execPath, [process.argv[1], 'land', '--background', ...args], {
     cwd: root,
-    env: process.env,
+    env: { ...process.env, GUARDEX_LAND_UNATTENDED: '1' },
     stdio: ['ignore', file, file],
     detached: true
   }).unref();

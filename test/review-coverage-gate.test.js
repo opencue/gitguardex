@@ -206,24 +206,15 @@ test('both sides of a minified search index replacement reach the reviewer intac
   assert.match(chunks.at(-1), /\[removed start: "-before/);
 });
 
-test('land and BugHunter review the same whole replacement, including the final fragment', () => {
+test('land reviews a whole replacement, and a finding in the final fragment blocks', () => {
   const { reviewDiff } = require('../package/gitguardex/src/land/review');
   const diff = fileDiff('search.json', 'y'.repeat(780_000) + 'TAIL').replace('-old', '-' + 'x'.repeat(740_000));
   const seen = [];
-  const hunted = [];
-  const result = reviewDiff(
-    { diff, provider: 'codex', bugHunter: true },
-    (_provider, part) => { seen.push(part); return []; },
-    (_provider, part) => {
-      hunted.push(part);
-      if (part.includes('TAIL')) {
-        return { status: 'findings', findings: [{ severity: 'high', message: 'tail hazard' }] };
-      }
-      return { status: 'clean', findings: [] };
-    }
-  );
+  const result = reviewDiff({ diff, provider: 'codex' }, (_provider, part) => {
+    seen.push(part);
+    return part.includes('TAIL') ? [{ severity: 'high', message: 'tail hazard' }] : [];
+  });
   assert.ok(seen.length > 8);
-  assert.deepEqual(hunted, seen);
   assert.equal(result.clean, false);
   assert.equal(result.findings.at(-1).message, 'tail hazard');
 });
