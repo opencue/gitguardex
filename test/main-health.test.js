@@ -400,9 +400,9 @@ test('resolution retires the observed blocker even after state cleanup', async (
   t.after(() => cleanup(dir));
   const base = 'a'.repeat(64);
   const file = path.join(dir, base + '.json');
-  const update = (status) =>
-    fs.writeFileSync(file, JSON.stringify({ base, status, updatedAt: Date.now() }));
-  update('MAIN_BLOCKED');
+  const update = (status, updatedAt = Date.now()) =>
+    fs.writeFileSync(file, JSON.stringify({ base, status, updatedAt }));
+  update('MAIN_BLOCKED', Date.now() - 10);
   assert.strictEqual(mainBlocked(base, 'ordinary', dir), true);
   update('READY');
   assert.strictEqual(mainBlocked(base, 'ordinary', dir), false);
@@ -417,8 +417,23 @@ test('a late observer cannot resurrect an incident after READY cleanup', (t) => 
   writeIncident(dir, { status: 'READY', updatedAt: now });
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
   fs.unlinkSync(path.join(dir, BASE + '.json'));
-  const markers = path.join(dir, 'observed', BASE);
-  fs.mkdirSync(path.join(markers, String(now - 500)), { recursive: true });
-  fs.mkdirSync(path.join(markers, String(now + 60000)), { recursive: true });
+  const markers = path.join(dir, 'observed');
+  fs.mkdirSync(path.join(markers, BASE + '.' + String(now - 500)), { recursive: true });
+  fs.mkdirSync(path.join(markers, BASE + '.' + String(now + 60000)), { recursive: true });
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a same-millisecond blocker survives state removal; expired other tips are pruned', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const updatedAt = Date.now();
+  writeIncident(dir, { status: 'READY', updatedAt });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  writeIncident(dir, { status: 'MAIN_BLOCKED', updatedAt });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  const expired = path.join(dir, 'observed', OTHER + '.' + (updatedAt - 86400000));
+  fs.mkdirSync(expired);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.strictEqual(fs.existsSync(expired), false);
 });
