@@ -152,7 +152,7 @@ function localPrDiff(pr, repoRoot, runner) {
   }
 
   // Every setting that would change the text is pinned, so the user's git config cannot.
-  const render = (more = [], paths = []) =>
+  const render = (more = [], paths = [], format = ['--unified=3']) =>
     git(
       '`git diff` failed.',
       [
@@ -179,7 +179,7 @@ function localPrDiff(pr, repoRoot, runner) {
         '--find-renames',
         '-l100000',
         '--irreversible-delete',
-        '--unified=3',
+        ...format,
         '--inter-hunk-context=0',
         '--diff-algorithm=myers',
         '--indent-heuristic',
@@ -200,7 +200,7 @@ function localPrDiff(pr, repoRoot, runner) {
   const shown = sections(diff);
   const hidden = shown.filter(isBinary).length;
   if (hidden) {
-    const files = binaryFiles(render(['--numstat', '-z']));
+    const files = binaryFiles(render([], [], ['--numstat', '-z']));
     const sizes = (rev, names) => blobs(git, rev, names);
     const before = sizes(
       mergeBase,

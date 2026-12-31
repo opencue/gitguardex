@@ -704,7 +704,6 @@ async function mergePullRequest(context, checkedBase, head) {
         }
         context.draft = false;
       }
-      assertAccepted();
       prove(context, head, 'success', 'gx land: every check passed');
       // The last look at the pull request stays right before the merge.
       if (context.worker) openPullRequest(context);

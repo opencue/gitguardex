@@ -8,6 +8,8 @@ const os = require('node:os');
 const path = require('node:path');
 
 const cli = path.resolve(__dirname, '../package/gitguardex/bin/multiagent-safety.js');
+const { MONITORED } = require('../package/gitguardex/src/land/index');
+const { chosenRepos, guard } = require('../package/gitguardex/src/merge-guard/decide');
 
 // A GitHub of one JSON file. `calls` is a file of its own: the checks change the state meanwhile.
 const GH = `#!/usr/bin/env node
@@ -18,7 +20,8 @@ const save = () => { fs.writeFileSync(file + process.pid, JSON.stringify(all)); 
 const value = (name) => args[args.indexOf(name) + 1];
 const git = (...a) => execFileSync('git', ['-C', process.env.FAKE_ORIGIN, ...a], { encoding: 'utf8' }).trim();
 const fail = (text) => { console.error(text); process.exit(1); };
-const body = args.includes('--input') ? JSON.parse(fs.readFileSync(0, 'utf8')) : undefined;
+const fields = args.flatMap((arg, i) => (args[i - 1] === '-f' ? [arg.split('=')] : []));
+const body = args.includes('--input') ? JSON.parse(fs.readFileSync(0, 'utf8')) : fields.length ? Object.fromEntries(fields) : undefined;
 fs.appendFileSync(file + '.calls', JSON.stringify({ call: args.join(' '), body }) + '\\n');
 const headOf = (pr) => (pr.state === 'OPEN' ? git('rev-parse', pr.branch) : pr.headRefOid);
 const merge = (pr) => {
@@ -37,7 +40,7 @@ if (args[0] === 'act') {
 const cloud = process.env.CLAUDE_CODE_REMOTE === 'true';
 if (args[0] === 'api') {
   const url = new URL('https://x/' + args.find((a) => a.startsWith('repos/')));
-  const route = (args.includes('-X') ? value('-X') : 'GET') + ' ' + url.pathname.replace('/repos/acme/shop/', '');
+  const route = (args.includes('-X') ? value('-X') : 'GET') + ' ' + url.pathname.split('/').slice(4).join('/');
   let answer = {};
   const show = (p) => ({ number: 1, state: p.state === 'OPEN' ? 'open' : 'closed', merged: p.state === 'MERGED', merged_at: p.state === 'MERGED' ? 'now' : null,
     merge_commit_sha: p.mergeCommit?.oid, html_url: p.url, draft: false, head: { sha: headOf(p), repo: { full_name: 'acme/shop' } }, base: { ref: 'main', repo: { full_name: 'acme/shop' } } });
@@ -50,7 +53,7 @@ if (args[0] === 'api') {
   else if (route === 'POST pulls') { all.prs.push({ number: 1, branch: body.head, state: 'OPEN', url: 'pull/1', baseRefName: 'main' }); save(); }
   else if (/commits.*status$/.test(route)) answer = { total_count: 0 };
   else if (/check-runs$/.test(route)) answer = { check_runs: [] };
-  else if (route === 'PUT pulls/1/merge') { if (all.refuse) fail('refused by a rule'); merge(pr); }
+  else if (route === 'PUT pulls/1/merge') { if (args.includes('--input') || body.sha !== headOf(pr) || body.merge_method !== 'squash') fail('unclear merge'); if (all.refuse) fail('refused by a rule'); merge(pr); }
   else fail('HTTP 404 ' + route);
   console.log(JSON.stringify(answer));
   process.exit(0);
@@ -64,7 +67,14 @@ if (args[1] === 'view') console.log(JSON.stringify({ ...pr, headRefOid: headOf(p
 
 function fixture(
   t,
-  { check = 'true', files = { 'b.txt': 'b\n' }, state = {}, env: more = {}, open = false } = {}
+  {
+    check = 'true',
+    files = { 'b.txt': 'b\n' },
+    state = {},
+    env: more = {},
+    open = false,
+    slug = 'acme/shop'
+  } = {}
 ) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-proof-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -88,7 +98,12 @@ function fixture(
     ...process.env,
     PATH: at('bin') + path.delimiter + process.env.PATH,
     ...{ FAKE_GH: at('gh.json'), FAKE_ORIGIN: at('origin.git'), TMPDIR: at('tmp') },
-    ...{ XDG_CONFIG_HOME: at('config'), GUARDEX_HEAVY_LOCAL: '1', GUARDEX_REVIEW_BUG_HUNTER: '0' },
+    ...{
+      XDG_CONFIG_HOME: at('config'),
+      XDG_STATE_HOME: at('state'),
+      GUARDEX_HEAVY_LOCAL: '1',
+      GUARDEX_REVIEW_BUG_HUNTER: '0'
+    },
     ...{ GUARDEX_GH_BIN: at('bin/gh'), GUARDEX_REVIEW_CLAUDE_BIN: at('bin/claude') },
     ...{ GUARDEX_LAND_POLL_MS: '100', CLAUDE_CODE_REMOTE: '' },
     ...{ GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
@@ -119,8 +134,8 @@ function fixture(
   };
   git('init', '-q', '--bare', '-b', 'main', at('origin.git'));
   git('init', '-q', '-b', 'main', at('repo'));
-  git('config', `url.${at('origin.git')}.insteadOf`, 'https://github.com/acme/shop.git');
-  git('remote', 'add', 'origin', 'https://github.com/acme/shop.git');
+  git('config', `url.${at('origin.git')}.insteadOf`, `https://github.com/${slug}.git`);
+  git('remote', 'add', 'origin', `https://github.com/${slug}.git`);
   git('config', 'guardex.landReviewer', 'claude');
   git('config', 'guardex.landCheck', check);
   git('config', 'guardex.landStatus', 'team/gate');
@@ -142,6 +157,10 @@ function fixture(
   return {
     ...{ at, git, calls },
     head: git('rev-parse', 'HEAD'),
+    guardSettings(text) {
+      fs.mkdirSync(at('config/gitguardex'), { recursive: true });
+      fs.writeFileSync(at('config/gitguardex/merge-guard.json'), text);
+    },
     start(...args) {
       const child = spawn(process.execPath, [cli, 'land', ...args], { cwd: at('repo'), env });
       let out = '';
@@ -220,6 +239,83 @@ describe('gx land and the proof on GitHub', { concurrency: 4 }, () => {
       assert.equal(status, check === 'true' ? 0 : 1, out);
       assert.ok(!f.calls().some(({ call }) => call.includes('statuses')));
     }
+  });
+
+  test('the settings of the guard name the status, before and without guardex.landStatus', async (t) => {
+    for (const [own, entry, name] of [
+      ['team/gate', { context: 'guard/gate' }, 'guard/gate'],
+      [null, { context: 'guard/gate' }, 'guard/gate'],
+      [null, {}, 'gx/gate']
+    ]) {
+      const f = fixture(t);
+      if (!own) f.git('config', '--unset', 'guardex.landStatus');
+      f.guardSettings(JSON.stringify({ repos: { 'Acme/Shop': entry } }));
+      const { status, out } = await f.start().ended;
+      assert.equal(status, 0, out);
+      assert.deepEqual(
+        f.written().map(({ body }) => [body.state, body.context]),
+        [['success', name]]
+      );
+    }
+  });
+
+  test('settings of the guard that cannot be read stop before any check', async (t) => {
+    const f = fixture(t, { check: 'touch ../ran' });
+    f.guardSettings('{');
+    const { status, out } = await f.start().ended;
+    assert.equal(status, 2, out);
+    assert.match(out, /merge-guard\.json cannot be read/);
+    assert.ok(!fs.existsSync(f.at('ran')));
+  });
+
+  test('the guard lets the merge of a cloud session through', async (t) => {
+    const f = fixture(t, { env: { CLAUDE_CODE_REMOTE: 'true' } });
+    const { status, out } = await f.start().ended;
+    assert.equal(status, 0, out);
+    const args = f.calls()[f.merges()[0]].call.split(' ');
+    const world = {
+      env: {},
+      repos: chosenRepos(() => ({ repos: { 'acme/shop': {} } })),
+      aliases: () => '',
+      api: ([route]) =>
+        route.includes('/statuses')
+          ? '[{"context":"gx/gate","state":"success"}]'
+          : JSON.stringify({ head: { sha: f.head } })
+    };
+    assert.equal(guard(args, world), args);
+  });
+
+  test('an incident that begins during the checks is waited out, and then the checks run again', async (t) => {
+    const f = fixture(t, { slug: MONITORED, check: '../incident' });
+    const base = f.git('rev-parse', 'origin/main');
+    const file = f.at('state/gitguardex/main-health', `${base}.json`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const incident = { base, status: 'MAIN_BLOCKED', kind: 'gate', owner: 'ci' };
+    fs.writeFileSync(
+      f.at('incident'),
+      `#!/usr/bin/env node
+const fs = require('fs');
+fs.appendFileSync('../runs', 'x');
+if (fs.readFileSync('../runs', 'utf8') === 'x')
+  fs.writeFileSync(${JSON.stringify(file)}, JSON.stringify({ ...${JSON.stringify(incident)}, updatedAt: Date.now() }));
+`,
+      { mode: 0o755 }
+    );
+    const { child, ended } = f.start();
+    let seen = '';
+    child.stdout.on('data', (data) => {
+      seen += data;
+      if (/main health: .* is MAIN_BLOCKED/.test(seen))
+        fs.writeFileSync(
+          file,
+          JSON.stringify({ ...incident, status: 'READY', updatedAt: Date.now() + 1 })
+        );
+    });
+    const { status, out } = await ended;
+    assert.equal(status, 0, out);
+    assert.match(out, /MAIN_BLOCKED/);
+    assert.equal(fs.readFileSync(f.at('runs'), 'utf8'), 'xx');
+    assert.equal(f.merges().length, 1);
   });
 
   test('a red check writes failure with its name and not its output', async (t) => {
