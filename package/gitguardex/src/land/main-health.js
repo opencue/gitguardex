@@ -897,6 +897,16 @@ function retainPair(dir, base, history, mirror, journal) {
   }
 }
 
+// File metadata identifies a local observation, not the publisher's JSON.
+function sameReport(left, right) {
+  if (!left || !right) return left === right;
+  const a = { ...left };
+  const b = { ...right };
+  delete a[publication];
+  delete b[publication];
+  return require('node:util').isDeepStrictEqual(a, b);
+}
+
 // The monitor is the only writer. A terminal READY is a receipt for its own
 // incident, never for a timestamp. The JSON mirror is committed last.
 function published(dir, base, branch, history, orphan) {
@@ -910,7 +920,7 @@ function published(dir, base, branch, history, orphan) {
     return retainObservation(dir, base, history, mirror);
   }
   const ready = record.status === 'READY';
-  const agrees = journal && mirror && JSON.stringify(mirror) === JSON.stringify(journal);
+  const agrees = journal && mirror && sameReport(mirror, journal);
   if (!agrees && journal) {
     // Surface legacy evidence too: the versioned journal is already in history.
     const legacy = retainPair(dir, base, history, mirror, journal);
@@ -964,7 +974,7 @@ function published(dir, base, branch, history, orphan) {
     if (ready && !settled(own)) return undefined;
     const legacy = scan(dir, base);
     if (legacy.incomplete) return undefined;
-    if (legacy.newest) {
+    if (legacy.newest || legacy.ready.some((time) => time > Date.now())) {
       const inspect = () => inspectIncident(dir, base, branch, null);
       const older = orphan ? inspect() : serialized(inspect);
       if (older === undefined || active(older, base)) return undefined;
@@ -974,10 +984,7 @@ function published(dir, base, branch, history, orphan) {
   }
   const current = readIncident(dir, base, true, '.incident', true);
   const copy = readIncident(dir, base, true, '.json', true);
-  if (
-    JSON.stringify(current) !== JSON.stringify(journal) ||
-    JSON.stringify(copy) !== JSON.stringify(mirror)
-  ) {
+  if (!sameReport(current, journal) || !sameReport(copy, mirror)) {
     return retainPair(dir, base, history, copy, current);
   }
   if (expired) return { ...record, status: 'EXPIRED' };
@@ -1057,6 +1064,23 @@ function observed(dir, base, branch, history = new Map()) {
   }
 }
 
+function legacyHold(base, { newest, blockers, seals, rejected, incomplete }) {
+  // Wall time alone cannot order observations across a clock rollback.
+  // A cached READY only covers blockers actually seen during that check.
+  const uncovered = [];
+  for (const [time, coverage] of seals)
+    if ([...blockers].some((name) => !coverage.has(name))) uncovered.push(time);
+  return {
+    base,
+    status: 'MAIN_BLOCKED',
+    updatedAt: newest,
+    owner: 'unknown',
+    kind: 'missing update',
+    [retained]: [...blockers],
+    [superseded]: incomplete ? [] : [...new Set([...rejected, ...uncovered])]
+  };
+}
+
 function inspectIncident(dir, base, branch, initial, retry = false) {
   let record = initial && { ...initial };
   const now = Date.now();
@@ -1080,26 +1104,11 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     if (!validated) persist(dir, key + '.future.rejected');
     record = validated || now - blockerTime(dir, record, now) <= FRESH_MS ? undefined : null;
   }
-  const { newest, ready, rejected, incomplete, blockers, acknowledgements, seals } = scan(
-    dir,
-    base
-  );
+  const snapshot = scan(dir, base);
+  const { newest, ready, rejected, incomplete, blockers, acknowledgements, seals } = snapshot;
 
   if (incomplete && active(record, base)) uncertain(dir, record);
-  // Wall time alone cannot order observations across a clock rollback.
-  // A cached READY only covers blockers actually seen during that check.
-  const uncovered = [];
-  for (const [time, coverage] of seals)
-    if ([...blockers].some((name) => !coverage.has(name))) uncovered.push(time);
-  const missing = () => ({
-    base,
-    status: 'MAIN_BLOCKED',
-    updatedAt: newest,
-    owner: 'unknown',
-    kind: 'missing update',
-    [retained]: [...blockers],
-    [superseded]: incomplete ? [] : [...new Set([...rejected, ...uncovered])]
-  });
+  const missing = () => legacyHold(base, snapshot);
   if (newest) remember(dir, missing());
   // Restore all immutable evidence before deciding whether the live report
   // is usable. A denied observation may be the only chance to repair a store.
@@ -1225,7 +1234,8 @@ function mainBlocked(base, branch, dir = defaultDir()) {
   if (history.size && (record === undefined || active(record, base))) {
     // Even a denied landing may be the last reader of a surviving replica.
     try {
-      if (scan(dir, base).newest) serialized(() => inspectIncident(dir, base, null, null));
+      const live = active(record, base) && !record.incidentId ? record : null;
+      if (live || scan(dir, base).newest) serialized(() => inspectIncident(dir, base, null, live));
     } catch {
       return true;
     }
@@ -1280,33 +1290,41 @@ async function waitForMainHealth({
     // or a failed restore. A journal can hide a legacy blocker, and a mixed
     // pair carries only the raw mirror, not its superseded approvals.
     const live = active(report, oid) && !report.incidentId ? report : null;
-    if (live) {
+    let snapshot;
+    try {
+      snapshot = scan(dir, oid);
+    } catch {
+      if (live && !known.has(oid)) known.set(oid, live);
+      return undefined;
+    }
+    if (live || snapshot.newest) {
       const prior = known.get(oid);
-      const snapshot = scan(dir, oid);
-      const key = live.updatedAt + '.' + identity(live, live[publication]) + '.blocked';
-      known.set(oid, {
-        ...live,
-        [retained]: [
-          ...new Set([
-            ...(prior?.[retained] ?? []),
-            ...snapshot.blockers,
-            ...(live[retained] ?? [key])
+      const hold = legacyHold(oid, snapshot);
+      const keys = live
+        ? (live[retained] ?? [
+            live.updatedAt + '.' + identity(live, live[publication]) + '.blocked'
           ])
-        ],
+        : [];
+      known.set(oid, {
+        ...hold,
+        ...live,
+        updatedAt: Math.max(snapshot.newest, prior?.updatedAt ?? 0, live?.updatedAt ?? 0),
+        [retained]: [...new Set([...(prior?.[retained] ?? []), ...hold[retained], ...keys])],
         [superseded]: [
           ...new Set([
             ...(prior?.[superseded] ?? []),
-            ...(live[superseded] ?? []),
-            ...snapshot.ready,
+            ...(live?.[superseded] ?? []),
+            ...(live ? snapshot.ready : []),
             ...snapshot.rejected,
-            ...priorDecisions(dir, oid).prior.map(({ time }) => time)
+            ...hold[superseded],
+            ...(live ? priorDecisions(dir, oid).prior.map(({ time }) => time) : [])
           ])
         ]
       });
     }
     if (failedRestore) return undefined;
     try {
-      if (!live && !scan(dir, oid).newest) return report;
+      if (!live && !snapshot.newest) return report;
       const legacy = serialized(() => inspectIncident(dir, oid, null, live));
       if (active(legacy, oid)) known.set(oid, legacy);
       else if (legacy?.status === 'READY') known.delete(oid);
