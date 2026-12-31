@@ -1123,3 +1123,70 @@ test('incidental metadata does not renew a misdated hold', (t) => {
   writeIncident(dir, { updatedAt, notes: 'second' });
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+
+test('a repeated publication cannot inherit approval from an identical incident', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 1000);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  Date.now.mock.mockImplementation(() => now);
+  fs.renameSync(path.join(dir, BASE + '.json'), path.join(dir, 'previous'));
+  writeIncident(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  Date.now.mock.mockImplementation(() => now + 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('retry completes a READY interrupted during coverage persistence', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir, { updatedAt: Date.now() - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to.endsWith('.blocked.resolved')) throw new Error('interrupted');
+    return rename(from, to);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('polling a missing report retains the original blocker identity', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir, { updatedAt: Date.now() - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  const outcome = await waitForMainHealth({
+    dir,
+    base: BASE,
+    attempts: 1,
+    readTip: () => {
+      writeIncident(dir, { status: 'READY' });
+      assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+      return BASE;
+    }
+  });
+  assert.strictEqual(outcome, 'proceed');
+});
+
+test('expired damaged receipt files are pruned', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const folder = path.join(dir, 'observed');
+  fs.mkdirSync(folder);
+  for (const suffix of ['blocked', 'resolved'])
+    fs.writeFileSync(path.join(folder, BASE + '.1.' + suffix), '');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  assert.deepStrictEqual(fs.readdirSync(folder), []);
+});

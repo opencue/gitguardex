@@ -41,6 +41,9 @@ function directory(folder) {
   return !!stat;
 }
 
+const publication = Symbol('publisher file version');
+const retained = Symbol('original blocker receipts');
+
 function readIncident(dir, base) {
   try {
     const file = path.join(dir, base + '.json');
@@ -49,6 +52,10 @@ function readIncident(dir, base) {
     let record;
     try {
       record = JSON.parse(fs.readFileSync(fd, 'utf8'));
+      // Atomic replacement or a rewrite is a new publication even if the
+      // publisher's wall clock and all incident fields repeat.
+      const stat = fs.fstatSync(fd, { bigint: true });
+      record[publication] = [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs].join(':');
     } finally {
       fs.closeSync(fd);
     }
@@ -140,20 +147,26 @@ function receipt(file, time) {
   return Number.isSafeInteger(seen) && seen >= time && seen - time <= FRESH_MS;
 }
 
-function identity({ base, updatedAt, status, owner, kind }) {
+function identity({ base, updatedAt, status, owner, kind }, version) {
   return require('node:crypto')
     .createHash('sha256')
-    .update(JSON.stringify([base, updatedAt, status, owner, kind]))
+    .update(JSON.stringify([base, updatedAt, status, owner, kind, version]))
     .digest('hex');
 }
 
 function remember(dir, record) {
+  if (record[retained]) {
+    for (const name of record[retained]) persist(dir, record.base + '.' + name);
+    return;
+  }
   persist(
     dir,
     record.base +
       '.' +
       record.updatedAt +
-      (record.status === 'READY' ? '.resolved' : '.' + identity(record) + '.blocked')
+      (record.status === 'READY'
+        ? '.resolved'
+        : '.' + identity(record, record[publication]) + '.blocked')
   );
 }
 
@@ -247,7 +260,7 @@ function scan(dir, base) {
             else if (
               (match[3]?.endsWith('.blocked') || match[3]?.endsWith('.resolved')) &&
               !match[4] &&
-              receipt(file, time)
+              fs.lstatSync(file).isFile()
             )
               fs.unlinkSync(file);
             else fs.rmdirSync(file);
@@ -334,6 +347,14 @@ function inspectIncident(dir, base, branch) {
   if (record === undefined || incomplete) return undefined;
   // Wall time alone cannot order observations across a clock rollback.
   // A cached READY only covers blockers actually seen during that check.
+  const missing = () => ({
+    base,
+    status: 'MAIN_BLOCKED',
+    updatedAt: newest,
+    owner: 'unknown',
+    kind: 'missing update',
+    [retained]: [...blockers].filter((name) => name.startsWith(newest + '.'))
+  });
   const ack = (time, blocked) => base + '.' + time + '.' + blocked + '.resolved';
   let resolved = 0;
   for (const time of new Set(ready)) {
@@ -349,9 +370,7 @@ function inspectIncident(dir, base, branch) {
     if (age <= FRESH_MS && record.status === 'READY') {
       if (rejected.has(record.updatedAt)) {
         if (now - blockerTime(dir, record, now) <= FRESH_MS) return undefined;
-        return newest > 0 && newest >= resolved
-          ? { base, status: 'MAIN_BLOCKED', updatedAt: newest }
-          : null;
+        return newest > 0 && newest >= resolved ? missing() : null;
       }
       // Replaying the same READY must never expand its original coverage.
       if (ready.includes(record.updatedAt)) {
@@ -360,10 +379,11 @@ function inspectIncident(dir, base, branch) {
       }
       const current = readIncident(dir, base);
       if (current?.status !== 'READY' || current.updatedAt !== record.updatedAt) return undefined;
-      remember(dir, record);
+      // Publish READY last: interrupted coverage writes can be retried.
       if (record.updatedAt > newest) {
         for (const at of blockers) persist(dir, ack(record.updatedAt, at));
       }
+      remember(dir, record);
     }
   }
   if (
@@ -377,13 +397,7 @@ function inspectIncident(dir, base, branch) {
     newest > (record?.updatedAt ?? 0) ||
     (record?.status === 'READY' && newest === record.updatedAt)
   )
-    return {
-      base,
-      status: 'MAIN_BLOCKED',
-      updatedAt: newest,
-      owner: 'unknown',
-      kind: 'missing update'
-    };
+    return missing();
   return record;
 }
 
