@@ -21,21 +21,74 @@ function defaultDir() {
 
 // Keep what reaches a terminal free of escapes and control characters.
 function sanitize(text) {
-  return stripVTControlCharacters(String(text)).replace(/\p{Cc}/gu, ' ').trim().slice(0, 180);
+  return stripVTControlCharacters(String(text))
+    .replace(/\p{Cc}/gu, ' ')
+    .trim()
+    .slice(0, 180);
 }
 
 function readIncident(dir, base) {
   try {
     const record = JSON.parse(fs.readFileSync(path.join(dir, base + '.json'), 'utf8'));
-    if (typeof record?.base !== 'string' || !BASE_OID.test(record.base) || !STATUSES.has(record.status) ||
-        (record.owner !== undefined && typeof record.owner !== 'string') ||
-        (record.kind !== undefined && typeof record.kind !== 'string') ||
-        !Number.isSafeInteger(record.updatedAt) || record.updatedAt <= 0 ||
-        record.updatedAt > Date.now()) return undefined;
+    if (
+      typeof record?.base !== 'string' ||
+      !BASE_OID.test(record.base) ||
+      !STATUSES.has(record.status) ||
+      (record.owner !== undefined && typeof record.owner !== 'string') ||
+      (record.kind !== undefined && typeof record.kind !== 'string') ||
+      !Number.isSafeInteger(record.updatedAt) ||
+      record.updatedAt <= 0 ||
+      record.updatedAt > Date.now()
+    )
+      return undefined;
     return record;
   } catch (error) {
     return error.code === 'ENOENT' ? null : undefined;
   }
+}
+
+// Record observed blockers outside the monitor's file. Distinct timestamp markers
+// prevent competing land processes overwriting each other's newer evidence.
+function observed(dir, base, branch) {
+  const record = readIncident(dir, base);
+  if (record === undefined || (record && record.base !== base)) return undefined;
+  const folder = path.join(dir, 'observed', base);
+  if (active(record, base)) {
+    fs.mkdirSync(path.join(folder, String(record.updatedAt)), { recursive: true, mode: 0o700 });
+  }
+  let newest = 0;
+  try {
+    for (const name of fs.readdirSync(folder)) {
+      if (!/^\d+$/.test(name)) continue;
+      if (Date.now() - Number(name) <= FRESH_MS) newest = Math.max(newest, Number(name));
+      else {
+        try {
+          fs.rmdirSync(path.join(folder, name));
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+      }
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (newest > (record?.updatedAt ?? 0))
+    return {
+      base,
+      status: 'MAIN_BLOCKED',
+      updatedAt: newest,
+      owner: 'unknown',
+      kind: 'missing update'
+    };
+  if (branch && record?.owner === branch && /^agent\/[^/]+\/main-health-repair-/.test(branch))
+    return null;
+  return record;
+}
+
+function mainBlocked(base, branch, dir = defaultDir()) {
+  if (typeof base !== 'string' || !BASE_OID.test(base)) return true;
+  const record = observed(dir, base, branch);
+  return record === undefined || active(record, base);
 }
 
 function active(incident, base) {
@@ -46,6 +99,7 @@ function active(incident, base) {
 
 async function waitForMainHealth({
   base,
+  branch,
   readTip,
   say,
   dir = defaultDir(),
@@ -56,34 +110,29 @@ async function waitForMainHealth({
     throw new Error('waitForMainHealth: base must be a full lowercase 40 hex OID');
   if (typeof readTip !== 'function')
     throw new Error('waitForMainHealth: readTip must be a function');
-  const log = typeof say === 'function'
-    ? (text) => say(sanitize(text))
-    : () => {};
+  const log = typeof say === 'function' ? (text) => say(sanitize(text)) : () => {};
 
-  const current = readIncident(dir, base);
+  const current = observed(dir, base, branch);
   if (current === undefined) return 'blocked';
   if (!active(current, base)) return 'proceed';
   log(`main health: ${base.slice(0, 12)} is ${current.status} (${current.kind}, ${current.owner})`);
 
-  const known = new Map([[base, current]]);
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const tip = readTip();
-    if (typeof tip !== 'string' || !BASE_OID.test(tip)) throw new Error('Cannot resolve base during health check');
-    const next = readIncident(dir, tip);
+    if (typeof tip !== 'string' || !BASE_OID.test(tip))
+      throw new Error('Cannot resolve base during health check');
+    const next = observed(dir, tip, branch);
     // Missing or unreadable data for a known incident is not proof of resolution.
-    if (next === undefined || (next && next.base !== tip)) return 'blocked';
-    const previous = known.get(tip);
-    const latest = previous && (!next || next.updatedAt < previous.updatedAt) ? previous : next;
-    if (!active(latest, tip)) return tip === base ? 'proceed' : 'moved';
-    known.set(tip, latest);
+    if (next === undefined) return 'blocked';
+    if (!active(next, tip)) return tip === base ? 'proceed' : 'moved';
     if (tip !== base) {
       base = tip;
-      log(`main health: ${base.slice(0, 12)} is ${latest.status} (${latest.kind}, ${latest.owner})`);
+      log(`main health: ${base.slice(0, 12)} is ${next.status} (${next.kind}, ${next.owner})`);
     }
-    if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, sleep));
+    if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, sleep));
   }
   log(`main health: ${base.slice(0, 12)} still blocked after ${attempts} poll(s)`);
   return 'blocked';
 }
 
-module.exports = { waitForMainHealth };
+module.exports = { waitForMainHealth, mainBlocked };
