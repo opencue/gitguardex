@@ -43,15 +43,16 @@ function directory(folder) {
 
 const publication = Symbol('publisher file version');
 const retained = Symbol('original blocker receipts');
+const superseded = Symbol('decisions predating this blocker');
 
 function fileVersion(fd) {
   const stat = fs.fstatSync(fd, { bigint: true });
   return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.birthtimeNs, stat.size].join(':');
 }
 
-function readIncident(dir, base, retry = true) {
+function readIncident(dir, base, retry = true, suffix = '.json', versioned = false) {
   try {
-    const file = path.join(dir, base + '.json');
+    const file = path.join(dir, base + suffix);
     if (!fs.lstatSync(file).isFile()) return undefined;
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     let record;
@@ -59,13 +60,15 @@ function readIncident(dir, base, retry = true) {
       const version = fileVersion(fd);
       const data = fs.readFileSync(fd, 'utf8');
       // Never combine bytes from one report with another report's metadata.
-      if (version !== fileVersion(fd)) return retry ? readIncident(dir, base, false) : undefined;
+      if (version !== fileVersion(fd))
+        return retry ? readIncident(dir, base, false, suffix, versioned) : undefined;
       record = JSON.parse(data);
       record[publication] = version + ':' + (record.signature ?? '');
     } finally {
       fs.closeSync(fd);
     }
     if (
+      (!versioned && ('incidentId' in record || 'revision' in record || 'resolves' in record)) ||
       record?.base !== base ||
       !STATUSES.has(record.status) ||
       (record.owner !== undefined && typeof record.owner !== 'string') ||
@@ -175,6 +178,9 @@ function identity({ base, updatedAt, status, owner, kind }, version) {
 }
 
 function remember(dir, record) {
+  for (const time of record[superseded] ?? []) {
+    if (Date.now() - time <= FRESH_MS) persist(dir, record.base + '.' + time + '.ready.rejected');
+  }
   if (record[retained]) {
     for (const name of record[retained]) {
       if (Date.now() - Number(name.split('.')[0]) <= FRESH_MS)
@@ -267,7 +273,7 @@ function scan(dir, base) {
 
   for (const name of directory(dir) ? fs.readdirSync(dir) : []) {
     const hold =
-      /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.((?:[a-f0-9]{64}\.)?blocked|pending|(?:ready|future)\.rejected|[a-f0-9]{64}\.first)$/.exec(
+      /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.((?:[a-f0-9]{64}\.)?blocked|(?:[a-f0-9]{64}\.)?pending|(?:ready|future)\.rejected|[a-f0-9]{64}\.first)$/.exec(
         name
       );
     if (!hold) continue;
@@ -279,7 +285,7 @@ function scan(dir, base) {
         /* expired */
       }
     } else if (hold[1] === base) {
-      if (hold[3] === 'pending') pending.set(path.join(dir, name), time);
+      if (hold[3].endsWith('pending')) pending.set(path.join(dir, name), time);
       else if (hold[3].endsWith('blocked')) {
         newest = Math.max(newest, time);
         blockers.add(time + '.' + hold[3]);
@@ -643,19 +649,69 @@ function invalidateRepeat(dir, record, { prior, complete }) {
       complete = false;
     }
   }
-  if (!complete) {
-    // When even the prior decision set is hidden, an identical publication
-    // may be a recurrence. Only add an independent denial if still live.
-    const live = readIncident(dir, record.base);
-    if (active(live, record.base) && live[publication] === record[publication])
+  if (!complete) uncertain(dir, record);
+}
+
+// A legacy report has no publisher ID. Keep one independent denial per
+// publication during an outage, even if the publisher removes it immediately.
+function uncertain(dir, record) {
+  const name =
+    record.base + '.' + record.updatedAt + '.' + identity(record, record[publication]) + '.pending';
+  try {
+    fs.writeFileSync(
+      path.join(dir, '.gx-hold-' + name),
+      require('node:crypto').randomBytes(32).toString('hex'),
+      { flag: 'wx', mode: 0o600 }
+    );
+  } catch (error) {
+    if (error.code !== 'EEXIST')
       remember(dir, { ...record, [publication]: require('node:crypto').randomUUID() });
   }
+}
+
+function repairOwner(record, branch) {
+  return branch && record.owner === branch && /^agent\/[^/]+\/main-health-repair-/.test(branch);
+}
+
+// The monitor is the only writer. A terminal READY is a receipt for its own
+// incident, never for a timestamp. The JSON mirror is committed last.
+function published(dir, base, branch) {
+  const journal = readIncident(dir, base, true, '.incident', true);
+  if (journal === null) return null;
+  if (
+    !journal ||
+    typeof journal.incidentId !== 'string' ||
+    !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
+      journal.incidentId
+    ) ||
+    !Number.isSafeInteger(journal.revision) ||
+    journal.revision < 1
+  )
+    return undefined;
+  const mirror = readIncident(dir, base, true, '.json', true);
+  if (!mirror || JSON.stringify(mirror) !== JSON.stringify(journal)) return undefined;
+  if (journal.status === 'READY') {
+    if (
+      journal.resolves !== journal.incidentId ||
+      journal.revision < 2 ||
+      journal.updatedAt > Date.now()
+    )
+      return undefined;
+  } else if (journal.resolves !== undefined) return undefined;
+  const current = readIncident(dir, base, true, '.incident', true);
+  if (!current || JSON.stringify(current) !== JSON.stringify(journal)) return undefined;
+  if (ACTIVE.has(journal.status) && repairOwner(journal, branch))
+    return { ...journal, status: 'EXEMPT' };
+  return journal;
 }
 
 function observed(dir, base, branch) {
   let entered = false;
   try {
-    if (!directory(dir) && !directory(folders(dir)[1])) return null;
+    if (directory(dir)) {
+      const report = published(dir, base, branch);
+      if (report !== null) return report;
+    } else if (!directory(folders(dir)[1])) return null;
     return serialized(() => {
       entered = true;
       const read = () => (directory(dir) ? readIncident(dir, base) : null);
@@ -671,6 +727,7 @@ function observed(dir, base, branch) {
         if (current) inspectIncident(dir, base, branch, current, true);
         return undefined;
       }
+      if (directory(dir) && published(dir, base, branch) !== null) return undefined;
       return result;
     });
   } catch {
@@ -728,6 +785,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     base
   );
 
+  if (incomplete && active(record, base)) uncertain(dir, record);
   // Wall time alone cannot order observations across a clock rollback.
   // A cached READY only covers blockers actually seen during that check.
   const missing = () => ({
@@ -736,7 +794,8 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     updatedAt: newest,
     owner: 'unknown',
     kind: 'missing update',
-    [retained]: [...blockers]
+    [retained]: [...blockers],
+    [superseded]: [...rejected]
   });
   if (newest) remember(dir, missing());
   // Restore all immutable evidence before deciding whether the live report
@@ -763,6 +822,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
         ))
     ) {
       persist(dir, base + '.' + time + '.ready.rejected');
+      rejected.add(time);
       continue;
     }
     // Surviving acknowledgements prove validation began, not that any
@@ -786,6 +846,20 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     }
   }
   if (incomplete || record === undefined) return undefined;
+  // A decision that does not cover the current blockers cannot be allowed
+  // to extend its scope after both replica directories are reset.
+  if (active(record, base)) {
+    record[superseded] = [...new Set([...candidates, ...rejected])];
+    record[retained] = [...blockers];
+  }
+  if (
+    record?.status === 'READY' &&
+    resolved > record.updatedAt &&
+    !ready.includes(record.updatedAt)
+  ) {
+    persist(dir, base + '.' + record.updatedAt + '.ready.rejected');
+    rejected.add(record.updatedAt);
+  }
   if (
     !active(record, base) &&
     resolved > newest &&
@@ -800,7 +874,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     if (age <= FRESH_MS && record.status === 'READY') {
       if (record.updatedAt <= newest) return missing();
       if (rejected.has(record.updatedAt)) {
-        if (now - blockerTime(dir, record, now) <= FRESH_MS) return undefined;
+        if (now - blockerTime(dir, record, now) <= FRESH_MS) return newest ? missing() : undefined;
         return newest > 0 && newest >= resolved ? missing() : null;
       }
       // Replaying the same READY must never expand its original coverage.
@@ -831,13 +905,7 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
       remember(dir, record);
     }
   }
-  if (
-    active(record, base) &&
-    branch &&
-    record.owner === branch &&
-    /^agent\/[^/]+\/main-health-repair-/.test(branch)
-  )
-    return { ...record, status: 'EXEMPT' };
+  if (active(record, base) && repairOwner(record, branch)) return { ...record, status: 'EXEMPT' };
   if (
     newest > (record?.updatedAt ?? 0) ||
     (record?.status === 'READY' && newest === record.updatedAt)
@@ -855,7 +923,7 @@ function mainBlocked(base, branch, dir = defaultDir()) {
 function active(incident, base) {
   if (!incident || incident.base !== base) return false;
   if (!ACTIVE.has(incident.status)) return false;
-  return Date.now() - incident.updatedAt <= FRESH_MS;
+  return !!incident.incidentId || Date.now() - incident.updatedAt <= FRESH_MS;
 }
 
 async function waitForMainHealth({
@@ -888,7 +956,7 @@ async function waitForMainHealth({
     } finally {
       // A failed fetch must not lose any remembered blocker after a state reset.
       for (const [oid, incident] of known) {
-        if (active(incident, oid)) {
+        if (!incident.incidentId && active(incident, oid)) {
           try {
             // Replaying the same immutable denial requires no approval lock.
             remember(dir, incident);
@@ -905,9 +973,20 @@ async function waitForMainHealth({
     let next = observed(dir, tip, branch);
     // Missing or unreadable data for a known incident is not proof of resolution.
     const prior = known.get(tip);
+    if (prior?.incidentId) {
+      // A torn publication, stale replay or different incident cannot
+      // complete this wait. Keep polling within the same bounded budget.
+      if (
+        next?.incidentId !== prior.incidentId ||
+        next.revision < prior.revision ||
+        (next.status === 'READY' && next.revision === prior.revision)
+      )
+        next = prior;
+    }
     if (failedRestore || next === undefined) return 'blocked';
     if (
       next?.status !== 'EXEMPT' &&
+      !prior?.incidentId &&
       active(prior, tip) &&
       (!next ||
         next.updatedAt < prior.updatedAt ||
@@ -916,6 +995,9 @@ async function waitForMainHealth({
       next = prior;
     }
     if (!active(next, tip)) return tip === initial ? 'proceed' : 'moved';
+    if (!next.incidentId && prior) {
+      next[superseded] = [...new Set([...(prior[superseded] ?? []), ...(next[superseded] ?? [])])];
+    }
     known.set(tip, next);
     if (tip !== base) {
       base = tip;

@@ -1975,3 +1975,136 @@ test('an interrupted uncovered repair keeps polling for a new decision', async (
   );
   assert.strictEqual(polls, 2);
 });
+function publishV2(dir, incidentId, revision, status, overrides = {}) {
+  const record = {
+    base: BASE,
+    incidentId,
+    revision,
+    status,
+    kind: 'gate',
+    owner: 'Haszno',
+    updatedAt: Date.now(),
+    resolves: status === 'READY' ? incidentId : undefined,
+    ...overrides
+  };
+  for (const suffix of ['.incident', '.json'])
+    fs.writeFileSync(path.join(dir, BASE + suffix), JSON.stringify(record));
+}
+
+test('publisher revisions allow a matching repair even when the clock moves backwards', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  const lock = denyLock(t);
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    attempts: 1,
+    readTip() {
+      publishV2(dir, id, 2, 'READY', { updatedAt: Date.now() - 10000 });
+      return BASE;
+    }
+  });
+  lock.mock.restore();
+  assert.strictEqual(result, 'proceed');
+});
+
+test('wrong incident, stale revision, or missing mirror cannot authorize an active waiter', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const { randomUUID } = require('node:crypto');
+  const id = randomUUID();
+  let polls = 0;
+  publishV2(dir, id, 4, 'MAIN_BLOCKED');
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    attempts: 5,
+    sleep: 0,
+    readTip() {
+      polls++;
+      if (polls === 1) publishV2(dir, randomUUID(), 5, 'READY');
+      if (polls === 2) publishV2(dir, id, 3, 'READY');
+      if (polls === 3) publishV2(dir, id, 5, 'READY', { resolves: randomUUID() });
+      if (polls === 4) fs.unlinkSync(path.join(dir, BASE + '.json'));
+      if (polls === 5) publishV2(dir, id, 6, 'READY');
+      return BASE;
+    }
+  });
+  assert.strictEqual(result, 'proceed');
+  assert.strictEqual(polls, 5);
+});
+
+test('a stale mirror or orphaned versioned READY is never a legacy approval', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 2, 'MAIN_BLOCKED');
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 3, 'READY');
+  fs.unlinkSync(path.join(dir, BASE + '.incident'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 4, 'READY', { resolves: 'other' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+test('unreadable decisions cannot revive a previous repair with or without the lock', (t) => {
+  const now = Date.now();
+  const stat = fs.fstatSync;
+  t.mock.method(fs, 'fstatSync', (fd, opts) =>
+    opts?.bigint ? { dev: 1n, ino: 2n, ctimeNs: 3n, mtimeNs: 4n } : stat(fd, opts)
+  );
+  for (const busy of [false, true]) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    writeIncident(dir, { updatedAt: now - 1000 });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    writeIncident(dir, { status: 'READY', updatedAt: now });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+    writeIncident(dir, { updatedAt: now - 1000 });
+    const lock = busy ? denyLock(t) : null;
+    const list = fs.readdirSync;
+    const mock = t.mock.method(fs, 'readdirSync', (folder, ...args) => {
+      if (folder !== dir) throw new Error('offline');
+      return list(folder, ...args);
+    });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    mock.mock.restore();
+    lock?.mock.restore();
+    fs.unlinkSync(path.join(dir, BASE + '.json'));
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  }
+});
+
+test('older READY cannot be resealed after rollback and simultaneous replica loss', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  for (const updatedAt of [now - 1000, now - 2000]) {
+    writeIncident(dir, { status: 'READY', updatedAt });
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  }
+  writeIncident(dir, { updatedAt: now - 3000 });
+  let polls = 0;
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    sleep: 0,
+    attempts: 3,
+    readTip() {
+      if (!polls) {
+        cleanup(path.join(dir, 'observed'));
+        const id = require('node:crypto')
+          .createHash('sha256')
+          .update(path.resolve(dir))
+          .digest('hex');
+        cleanup(path.join(cache, 'gitguardex', 'health-' + id));
+      }
+      writeIncident(dir, { status: 'READY', updatedAt: [now - 2000, now - 1000, now][polls++] });
+      return BASE;
+    }
+  });
+  assert.strictEqual(result, 'proceed');
+  assert.strictEqual(polls, 3);
+});
