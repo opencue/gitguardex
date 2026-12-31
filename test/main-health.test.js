@@ -2307,3 +2307,78 @@ test('an abandoned journal and a rejected future resolution have bounded holds',
     assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
   }
 });
+
+test('a split READY expires without approving a different live hold', (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  for (const missing of ['.incident', '.json', 'stale']) {
+    const dir = makeDir();
+    t.after(() => cleanup(dir));
+    const id = require('node:crypto').randomUUID();
+    publishV2(dir, id, 2, 'READY');
+    if (missing === 'stale') writeIncident(dir, { status: 'READY' });
+    else fs.unlinkSync(path.join(dir, BASE + missing));
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    now += 7200001;
+    assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  }
+});
+
+test('a newer backdated denial cannot shorten a live incident', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'MAIN_BLOCKED');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 2, 'RECHECK', { updatedAt: Date.now() - 7200100 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, id, 3, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('an older journal cannot reopen a resolved revision', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  publishV2(dir, id, 1, 'RECHECK');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a waiter starting between journal and mirror commits still polls', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const id = require('node:crypto').randomUUID();
+  publishV2(dir, id, 1, 'RECHECK');
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(
+    await waitForMainHealth({
+      dir,
+      base: BASE,
+      attempts: 1,
+      readTip() {
+        publishV2(dir, id, 2, 'READY');
+        return BASE;
+      }
+    }),
+    'proceed'
+  );
+});
+
+test('repeated future reads and superseded revisions keep one current receipt', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const id = require('node:crypto').randomUUID();
+  for (let revision = 1; revision <= 5; revision++) {
+    publishV2(dir, id, revision, 'RECHECK', { updatedAt: now + 86400000 });
+    for (let i = 0; i < 3; i++) {
+      now++;
+      assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+    }
+  }
+  assert.strictEqual(fs.readdirSync(path.join(dir, 'observed', 'incidents-' + BASE)).length, 1);
+});
