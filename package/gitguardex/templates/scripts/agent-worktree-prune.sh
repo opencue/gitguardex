@@ -1376,6 +1376,25 @@ except (OSError, subprocess.CalledProcessError):
 PY
 }
 
+pressure_only="${GUARDEX_PRUNE_PRESSURE_ONLY:-0}"
+pressure_grace() {
+  local wt="$1" grace available
+  [[ -n "$wt" && "$wt" != *$'\n'* && "${GUARDEX_PRUNE_DISCOVER:-}" == 1 ]] || return 1
+  if [[ $'\n'"${GUARDEX_PRUNE_CRITICAL:-}"$'\n' == *$'\n'"$wt"$'\n'* ]]; then
+    grace=60
+  elif [[ $'\n'"${GUARDEX_PRUNE_LOW:-}"$'\n' == *$'\n'"$wt"$'\n'* ]]; then
+    grace=900
+  else
+    return 1
+  fi
+  # Space can recover before the first removal. Only relax the initial classification.
+  available="$(LC_ALL=C df -B1 --output=avail -- "$wt" 2>/dev/null | awk 'NR==2 {print $1}')" || return 1
+  [[ "$available" =~ ^[0-9]{1,11}$ ]] || return 1
+  (( 10#$available < 30000000000 )) || return 1
+  if (( 10#$available >= 10000000000 )); then grace=900; fi
+  echo "$grace"
+}
+
 branch_idle_gate() {
   local branch="$1"
   local wt="$2"
@@ -1402,9 +1421,18 @@ branch_idle_gate() {
   if [[ "$idle_age" -lt 0 ]]; then
     idle_age=0
   fi
-  if [[ "$idle_age" -lt "$IDLE_SECONDS" ]]; then
+  # Never accelerate branch-only deletion, a reused PR branch or plain ancestry.
+  local required="$IDLE_SECONDS" grace=0
+  if [[ "$idle_age" -lt "$required" && "$reason" =~ ^merged-agent-(pr|branch)$ ]] &&
+      grace="$(pressure_grace "$wt")" && branch_is_exact_merged_pr_head "$branch"; then
+    if (( grace < required )); then
+      required="$grace"
+      echo "[agent-worktree-prune] Disk pressure: exact merged PR, idle gate ${required}s: ${wt}"
+    fi
+  fi
+  if [[ "$idle_age" -lt "$required" ]]; then
     skipped_recent=$((skipped_recent + 1))
-    echo "[agent-worktree-prune] Skipping recent branch (${reason}): ${branch} (idle=${idle_age}s < ${IDLE_SECONDS}s)"
+    echo "[agent-worktree-prune] Skipping recent branch (${reason}): ${branch} (idle=${idle_age}s < ${required}s)"
     return 1
   fi
   return 0
@@ -1489,7 +1517,7 @@ reserve_branch_slot() {
   processed_branches=$((processed_branches + 1))
 }
 
-relocate_foreign_worktree_entries
+if [[ "$pressure_only" != 1 ]]; then relocate_foreign_worktree_entries; fi
 
 # Stricter than branch_has_merged_pr, for worktrees that are not agent lanes:
 # the local tip, and origin's tip when there is one, must each EQUAL a merged
@@ -1599,6 +1627,10 @@ process_entry() {
 
   if [[ -n "$TARGET_BRANCH" && "$branch" != "$TARGET_BRANCH" ]]; then
     return
+  fi
+  if [[ "$pressure_only" == 1 ]]; then
+    [[ "$branch" == agent/* ]] && pressure_grace "$wt" >/dev/null || return 0
+    branch_is_exact_merged_pr_head "$branch" || return 0
   fi
 
   if [[ -n "$current_pwd" && ( "$wt" == "$current_pwd" || "$current_pwd" == "${wt}"/* ) ]]; then
@@ -1934,7 +1966,7 @@ process_entry() {
 }
 
 # Before listing worktrees: finish what a killed cycle left half-done.
-finish_interrupted_removals
+if [[ "$pressure_only" != 1 ]]; then finish_interrupted_removals; fi
 
 current_wt=""
 current_branch_ref=""
@@ -1964,7 +1996,7 @@ while IFS= read -r line || [[ -n "$line" ]]; do
 
 process_entry "$current_wt" "$current_branch_ref" "$current_locked"
 
-if [[ "$DELETE_BRANCHES" -eq 1 ]]; then
+if [[ "$pressure_only" != 1 && "$DELETE_BRANCHES" -eq 1 ]]; then
   while IFS= read -r branch; do
     [[ -z "$branch" ]] && continue
     if [[ -n "$TARGET_BRANCH" && "$branch" != "$TARGET_BRANCH" ]]; then
@@ -2664,7 +2696,7 @@ if [[ "$DELETE_REMOTE_BRANCHES" -eq 1 && "$INCLUDE_PR_MERGED" -eq 1 ]]; then
   fi
 fi
 
-run_cmd git -C "$repo_root" worktree prune
+if [[ "$pressure_only" != 1 ]]; then run_cmd git -C "$repo_root" worktree prune; fi
 
 # ── Dependency snapshot retention ────────────────────────────────────────────
 # <git-common-dir>/gx-dependency-snapshots holds full copies of node_modules &
@@ -2717,7 +2749,7 @@ prune_dependency_snapshots() {
   return 0
 }
 removed_snapshots=0
-prune_dependency_snapshots
+if [[ "$pressure_only" != 1 ]]; then prune_dependency_snapshots; fi
 
 echo "[agent-worktree-prune] Summary: base=${BASE_BRANCH}, idle_minutes=${IDLE_MINUTES}, removed_worktrees=${removed_worktrees}, removed_branches=${removed_branches}, skipped_active=${skipped_active}, skipped_dirty=${skipped_dirty}, skipped_open_pr=${skipped_open_pr}, skipped_recent=${skipped_recent}, skipped_limited=${skipped_limited}, skipped_broken=${skipped_broken}, removed_snapshots=${removed_snapshots}"
 if [[ "$relocated_foreign" -gt 0 || "$skipped_foreign" -gt 0 ]]; then

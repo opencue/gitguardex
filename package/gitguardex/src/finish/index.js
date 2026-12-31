@@ -375,8 +375,11 @@ function buildPruneArgs(options) {
  * @returns {number} Process exit code: 1 when any repo failed.
  */
 function runDiscoverCleanup(options, activeCwd) {
-  const { discoverReposWithWorktrees } = require('./discover-repos');
+  const { discoverReposWithWorktrees, reportOrphans } = require('./discover-repos');
+  const { cleanupSchedule, pressurePaths } = require('./cleanup-timer');
   const roots = options.roots.length > 0 ? options.roots : [require('node:os').homedir()];
+  const scheduleFor = (repo, orphanOnly = false) =>
+    cleanupSchedule(options.apply, process.env, Date.now(), [repo], options.maxDepth, orphanOnly);
   const dryRun = !options.apply;
   const args = buildPruneArgs({
     ...options,
@@ -384,31 +387,77 @@ function runDiscoverCleanup(options, activeCwd) {
     includeMergedLinkedWorktrees: true,
     keepRemote: true,
   });
+  const scheduled = options.apply && process.env.GUARDEX_CLEANUP_TIMER === '1';
+  if (scheduled) args.push('--preserve-open-prs');
 
-  const repos = discoverReposWithWorktrees(roots, { maxDepth: options.maxDepth });
+  /** @type {string[]} */
+  const failed = [];
+  let orphanOnly = 0;
+  const repos = discoverReposWithWorktrees(roots, {
+    maxDepth: options.maxDepth,
+    onRepo: (repo, hasWorktrees) => {
+      if (hasWorktrees) return;
+      const schedule = scheduleFor(repo, true);
+      if (schedule.extra) return;
+      orphanOnly++;
+      try {
+        reportOrphans(repo);
+        schedule.complete();
+      } catch (error) {
+        console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
+        failed.push(repo);
+      }
+    },
+  });
   console.log(
     `[${SHORT_TOOL_NAME} cleanup --discover] ${repos.length} repo(s) with linked worktrees under ${roots.join(', ')}` +
-      `${dryRun ? ' (dry run)' : ''}; idle >= ${options.idleMinutes} min, merged lanes only, remote branches kept.`
+      `${dryRun ? ' (dry run)' : ''}; ${scheduled ? 'default ' : ''}idle >= ${options.idleMinutes} min` +
+      (scheduled ? '; disk pressure: 15 or 1 min for exact merged PR heads if shorter' : '') +
+      ', merged lanes only, remote branches kept.'
   );
 
-  const failed = [];
   for (const repo of repos) {
-    console.log(`\n── ${repo}`);
+    const schedule = scheduleFor(repo);
+    const reportSchedule = scheduleFor(repo, true);
+    let reportFailed = false;
+    try {
+      if (!reportSchedule.extra) {
+        reportOrphans(repo);
+        reportSchedule.complete();
+      }
+    } catch (error) {
+      console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
+      reportFailed = true;
+      failed.push(repo);
+    }
     let status = 1;
     try {
+      const listing = schedule.scheduled
+        ? gitRun(repo, ['worktree', 'list', '--porcelain', '-z'])
+        : null;
+      const { low, critical } = pressurePaths(listing?.status === 0 ? listing.stdout : '');
+      if (schedule.pressureOnly && !low && !critical) continue;
+      console.log(`\n── ${repo}`);
       status = runPackageAsset('worktreePrune', args, {
         cwd: repo,
         stdio: 'inherit',
-        env: { GUARDEX_PRUNE_ACTIVE_CWD: activeCwd, GUARDEX_PRUNE_DISCOVER: '1' },
+        env: {
+          GUARDEX_PRUNE_ACTIVE_CWD: activeCwd,
+          GUARDEX_PRUNE_DISCOVER: '1',
+          GUARDEX_PRUNE_PRESSURE_ONLY: schedule.pressureOnly ? '1' : '0',
+          GUARDEX_PRUNE_LOW: low,
+          GUARDEX_PRUNE_CRITICAL: critical,
+        },
       }).status;
     } catch (error) {
       console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
     }
-    if (status !== 0) failed.push(repo);
+    if (status === 0) schedule.complete();
+    else if (!reportFailed) failed.push(repo);
   }
 
   console.log(
-    `\n[${SHORT_TOOL_NAME} cleanup --discover] Summary: repos=${repos.length}, failed=${failed.length}${dryRun ? ', dry run' : ''}`
+    `\n[${SHORT_TOOL_NAME} cleanup --discover] Summary: repos=${repos.length + orphanOnly}, failed=${failed.length}${dryRun ? ', dry run' : ''}`
   );
   for (const repo of failed) console.log(`  failed: ${repo}`);
   if (dryRun && repos.length > 0) {
@@ -465,7 +514,8 @@ OPTIONS
   --max-depth <n>          Directory depth searched below each root (default: 6)
   --apply                  With --discover, actually prune (default is a dry run)
   --install-timer          Install a systemd user timer that runs \`cleanup --discover --apply\`
-                           every hour (add --root <dir> to limit it; default: \$HOME)
+                           hourly plus 15-minute checks (<30/10 GB: exact merged
+                           agent PRs idle 15/1 min); --root limits scope (default: \$HOME)
   --uninstall-timer        Disable and remove that timer
   -h, --help               Show this help`);
     process.exitCode = 0;

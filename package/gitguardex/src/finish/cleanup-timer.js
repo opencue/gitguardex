@@ -10,6 +10,80 @@ const { spawnSync } = require('node:child_process');
 const UNIT = 'gx-worktree-cleanup';
 const CLI = path.join(__dirname, '..', '..', 'bin', 'multiagent-safety.js');
 
+function diskPressure(dir, statfs = fs.statfsSync) {
+  try {
+    const { bavail, bsize } = statfs(dir);
+    const bytes = bavail * bsize;
+    if (!Number.isFinite(bytes) || bytes < 0 || bsize <= 0) return 'normal';
+    if (bytes < 10e9) return 'critical';
+    if (bytes < 30e9) return 'low';
+  } catch {
+    // A failed probe must never shorten the grace period.
+  }
+  return 'normal';
+}
+
+// Persistent timers can fire late. Only skip an ordinary sweep if one actually
+// completed in this hour. The cache is private to the systemd user unit.
+function cleanupSchedule(apply, env = process.env, now = Date.now(), roots = [], maxDepth, orphanOnly = false) {
+  const scheduled = apply && env.GUARDEX_CLEANUP_TIMER === '1';
+  let stamp;
+  if (scheduled && env.CACHE_DIRECTORY) {
+    const scope = [...new Set(roots.map((root) => path.resolve(root)))].sort();
+    const key = require('node:crypto')
+      .createHash('sha256')
+      .update(JSON.stringify([scope, maxDepth]))
+      .digest('hex');
+    stamp = path.join(env.CACHE_DIRECTORY, `last-${orphanOnly ? 'orphans' : 'full'}-${key}`);
+  }
+  let extra = false;
+  if (stamp) {
+    try {
+      const last = fs.lstatSync(stamp);
+      // Identify the local hour by its first epoch minute, even across a DST fallback.
+      const hourStart = (ms) => Math.floor(ms / 60000) - new Date(ms).getMinutes();
+      extra = last.isDirectory() && hourStart(last.mtimeMs) === hourStart(now);
+    } catch {
+      // First tick after install or cache eviction.
+    }
+  }
+  return {
+    scheduled,
+    extra,
+    pressureOnly: extra,
+    complete() {
+      if (!stamp || extra) return;
+      try {
+        fs.mkdirSync(stamp, { recursive: true });
+        const finishedAt = new Date(Date.now());
+        fs.lutimesSync(stamp, finishedAt, finishedAt);
+      } catch {
+        console.warn('[gx] Could not record full cleanup; next sweep will run normally.');
+      }
+    }
+  };
+}
+
+// Only send exact paths, not a repo-wide override: worktrees can live on
+// different mounts. Newline paths and oversized lists keep the ordinary grace.
+function pressurePaths(listing, probe = diskPressure) {
+  const low = [];
+  const critical = [];
+  let size = 0;
+  // Git lists the main checkout first; it is never a cleanup candidate.
+  for (const field of listing.split('\0').slice(1)) {
+    if (!field.startsWith('worktree ')) continue;
+    const dir = field.slice(9);
+    if (!path.isAbsolute(dir) || dir.includes('\n')) continue;
+    const level = probe(dir);
+    if (level === 'normal') continue;
+    size += Buffer.byteLength(dir) + 1;
+    if (size > 60000) return { low: '', critical: '' };
+    (level === 'critical' ? critical : low).push(dir);
+  }
+  return { low: low.join('\n'), critical: critical.join('\n') };
+}
+
 const systemctlUser = (...args) =>
   spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8', timeout: 10000 });
 
@@ -44,6 +118,8 @@ function cleanupUnits({
       'TimeoutStartSec=30min',
       'Nice=10',
       'IOSchedulingClass=idle',
+      'Environment=GUARDEX_CLEANUP_TIMER=1',
+      'CacheDirectory=gx-worktree-cleanup',
       // gh (merged-PR detection) and git must resolve as they do in the shell that installed the timer.
       // Environment= expands specifiers (%) but not $, so only % is escaped here.
       `Environment=${JSON.stringify(`PATH=${envPath}`).replace(/%/g, '%%')}`,
@@ -56,6 +132,7 @@ function cleanupUnits({
       '',
       '[Timer]',
       'OnCalendar=hourly',
+      'OnCalendar=*-*-* *:15,30,45:00',
       'RandomizedDelaySec=5min',
       'Persistent=true',
       `Unit=${UNIT}.service`,
@@ -154,7 +231,7 @@ function cleanupTimerCommand(rawArgs, deps = {}) {
       ` under ${roots.length ? roots.join(', ') : '$HOME'}.`
   );
   console.log(
-    '[gx] It removes worktrees and local branches of merged lanes idle >= 60 min; dirty worktrees,'
+    '[gx] Extra checks every 15 min: below 30/10 GB, exact merged agent PRs need 15/1 min idle. Other lanes keep 60 min; dirty worktrees,'
   );
   console.log(
     '[gx] open PRs and remote branches are kept. Log: journalctl --user -u ' + `${UNIT}.service`
@@ -163,6 +240,9 @@ function cleanupTimerCommand(rawArgs, deps = {}) {
 }
 
 module.exports = {
+  cleanupSchedule,
+  pressurePaths,
+  diskPressure,
   UNIT,
   cleanupUnits,
   installCleanupTimer,

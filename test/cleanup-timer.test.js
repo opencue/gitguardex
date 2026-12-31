@@ -8,9 +8,110 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const {
   installCleanupTimer,
+  diskPressure,
+  cleanupSchedule,
+  pressurePaths,
   uninstallCleanupTimer,
   cleanupTimerCommand
 } = require('../package/gitguardex/src/finish/cleanup-timer');
+
+test('pressure uses available bytes and fails closed on a probe error', () => {
+  const pressure = (bavail) => diskPressure('/', () => ({ bavail, bsize: 1000 }));
+  assert.equal(pressure(30000000), 'normal');
+  assert.equal(pressure(29999999), 'low');
+  assert.equal(pressure(10000000), 'low');
+  assert.equal(pressure(9999999), 'critical');
+  assert.equal(pressure(-1), 'normal');
+  assert.equal(
+    diskPressure('/', () => {
+      throw new Error('inaccessible');
+    }),
+    'normal'
+  );
+});
+
+test('only completed full timer sweeps suppress healthy retries, not delayed hourly runs', (t) => {
+  const { home } = harness(t);
+  const env = { GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: home };
+  const late = new Date(2026, 11, 31, 10, 35).getTime();
+  assert.equal(cleanupSchedule(false, env, late).scheduled, false);
+  assert.equal(cleanupSchedule(true, {}, late).scheduled, false);
+  const full = cleanupSchedule(true, env, late);
+  assert.equal(full.extra, false);
+  assert.equal(full.pressureOnly, false);
+  assert.equal(cleanupSchedule(true, env, late - 30 * 60000).pressureOnly, false);
+  assert.equal(cleanupSchedule(true, { GUARDEX_CLEANUP_TIMER: '1' }, late).pressureOnly, false);
+  assert.equal(cleanupSchedule(true, {}, late).pressureOnly, false);
+  let now = late;
+  t.mock.method(Date, 'now', () => now);
+  full.complete();
+  const extra = cleanupSchedule(true, env, late + 600000);
+  assert.equal(extra.pressureOnly, true);
+  now += 3600000;
+  extra.complete();
+  assert.equal(cleanupSchedule(true, env, Date.now()).pressureOnly, false);
+});
+
+test('timer stamps follow local hours in a half-hour offset zone', (t) => {
+  const previous = process.env.TZ;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  });
+  process.env.TZ = 'Asia/Kolkata';
+  const env = { GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: harness(t).home };
+  const at = (hour, minute) => new Date(2026, 11, 31, hour, minute).getTime();
+  let now = at(10, 5);
+  t.mock.method(Date, 'now', () => now);
+  cleanupSchedule(true, env).complete();
+  now = at(10, 35);
+  assert.equal(cleanupSchedule(true, env).pressureOnly, true);
+  cleanupSchedule(true, env, now, ['/other']).complete();
+  assert.equal(cleanupSchedule(true, env, at(11, 0), ['/other']).pressureOnly, false);
+  assert.equal(cleanupSchedule(true, env, at(11, 0)).pressureOnly, false);
+});
+
+test('a sweep crossing the hour suppresses retries only for its roots in the completion hour', (t) => {
+  const { home } = harness(t);
+  const env = { GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: home };
+  const start = new Date(2026, 11, 31, 10, 59).getTime();
+  const end = start + 120000;
+  const full = cleanupSchedule(true, env, start, ['/a', '/b'], 1);
+  t.mock.method(Date, 'now', () => end);
+  full.complete();
+  assert.equal(cleanupSchedule(true, env, end, ['/b', '/a'], 1).extra, true);
+  assert.equal(cleanupSchedule(true, env, end, ['/a', '/b'], 2).extra, false);
+  assert.equal(cleanupSchedule(true, env, end, ['/a', '/c'], 1).extra, false);
+  assert.equal(cleanupSchedule(true, env, end + 3600000, ['/a', '/b'], 1).extra, false);
+});
+
+test('oversized pressure lists discard both pressure levels', () => {
+  const low = '/' + 'x'.repeat(59995);
+  const listing = `worktree /main\0worktree ${low}\0worktree /c\0`;
+  const probe = (dir) => dir === '/c' ? 'critical' : 'low';
+  assert.deepEqual(pressurePaths(listing, probe), { low, critical: '/c' });
+  assert.deepEqual(pressurePaths(listing + 'worktree /more', probe), { low: '', critical: '' });
+});
+
+test('pressure follows linked paths, not their parent filesystem', () => {
+  const listing = [
+    'worktree /healthy',
+    'HEAD abc',
+    'worktree /mnt/low space',
+    'worktree /critical',
+    'worktree /line\nbreak'
+  ].join('\0');
+  const probe = (dir) =>
+    diskPressure(dir, () => ({
+      bavail: dir === '/healthy' ? 50 : dir === '/critical' ? 5 : 20,
+      bsize: 1e9
+    }));
+  assert.deepEqual(pressurePaths(listing, probe), { low: '/mnt/low space', critical: '/critical' });
+  assert.deepEqual(pressurePaths('worktree /critical\0worktree /healthy', probe), {
+    low: '',
+    critical: ''
+  });
+});
 
 function harness(t) {
   const home = mkdtempSync(path.join(tmpdir(), 'gx-cleanup-timer-'));
@@ -51,6 +152,8 @@ test('install-timer writes the hourly discover cleanup units once and enables th
   assert.ok(service.includes('Environment="PATH=/opt/bin:/usr/bin"'), service);
   const timer = readFileSync(path.join(unitDir, 'gx-worktree-cleanup.timer'), 'utf8');
   assert.match(timer, /OnCalendar=hourly/);
+  assert.match(timer, /OnCalendar=\*-\*-\* \*:15,30,45:00/);
+  assert.match(service, /Environment=GUARDEX_CLEANUP_TIMER=1/);
   assert.match(timer, /Persistent=true/);
 
   const second = installCleanupTimer({
