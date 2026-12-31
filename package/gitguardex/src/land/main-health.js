@@ -68,7 +68,6 @@ function readIncident(dir, base, retry = true, suffix = '.json', versioned = fal
       fs.closeSync(fd);
     }
     if (
-      (!versioned && ('incidentId' in record || 'revision' in record || 'resolves' in record)) ||
       record?.base !== base ||
       !STATUSES.has(record.status) ||
       (record.owner !== undefined && typeof record.owner !== 'string') ||
@@ -77,6 +76,11 @@ function readIncident(dir, base, retry = true, suffix = '.json', versioned = fal
       record.updatedAt <= 0
     )
       return undefined;
+    if (!versioned && ('incidentId' in record || 'revision' in record || 'resolves' in record)) {
+      if (validRevision(record) && ACTIVE.has(record.status))
+        decisions(dir, base, new Map(), record, identity(record));
+      return undefined;
+    }
     return record;
   } catch (error) {
     return error.code === 'ENOENT' ? null : undefined;
@@ -681,38 +685,72 @@ function repairOwner(record, branch) {
 
 // Append immutable observations, never a mutable "latest" cursor. This
 // makes concurrent readers idempotent and keeps unrelated IDs independent.
-function decisions(dir, base, record, decision) {
-  const states = new Map();
-  let stored = !record;
+const INCIDENT_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+
+function validRevision(record) {
+  return (
+    typeof record?.incidentId === 'string' &&
+    INCIDENT_ID.test(record.incidentId) &&
+    Number.isSafeInteger(record.revision) &&
+    record.revision > 0
+  );
+}
+
+function track(states, id, revision, kind) {
+  const prior = states.get(id);
+  if (!prior || prior.revision < revision) states.set(id, { revision, variants: new Set([kind]) });
+  else if (prior.revision === revision) prior.variants.add(kind);
+}
+
+function replicate(dir, base, states) {
+  for (const [id, state] of states)
+    for (const kind of state.variants) {
+      let stored = false;
+      for (const root of folders(dir)) {
+        try {
+          if (!directory(root)) fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+          const folder = path.join(root, 'incidents-' + base);
+          if (!directory(folder)) fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+          const entry = path.join(folder, id + '.' + state.revision + '.' + kind);
+          if (!directory(entry)) fs.mkdirSync(entry, { recursive: true, mode: 0o700 });
+          stored ||= directory(entry);
+        } catch {
+          /* consult the peer */
+        }
+      }
+      if (!stored) throw new Error('Cannot retain incident');
+    }
+}
+
+function decisions(dir, base, states, record, decision) {
+  // Retain a denial even if enumeration fails, but never mint an approval
+  // until both stores have been inspected.
+  if (record && decision !== 'ready' && decision !== 'future') {
+    track(states, record.incidentId, record.revision, decision);
+    replicate(dir, base, states);
+  }
   for (const root of folders(dir)) {
     const folder = path.join(root, 'incidents-' + base);
-    if (record) {
-      try {
-        if (!directory(root)) fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-        if (!directory(folder)) fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-        const entry = path.join(folder, record.incidentId + '.' + record.revision + '.' + decision);
-        fs.mkdirSync(entry, { recursive: true, mode: 0o700 });
-        stored ||= directory(entry);
-      } catch {
-        /* a read-only replica can still veto an approval */
-      }
-    }
     if (!directory(root) || !directory(folder)) continue;
     for (const name of fs.readdirSync(folder)) {
-      const [id, rev, kind] = name.split('.');
+      const [id, rev, kind, ...extra] = name.split('.');
       const revision = Number(rev);
-      if (!Number.isSafeInteger(revision) || !kind || !directory(path.join(folder, name)))
+      if (
+        extra.length ||
+        !validRevision({ incidentId: id, revision }) ||
+        !/^(?:ready|future|[a-f0-9]{64})$/.test(kind) ||
+        !directory(path.join(folder, name))
+      )
         throw new Error('Invalid incident receipt');
-      const state = states.get(id) ?? { revision: 0, variants: new Set() };
-      if (revision > state.revision) {
-        state.revision = revision;
-        state.variants.clear();
-      }
-      if (revision === state.revision) state.variants.add(kind);
-      states.set(id, state);
+      track(states, id, revision, kind);
     }
   }
-  if (!stored) throw new Error('Cannot retain incident');
+  if (record) {
+    const prior = states.get(record.incidentId);
+    if (!(decision === 'future' && prior?.revision === record.revision && released(prior)))
+      track(states, record.incidentId, record.revision, decision);
+  }
+  replicate(dir, base, states);
   return states;
 }
 
@@ -722,27 +760,18 @@ function released(state) {
 
 // The monitor is the only writer. A terminal READY is a receipt for its own
 // incident, never for a timestamp. The JSON mirror is committed last.
-function published(dir, base, branch) {
+function published(dir, base, branch, history) {
   const journal = readIncident(dir, base, true, '.incident', true);
   if (journal === null)
-    return [...decisions(dir, base).values()].every(released) ? null : undefined;
-  if (
-    !journal ||
-    typeof journal.incidentId !== 'string' ||
-    !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
-      journal.incidentId
-    ) ||
-    !Number.isSafeInteger(journal.revision) ||
-    journal.revision < 1
-  )
-    return undefined;
+    return [...decisions(dir, base, history).values()].every(released) ? null : undefined;
+  if (!validRevision(journal)) return undefined;
   const ready = journal.status === 'READY';
   const mirror = readIncident(dir, base, true, '.json', true);
   const agrees = mirror && JSON.stringify(mirror) === JSON.stringify(journal);
   if (ready && (!agrees || journal.resolves !== journal.incidentId || journal.revision < 2))
     return undefined;
   const decision = !ready ? identity(journal) : journal.updatedAt > Date.now() ? 'future' : 'ready';
-  const states = decisions(dir, base, journal, decision);
+  const states = decisions(dir, base, history, journal, decision);
   const own = states.get(journal.incidentId);
   if (
     !agrees ||
@@ -753,6 +782,12 @@ function published(dir, base, branch) {
   )
     return undefined;
   if (ready || repairOwner(journal, branch)) {
+    const legacy = scan(dir, base);
+    if (legacy.incomplete) return undefined;
+    if (legacy.newest) {
+      const older = serialized(() => inspectIncident(dir, base, branch, null));
+      if (older === undefined || active(older, base)) return undefined;
+    }
     for (const [id, state] of states)
       if (id !== journal.incidentId && !released(state)) return undefined;
   }
@@ -764,11 +799,11 @@ function published(dir, base, branch) {
   return journal;
 }
 
-function observed(dir, base, branch) {
+function observed(dir, base, branch, history = new Map()) {
   let entered = false;
   try {
-    if (!directory(dir) && !directory(folders(dir)[1])) return null;
-    const report = published(dir, base, branch);
+    if (!directory(dir) && !directory(folders(dir)[1]) && !history.size) return null;
+    const report = published(dir, base, branch, history);
     if (report !== null) return report;
     return serialized(() => {
       entered = true;
@@ -785,7 +820,7 @@ function observed(dir, base, branch) {
         if (current) inspectIncident(dir, base, branch, current, true);
         return undefined;
       }
-      if (directory(dir) && published(dir, base, branch) !== null) return undefined;
+      if (directory(dir) && published(dir, base, branch, history) !== null) return undefined;
       return result;
     });
   } catch {
@@ -1000,7 +1035,12 @@ async function waitForMainHealth({
   const log = typeof say === 'function' ? (text) => say(sanitize(text)) : () => {};
 
   const initial = base;
-  const current = observed(dir, base, branch);
+  const histories = new Map();
+  const observe = (oid) => {
+    if (!histories.has(oid)) histories.set(oid, new Map());
+    return observed(dir, oid, branch, histories.get(oid));
+  };
+  const current = observe(base);
   if (current === undefined) return 'blocked';
   if (!active(current, base)) return 'proceed';
   log(`main health: ${base.slice(0, 12)} is ${current.status} (${current.kind}, ${current.owner})`);
@@ -1013,6 +1053,13 @@ async function waitForMainHealth({
       tip = readTip();
     } finally {
       // A failed fetch must not lose any remembered blocker after a state reset.
+      for (const [oid, history] of histories) {
+        try {
+          replicate(dir, oid, history);
+        } catch {
+          if (tip === oid) failedRestore = true;
+        }
+      }
       for (const [oid, incident] of known) {
         if (!incident.incidentId && active(incident, oid)) {
           try {
@@ -1028,21 +1075,10 @@ async function waitForMainHealth({
     }
     if (typeof tip !== 'string' || !BASE_OID.test(tip))
       throw new Error('Cannot resolve base during health check');
-    let next = observed(dir, tip, branch);
+    let next = observe(tip);
     // Missing or unreadable data for a known incident is not proof of resolution.
     const prior = known.get(tip);
-    if (prior?.incidentId) {
-      // A torn publication, stale replay or different incident cannot
-      // complete this wait. Keep polling within the same bounded budget.
-      if (
-        !next?.incidentId ||
-        (next.incidentId !== prior.incidentId
-          ? !active(next, tip)
-          : next.revision < prior.revision ||
-            (next.revision === prior.revision && !active(next, tip)))
-      )
-        next = prior;
-    }
+    if (prior?.incidentId && !next?.incidentId) next = prior;
     if (failedRestore || next === undefined) return 'blocked';
     if (
       next?.status !== 'EXEMPT' &&

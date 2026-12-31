@@ -2154,3 +2154,73 @@ test('same revision cannot change repair owner and independent holds each requir
   assert.strictEqual(polls, 4);
   assert.strictEqual(result, 'proceed');
 });
+test('waiter retains all IDs through cleanup even when they resolve in reverse order', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const { randomUUID, createHash } = require('node:crypto');
+  const first = randomUUID();
+  const second = randomUUID();
+  publishV2(dir, first, 1, 'RECHECK');
+  let polls = 0;
+  const result = await waitForMainHealth({
+    dir,
+    base: BASE,
+    sleep: 0,
+    attempts: 3,
+    readTip() {
+      polls++;
+      if (polls === 1) publishV2(dir, second, 1, 'RECHECK');
+      if (polls === 2) {
+        cleanup(dir);
+        cleanup(
+          path.join(
+            cache,
+            'gitguardex',
+            'health-' + createHash('sha256').update(path.resolve(dir)).digest('hex')
+          )
+        );
+        fs.mkdirSync(dir);
+        publishV2(dir, second, 2, 'READY');
+      }
+      if (polls === 3) publishV2(dir, first, 2, 'READY');
+      return BASE;
+    }
+  });
+  assert.strictEqual(polls, 3);
+  assert.strictEqual(result, 'proceed');
+});
+
+test('a committed versioned READY survives temporary clock rollback', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  publishV2(dir, require('node:crypto').randomUUID(), 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  Date.now.mock.mockImplementation(() => now - 10);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 10);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('a mirror-only hold survives sequential loss of the publisher and cache', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  publishV2(dir, require('node:crypto').randomUUID(), 1, 'MAIN_BLOCKED');
+  fs.unlinkSync(path.join(dir, BASE + '.incident'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  cleanup(dir);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  const id = require('node:crypto').createHash('sha256').update(path.resolve(dir)).digest('hex');
+  cleanup(path.join(cache, 'gitguardex', 'health-' + id));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a different publisher incident cannot clear a retained legacy hold', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir, { updatedAt: Date.now() - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  publishV2(dir, require('node:crypto').randomUUID(), 2, 'READY');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
