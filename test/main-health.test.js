@@ -1612,3 +1612,56 @@ test('a configured XDG cache supports a read-only home', (t) => {
   writeIncident(dir, { status: 'READY' });
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });
+
+test('a lock timeout spools the live hold before the publisher removes it', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir);
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, 'openSync', (name, ...args) => {
+    if (String(name).includes('.gx-main-health')) throw new Error('busy');
+    return open(name, ...args);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('temporary failure to read valid approval receipts during rollback is not a permanent denial', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  Date.now.mock.mockImplementation(() => now - 1000);
+  const read = fs.readFileSync;
+  const mock = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (String(file).endsWith('.resolved')) throw new Error('unreadable');
+    return read(file, ...args);
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  Date.now.mock.mockImplementation(() => now + 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
+
+test('incomplete coverage reads cannot permanently revoke a committed repair', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  writeIncident(dir, { updatedAt: Date.now() - 1000 });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  writeIncident(dir, { status: 'READY' });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  const read = fs.readdirSync;
+  const mock = t.mock.method(fs, 'readdirSync', (folder, ...args) => {
+    if (folder.startsWith(cache)) throw new Error('temporarily offline');
+    return read(folder, ...args).filter(
+      (name) => !name.endsWith('.coverage') && !name.endsWith('.blocked.resolved')
+    );
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});

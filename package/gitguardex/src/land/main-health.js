@@ -254,6 +254,7 @@ function anchor(dir, record, now, id, start) {
 // not let a failed retry on one base hold a healthy replacement base.
 function scan(dir, base) {
   const rejected = new Set();
+  const future = new Set();
   const ready = [];
   const blockers = new Set();
   const acknowledgements = new Set();
@@ -263,7 +264,7 @@ function scan(dir, base) {
 
   for (const name of directory(dir) ? fs.readdirSync(dir) : []) {
     const hold =
-      /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.((?:[a-f0-9]{64}\.)?blocked|pending|ready\.rejected|[a-f0-9]{64}\.first)$/.exec(
+      /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.((?:[a-f0-9]{64}\.)?blocked|pending|(?:ready|future)\.rejected|[a-f0-9]{64}\.first)$/.exec(
         name
       );
     if (!hold) continue;
@@ -280,6 +281,7 @@ function scan(dir, base) {
         newest = Math.max(newest, time);
         blockers.add(time + '.' + hold[3]);
       } else if (hold[3] === 'ready.rejected') rejected.add(time);
+      else if (hold[3] === 'future.rejected') future.add(time);
     }
   }
   let incomplete = false;
@@ -288,7 +290,7 @@ function scan(dir, base) {
       if (!directory(folder)) continue;
       for (const name of fs.readdirSync(folder)) {
         const match =
-          /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.pending|\.coverage|\.ready|\.(?:[a-f0-9]{64}\.)?blocked|\.resolved|\.\d+\.(?:[a-f0-9]{64}\.)?blocked\.resolved|\.[a-f0-9]{64}\.first)?(\.rejected)?$/.exec(
+          /^([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)(\.pending|\.coverage|\.future|\.ready|\.(?:[a-f0-9]{64}\.)?blocked|\.resolved|\.\d+\.(?:[a-f0-9]{64}\.)?blocked\.resolved|\.[a-f0-9]{64}\.first)?(\.rejected)?$/.exec(
             name
           );
         if (!match) continue;
@@ -327,6 +329,7 @@ function scan(dir, base) {
           continue;
         } else if (match[4]) {
           if (match[1] === base && match[3] === '.ready') rejected.add(time);
+          if (match[1] === base && match[3] === '.future') future.add(time);
         } else if (match[3]?.endsWith('.resolved') && match[3] !== '.resolved') {
           if (match[1] === base && receipt(file, time)) acknowledgements.add(name);
         } else if (match[3]?.endsWith('.blocked') || match[3] === '.resolved') {
@@ -377,6 +380,13 @@ function scan(dir, base) {
         /* same key next time */
       }
     }
+  for (const time of rejected) persist(dir, base + '.' + time + '.ready.rejected');
+  // A future observation is provisional: an unavailable receipt may
+  // prove this was an already committed READY during clock rollback.
+  for (const time of future) {
+    persist(dir, base + '.' + time + '.future.rejected');
+    if (!ready.includes(time)) rejected.add(time);
+  }
   return { newest, ready, rejected, incomplete, blockers, acknowledgements, seals };
 }
 
@@ -540,9 +550,11 @@ function serialized(run) {
 }
 
 function observed(dir, base, branch) {
+  let entered = false;
   try {
     if (!directory(dir) && !directory(folders(dir)[1])) return null;
     return serialized(() => {
+      entered = true;
       const read = () => (directory(dir) ? readIncident(dir, base) : null);
       const snapshot = read();
       const version = snapshot && identity(snapshot, snapshot[publication]);
@@ -559,7 +571,22 @@ function observed(dir, base, branch) {
       return result;
     });
   } catch {
-    // Inaccessible or redirected evidence must not authorize landing.
+    // Lock contention must not erase a publication. Spool denials only;
+    // approval and recovery always require the serialized observation.
+    if (!entered)
+      try {
+        const current = directory(dir) ? readIncident(dir, base) : null;
+        const now = Date.now();
+        if (active(current, base)) {
+          const at = blockerTime(dir, current, now);
+          if (now - at <= FRESH_MS) persist(dir, base + '.' + at + '.pending');
+        } else if (current?.status === 'READY' && current.updatedAt > now) {
+          persist(dir, base + '.' + current.updatedAt + '.future.rejected');
+          blockerTime(dir, current, now);
+        }
+      } catch {
+        /* no writable evidence store */
+      }
     return undefined;
   }
 }
@@ -584,14 +611,13 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
       }
     });
     // Deny the publication without skipping restoration of retained holds.
-    if (!validated) persist(dir, key + '.ready.rejected');
+    if (!validated) persist(dir, key + '.future.rejected');
     record = validated || now - blockerTime(dir, record, now) <= FRESH_MS ? undefined : null;
   }
   const { newest, ready, rejected, incomplete, blockers, acknowledgements, seals } = scan(
     dir,
     base
   );
-  for (const time of rejected) persist(dir, base + '.' + time + '.ready.rejected');
   if (incomplete && active(record, base)) persist(dir, base + '.' + record.updatedAt + '.pending');
   // Wall time alone cannot order observations across a clock rollback.
   // A cached READY only covers blockers actually seen during that check.
@@ -632,7 +658,11 @@ function inspectIncident(dir, base, branch, initial, retry = false) {
     }
     // Surviving acknowledgements prove validation began, not that any
     // extra blockers belonged to it. Never re-seal with a broader set.
-    if (!seals.has(time) && [...blockers].some((at) => !acknowledgements.has(ack(time, at)))) {
+    if (
+      !incomplete &&
+      !seals.has(time) &&
+      [...blockers].some((at) => !acknowledgements.has(ack(time, at)))
+    ) {
       persist(dir, base + '.' + time + '.ready.rejected');
       rejected.add(time);
       continue;
