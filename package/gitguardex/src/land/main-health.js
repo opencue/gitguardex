@@ -116,7 +116,20 @@ function persist(dir, name) {
       failure = error;
     }
   }
-  if (!stored) throw failure || new Error('Cannot persist health evidence');
+  if (stored) return;
+  // The monitor's inbox already exists even when neither marker store can
+  // create a directory. Only a hold (never an approval) can be spooled here.
+  if (!name.endsWith('.resolved')) {
+    const hold = path.join(dir, '.gx-hold-' + name);
+    try {
+      fs.writeFileSync(hold, '', { flag: 'wx', mode: 0o600 });
+      return;
+    } catch (error) {
+      if (error.code === 'EEXIST') return;
+      throw error;
+    }
+  }
+  throw failure || new Error('Cannot persist health evidence');
 }
 
 function receipt(file, time) {
@@ -133,29 +146,29 @@ function remember(dir, record) {
   );
 }
 
-// Scan even if the primary JSON is unreadable: future markers cannot become
-// valid just because another tip or an invalid report hid them on the first poll.
-const pendingRejections = new Map();
-
-function rejectFuture(dir, base, time) {
-  const key = base + '.' + time + '.ready.rejected';
-  const id = path.join(dir, key);
-  pendingRejections.set(id, { dir, key, time });
-  persist(dir, key);
-  pendingRejections.delete(id);
-}
-
+// Only denied observations go to the inbox. Ignore other tips, and do
+// not let a failed retry on one base hold a healthy replacement base.
 function scan(dir, base) {
-  for (const [id, pending] of pendingRejections) {
-    if (Date.now() - pending.time > FRESH_MS) pendingRejections.delete(id);
-    else if (pending.dir === dir) {
-      persist(dir, pending.key);
-      pendingRejections.delete(id);
-    }
-  }
   const rejected = new Set();
   const ready = [];
   let newest = 0;
+  const confirmed = new Set();
+  for (const name of directory(dir) ? fs.readdirSync(dir) : []) {
+    const hold =
+      /^\.gx-hold-([a-f0-9]{40}(?:[a-f0-9]{24})?)\.(\d+)\.(blocked|ready\.rejected)$/.exec(name);
+    if (!hold) continue;
+    const time = Number(hold[2]);
+    if (Date.now() - time > FRESH_MS) {
+      try {
+        fs.unlinkSync(path.join(dir, name));
+      } catch {
+        /* expired */
+      }
+    } else if (hold[1] === base) {
+      if (hold[3] === 'blocked') newest = Math.max(newest, time);
+      else rejected.add(time);
+    }
+  }
   for (const folder of folders(dir)) {
     if (!directory(folder)) continue;
     for (const name of fs.readdirSync(folder)) {
@@ -183,9 +196,16 @@ function scan(dir, base) {
       } else if (match[4]) {
         if (match[1] === base && match[3] === '.ready') rejected.add(time);
       } else if (match[3] === '.blocked' || match[3] === '.resolved') {
-        if (match[1] !== base || !receipt(file, time)) continue;
+        if (match[1] !== base) continue;
+        if (!receipt(file, time)) {
+          if (match[3] === '.blocked') throw new Error('Unreadable blocker receipt');
+          continue;
+        }
         if (match[3] === '.blocked') newest = Math.max(newest, time);
-        else if (age >= 0) ready.push(time);
+        else {
+          confirmed.add(time);
+          if (age >= 0) ready.push(time);
+        }
       } else if (age < 0) {
         try {
           fs.rmdirSync(file);
@@ -203,7 +223,7 @@ function scan(dir, base) {
   }
   let resolved = 0;
   for (const time of ready) if (!rejected.has(time)) resolved = Math.max(resolved, time);
-  return { newest, resolved, rejected };
+  return { newest, resolved, rejected, confirmed };
 }
 
 function observed(dir, base, branch) {
@@ -218,11 +238,12 @@ function observed(dir, base, branch) {
 function inspectIncident(dir, base, branch) {
   const record = directory(dir) ? readIncident(dir, base) : null;
   if (record && active(record, base) && record.updatedAt <= Date.now()) remember(dir, record);
+  const { newest, resolved, rejected, confirmed } = scan(dir, base);
   if (record?.status === 'READY' && record.updatedAt > Date.now()) {
-    rejectFuture(dir, base, record.updatedAt);
+    if (!confirmed.has(record.updatedAt))
+      persist(dir, base + '.' + record.updatedAt + '.ready.rejected');
     return undefined;
   }
-  const { newest, resolved, rejected } = scan(dir, base);
   if (record === undefined) return undefined;
   if (record) {
     const age = Date.now() - record.updatedAt;

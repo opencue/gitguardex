@@ -776,3 +776,61 @@ test('a redirected observation folder cannot hide a blocker after cleanup', (t) 
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
   assert.deepEqual(fs.readdirSync(outside), []);
 });
+
+test('a fresh process respects emergency holds after both stores recover', (t) => {
+  const { execFileSync } = require('node:child_process');
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  const nextProcess = (base) =>
+    execFileSync(
+      process.execPath,
+      [
+        '-e',
+        "Date.now = () => Number(process.argv[1]); const { mainBlocked } = require(process.argv[2]); process.stdout.write(String(mainBlocked(process.argv[3], 'ordinary', process.argv[4])))",
+        String(now + 60000),
+        require.resolve('../package/gitguardex/src/land/main-health'),
+        base,
+        dir
+      ],
+      { encoding: 'utf8' }
+    );
+  writeIncident(dir, { status: 'READY', updatedAt: now + 30000 });
+  const mock = t.mock.method(fs, 'mkdirSync', () => {
+    throw new Error('unavailable');
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  mock.mock.restore();
+  assert.strictEqual(nextProcess(BASE), 'true');
+  assert.strictEqual(nextProcess(OTHER), 'false');
+  writeIncident(dir, { updatedAt: now });
+  const offline = t.mock.method(fs, 'mkdirSync', () => {
+    throw new Error('unavailable');
+  });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  offline.mock.restore();
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
+  assert.strictEqual(nextProcess(BASE), 'true');
+});
+
+test('a damaged blocker receipt cannot authorize a retry', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const folder = path.join(dir, 'observed');
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, BASE + '.' + Date.now() + '.blocked'), '');
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+});
+
+test('a validated READY file is not permanently rejected on clock rollback', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  writeIncident(dir, { status: 'READY', updatedAt: now });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+  Date.now.mock.mockImplementation(() => now - 1000);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  Date.now.mock.mockImplementation(() => now + 1);
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
+});
