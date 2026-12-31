@@ -104,7 +104,7 @@ test('proceeds when the incident status is not active', async () => {
 test('proceeds when the incident resolves while waiting', async () => {
   const dir = makeDir();
   try {
-    writeIncident(dir, { status: 'MAIN_BLOCKED' });
+    writeIncident(dir, { status: 'MAIN_BLOCKED', updatedAt: Date.now() - 1000 });
     let calls = 0;
     const result = await waitForMainHealth({
       base: BASE,
@@ -383,7 +383,7 @@ test('only the named repair may pass a queued blocker; retries retain evidence',
   const dir = makeDir();
   t.after(() => cleanup(dir));
   const owner = 'agent/me/main-health-repair-abcd';
-  writeIncident(dir, { owner });
+  writeIncident(dir, { owner, updatedAt: Date.now() - 1000 });
   assert.strictEqual(mainBlocked(BASE, owner, dir), false);
   assert.strictEqual(mainBlocked(BASE, owner + '-other', dir), true);
   const retry = () => waitForMainHealth({ dir, base: BASE, attempts: 1, readTip: () => BASE });
@@ -432,8 +432,18 @@ test('a same-millisecond blocker survives state removal; expired other tips are 
   writeIncident(dir, { status: 'MAIN_BLOCKED', updatedAt });
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
   fs.unlinkSync(path.join(dir, BASE + '.json'));
+  writeIncident(dir, { status: 'READY', updatedAt });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
+  fs.unlinkSync(path.join(dir, BASE + '.json'));
   const expired = path.join(dir, 'observed', OTHER + '.' + (updatedAt - 86400000));
   fs.mkdirSync(expired);
   assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), true);
   assert.strictEqual(fs.existsSync(expired), false);
+});
+
+test('an unrelated nonempty expired marker does not break health checks', (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  fs.mkdirSync(path.join(dir, 'observed', OTHER + '.1', 'unrelated'), { recursive: true });
+  assert.strictEqual(mainBlocked(BASE, 'ordinary', dir), false);
 });

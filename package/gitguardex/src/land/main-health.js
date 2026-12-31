@@ -75,8 +75,8 @@ function observed(dir, base, branch) {
       } else {
         try {
           fs.rmdirSync(path.join(folder, name));
-        } catch (error) {
-          if (error.code !== 'ENOENT') throw error;
+        } catch {
+          // Expired evidence is already ignored. Cleanup is best effort only.
         }
       }
     }
@@ -84,7 +84,10 @@ function observed(dir, base, branch) {
     if (error.code !== 'ENOENT') throw error;
   }
   if (resolved && resolved > newest && resolved > (record?.updatedAt ?? 0)) return null;
-  if (newest > (record?.updatedAt ?? 0))
+  if (
+    newest > (record?.updatedAt ?? 0) ||
+    (record?.status === 'READY' && newest === record.updatedAt)
+  )
     return {
       base,
       status: 'MAIN_BLOCKED',
