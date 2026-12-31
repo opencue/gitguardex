@@ -33,25 +33,48 @@ test('pressure uses available bytes and fails closed on a probe error', () => {
 test('only completed full timer sweeps suppress healthy retries, not delayed hourly runs', (t) => {
   const { home } = harness(t);
   const env = { GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: home };
-  const late = Date.UTC(2026, 11, 31, 10, 35);
+  const late = new Date(2026, 11, 31, 10, 35).getTime();
   assert.equal(cleanupSchedule(false, env, late).scheduled, false);
   assert.equal(cleanupSchedule(true, {}, late).scheduled, false);
   const full = cleanupSchedule(true, env, late);
   assert.equal(full.extra, false);
-  assert.equal(full.pressureOnly, true);
+  assert.equal(full.pressureOnly, false);
   assert.equal(cleanupSchedule(true, env, late - 30 * 60000).pressureOnly, false);
-  assert.equal(cleanupSchedule(true, { GUARDEX_CLEANUP_TIMER: '1' }, late).pressureOnly, true);
+  assert.equal(cleanupSchedule(true, { GUARDEX_CLEANUP_TIMER: '1' }, late).pressureOnly, false);
   assert.equal(cleanupSchedule(true, {}, late).pressureOnly, false);
-  t.mock.method(Date, 'now', () => late);
+  let now = late;
+  t.mock.method(Date, 'now', () => now);
   full.complete();
-  assert.equal(cleanupSchedule(true, env, late + 600000).extra, true);
-  assert.equal(cleanupSchedule(true, env, late + 3600000).extra, false);
+  const extra = cleanupSchedule(true, env, late + 600000);
+  assert.equal(extra.pressureOnly, true);
+  now += 3600000;
+  extra.complete();
+  assert.equal(cleanupSchedule(true, env, Date.now()).pressureOnly, false);
+});
+
+test('timer stamps follow local hours in a half-hour offset zone', (t) => {
+  const previous = process.env.TZ;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  });
+  process.env.TZ = 'Asia/Kolkata';
+  const env = { GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: harness(t).home };
+  const at = (hour, minute) => new Date(2026, 11, 31, hour, minute).getTime();
+  let now = at(10, 5);
+  t.mock.method(Date, 'now', () => now);
+  cleanupSchedule(true, env).complete();
+  now = at(10, 35);
+  assert.equal(cleanupSchedule(true, env).pressureOnly, true);
+  cleanupSchedule(true, env, now, ['/other']).complete();
+  assert.equal(cleanupSchedule(true, env, at(11, 0), ['/other']).pressureOnly, false);
+  assert.equal(cleanupSchedule(true, env, at(11, 0)).pressureOnly, false);
 });
 
 test('a sweep crossing the hour suppresses retries only for its roots in the completion hour', (t) => {
   const { home } = harness(t);
   const env = { GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: home };
-  const start = Date.UTC(2026, 11, 31, 10, 59);
+  const start = new Date(2026, 11, 31, 10, 59).getTime();
   const end = start + 120000;
   const full = cleanupSchedule(true, env, start, ['/a', '/b'], 1);
   t.mock.method(Date, 'now', () => end);

@@ -414,9 +414,15 @@ function runDiscoverCleanup(options, activeCwd) {
 
   for (const repo of repos) {
     const schedule = scheduleFor(repo);
-    let status = 1;
+    let reportFailed = false;
     try {
       if (!schedule.extra) reportOrphans(repo);
+    } catch (error) {
+      console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
+      reportFailed = true;
+    }
+    let status = 1;
+    try {
       const listing = schedule.scheduled
         ? gitRun(repo, ['worktree', 'list', '--porcelain', '-z'])
         : null;
@@ -437,7 +443,7 @@ function runDiscoverCleanup(options, activeCwd) {
     } catch (error) {
       console.error(`[${SHORT_TOOL_NAME} cleanup --discover] ${repo}: ${error.message}`);
     }
-    if (status !== 0) failed.push(repo);
+    if (status !== 0 || reportFailed) failed.push(repo);
     else schedule.complete();
   }
 

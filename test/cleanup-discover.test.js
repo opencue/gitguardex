@@ -360,6 +360,25 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.match(res.stdout, /Skipping git-locked worktree/);
     assert.match(res.stdout, /Summary: repos=1, failed=0/);
     assert.ok(fs.existsSync(locked), 'a locked worktree must be kept');
+
+    const managed = path.join(repo, '.omx', 'agent-worktrees');
+    fs.mkdirSync(managed, { recursive: true });
+    const probe = path.join(root, 'unreadable.cjs');
+    fs.writeFileSync(probe, `const fs = require('node:fs');
+      const read = fs.readdirSync;
+      fs.readdirSync = (dir, ...args) => {
+        if (dir === ${JSON.stringify(managed)}) throw new Error('managed root unreadable');
+        return read(dir, ...args);
+      };`);
+    const failed = runNodeWithEnv(args, root, {
+      ...env, NODE_OPTIONS: '--require=' + JSON.stringify(probe),
+      GUARDEX_CLEANUP_TIMER: '1', CACHE_DIRECTORY: root
+    });
+    assert.equal(failed.status, 1, failed.stdout);
+    assert.match(failed.stderr, /managed root unreadable/);
+    assert.match(failed.stdout, /Skipping git-locked worktree/);
+    assert.match(failed.stdout, /Summary: repos=1, failed=1/);
+    assert.ok(!fs.readdirSync(root).some((name) => name.startsWith('last-full-')));
   });
 
   test('a configured base without a local branch falls back to main, or skips the repo', () => {

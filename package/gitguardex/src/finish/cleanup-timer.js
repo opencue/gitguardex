@@ -40,7 +40,9 @@ function cleanupSchedule(apply, env = process.env, now = Date.now(), roots = [],
   if (stamp) {
     try {
       const last = fs.lstatSync(stamp);
-      extra = last.isDirectory() && Math.floor(last.mtimeMs / 36e5) === Math.floor(now / 36e5);
+      // Identify the local hour by its first epoch minute, even across a DST fallback.
+      const hourStart = (ms) => Math.floor(ms / 60000) - new Date(ms).getMinutes();
+      extra = last.isDirectory() && hourStart(last.mtimeMs) === hourStart(now);
     } catch {
       // First tick after install or cache eviction.
     }
@@ -48,9 +50,7 @@ function cleanupSchedule(apply, env = process.env, now = Date.now(), roots = [],
   return {
     scheduled,
     extra,
-    // A missing stamp can require an inspection, but cannot authorize a
-    // broad deletion outside the hourly timer's randomized start window.
-    pressureOnly: extra || (scheduled && new Date(now).getMinutes() >= 15),
+    pressureOnly: extra,
     complete() {
       if (!stamp || extra) return;
       try {
