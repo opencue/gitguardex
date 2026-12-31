@@ -347,6 +347,9 @@ async function main() {
     return require('../land').land(['--jobs', ...rest, ...(command === 'dashboard' ? ['--live'] : [])]);
   }
   if (command === 'land') return require('../land').land(rest);
+  if (command === 'batch') return require('../land/batch').batch(rest);
+  if (command === 'ready') return require('../ready').ready(rest);
+  if (command === 'merge-guard') return require('../merge-guard').mergeGuard(rest);
   if (command === 'overlap') return require('../overlap').overlap(rest);
   if (command === 'locks') return require('./commands/branch').locks(rest);
   if (command === 'worktree') return require('./commands/branch').worktree(rest);
