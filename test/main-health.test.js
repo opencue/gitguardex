@@ -394,3 +394,18 @@ test('only the named repair may pass a queued blocker; retries retain evidence',
   writeIncident(dir, { status: 'READY' });
   assert.strictEqual(await retry(), 'proceed');
 });
+
+test('resolution retires the observed blocker even after state cleanup', async (t) => {
+  const dir = makeDir();
+  t.after(() => cleanup(dir));
+  const base = 'a'.repeat(64);
+  const file = path.join(dir, base + '.json');
+  const update = (status) =>
+    fs.writeFileSync(file, JSON.stringify({ base, status, updatedAt: Date.now() }));
+  update('MAIN_BLOCKED');
+  assert.strictEqual(mainBlocked(base, 'ordinary', dir), true);
+  update('READY');
+  assert.strictEqual(mainBlocked(base, 'ordinary', dir), false);
+  fs.unlinkSync(file);
+  assert.strictEqual(mainBlocked(base, 'ordinary', dir), false);
+});

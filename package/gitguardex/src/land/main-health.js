@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const FRESH_MS = 2 * 60 * 60 * 1000; // an incident is fresh for two hours
-const BASE_OID = /^[a-f0-9]{40}$/;
+const BASE_OID = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const ACTIVE = new Set(['MAIN_BLOCKED', 'AUTO_FIXING', 'RECHECK', 'NO_RESULT', 'DISABLED']);
 const STATUSES = new Set([...ACTIVE, 'READY']);
 const { stripVTControlCharacters } = require('node:util');
@@ -60,7 +60,9 @@ function observed(dir, base, branch) {
   try {
     for (const name of fs.readdirSync(folder)) {
       if (!/^\d+$/.test(name)) continue;
-      if (Date.now() - Number(name) <= FRESH_MS) newest = Math.max(newest, Number(name));
+      const resolved = record?.status === 'READY' && record.updatedAt >= Number(name);
+      if (!resolved && Date.now() - Number(name) <= FRESH_MS)
+        newest = Math.max(newest, Number(name));
       else {
         try {
           fs.rmdirSync(path.join(folder, name));
@@ -107,11 +109,12 @@ async function waitForMainHealth({
   attempts = 40
 } = {}) {
   if (typeof base !== 'string' || !BASE_OID.test(base))
-    throw new Error('waitForMainHealth: base must be a full lowercase 40 hex OID');
+    throw new Error('waitForMainHealth: base must be a full lowercase 40 hex OID or 64 hex OID');
   if (typeof readTip !== 'function')
     throw new Error('waitForMainHealth: readTip must be a function');
   const log = typeof say === 'function' ? (text) => say(sanitize(text)) : () => {};
 
+  const initial = base;
   const current = observed(dir, base, branch);
   if (current === undefined) return 'blocked';
   if (!active(current, base)) return 'proceed';
@@ -124,7 +127,7 @@ async function waitForMainHealth({
     const next = observed(dir, tip, branch);
     // Missing or unreadable data for a known incident is not proof of resolution.
     if (next === undefined) return 'blocked';
-    if (!active(next, tip)) return tip === base ? 'proceed' : 'moved';
+    if (!active(next, tip)) return tip === initial ? 'proceed' : 'moved';
     if (tip !== base) {
       base = tip;
       log(`main health: ${base.slice(0, 12)} is ${next.status} (${next.kind}, ${next.owner})`);
