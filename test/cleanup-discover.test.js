@@ -90,6 +90,7 @@ defineSpawnSuite('gx cleanup --discover', () => {
     assert.ok(fs.existsSync(paths[0]), timer.stdout);
     assert.ok(!fs.existsSync(paths[1]), timer.stdout);
     assert.ok(fs.existsSync(paths[2]), timer.stdout);
+    assert.match(timer.stdout, /default idle >= 60 min; disk pressure: 15 or 1 min for exact merged PR heads/);
     assert.match(timer.stdout, /Disk pressure: exact merged PR/);
     git(['branch', 'agent/branch-only', 'main'], repo);
     const pending = path.join(repo, '.omx', 'agent-worktrees', 'extra');

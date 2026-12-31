@@ -387,7 +387,8 @@ function runDiscoverCleanup(options, activeCwd) {
     includeMergedLinkedWorktrees: true,
     keepRemote: true,
   });
-  if (options.apply && process.env.GUARDEX_CLEANUP_TIMER === '1') args.push('--preserve-open-prs');
+  const scheduled = options.apply && process.env.GUARDEX_CLEANUP_TIMER === '1';
+  if (scheduled) args.push('--preserve-open-prs');
 
   /** @type {string[]} */
   const failed = [];
@@ -410,7 +411,9 @@ function runDiscoverCleanup(options, activeCwd) {
   });
   console.log(
     `[${SHORT_TOOL_NAME} cleanup --discover] ${repos.length} repo(s) with linked worktrees under ${roots.join(', ')}` +
-      `${dryRun ? ' (dry run)' : ''}; idle >= ${options.idleMinutes} min, merged lanes only, remote branches kept.`
+      `${dryRun ? ' (dry run)' : ''}; ${scheduled ? 'default ' : ''}idle >= ${options.idleMinutes} min` +
+      (scheduled ? '; disk pressure: 15 or 1 min for exact merged PR heads if shorter' : '') +
+      ', merged lanes only, remote branches kept.'
   );
 
   for (const repo of repos) {
