@@ -550,6 +550,31 @@ test('install-hooks registers the heavy guard in every Claude and Codex config o
   assert.ok(second.results.filter(({ file }) => file !== broken).every(({ status }) => status === 'unchanged'));
 });
 
+test('install-hooks on a full disk leaves the working hook where it is', (t) => {
+  const { installHeavyHooks } = require('../package/gitguardex/src/heavy');
+  const fs = require('node:fs');
+  const home = mkdtempSync(path.join(tmpdir(), 'gx-heavy-full-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const source = path.join(home, 'skill_guard.py');
+  writeFileSync(source, '# old\n');
+  const { hook } = installHeavyHooks({ home, env: {}, source });
+  writeFileSync(source, '# new\n');
+
+  const write = fs.writeFileSync;
+  const full = t.mock.method(fs, 'writeFileSync', (file, ...rest) => {
+    write(file, '');
+    throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+  });
+  assert.throws(() => installHeavyHooks({ home, env: {}, source }), /no space left/);
+  full.mock.restore();
+  assert.equal(readFileSync(hook, 'utf8'), '# old\n');
+  assert.deepEqual(fs.readdirSync(path.dirname(hook)), ['skill_guard.py']);
+
+  installHeavyHooks({ home, env: {}, source });
+  assert.equal(readFileSync(hook, 'utf8'), '# new\n');
+  assert.equal(fs.statSync(hook).mode & 0o777, 0o600);
+});
+
 test('install-guard writes the memory guard and its timer once and enables it', (t) => {
   const { installMemoryGuard } = require('../package/gitguardex/src/heavy');
   const home = mkdtempSync(path.join(tmpdir(), 'gx-guard-home-'));

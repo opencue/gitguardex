@@ -258,11 +258,30 @@ function verifyHelpers(cwd, base) {
   }
 }
 
+/** Checkouts of runs that were killed: nothing else removes them, and each holds a whole repository. */
+function sweepSnapshots(dir = os.tmpdir()) {
+  for (const name of fs.readdirSync(dir)) {
+    const pid = Number(/^gx-remote-(\d+)-/.exec(name)?.[1]);
+    if (!pid) continue;
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if (error.code !== 'ESRCH') continue;
+      try {
+        fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+      } catch {
+        console.error(`Could not clean temporary remote checkout: ${name}`);
+      }
+    }
+  }
+}
+
 async function runCheck(root, base, head, command, log) {
+  sweepSnapshots();
   for (let attempt = 1; ; attempt += 1) {
     const call = checkInvocation(root, base, head, command);
     const env = call.queued ? { GUARDEX_HEAVY_LOCAL: '0', GUARDEX_HEAVY_LAND_CHECK: '1' } : {};
-    const tmp = call.snapshot && fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gx-remote-')));
+    const tmp = call.snapshot && fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `gx-remote-${process.pid}-`)));
     const cwd = tmp ? path.join(tmp, 'checkout') : root;
     let code;
     try {
@@ -1442,4 +1461,16 @@ async function land(args) {
   }
 }
 
-module.exports = { MONITORED, focusedChecks, focusRules, foreignGate, land, mainHealth, parseArgs, repoSlug, retryLanding, statusOf };
+module.exports = {
+  MONITORED,
+  focusedChecks,
+  focusRules,
+  foreignGate,
+  land,
+  mainHealth,
+  parseArgs,
+  repoSlug,
+  retryLanding,
+  statusOf,
+  sweepSnapshots
+};
