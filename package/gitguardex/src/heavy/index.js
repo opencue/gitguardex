@@ -127,7 +127,9 @@ function installHeavyHooks({ home = homedir(), env = process.env, source } = {})
   const from = source || path.join(CHECKOUT_ROOT, '.claude', 'hooks', 'skill_guard.py');
   if (fs.existsSync(from)) {
     fs.mkdirSync(hookDir, { recursive: true, mode: 0o700 });
-    fs.copyFileSync(from, hook);
+    // Beside it, then renamed: a copy that fails on a full disk takes the old file with it, and without this file every
+    // session's commands are refused.
+    writeIfChanged(hook, fs.readFileSync(from, 'utf8'), 0o600);
     fs.chmodSync(hook, 0o600);
   } else if (!fs.existsSync(hook)) {
     throw new Error(`No skill_guard.py to install: run this from a gitguardex checkout (${from} is missing)`);
@@ -244,8 +246,13 @@ function writeIfChanged(file, content, mode) {
   if (before === content) return 'unchanged';
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temporary = `${file}.gx-${process.pid}.tmp`;
-  fs.writeFileSync(temporary, content, { mode });
-  fs.renameSync(temporary, file);
+  try {
+    fs.writeFileSync(temporary, content, { mode });
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
   return before === null ? 'created' : 'updated';
 }
 
