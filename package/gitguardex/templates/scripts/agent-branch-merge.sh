@@ -175,7 +175,8 @@ if [[ "$common_git_dir_raw" == /* ]]; then
 else
   common_git_dir="$(cd "$repo_root/$common_git_dir_raw" && pwd -P)"
 fi
-repo_common_root="$(cd "$common_git_dir/.." && pwd -P)"
+# Inside a submodule's git dir git names the submodule's own checkout.
+repo_common_root="$(git -C "$common_git_dir" rev-parse --show-toplevel 2>/dev/null || (cd "$common_git_dir/.." && pwd -P))"
 agent_worktree_root="${repo_common_root}/.omx/agent-worktrees"
 mkdir -p "$agent_worktree_root"
 
