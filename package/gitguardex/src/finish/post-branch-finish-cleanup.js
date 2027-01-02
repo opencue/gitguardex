@@ -91,7 +91,10 @@ function resolveSharedRepoRoot(target) {
   if (commonDir.status !== 0 || !String(commonDir.stdout || '').trim()) {
     throw new Error('Unable to resolve the shared git directory');
   }
-  return path.dirname(path.resolve(worktreeRoot, String(commonDir.stdout).trim()));
+  const common = path.resolve(worktreeRoot, String(commonDir.stdout).trim());
+  // Inside a submodule's git dir git names the submodule's own checkout; elsewhere it fails.
+  const checkout = run('git', ['-C', common, 'rev-parse', '--show-toplevel']);
+  return checkout.status === 0 ? String(checkout.stdout).trim() : path.dirname(common);
 }
 
 function isManagedAgentWorktree(repoRoot, worktreePath) {
@@ -819,6 +822,7 @@ module.exports = {
   hasUnsafeWorktreeChanges,
   hasLiveProcessInWorktree,
   isManagedAgentWorktree,
+  resolveSharedRepoRoot,
   probeLiveProcessInWorktree,
   probeWorktreeOwnership,
   prepareActiveWorktreeCleanup,

@@ -848,6 +848,9 @@ done
 # Keep source-checkout/base/transfer semantics, but place new lanes beside
 # each other under the primary checkout, never under the current linked lane.
 worktree_repo_root="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
+# For a submodule git lists .git/modules/<name> there. A lane below .git is no
+# use: Vite, Tailwind and other tools refuse or skip files under it.
+worktree_repo_root="$(git -C "$worktree_repo_root" rev-parse --show-toplevel 2>/dev/null || printf '%s' "$worktree_repo_root")"
 if [[ -z "$worktree_repo_root" ]]; then
   echo "[agent-branch-start] Cannot resolve the primary worktree root." >&2
   exit 1

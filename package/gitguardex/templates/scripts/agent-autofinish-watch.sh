@@ -81,7 +81,8 @@ case "$git_common_dir" in
   /*) ;;
   *) git_common_dir="$(git rev-parse --show-toplevel)/${git_common_dir}" ;;
 esac
-repo_root="$(cd "$(dirname "$git_common_dir")" && pwd)"
+# Inside a submodule's git dir git names the submodule's own checkout.
+repo_root="$(git -C "$git_common_dir" rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$git_common_dir")" && pwd))"
 
 is_managed_worktree_path() {
   local entry="$1" rel
